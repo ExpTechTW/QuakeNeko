@@ -18,7 +18,6 @@ import {
   autoPickCommand,
   disabledReason,
   runningSection,
-  suggestedAction,
 } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
 import { rootPx } from "@/lib/density.ts"
@@ -544,13 +543,21 @@ function messageKey(message: MessageView | null): string | null {
   return message === null ? null : JSON.stringify(message)
 }
 
+/** Whether the review desk shows 自動挑選: history or files are loaded. */
+export function useAutoPickShown(): boolean {
+  const mode = useAppMode()
+  const loaded = useSessionSelector(
+    (state) => state.mseed !== null || state.history?.state === "ready"
+  )
+  return mode === "manual" && loaded
+}
+
 /**
  * The review desk's 自動挑選: whether it shows (history or files loaded),
- * why it is disabled, whether it is the suggested next step, and the run.
+ * why it is disabled, and the run.
  */
 function useAutoPick() {
   const { t } = useLocale()
-  const mode = useAppMode()
   const actions = useActions()
   const events = useEventActions()
   const store = useWorkspaceStore()
@@ -571,14 +578,7 @@ function useAutoPick() {
         : (JSON.parse(autopickHeldKey) as MessageView),
     [autopickHeldKey]
   )
-  const suggestsAutopick = useSessionSelector(
-    (state) =>
-      state.event === null || suggestedAction(state.event) === "autopick"
-  )
-  const loaded = useSessionSelector(
-    (state) => state.mseed !== null || state.history?.state === "ready"
-  )
-  const show = mode === "manual" && loaded
+  const show = useAutoPickShown()
   const activeRun = runningSection(pending)
   const autoCmd = show
     ? autoPickCommand({ rows, window: timeWindow }, now())
@@ -624,7 +624,6 @@ function useAutoPick() {
     show,
     disabled,
     reason: disabled ? reason : null,
-    primary: show && suggestsAutopick,
     running: activeRun === "picks",
     rowCount: rows.length,
     run,
@@ -655,23 +654,14 @@ export function AutoLocating() {
   )
 }
 
-/** P and S arm a one-shot placement; 自動挑選 picks the rows and window. */
+/** P and S arm a one-shot placement (review desk). */
 export function PickTools({ menu = false }: { menu?: boolean }) {
   const { t } = useLocale()
   const actions = useActions()
   const armed = useWorkspace((state) => state.armed)
   const locked = useSessionSelector((state) => state.event?.pending != null)
-  const auto = useAutoPick()
   const withKey = (label: string, key: string) =>
     fill(t("wave.with_key"), { label, key })
-  const autoTitle = auto.disabled
-    ? undefined
-    : fill(t("event.autopick_hint"), { rows: String(auto.rowCount) })
-  const autoIcon = auto.running ? (
-    <Spinner className="size-3 shrink-0" />
-  ) : (
-    <SparklesIcon className="size-3 shrink-0" />
-  )
 
   if (menu) {
     return (
@@ -714,85 +704,79 @@ export function PickTools({ menu = false }: { menu?: boolean }) {
             {t("events.busy")}
           </div>
         ) : null}
-        {auto.show ? (
-          <Menu.Item
-            data-action="autopick"
-            data-running={auto.running ? "" : undefined}
-            disabled={auto.disabled}
-            title={autoTitle}
-            className={cn(
-              ITEM,
-              auto.reason ? ITEM_WITH_REASON : null,
-              auto.primary && !auto.disabled ? "text-accent" : null
-            )}
-            onClick={auto.run}
-          >
-            <span className="flex items-center gap-2">
-              <span className={CHECK}>{autoIcon}</span>
-              {t("inspector.run_auto")}
-            </span>
-            {auto.reason ? (
-              <span
-                data-reason
-                className="pl-5 text-ui-sm whitespace-normal text-muted-foreground"
-              >
-                {auto.reason}
-              </span>
-            ) : null}
-          </Menu.Item>
-        ) : null}
       </Menu.Group>
     )
   }
 
   return (
-    <>
-      <Why reason={locked ? t("events.busy") : null}>
-        <Segmented<"P" | "S">
-          aria-label={t("wave.picks")}
-          value={armed}
-          disabled={locked}
-          className="flex shrink-0 items-center gap-0.5"
-        >
-          {(["P", "S"] as const).map((phase) => (
-            <SegmentedItem
-              key={phase}
-              value={phase}
-              variant="ghost"
-              data-ui="control"
-              data-pick-tool={phase}
-              className={cn(
-                "w-6 px-0 font-mono",
-                phase === "P" ? "text-phase-p" : "text-phase-s"
-              )}
-              title={locked ? undefined : withKey(t("waves.arm_tip"), phase)}
-              onClick={() => actions.setArmed(armed === phase ? null : phase)}
-            >
-              {phase}
-            </SegmentedItem>
-          ))}
-        </Segmented>
-      </Why>
-      {auto.show ? (
-        <Why reason={auto.reason}>
-          <Button
+    <Why reason={locked ? t("events.busy") : null}>
+      <Segmented<"P" | "S">
+        aria-label={t("wave.picks")}
+        value={armed}
+        disabled={locked}
+        className="flex shrink-0 items-center gap-0.5"
+      >
+        {(["P", "S"] as const).map((phase) => (
+          <SegmentedItem
+            key={phase}
+            value={phase}
+            variant="ghost"
             data-ui="control"
-            data-action="autopick"
-            data-primary={auto.primary ? "" : undefined}
-            data-running={auto.running ? "" : undefined}
-            size="xs"
-            variant={auto.primary ? "default" : "outline"}
-            disabled={auto.disabled}
-            title={autoTitle}
-            className="ml-0.5 gap-1 px-2 text-ui-sm font-medium"
-            onClick={auto.run}
+            data-pick-tool={phase}
+            className={cn(
+              "w-6 px-0 font-mono",
+              phase === "P" ? "text-phase-p" : "text-phase-s"
+            )}
+            title={locked ? undefined : withKey(t("waves.arm_tip"), phase)}
+            onClick={() => actions.setArmed(armed === phase ? null : phase)}
           >
-            {autoIcon}
-            <span>{t("inspector.run_auto")}</span>
-          </Button>
-        </Why>
-      ) : null}
-    </>
+            {phase}
+          </SegmentedItem>
+        ))}
+      </Segmented>
+    </Why>
+  )
+}
+
+/**
+ * 自動挑選, the review desk's primary action: always solid accent and
+ * always on the toolbar line, never in `⋯`. It auto-picks the rows and the
+ * window on screen; a spinner while that runs, and the reason on its
+ * wrapper while it cannot. `iconOnly` when even its label does not fit
+ * beside time and `⋯`: its name stays its accessible name.
+ */
+export function AutoPickButton({ iconOnly = false }: { iconOnly?: boolean }) {
+  const { t } = useLocale()
+  const auto = useAutoPick()
+  if (!auto.show) {
+    return null
+  }
+  const label = t("inspector.run_auto")
+  const hint = fill(t("event.autopick_hint"), {
+    rows: String(auto.rowCount),
+  })
+  return (
+    <Why reason={auto.reason}>
+      <Button
+        data-ui="control"
+        data-action="autopick"
+        data-running={auto.running ? "" : undefined}
+        size={iconOnly ? "icon" : "xs"}
+        variant="default"
+        disabled={auto.disabled}
+        aria-label={iconOnly ? label : undefined}
+        title={auto.disabled ? undefined : hint}
+        className={iconOnly ? undefined : "gap-1 px-2 font-medium"}
+        onClick={auto.run}
+      >
+        {auto.running ? (
+          <Spinner className="size-3 shrink-0" />
+        ) : (
+          <SparklesIcon className="size-3 shrink-0" />
+        )}
+        {iconOnly ? null : <span>{label}</span>}
+      </Button>
+    </Why>
   )
 }
 

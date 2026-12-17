@@ -25,9 +25,6 @@ export type Section = "events" | "picks" | "locate" | "magnitude"
 /** Where an engine message is shown: under a section, or under the header. */
 export type MessagePlace = Section | "header"
 
-/** The one action drawn as a solid accent button, if any. */
-export type Suggestion = "autopick" | "locate" | "magnitude" | null
-
 export type Translate = (key: string) => string
 
 const DASH = "—"
@@ -72,46 +69,6 @@ export function hasStationTerms(model: string): boolean {
 export function modelLabel(model: string, t: Translate): string {
   const known = MODELS.find((item) => item.value === model)
   return known ? t(known.labelKey) : model
-}
-
-/** A prerequisite holds when the engine reports none, or only that a job runs. */
-export function holds(message: MessageView | null): boolean {
-  return message === null || message.key === BUSY
-}
-
-/**
- * Auto-pick while there are no picks; Locate when it can run and there is no
- * origin or it is stale; Compute magnitude when there is an origin and no
- * magnitudes or they are stale. Otherwise nothing is suggested.
- */
-export function suggestedAction(
-  event: Pick<
-    EventView,
-    | "picks"
-    | "origin"
-    | "origin_stale"
-    | "magnitudes"
-    | "magnitudes_stale"
-    | "prerequisites"
-  >
-): Suggestion {
-  if (event.picks.length === 0) {
-    return holds(event.prerequisites.autopick) ? "autopick" : null
-  }
-  if (
-    holds(event.prerequisites.locate) &&
-    (event.origin === null || event.origin_stale)
-  ) {
-    return "locate"
-  }
-  if (
-    event.origin !== null &&
-    holds(event.prerequisites.magnitudes) &&
-    (event.magnitudes.length === 0 || event.magnitudes_stale)
-  ) {
-    return "magnitude"
-  }
-  return null
 }
 
 /** The section whose job is running. Only `pending` decides. */

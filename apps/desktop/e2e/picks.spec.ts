@@ -17,6 +17,7 @@ import {
   shotsDir,
   SIZES,
 } from "./helpers-event.ts"
+import { accentColor } from "./helpers-shell.ts"
 import { openWave } from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
 
@@ -441,6 +442,13 @@ test("auto-pick in the wave toolbar sends the wave rows and window on screen", a
     "title",
     "用波形窗格目前的 8 列與畫面上的時間窗自動挑選"
   )
+  // The review desk's primary action: on the toolbar line, solid accent.
+  await expect(
+    page.locator("[data-toolbar-line] [data-action=autopick]")
+  ).toBeVisible()
+  expect(
+    await auto.evaluate((node) => getComputedStyle(node).backgroundColor)
+  ).toBe(await accentColor(page))
   await expect(page.locator("[data-choice=method]")).toHaveCount(0)
   await auto.click()
   expect(await commandsOf(page, "auto_pick")).toEqual([

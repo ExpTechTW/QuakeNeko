@@ -75,18 +75,19 @@ function LiveTopBar() {
       time={<GotoTime />}
       problems={<ProblemCount />}
       actions={
+        // The monitor wall's primary action: solid accent, one step larger
+        // than the other top-bar controls (docs/UI_REDESIGN.md decision 11).
         <Button
           data-ui="control"
           data-open-manual-window
-          size="xs"
-          variant="outline"
-          className="shrink-0 gap-1"
+          variant="default"
+          className="h-[min(calc(var(--control-h)+4px),34px)] shrink-0 gap-1.5 px-3 font-medium"
           title={t("live.shell.open_review_tip")}
           onClick={() => {
             void engine.openManualWindow().catch(() => undefined)
           }}
         >
-          <SquareArrowOutUpRightIcon className="size-3" />
+          <SquareArrowOutUpRightIcon className="size-3.5" />
           {t("live.shell.open_review")}
         </Button>
       }

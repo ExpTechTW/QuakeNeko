@@ -1068,7 +1068,10 @@ test("the toolbar reads left to right as designed", async ({ page }) => {
     "[data-sort]",
     "[data-row-height-trigger]",
   ]
-  /** The toolbar group of a control (`TOOLBAR_PRIORITY`); time has none. */
+  /**
+   * The toolbar group of a control (`TOOLBAR_PRIORITY`); time and 自動挑選,
+   * always on the line, have none.
+   */
   const groupOf = (selector: string): string | null => {
     if (selector.startsWith("[data-view-kind")) {
       return "view"
@@ -1143,10 +1146,11 @@ test("the toolbar reads left to right as designed", async ({ page }) => {
     ...views,
     "[data-pick-tool=P]",
     "[data-pick-tool=S]",
+    "[data-action=autopick]",
     ...tail,
   ])
   // Between both open panels: the pick tools and the filter keep the line,
-  // the view waits in ⋯.
+  // 自動挑選 right after P S, the view waits in ⋯.
   expect(desk.line).toEqual(
     expect.arrayContaining([
       ...head,
@@ -1154,6 +1158,7 @@ test("the toolbar reads left to right as designed", async ({ page }) => {
       "[data-filter-trigger]",
       "[data-pick-tool=P]",
       "[data-pick-tool=S]",
+      "[data-action=autopick]",
     ])
   )
   expect(desk.menu).toEqual(

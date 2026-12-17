@@ -242,12 +242,22 @@ async function unfold(page: Page, id: "catalog" | "saved"): Promise<Locator> {
   return part
 }
 
-/** The `data-action` of every solid accent button on the page. */
+/**
+ * The `data-action` of every button filled with the accent in the wave
+ * toolbar and the inspector.
+ */
 async function solidActions(page: Page): Promise<string[]> {
+  const accent = await accentColor(page)
   return page
-    .locator("[data-primary]")
-    .evaluateAll((nodes) =>
-      nodes.map((node) => node.getAttribute("data-action") ?? "")
+    .locator(
+      "[data-wave-toolbar] [data-slot=button], [data-event-panel] [data-slot=button]"
+    )
+    .evaluateAll(
+      (nodes, fill) =>
+        nodes
+          .filter((node) => getComputedStyle(node).backgroundColor === fill)
+          .map((node) => node.getAttribute("data-action") ?? ""),
+      accent
     )
 }
 
@@ -828,11 +838,13 @@ test("a 本次偵測 row selects its event and moves the map's camera, never the
   await expectMapCentre(page, 23.952, 121.604)
 })
 
-test("at most one action is solid accent: 自動挑選 in the toolbar while there are no picks", async ({
+test("自動挑選 is the review desk's one solid accent action, whatever the event's state", async ({
   page,
 }) => {
-  // Locating and magnitudes run by themselves and 自動挑選 sits in the wave
-  // toolbar (1853d34): the event panel has no actions of its own left.
+  // 自動挑選 is the review desk's primary action (docs/UI_REDESIGN.md
+  // decision 11): solid accent always, not only as the suggested next step.
+  // Locating and magnitudes run by themselves: the inspector has no solid
+  // action of its own.
   await openManual(page)
   await expect.poll(() => solidActions(page)).toEqual(["autopick"])
   const accent = await accentColor(page)
@@ -842,27 +854,27 @@ test("at most one action is solid accent: 自動挑選 in the toolbar while ther
       .evaluate((node) => getComputedStyle(node).backgroundColor)
   ).toBe(accent)
 
-  const cases: [string, EventView, string[]][] = [
-    ["empty", event(), ["autopick"]],
+  const needPicks = {
+    key: "event.need_picks",
+    args: { picks: "2", stations: "1" },
+  }
+  const locateFirst = { key: "event.locate_first", args: {} }
+  const cases: [string, EventView][] = [
+    ["empty", event()],
     [
       "picks, cannot locate yet",
       event({
         picks: PICKS.slice(0, 2),
         prerequisites: {
-          locate: {
-            key: "event.need_picks",
-            args: { picks: "2", stations: "1" },
-          },
+          locate: needPicks,
           autopick: null,
-          magnitudes: { key: "event.locate_first", args: {} },
+          magnitudes: locateFirst,
         },
       }),
-      [],
     ],
     [
       "located",
       event({ picks: PICKS, prerequisites: READY, origin: origin() }),
-      [],
     ],
     [
       "magnitudes stale",
@@ -873,17 +885,26 @@ test("at most one action is solid accent: 自動挑選 in the toolbar while ther
         magnitudes: MAGNITUDES,
         magnitudes_stale: true,
       }),
-      [],
     ],
-    ["empty again", event(), ["autopick"]],
+    [
+      "auto-pick held",
+      event({
+        prerequisites: {
+          locate: needPicks,
+          autopick: { key: "event.no_channels", args: {} },
+          magnitudes: locateFirst,
+        },
+      }),
+    ],
   ]
-  for (const [name, state, expected] of cases) {
+  for (const [name, state] of cases) {
     await pushEvent(page, state)
     await expect
       .poll(() => solidActions(page), { message: name })
-      .toEqual(expected)
-    expect(await panel(page).locator("[data-primary]").count()).toBe(0)
+      .toEqual(["autopick"])
   }
+  // Held, it stays accent, disabled.
+  await expect(page.locator("[data-action=autopick]")).toBeDisabled()
 })
 
 test("locating follows the model and station terms, shows terms for models that have them, and builds 3-D tables inline", async ({

@@ -549,12 +549,3 @@ export function secondsOfDay(text: string): number {
   }
   return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
 }
-
-/** The one solid accent button in the event panel, by its `data-action`. */
-export async function primaryActions(page: Page): Promise<string[]> {
-  return page
-    .locator("[data-event-panel] [data-primary]")
-    .evaluateAll((nodes) =>
-      nodes.map((node) => node.getAttribute("data-action") ?? "")
-    )
-}

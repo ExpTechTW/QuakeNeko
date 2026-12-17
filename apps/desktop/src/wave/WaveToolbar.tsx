@@ -36,6 +36,7 @@ import { SpectroDbControl } from "./SpectroDbControl.tsx"
 import type { ToolbarGroupId } from "./toolbarFit.ts"
 import {
   AutoLocating,
+  AutoPickButton,
   ChannelsControl,
   Legend,
   LiveControl,
@@ -46,6 +47,7 @@ import {
   SortControl,
   SpectroControl,
   useAutoLocating,
+  useAutoPickShown,
   useLiveVariant,
   ViewControl,
   WaveFilterControl,
@@ -53,7 +55,11 @@ import {
 } from "./toolbarGroups.tsx"
 import { useToolbarFit } from "./useToolbarFit.ts"
 
-/** The groups in reading order, left to right, on the line and in `⋯`. */
+/**
+ * The groups in reading order, left to right, on the line and in `⋯`.
+ * 自動挑選 (review desk) sits right after `picks`, on the line whether or
+ * not P S are.
+ */
 const LINE_ORDER: readonly ToolbarGroupId[] = [
   "live",
   "view",
@@ -73,11 +79,12 @@ type Panel = "spectro" | "channels"
 /**
  * The wave pane toolbar (docs/DESIGN.md, "Wave pane"; docs/UI_REDESIGN.md
  * 3.1): one line in both windows. Time, live or fit, view, filter, the
- * spectrogram's dB, pick tools (review desk), display and rows, the legend,
- * then the overflow `⋯`. What does not fit moves into `⋯` from the least
- * essential end (`TOOLBAR_PRIORITY` in `./toolbarFit.ts`); the time group and
- * `⋯` always stay. Keys act through the pane (`src/panes/WavePane.tsx`),
- * whether their control is on the line or in `⋯`.
+ * spectrogram's dB, P S and 自動挑選 (review desk), display and rows, the
+ * legend, then the overflow `⋯`. What does not fit moves into `⋯` from the
+ * least essential end (`TOOLBAR_PRIORITY` in `./toolbarFit.ts`); the time
+ * group, 自動挑選 and `⋯` always stay. Keys act through the pane
+ * (`src/panes/WavePane.tsx`), whether their control is on the line or in
+ * `⋯`.
  *
  * It takes no props and reads only the slices it shows, so the pane redrawing
  * for each event push leaves it be.
@@ -90,6 +97,7 @@ export const WaveToolbar = memo(function WaveToolbar() {
     state.rows.some((row) => row.kind === "spectrogram")
   )
   const locating = useAutoLocating()
+  const hasAutopick = useAutoPickShown()
   const hasLive = liveVariant !== null
   const hasPicks = mode === "manual"
   const present = useMemo(
@@ -108,7 +116,7 @@ export const WaveToolbar = memo(function WaveToolbar() {
       }),
     [hasLive, hasPicks, hasSpectro]
   )
-  const fit = useToolbarFit(present, locating)
+  const fit = useToolbarFit(present, locating, hasAutopick)
   // Only groups still offered: a fit is a render behind a group withdrawn.
   const moved = fit.moved.filter((id) => present.includes(id))
   const inMenu = new Set(moved)
@@ -187,9 +195,13 @@ export const WaveToolbar = memo(function WaveToolbar() {
         <div
           ref={fit.partRef("time")}
           data-toolbar-part="time"
-          className="flex items-center gap-x-0.5"
+          data-squeezed={fit.primaryIcon ? "" : undefined}
+          className={cn(
+            "flex items-center gap-x-0.5",
+            fit.primaryIcon && "min-w-0"
+          )}
         >
-          <TimeControls />
+          <TimeControls squeeze={fit.primaryIcon} />
         </div>
         {onLine("live")
           ? group(
@@ -230,6 +242,22 @@ export const WaveToolbar = memo(function WaveToolbar() {
               </>
             )
           : null}
+        {hasAutopick ? (
+          <div
+            ref={fit.partRef("autopick")}
+            data-toolbar-part="autopick"
+            data-icon-only={fit.primaryIcon ? "" : undefined}
+            className={cn(
+              "flex shrink-0 items-center",
+              fit.primaryIcon && "pl-0.5"
+            )}
+          >
+            {/* Its icon alone sits by the time group: no separator, so the
+                span label gives way as little as it can. */}
+            {fit.primaryIcon ? null : <Separator />}
+            <AutoPickButton iconOnly={fit.primaryIcon} />
+          </div>
+        ) : null}
         {locating && fit.status ? (
           <div
             ref={fit.partRef("status")}
@@ -359,8 +387,12 @@ export const WaveToolbar = memo(function WaveToolbar() {
   )
 })
 
-/** ◀ ▶ − span + ⟲: always on the line. */
-function TimeControls() {
+/**
+ * ◀ ▶ − span + ⟲: always on the line. The span label truncates when even
+ * the fixed parts do not fit; `squeeze` (自動挑選 down to its icon) lets it
+ * give way below its usual 64 px.
+ */
+function TimeControls({ squeeze }: { squeeze: boolean }) {
   const { t } = useLocale()
   const actions = useActions()
   const store = useWorkspaceStore()
@@ -430,7 +462,8 @@ function TimeControls() {
           title={t("wave.span")}
           className={cn(
             buttonVariants({ variant: "ghost", size: "xs" }),
-            "min-w-[64px] shrink justify-between font-mono"
+            "shrink justify-between font-mono",
+            squeeze ? "min-w-7" : "min-w-[64px]"
           )}
         >
           {/* The one part of the line that gives way when even the time

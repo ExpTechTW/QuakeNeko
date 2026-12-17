@@ -11,7 +11,6 @@ import {
   disabledReason,
   hasStationTerms,
   headerChip,
-  holds,
   isFailure,
   isManual,
   magnitudeSummary,
@@ -27,7 +26,6 @@ import {
   rowForPick,
   runningSection,
   staleBanners,
-  suggestedAction,
 } from "./panel.ts"
 
 const t = (key: string) =>
@@ -106,126 +104,6 @@ function event(extra: Partial<EventView> = {}): EventView {
     ...extra,
   })
 }
-
-const located = {
-  picks: [pick("TW.NACB..BHZ", "P", 1003)],
-  origin: origin(),
-  prerequisites: { locate: null, autopick: null, magnitudes: null },
-}
-
-describe("suggested next action", () => {
-  it("suggests auto-pick while there are no picks", () => {
-    expect(suggestedAction(event())).toBe("autopick")
-    expect(
-      suggestedAction(
-        event({
-          prerequisites: {
-            locate: needPicks,
-            autopick: busy,
-            magnitudes: busy,
-          },
-        })
-      )
-    ).toBe("autopick")
-    expect(
-      suggestedAction(
-        event({
-          prerequisites: {
-            locate: needPicks,
-            autopick: { key: "event.no_channels", args: {} },
-            magnitudes: locateFirst,
-          },
-        })
-      )
-    ).toBeNull()
-  })
-
-  it("suggests locate when it can run and there is no origin or it is stale", () => {
-    const picks = [pick("TW.NACB..BHZ", "P", 1003)]
-    expect(suggestedAction(event({ picks }))).toBeNull()
-    expect(
-      suggestedAction(
-        event({
-          picks,
-          prerequisites: {
-            locate: null,
-            autopick: null,
-            magnitudes: locateFirst,
-          },
-        })
-      )
-    ).toBe("locate")
-    expect(suggestedAction(event({ ...located, origin_stale: true }))).toBe(
-      "locate"
-    )
-    expect(
-      suggestedAction(
-        event({
-          ...located,
-          origin_stale: true,
-          prerequisites: { locate: busy, autopick: busy, magnitudes: busy },
-        })
-      )
-    ).toBe("locate")
-  })
-
-  it("suggests magnitudes after a location until they exist and are current", () => {
-    expect(suggestedAction(event(located))).toBe("magnitude")
-    expect(
-      suggestedAction(event({ ...located, magnitudes: [magnitude] }))
-    ).toBeNull()
-    expect(
-      suggestedAction(
-        event({ ...located, magnitudes: [magnitude], magnitudes_stale: true })
-      )
-    ).toBe("magnitude")
-    expect(
-      suggestedAction(
-        event({
-          ...located,
-          prerequisites: {
-            locate: null,
-            autopick: null,
-            magnitudes: locateFirst,
-          },
-        })
-      )
-    ).toBeNull()
-  })
-
-  it("prefers relocating over magnitudes when the origin is stale", () => {
-    expect(
-      suggestedAction(
-        event({
-          ...located,
-          origin_stale: true,
-          magnitudes: [magnitude],
-          magnitudes_stale: true,
-        })
-      )
-    ).toBe("locate")
-    // Locate blocked (too few picks left): magnitudes on the kept origin.
-    expect(
-      suggestedAction(
-        event({
-          ...located,
-          origin_stale: true,
-          prerequisites: {
-            locate: needPicks,
-            autopick: null,
-            magnitudes: null,
-          },
-        })
-      )
-    ).toBe("magnitude")
-  })
-
-  it("treats only a missing or busy prerequisite as holding", () => {
-    expect(holds(null)).toBe(true)
-    expect(holds(busy)).toBe(true)
-    expect(holds(needPicks)).toBe(false)
-  })
-})
 
 it("maps the pending job to its section", () => {
   expect(runningSection(null)).toBeNull()

@@ -9,8 +9,29 @@ import {
   type ToolbarGroupId,
 } from "./toolbarFit.ts"
 
-/** What the line measures: the fixed parts, the groups and the status. */
-export type ToolbarPart = "time" | "more" | "status" | ToolbarGroupId
+/**
+ * What the line measures: the fixed parts (time, 自動挑選, `⋯`), the groups
+ * and the status.
+ */
+export type ToolbarPart =
+  "time" | "more" | "autopick" | "status" | ToolbarGroupId
+
+/**
+ * 自動挑選's part carries this attribute while it shows its icon alone: its
+ * width then is the icon width (`autopickIcon`), else its whole width.
+ */
+const ICON_ONLY_ATTR = "data-icon-only"
+
+/**
+ * The time group carries this attribute while 自動挑選 shows its icon alone:
+ * its span may then be narrower than its usual 64 px, so it is never
+ * counted narrower than it was (else the label would come back, the span
+ * widen, and the two take turns).
+ */
+const SQUEEZED_ATTR = "data-squeezed"
+
+/** A width the hook remembers: a part's, or 自動挑選's icon-alone width. */
+type Remembered = ToolbarPart | "autopickIcon"
 
 type PartRef = (node: HTMLElement | null) => () => void
 
@@ -26,6 +47,8 @@ export interface ToolbarFitState {
   moved: readonly ToolbarGroupId[]
   /** Whether the status label has room. */
   status: boolean
+  /** 自動挑選 shows its icon alone (`fitToolbar`'s `primaryIcon`). */
+  primaryIcon: boolean
 }
 
 /**
@@ -45,6 +68,7 @@ function wholeWidth(node: Element, width: number): number {
 function sameFit(a: ToolbarFit, b: ToolbarFit): boolean {
   return (
     a.status === b.status &&
+    a.primaryIcon === b.primaryIcon &&
     a.moved.length === b.moved.length &&
     a.moved.every((id, i) => b.moved[i] === id)
   )
@@ -52,7 +76,8 @@ function sameFit(a: ToolbarFit, b: ToolbarFit): boolean {
 
 /**
  * Keeps the wave toolbar on one line (`fitToolbar`). `present` lists the
- * groups the window offers now, `hasStatus` whether a status label is up.
+ * groups the window offers now, `hasStatus` whether a status label is up,
+ * `hasAutopick` whether 自動挑選 is on the line (review desk, data loaded).
  *
  * A `ResizeObserver` watches the line and every part on it, so the fit is
  * worked out again when the pane resizes or a control's content changes
@@ -62,13 +87,17 @@ function sameFit(a: ToolbarFit, b: ToolbarFit): boolean {
  * layout effect below reads the parts whenever the set of groups on the line
  * changes. A density change resizes every part, those in `⋯` too, so then
  * every width is forgotten and measured again: the groups in `⋯` come back
- * on the line for that measure, before paint.
+ * on the line for that measure, before paint. 自動挑選 is measured the same
+ * way: its whole width while it shows its label, its icon width while it
+ * shows its icon alone; a width never measured counts as zero, so it shows
+ * its label to be measured.
  */
 export function useToolbarFit(
   present: readonly ToolbarGroupId[],
-  hasStatus: boolean
+  hasStatus: boolean,
+  hasAutopick: boolean
 ): ToolbarFitState {
-  const widths = useRef(new Map<ToolbarPart, number>())
+  const widths = useRef(new Map<Remembered, number>())
   const nodes = useRef(new Map<ToolbarPart, HTMLElement>())
   const partOf = useRef(new WeakMap<Element, ToolbarPart>())
   const refs = useRef(new Map<ToolbarPart, PartRef>())
@@ -79,10 +108,11 @@ export function useToolbarFit(
     shown: [...present],
     moved: [],
     status: hasStatus,
+    primaryIcon: false,
   })
   // The latest inputs, for the observer's callback, which outlives renders.
-  const inputs = useRef({ present, hasStatus })
-  inputs.current = { present, hasStatus }
+  const inputs = useRef({ present, hasStatus, hasAutopick })
+  inputs.current = { present, hasStatus, hasAutopick }
 
   const recompute = useCallback(() => {
     if (available.current === null) {
@@ -96,6 +126,12 @@ export function useToolbarFit(
     const next = fitToolbar({
       available: available.current,
       fixed: (known.get("time") ?? 0) + (known.get("more") ?? 0),
+      primary: inputs.current.hasAutopick
+        ? {
+            whole: known.get("autopick") ?? 0,
+            icon: known.get("autopickIcon") ?? 0,
+          }
+        : undefined,
       widths: groups,
       status: inputs.current.hasStatus ? (known.get("status") ?? 0) : undefined,
     })
@@ -105,8 +141,19 @@ export function useToolbarFit(
   /** Records a part's width; a part out of the layout keeps its last one. */
   const record = useCallback(
     (part: ToolbarPart, node: Element, width: number) => {
-      if (width > 0) {
-        widths.current.set(part, wholeWidth(node, width))
+      if (width <= 0) {
+        return
+      }
+      const whole = wholeWidth(node, width)
+      if (part === "autopick" && node.hasAttribute(ICON_ONLY_ATTR)) {
+        widths.current.set("autopickIcon", whole)
+      } else if (part === "time" && node.hasAttribute(SQUEEZED_ATTR)) {
+        widths.current.set(
+          "time",
+          Math.max(widths.current.get("time") ?? 0, whole)
+        )
+      } else {
+        widths.current.set(part, whole)
       }
     },
     []
@@ -183,9 +230,11 @@ export function useToolbarFit(
     return ref
   }, [])
 
-  // Measure synchronously when the groups on the line change (the first
+  // Measure synchronously when the parts on the line change (the first
   // render, a group offered or withdrawn, a group moved in or out, the
-  // status shown or hidden), so the line is right before it is painted.
+  // status shown or hidden, 自動挑選 shown, hidden, or switching between
+  // its label and its icon alone), so the line is right before it is
+  // painted.
   // Content changes inside a part come through the observer.
   const presentKey = present.join(" ")
   const movedKey = fit.moved.join(" ")
@@ -216,7 +265,22 @@ export function useToolbarFit(
       record(part, node, node.getBoundingClientRect().width)
     }
     recompute()
-  }, [presentKey, movedKey, hasStatus, fit.status, record, recompute])
+  }, [
+    presentKey,
+    movedKey,
+    hasStatus,
+    fit.status,
+    hasAutopick,
+    fit.primaryIcon,
+    record,
+    recompute,
+  ])
 
-  return { lineRef, partRef, moved: fit.moved, status: fit.status }
+  return {
+    lineRef,
+    partRef,
+    moved: fit.moved,
+    status: fit.status,
+    primaryIcon: hasAutopick && fit.primaryIcon,
+  }
 }

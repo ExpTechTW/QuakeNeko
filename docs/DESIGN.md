@@ -195,7 +195,7 @@ Redesign phase 9a (`docs/UI_REDESIGN.md` section 4) set the colours below. Contr
 | `--foreground` | `#d6dde4` (13.7:1) | `#1b2025` (14.2:1) | primary text |
 | `--muted-foreground` | `#7c8792` (5.13:1, 4.73:1 on raised) | `#56606a` (5.56:1, 5.07:1 on raised) | labels, secondary text; the neutral status level |
 | `--dim` | `#525c66` | `#8a939c` | ticks and disabled text only, never readable text (2.7:1) |
-| `--accent` | `#e5a23a` (8.55:1) | `#8a5806` (5.24:1) | selection and the one primary action, nothing else; `--primary`, `--ring` |
+| `--accent` | `#e5a23a` (8.55:1) | `#8a5806` (5.24:1) | selection and the window's one primary action (`開啟審閱台` on the monitor wall, `自動挑選` in the review desk), nothing else; `--primary`, `--ring` |
 | `--accent-foreground` | `#0a0c0e` (8.92:1 on accent) | `#ffffff` (6.04:1 on accent) | text on accent |
 | `--live` | `#3ecf7e` (9.33:1) | `#157a45` (4.67:1) | LED and chip: connected, live, synced |
 | `--ok` | `var(--live)` | `var(--live)` | status ok, always with ✓ |
@@ -433,9 +433,11 @@ unread) and `⚙` (Settings, `⌘,`).
 **Live (monitor wall):** the role chip `即時` (whatever the monitor's state);
 the **source control** (LED, source name, state text, `--danger` on error; a click opens
 connect / disconnect per source and the sources' settings); the **monitor control**
-(`● 自動監測 · 運作中 ▾`, see *Auto monitor*); `跳到時間 ⌘G`; at the right `開啟審閱台`, a
-secondary (outline) button that opens a new, empty review desk. The usual way in is an
-event's `審閱 ⏎` (see *Review hand-off*).
+(`● 自動監測 · 運作中 ▾`, see *Auto monitor*); `跳到時間 ⌘G`; at the right `開啟審閱台`, the
+monitor wall's primary action, which opens a new, empty review desk: solid accent and one
+step larger than the other top-bar controls (`--control-h` + 4 px tall, at most 34 px; wider
+padding; its icon kept). An event's `審閱 ⏎` opens the desk on that event (see *Review
+hand-off*).
 
 **Review desk** (`src/shell/ReviewDesk.tsx`, texts in `src/shell/deskChips.ts`):
 - The **role chip** `審閱 #1 ML 3.4 ● 未儲存`, in accent: the window's number (from its label
@@ -554,27 +556,31 @@ windows:
 | live / fit | live window: `● 即時` while following now, otherwise `回到即時` (`End`); manual window: `完整波形` (zoom to the loaded history or files) |
 | view | segmented `W` `S` `G` `O` = wave, spectra, spectrogram, particle motion for the selected rows, or all rows when none is selected; a scope button `全部` / `已選 n`; mixed = none pressed |
 | filter | menu: 不濾波, 高通 1 Hz, 高通 2 Hz, 帶通 1–10 Hz, 帶通 2–8 Hz, 帶通 0.5–5 Hz, 低通 5 Hz, 自訂… (corners, order, zero phase). The label shows the active filter; `F` toggles between none and the last filter. With spectrogram rows, the dB and palette control follows |
-| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step; starting it shows 地圖 and 4 定位 (see *Right column, manual window*) |
+| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); then, as its own part, `自動挑選`, auto-pick over the current rows and window: the review desk's primary action, always solid accent and always on the line (never in `⋯`), a spinner while it runs, its reason as the tooltip while it cannot; starting it shows 地圖 and 4 定位 (see *Right column, manual window*) |
 | display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
 | legend | `P` `S` `未關聯` `理論 P` `理論 S` drawn as on the rows (see *Phase colours*), always, in both windows (the monitor wall draws its live picks without a workspace event) |
 | overflow | `⋯` (`data-toolbar-more`): the groups that do not fit, in the same order |
 
-What does not fit moves into `⋯` from the least essential end. The time group and `⋯` always
-stay; the other groups keep this priority, most essential first (`TOOLBAR_PRIORITY` in
-`src/wave/toolbarFit.ts`): live / fit, pick tools, filter, view, the spectrogram's dB, `挑選 ▾`,
-`排序 ▾`, row height, channels, legend. From the first group that does not fit, it and every
+What does not fit moves into `⋯` from the least essential end. The time group, `自動挑選`
+(review desk, once data is loaded) and `⋯` always stay: `自動挑選` sits right after `P` `S`,
+and in the same place, after time and live / fit, when `P` `S` wait in `⋯`; it is placed
+before any group, with its label while that fits beside time and `⋯`, else as its icon alone
+(its name stays its accessible name). The other groups keep this priority, most essential
+first (`TOOLBAR_PRIORITY` in `src/wave/toolbarFit.ts`): live / fit, `P` `S`, filter, view, the
+spectrogram's dB, `挑選 ▾`, `排序 ▾`, row height, channels, legend. From the first group that does not fit, it and every
 less essential one move. A `ResizeObserver` on the line and on each group measures them on
 resize and on content change only (`src/wave/useToolbarFit.ts`); a group in `⋯` keeps its last
-measured width. When even the time group and `⋯` do not fit, the span label truncates. In `⋯`,
-each group is a menu entry with the same action, state and `data-*` selector
-(`src/wave/toolbarGroups.tsx`): view and pick tools as radio items, filter, `挑選`, `排序` and
+measured width. When even the time group, `⋯` and `自動挑選` as its icon do not fit, the span
+label truncates. In `⋯`, each group is a menu entry with the same action, state and `data-*`
+selector (`src/wave/toolbarGroups.tsx`): view and `P` `S` as radio items, filter, `挑選`, `排序` and
 row height as submenus, the spectrogram's dB and the channel presets as entries that open
 their popover at `⋯`, the legend as a footer. When everything fits there is nothing to open: `⋯` is hidden and
 keeps its room, so the line does not move when a group starts to wait in it. The 自動定位中 status takes the room the controls leave and is left out otherwise. Keys
 work the same whether their control is on the line or in `⋯` (they act through the pane).
 At 1280 px the live window keeps time, 即時, view, filter and `挑選 ▾` on the line; the review
-desk, between both open panels, keeps time, 完整波形, filter and the pick tools.
+desk, between both open panels, keeps time, 完整波形, filter, `P` `S` and `自動挑選`. At 900 px
+the review desk keeps time, `自動挑選` as its icon and `⋯`, the span label truncated.
 
 **Alert banner (live window).** Under the toolbar, the newest monitor alert stays until the
 user deals with it: `ML 5.1 自動定位 花蓮縣秀林鄉 深 22 km 03:43:50`, `+n` when more wait, then

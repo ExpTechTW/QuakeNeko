@@ -124,27 +124,51 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
     (decision 7). This supersedes the two columns of result 7c and decision 8's two-column
     sentence. *Rejected:* keeping two columns on wide windows: the user asked for one
     column that scrolls, the right column's sections under the left one's.
+11. **開啟審閱台 and 自動挑選 are the windows' primary actions (2026-12-17).** The user found
+    the way into the review desk and the automatic pick, the app's key actions, too hard to
+    see. The monitor wall's `開啟審閱台` (`LiveTopBar`, `src/shell/TopBar.tsx`) is now solid
+    accent and one step larger than the other top-bar controls (`--control-h` + 4 px tall, at
+    most 34 px inside the 36 px bar; wider padding, `font-medium`, its icon kept), in the
+    actions slot as before. The review desk's `自動挑選` (`AutoPickButton`,
+    `src/wave/toolbarGroups.tsx`) is always solid accent, `font-medium` with its icon; its
+    spinner while it runs and its reason while it cannot are unchanged. It left the `picks`
+    group (now `P` `S` only, same priority) for a part of its own that is always on the
+    toolbar line, like time and `⋯`, and never moves into `⋯`: right after `P` `S`, or in the
+    same place after time and live / fit when they wait in `⋯`. It is placed before any
+    group, with its label while that fits beside time and `⋯`, else as its icon alone (its
+    name stays its accessible name), and only then does the span label truncate (at 900 px
+    between both open panels) (`primary` in `src/wave/toolbarFit.ts`). Its keys and
+    actions are unchanged (`auto_pick`, then 地圖 and 4 定位, decision 7). This supersedes
+    "solid accent only when it is the suggested next step" (`suggestedAction` and
+    `data-primary` are gone) and the secondary `開啟審閱台` of 3.1 and result 7b. Nothing else
+    changes colour: the accent stays for selection and each window's one primary action.
+    *Rejected:* accent only as the suggested next step (the user saw it too rarely to find
+    it), and letting 自動挑選 move into `⋯` on narrow windows.
 
 ## 3. Information architecture
 
 **One shell.** Both windows share the top-bar field order (role chip, data, monitor or scope,
 time field `⌘G`, problems, log, settings), the three-column frame (left tabs, wave pane, right
-column), the wave toolbar order (time, live or fit, view, filter, pick tools, overflow `⋯`) and
+column), the wave toolbar order (time, live or fit, view, filter, pick tools `P` `S` and `自動挑選`,
+overflow `⋯`) and
 the components: `src/shell/AppShell.tsx` *(new, phase 7)*. Panels and tabs change only when the
 user changes them, and their widths persist (phase 5).
 
 ### 3.1 Monitor wall (live window)
 
 - **Left `測站 │ 地圖`,** with a health summary on top of 測站 (`✓ ⚠ ✕` counts, click to filter).
-- **Centre: waves only.** One toolbar line; what does not fit goes into `⋯`. An alert is a
+- **Centre: waves only.** One toolbar line; what does not fit goes into `⋯`, except time and
+  `⋯` itself, and in the review desk `自動挑選`, solid accent, which never leaves the line
+  (decision 11). An alert is a
   **banner** on top of the wave pane, kept until dismissed (`審閱 ⏎`, 地圖, ✕), not a toast. A
   row whose data stopped says so (`⚠ 延遲 68 s`).
 - **Right column 事件:** 自動 / 目錄 / 已存 always present as a segmented filter with counts; a
   group's error sits on its header with Retry; the selected event gets a summary card with
   `審閱 ⏎`; overview, picks and arrivals are read-only expandable cards. No tab comes and goes.
 - **Top bar:** role chip `即時` │ source (LED, name, `2/2`) │ monitor │ `⌘G 跳到時間` │ `⚠n` │
-  log │ settings. `手動模式` stops being the solid primary button and becomes a secondary
-  `開啟審閱台`; the main way in is the event row.
+  log │ settings. `手動模式` became `開啟審閱台`; it opens an empty review desk and the event
+  row opens one on its event. Since decision 11 `開啟審閱台` is the monitor wall's primary
+  action again: solid accent, one step larger than the other top-bar controls.
 - Optional: the cursor readout as a floating label by the crosshair (the status bar keeps it).
 
 ```
@@ -223,7 +247,8 @@ event from the live engine's QuakeML file (`<events>/auto`, then `auto/replay`;
 
 ## 4. Visual language
 
-- `--accent` (amber): selection and the one primary action, nothing else.
+- `--accent` (amber): selection and the one primary action, nothing else (`開啟審閱台` on the
+  monitor wall, `自動挑選` in the review desk; decision 11).
 - **Phases:** P blue (`--phase-p`, unchanged), S purple. Theoretical arrivals are dashed, same
   hue, 60% opacity: the line style, not the hue, says "theoretical". `--phase-p-pred` and
   `--phase-s-pred` become aliases of the phase tokens, or go away. *(2026-12-17: superseded

@@ -130,6 +130,18 @@ export async function assertShellLayout(page: Page): Promise<void> {
   }
 }
 
+/** The `--accent` token as the page computes it, for the theme shown. */
+export async function accentColor(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const probe = document.createElement("span")
+    probe.style.color = "var(--accent)"
+    document.body.append(probe)
+    const color = getComputedStyle(probe).color
+    probe.remove()
+    return color
+  })
+}
+
 /** Opens the harness on the recorded live frame and waits for its clock. */
 export async function openShell(
   page: Page,

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
 
-import { assertShellLayout, THEMES } from "./helpers-shell.ts"
+import { accentColor, assertShellLayout, THEMES } from "./helpers-shell.ts"
 import { settingsSent } from "./helpers-prefs.ts"
 import {
   BHZ,
@@ -22,7 +22,8 @@ import {
  * The wave toolbar is one line in both windows (docs/UI_REDESIGN.md 3.1):
  * what does not fit moves into `⋯` from the least essential end, where each
  * moved control is a menu entry with the same action, state, accessible name
- * and selector. Keys work wherever their control is.
+ * and selector. Keys work wherever their control is. 自動挑選, the review
+ * desk's primary action, is always on the line, solid accent.
  */
 
 const SPAN = 120
@@ -159,6 +160,42 @@ for (const width of [900, 1280, 1920]) {
           expect(moved).not.toContain("view")
           expect(moved).not.toContain("picks")
         }
+        if (manual) {
+          // 自動挑選 is on the line at every width, solid accent, right
+          // after P S when they are there; never in ⋯, even with P S in it.
+          const auto = page.locator(
+            "[data-toolbar-line] [data-toolbar-part=autopick] [data-action=autopick]"
+          )
+          await expect(auto).toBeVisible()
+          await expect(auto).toBeEnabled()
+          expect(
+            await auto.evaluate(
+              (node) => getComputedStyle(node).backgroundColor
+            )
+          ).toBe(await accentColor(page))
+          await expect(auto).toHaveAccessibleName("Auto-pick")
+          const part = page.locator("[data-toolbar-part=autopick]")
+          if (width === 900) {
+            // Its label does not fit beside time and ⋯: its icon alone.
+            expect(moved).toContain("picks")
+            await expect(part).toHaveAttribute("data-icon-only", "")
+            await expect(auto).toHaveText("")
+          } else {
+            await expect(part).not.toHaveAttribute("data-icon-only", "")
+            await expect(auto).toHaveText("Auto-pick")
+            const s = await page
+              .locator("[data-toolbar-line] [data-pick-tool=S]")
+              .boundingBox()
+            const a = await auto.boundingBox()
+            expect((s?.x ?? 0) + (s?.width ?? 0)).toBeLessThanOrEqual(a?.x ?? 0)
+          }
+          if (moved.length > 0) {
+            const menu = await openToolbarMenu(page)
+            await expect(menu.locator("[data-action=autopick]")).toHaveCount(0)
+            await page.keyboard.press("Escape")
+            await expect(page.locator("[data-toolbar-menu]")).toHaveCount(0)
+          }
+        }
         const more = page.locator("[data-toolbar-more]")
         if (moved.length === 0) {
           // Everything fits: nothing to open, so ⋯ is hidden and keeps its
@@ -293,7 +330,9 @@ test("at 900 px the monitor wall's moved controls work from ⋯, in reading orde
   await expect.poll(async () => (await shownWindow(page))?.kind).toBe("live")
 })
 
-test("at 900 px the review desk's pick tools work from ⋯", async ({ page }) => {
+test("at 900 px the review desk's P and S work from ⋯, 自動挑選 from the line", async ({
+  page,
+}) => {
   await open(page, { width: 900, manual: true })
   let menu = await openToolbarMenu(page)
   const tool = (phase: "P" | "S") =>
@@ -304,10 +343,8 @@ test("at 900 px the review desk's pick tools work from ⋯", async ({ page }) =>
     "title",
     "The next click on a row places this phase (Esc cancels) (P)"
   )
-  await expect(menu.locator("[data-action=autopick]")).toHaveAttribute(
-    "role",
-    "menuitem"
-  )
+  // 自動挑選 is not in ⋯: it stays on the line, as its icon alone.
+  await expect(menu.locator("[data-action=autopick]")).toHaveCount(0)
   await expect(menu.locator("[data-fit-mseed]")).toHaveText("Full span")
 
   // P arms one placement; the next click on a row places it.
@@ -336,9 +373,11 @@ test("at 900 px the review desk's pick tools work from ⋯", async ({ page }) =>
   menu = await openToolbarMenu(page)
   await expect(tool("S")).toHaveAttribute("aria-checked", "false")
 
-  // 自動挑選 runs from ⋯, through the same confirmation as on the line: the
-  // event has a manual pick now.
-  await menu.locator("[data-action=autopick]").click()
+  // 自動挑選 runs from the line, through the confirmation: the event has a
+  // manual pick now.
+  await page.keyboard.press("Escape")
+  await expect(page.locator("[data-toolbar-menu]")).toHaveCount(0)
+  await page.locator("[data-toolbar-line] [data-action=autopick]").click()
   await expect(
     page.getByRole("dialog", { name: "Clear Manual Picks" })
   ).toBeVisible()

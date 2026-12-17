@@ -9,6 +9,7 @@ import {
   type Station,
 } from "../src/engine/client.ts"
 import {
+  accentColor,
   assertShellLayout,
   blockExternal,
   commands,
@@ -362,14 +363,29 @@ const DESK_STATIONS: Station[] = [
   channels: ["BHZ", "BHN", "BHE"].map((cha) => ({ loc: "", cha })),
 }))
 
-for (const size of SIZES) {
+// 900 px too: the monitor wall's top bar keeps its larger 開啟審閱台.
+for (const size of [{ width: 900, height: 800 }, ...SIZES]) {
   for (const theme of THEMES) {
     test(`the live top bar fits ${size.width} ${theme}`, async ({ page }) => {
       await openShell(page, { ...size, theme, locale: "zh-TW" })
       const header = page.locator("header")
       await expect(header.locator("[data-role-chip=live]")).toHaveText("即時")
-      await expect(header.locator("[data-open-manual-window]")).toHaveText(
-        "開啟審閱台"
+      const openDesk = header.locator("[data-open-manual-window]")
+      await expect(openDesk).toHaveText("開啟審閱台")
+      // The monitor wall's primary action: solid accent in either theme,
+      // one step taller than the other top-bar controls and inside the bar.
+      expect(
+        await openDesk.evaluate(
+          (node) => getComputedStyle(node).backgroundColor
+        )
+      ).toBe(await accentColor(page))
+      const desk = await openDesk.boundingBox()
+      const timeField = await header.locator("[data-time-field]").boundingBox()
+      const bar = await header.boundingBox()
+      expect(desk?.height ?? 0).toBeGreaterThan(timeField?.height ?? 0)
+      expect(desk?.y ?? 0).toBeGreaterThanOrEqual(bar?.y ?? 0)
+      expect((desk?.y ?? 0) + (desk?.height ?? 0)).toBeLessThanOrEqual(
+        (bar?.y ?? 0) + (bar?.height ?? 0)
       )
       await assertShellLayout(page)
       // With unread problems, ⚠ n joins the bar, which still fits.
@@ -378,7 +394,11 @@ for (const size of SIZES) {
       await expect(header.locator("[data-top-problems]")).toHaveText("2")
       await assertShellLayout(page)
     })
+  }
+}
 
+for (const size of SIZES) {
+  for (const theme of THEMES) {
     test(`the review desk's shell fits ${size.width} ${theme}`, async ({
       page,
     }) => {
@@ -519,14 +539,13 @@ test("the top bar holds the role chip, the source, the review-desk button, the l
   ).toBeGreaterThanOrEqual(30)
   await expect(page.locator("[data-source]")).toHaveText("EarthScope")
   await expect(page.locator("[data-source-state]")).toHaveText("已連線")
-  // A secondary 開啟審閱台, no longer the solid primary 手動模式: the main
-  // way into the review desk is the event row.
+  // 開啟審閱台 is the monitor wall's primary action, solid accent
+  // (docs/UI_REDESIGN.md decision 11).
   const openDesk = header.locator("[data-open-manual-window]")
   await expect(openDesk).toHaveText("開啟審閱台")
-  await expect(openDesk).not.toHaveAttribute("data-primary")
   expect(
     await openDesk.evaluate((node) => getComputedStyle(node).backgroundColor)
-  ).toBe("rgba(0, 0, 0, 0)")
+  ).toBe(await accentColor(page))
   // The time field (⌘G) is in both windows (phase 7a), and ? opens the
   // shortcuts in Settings: no ⌨ button (79ac7c9).
   await expect(header.locator("[data-time-field]")).toHaveAttribute(
