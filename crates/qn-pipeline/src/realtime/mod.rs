@@ -835,7 +835,6 @@ impl Monitor {
                 stations,
                 model,
                 locate_cfg,
-                None,
                 Some(cached),
                 Some(&evidence),
             )?;

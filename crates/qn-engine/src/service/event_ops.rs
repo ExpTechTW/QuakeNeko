@@ -4,8 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qn_core::{Epoch, Nslc, Phase, Pick};
-use qn_pipeline::models::ModelChoice;
-use qn_velocity::BundledModel;
 
 use crate::event::{
     EditResult, EventSession, MessageView, PickMethod, Reference, SCOPE_PICK_POST_S,
@@ -28,10 +26,19 @@ const CATALOG_STATIONS: usize = 10;
 
 impl Actor {
     pub(super) fn circle_model(&self) -> Option<Arc<qn_velocity::LayeredModel>> {
-        self.registry
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
-            .ok()
-            .map(|resolved| resolved.layered)
+        self.resolve_1d().ok().map(|resolved| resolved.layered)
+    }
+
+    /// Shows `message` with the event.
+    pub(super) fn say(&mut self, message: MessageView) {
+        self.session.set_message(message);
+        self.emit_event();
+    }
+
+    /// Ends the waiting or running job with `message`, and shows it.
+    pub(super) fn fail(&mut self, message: MessageView) {
+        self.session.fail(message);
+        self.emit_event();
     }
 
     pub(super) fn emit_event(&mut self) {
@@ -70,16 +77,10 @@ impl Actor {
     }
 
     pub(super) fn finish_edit(&mut self, result: EditResult) {
-        match result {
-            EditResult::Applied => self.viewports.note_event(),
-            EditResult::Missing => self
-                .session
-                .set_message(MessageView::new("event.no_such_pick")),
-        }
-        self.emit_event();
-        if result == EditResult::Applied {
-            self.emit_frames();
-        }
+        self.finish_history(
+            result == EditResult::Applied,
+            MessageView::new("event.no_such_pick"),
+        );
     }
 
     pub(super) fn finish_history(&mut self, applied: bool, empty: MessageView) {
@@ -187,9 +188,7 @@ impl Actor {
     }
 
     fn no_such_event(&mut self, id: &str) {
-        self.session
-            .set_message(MessageView::new("event.no_such_event").arg("id", id));
-        self.emit_event();
+        self.say(MessageView::new("event.no_such_event").arg("id", id));
     }
 
     pub(super) fn select_event(&mut self, id: &str) {
@@ -300,15 +299,13 @@ impl Actor {
         t1: Epoch,
     ) {
         if channels.is_empty() {
-            self.session.fail(MessageView::new("event.no_channels"));
-            self.emit_event();
+            self.fail(MessageView::new("event.no_channels"));
             return;
         }
         if !(t0.is_finite() && t1.is_finite()) {
-            self.session.fail(
+            self.fail(
                 MessageView::new("event.error").arg("text", "auto-pick window is not finite"),
             );
-            self.emit_event();
             return;
         }
         let channels = with_all_components(channels, &self.subscribed);
@@ -340,9 +337,7 @@ impl Actor {
                 .as_ref()
                 .and_then(|shared| shared.catalog_item(&id))
         }) else {
-            self.session
-                .set_message(MessageView::new("event.unknown_catalog_id").arg("id", id));
-            self.emit_event();
+            self.say(MessageView::new("event.unknown_catalog_id").arg("id", id));
             return;
         };
         self.abandon_job();
@@ -426,9 +421,7 @@ impl Actor {
                 Some(path)
             }
             Err(text) => {
-                self.session
-                    .set_message(MessageView::new("event.save_failed").arg("text", text));
-                self.emit_event();
+                self.say(MessageView::new("event.save_failed").arg("text", text));
                 None
             }
         }
@@ -466,12 +459,11 @@ impl Actor {
         let (event, state) = match read {
             Ok(decoded) => decoded,
             Err(text) => {
-                self.session.set_message(
+                self.say(
                     MessageView::new("event.open_failed")
                         .arg("name", name)
                         .arg("text", text),
                 );
-                self.emit_event();
                 return;
             }
         };
@@ -517,19 +509,15 @@ impl Actor {
                     .map(|()| path)
             }
         };
-        match written {
-            Ok(path) => self.session.set_message(
-                MessageView::new("event.exported")
-                    .arg("format", format.name())
-                    .arg("path", path.display()),
-            ),
-            Err(text) => self.session.set_message(
-                MessageView::new("event.export_failed")
-                    .arg("format", format.name())
-                    .arg("text", text),
-            ),
-        }
-        self.emit_event();
+        let message = match written {
+            Ok(path) => MessageView::new("event.exported")
+                .arg("format", format.name())
+                .arg("path", path.display()),
+            Err(text) => MessageView::new("event.export_failed")
+                .arg("format", format.name())
+                .arg("text", text),
+        };
+        self.say(message);
     }
 
     pub(super) fn emit_saved_events(&mut self) {
@@ -542,5 +530,193 @@ impl Actor {
             dir: dir.map(|dir| dir.display().to_string()).unwrap_or_default(),
             items,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crossbeam_channel::{Receiver, unbounded};
+
+    use super::*;
+    use crate::service::{EngineCommand, EngineConfig, ManualClock};
+
+    const NOW: Epoch = 100_000.0;
+
+    /// An actor with no worker threads or sources, on a clock at [`NOW`].
+    fn actor() -> (Actor, Receiver<EngineEvent>) {
+        let (events, rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let actor = Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(NOW)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, rx)
+    }
+
+    /// The messages of the event views sent, and how many frames.
+    fn sent(rx: &Receiver<EngineEvent>) -> (Vec<Option<MessageView>>, usize) {
+        let mut messages = Vec::new();
+        let mut frames = 0;
+        for event in rx.try_iter() {
+            match event {
+                EngineEvent::EventChanged(view) => messages.push(view.message),
+                EngineEvent::Frame(_) => frames += 1,
+                _ => {}
+            }
+        }
+        (messages, frames)
+    }
+
+    fn says(key: &str) -> Option<MessageView> {
+        Some(MessageView::new(key))
+    }
+
+    #[test]
+    fn undo_and_redo_with_nothing_to_do_say_so() {
+        let (mut actor, rx) = actor();
+        actor.on_command(EngineCommand::Undo);
+        actor.on_command(EngineCommand::Redo);
+        assert_eq!(
+            sent(&rx),
+            (
+                vec![says("event.nothing_to_undo"), says("event.nothing_to_redo")],
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn edits_of_a_missing_pick_say_so() {
+        let (mut actor, rx) = actor();
+        actor.on_command(EngineCommand::MovePick {
+            id: "p9".into(),
+            time: NOW - 10.0,
+        });
+        actor.on_command(EngineCommand::DeletePick { id: "p9".into() });
+        assert_eq!(sent(&rx), (vec![says("event.no_such_pick"); 2], 0));
+    }
+
+    #[test]
+    fn applied_edits_and_their_undo_keep_the_last_message() {
+        let (mut actor, rx) = actor();
+        actor.on_command(EngineCommand::MovePick {
+            id: "p9".into(),
+            time: NOW - 10.0,
+        });
+        actor.on_command(EngineCommand::PlacePick {
+            nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+            phase: Phase::P,
+            time: NOW - 10.0,
+        });
+        actor.on_command(EngineCommand::Undo);
+        actor.on_command(EngineCommand::Redo);
+        actor.on_command(EngineCommand::Redo);
+        let (messages, frames) = sent(&rx);
+        assert_eq!(
+            messages,
+            vec![
+                says("event.no_such_pick"),
+                says("event.no_such_pick"),
+                says("event.no_such_pick"),
+                says("event.no_such_pick"),
+                says("event.nothing_to_redo"),
+            ]
+        );
+        assert_eq!(frames, 1, "the scope's frame, once: the clock stays");
+        assert_eq!(actor.session.workspace().picks().len(), 1);
+    }
+
+    #[test]
+    fn a_busy_session_refuses_edits() {
+        let (mut actor, rx) = actor();
+        actor.session.mark_pending("picking");
+        actor.on_command(EngineCommand::Undo);
+        actor.on_command(EngineCommand::SelectEvent { id: "e1".into() });
+        assert_eq!(sent(&rx), (vec![says("event.busy"); 2], 0));
+    }
+
+    #[test]
+    fn unknown_events_say_so() {
+        let (mut actor, rx) = actor();
+        actor.select_event("e9");
+        actor.remove_event("e9", true);
+        actor.load_catalog_event("us7000".into());
+        let no_event = Some(MessageView::new("event.no_such_event").arg("id", "e9"));
+        assert_eq!(
+            sent(&rx),
+            (
+                vec![
+                    no_event.clone(),
+                    no_event,
+                    Some(MessageView::new("event.unknown_catalog_id").arg("id", "us7000")),
+                ],
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn auto_pick_without_channels_or_a_finite_window_fails() {
+        let (mut actor, rx) = actor();
+        actor.session.autopick = Some(PickMethod::StaLta);
+        actor.auto_pick(PickMethod::StaLta, Vec::new(), NOW - 60.0, NOW);
+        assert!(actor.session.autopick.is_none(), "a failure ends the job");
+        actor.auto_pick(
+            PickMethod::StaLta,
+            vec![Nslc::new("TW", "NACB", "", "BHZ")],
+            f64::NAN,
+            NOW,
+        );
+        assert_eq!(
+            sent(&rx),
+            (
+                vec![
+                    says("event.no_channels"),
+                    Some(
+                        MessageView::new("event.error")
+                            .arg("text", "auto-pick window is not finite")
+                    ),
+                ],
+                0
+            )
+        );
+        assert!(actor.session.scope().is_none());
+    }
+
+    #[test]
+    fn without_an_events_folder_save_open_and_export_say_so() {
+        let (mut actor, rx) = actor();
+        assert!(actor.save_event().is_none());
+        actor.open_event("x.json");
+        actor.export_event(ExportFormat::Hypo71);
+        assert_eq!(sent(&rx), (vec![says("event.no_events_dir"); 3], 0));
+    }
+
+    #[test]
+    fn a_save_that_cannot_write_says_why() {
+        let dir = std::env::temp_dir().join(format!("qn-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        let (mut actor, rx) = actor();
+        actor.cfg.events_dir = Some(blocker.join("events"));
+        assert!(actor.save_event().is_none());
+        let (messages, frames) = sent(&rx);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(frames, 0);
+        let [Some(message)] = messages.as_slice() else {
+            panic!("one message, got {messages:?}");
+        };
+        assert_eq!(message.key, "event.save_failed");
+        assert!(message.args["text"].contains("events"));
     }
 }

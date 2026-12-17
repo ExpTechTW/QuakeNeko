@@ -237,7 +237,6 @@ pub fn process_window(
         model,
         &cfg.locate,
         None,
-        None,
         Some(&evidence),
     )?;
     if let Some(mc) = &cfg.magnitude {

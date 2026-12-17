@@ -35,10 +35,16 @@ impl Actor {
         for message in self.monitor.restore(dir.as_deref(), now) {
             self.problem(message);
         }
-        self.emit_auto_events();
-        self.emit_monitor_picks(true);
-        self.emit_monitor_circles(true);
+        self.emit_monitor_lists(true);
         self.emit_monitor_view(true);
+    }
+
+    /// The automatic events, then the monitor's picks and circles: those
+    /// two only when they changed, unless `force`.
+    fn emit_monitor_lists(&mut self, force: bool) {
+        self.emit_auto_events();
+        self.emit_monitor_picks(force);
+        self.emit_monitor_circles(force);
     }
 
     fn emit_auto_events(&mut self) {
@@ -131,21 +137,12 @@ impl Actor {
             None => &mut self.monitor.live,
         };
         match track.delete_event(id) {
-            Ok(true) => {
-                self.emit_auto_events();
-                self.emit_monitor_picks(false);
-                self.emit_monitor_circles(false);
-                self.emit_monitor_view(true);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                self.problem(err);
-                self.emit_auto_events();
-                self.emit_monitor_picks(false);
-                self.emit_monitor_circles(false);
-                self.emit_monitor_view(true);
-            }
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => self.problem(err),
         }
+        self.emit_monitor_lists(false);
+        self.emit_monitor_view(true);
     }
 
     pub(super) fn monitor_start(&mut self) {
@@ -159,9 +156,7 @@ impl Actor {
             .sta
             .warm_up(&instruments, now, |n| self.store.buffer(n));
         if had_replay {
-            self.emit_auto_events();
-            self.emit_monitor_picks(false);
-            self.emit_monitor_circles(false);
+            self.emit_monitor_lists(false);
         }
         self.pump_monitor();
         self.emit_monitor_view(false);
@@ -179,9 +174,7 @@ impl Actor {
         self.monitor.sta.reset();
         self.emit(EngineEvent::MonitorScan(None));
         if had_replay {
-            self.emit_auto_events();
-            self.emit_monitor_picks(false);
-            self.emit_monitor_circles(false);
+            self.emit_monitor_lists(false);
         }
         self.emit_monitor_view(true);
     }
@@ -262,9 +255,7 @@ impl Actor {
         }
         self.monitor.replay = Some(replay);
         self.emit(EngineEvent::MonitorScan(None));
-        self.emit_auto_events();
-        self.emit_monitor_picks(false);
-        self.emit_monitor_circles(false);
+        self.emit_monitor_lists(false);
         self.emit_monitor_view(false);
     }
 
@@ -316,12 +307,11 @@ impl Actor {
         let auto = match found {
             Ok(auto) => auto,
             Err(text) => {
-                self.session.set_message(
+                self.say(
                     MessageView::new("event.open_failed")
                         .arg("name", id)
                         .arg("text", text),
                 );
-                self.emit_event();
                 return;
             }
         };
@@ -345,5 +335,127 @@ impl Actor {
         find_auto_event(&[&live, &replay], id)
             .map(|(auto, _)| auto)
             .map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crossbeam_channel::{Receiver, unbounded};
+
+    use super::*;
+    use crate::service::{EngineConfig, ManualClock};
+
+    const NOW: Epoch = 100_000.0;
+
+    /// An actor with no workers (the monitor worker included) or sources.
+    fn actor() -> (Actor, Receiver<EngineEvent>) {
+        let (events, rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let actor = Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(NOW)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, rx)
+    }
+
+    /// What was sent, in order. The monitor's state is left out: when it
+    /// is not forced, it keeps to a wall-clock pace.
+    fn kinds(rx: &Receiver<EngineEvent>) -> Vec<&'static str> {
+        rx.try_iter()
+            .filter_map(|event| match event {
+                EngineEvent::Monitor(_) => None,
+                EngineEvent::AutoEvents(_) => Some("auto_events"),
+                EngineEvent::MonitorPicks(_) => Some("picks"),
+                EngineEvent::MonitorCircles(_) => Some("circles"),
+                EngineEvent::MonitorScan(_) => Some("scan"),
+                EngineEvent::Problem { .. } => Some("problem"),
+                _ => Some("other"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn startup_sends_every_list() {
+        let (mut actor, rx) = actor();
+        actor.monitor_startup();
+        assert_eq!(kinds(&rx), ["auto_events", "picks", "circles"]);
+    }
+
+    #[test]
+    fn a_replay_and_its_end_send_the_lists_that_changed() {
+        let (mut actor, rx) = actor();
+        actor.monitor_startup();
+        kinds(&rx);
+        actor.monitor_replay(NOW - 600.0, NOW - 300.0, 10.0);
+        assert_eq!(kinds(&rx), ["scan", "auto_events"]);
+        let replay = actor.monitor.replay.as_ref().expect("a replay");
+        assert_eq!(replay.phase, ReplayPhase::Done);
+        assert_eq!(
+            replay.track.stats.error.as_deref(),
+            Some("no source is connected")
+        );
+        actor.monitor_stop();
+        assert_eq!(kinds(&rx), ["scan", "auto_events"]);
+        assert!(actor.monitor.replay.is_none());
+        actor.monitor_stop();
+        assert_eq!(kinds(&rx), ["scan"], "no replay: no lists");
+    }
+
+    #[test]
+    fn starting_after_a_replay_sends_the_lists_then_runs_a_cycle() {
+        let (mut actor, rx) = actor();
+        actor.monitor_startup();
+        actor.monitor_replay(NOW - 600.0, NOW - 300.0, 10.0);
+        kinds(&rx);
+        actor.monitor_start();
+        assert_eq!(kinds(&rx), ["auto_events", "problem"]);
+        assert!(actor.monitor.running);
+        assert!(actor.monitor.replay.is_none());
+        assert!(
+            actor
+                .monitor
+                .live
+                .stats
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("monitor worker has stopped"))
+        );
+    }
+
+    #[test]
+    fn deleting_an_unknown_event_sends_nothing() {
+        let (mut actor, rx) = actor();
+        actor.monitor_delete_auto_event("nope");
+        assert!(kinds(&rx).is_empty());
+    }
+
+    #[test]
+    fn opening_an_unknown_automatic_event_says_so() {
+        let (mut actor, rx) = actor();
+        actor.open_auto_event("20261108130000.00");
+        let messages: Vec<Option<MessageView>> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                EngineEvent::EventChanged(view) => Some(view.message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [Some(
+                MessageView::new("event.open_failed")
+                    .arg("name", "20261108130000.00")
+                    .arg("text", "no automatic event 20261108130000.00")
+            )]
+        );
     }
 }

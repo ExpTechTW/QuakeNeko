@@ -387,7 +387,7 @@ fn scene_quiet(snap: &mut Snap) {
     let model = h14_model();
     let mut run = |tag: &str, traces: &[Trace]| {
         let ev = EvidenceSource::from_traces(traces, &idx, t0 + 300.0, &picks, 600.0, 300.0, &lcfg);
-        let out = associate_and_judge(&picks, &idx, &model, &cfg, None, None, Some(&ev)).unwrap();
+        let out = associate_and_judge(&picks, &idx, &model, &cfg, None, Some(&ev)).unwrap();
         snap_run(snap, tag, &out, &picks, &idx, &model, &cfg, &ev);
     };
     run("quiet/offline", &traces);
@@ -442,7 +442,7 @@ fn scene_holed(snap: &mut Snap) {
     ] {
         let ev =
             EvidenceSource::from_traces(traces, &idx, t0 + 600.0, &picks, 600.0, window_s, &lcfg);
-        let out = associate_and_judge(&picks, &idx, &model, &cfg, None, None, Some(&ev)).unwrap();
+        let out = associate_and_judge(&picks, &idx, &model, &cfg, None, Some(&ev)).unwrap();
         snap_run(snap, tag, &out, &picks, &idx, &model, &cfg, &ev);
     }
 }
@@ -488,7 +488,7 @@ fn scene_rescans(snap: &mut Snap) {
         let mut all = picks.clone();
         all.extend(order.iter().map(|p| (*p).clone()));
         all.sort_by(|a, b| a.time.total_cmp(&b.time));
-        let out = associate_and_judge(&all, &idx, &model, &cfg, None, None, None).unwrap();
+        let out = associate_and_judge(&all, &idx, &model, &cfg, None, None).unwrap();
         // The source associate_and_judge falls back to.
         let span = {
             let (lo, hi) = all
@@ -594,20 +594,12 @@ fn scene_network(snap: &mut Snap) {
     let lcfg = cfg.likelihood_config();
     let model = h14_model();
     let ev = EvidenceSource::from_traces(&traces, &idx, t0 + 300.0, &picks, 600.0, 600.0, &lcfg);
-    let out = associate_and_judge(&picks, &idx, &model, &cfg, None, None, Some(&ev)).unwrap();
+    let out = associate_and_judge(&picks, &idx, &model, &cfg, None, Some(&ev)).unwrap();
     snap_run(snap, "network", &out, &picks, &idx, &model, &cfg, &ev);
     let (list, _) = assoc_stations(&picks, &idx);
     let grid = AssocGrid::new(&model.layered, &list, &cfg.assoc, None).unwrap();
-    let cached = associate_and_judge(
-        &picks,
-        &idx,
-        &model,
-        &cfg,
-        None,
-        Some((&list, &grid)),
-        Some(&ev),
-    )
-    .unwrap();
+    let cached =
+        associate_and_judge(&picks, &idx, &model, &cfg, Some((&list, &grid)), Some(&ev)).unwrap();
     snap_run(
         snap,
         "network/cached",
@@ -635,10 +627,10 @@ fn scene_network(snap: &mut Snap) {
         .collect();
     noise.sort_by(|a, b| a.time.total_cmp(&b.time));
     let ev = EvidenceSource::from_traces(&quiet, &idx, t0 + 300.0, &noise, 600.0, 600.0, &lcfg);
-    let out = associate_and_judge(&noise, &idx, &model, &cfg, None, None, Some(&ev)).unwrap();
+    let out = associate_and_judge(&noise, &idx, &model, &cfg, None, Some(&ev)).unwrap();
     snap_run(snap, "noise", &out, &noise, &idx, &model, &cfg, &ev);
     let src = EvidenceSource::from_picks(&noise, 600.0, 600.0, &lcfg).with_sites(&idx, &lcfg);
-    let out = associate_and_judge(&noise, &idx, &model, &cfg, None, None, Some(&src)).unwrap();
+    let out = associate_and_judge(&noise, &idx, &model, &cfg, None, Some(&src)).unwrap();
     snap_run(snap, "noise/picks", &out, &noise, &idx, &model, &cfg, &src);
 }
 
@@ -702,7 +694,7 @@ fn scene_gdms(snap: &mut Snap) {
         span,
         &lcfg,
     );
-    let out = associate_and_judge(&picks, &idx, &model, &cfg, None, None, Some(&ev)).unwrap();
+    let out = associate_and_judge(&picks, &idx, &model, &cfg, None, Some(&ev)).unwrap();
     snap_run(snap, "gdms", &out, &picks, &idx, &model, &cfg, &ev);
 }
 

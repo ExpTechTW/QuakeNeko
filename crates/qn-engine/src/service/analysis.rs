@@ -42,14 +42,44 @@ pub(super) struct ActiveJob {
     target: Option<String>,
 }
 
+impl ActiveJob {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
 pub(super) enum AnalysisJob {
     Pick(PickJob),
     Locate(LocateJob),
     Magnitudes(MagnitudeJob),
 }
 
-pub(super) struct PickJob {
+impl AnalysisJob {
+    fn head(&self) -> &JobHeader {
+        match self {
+            Self::Pick(job) => &job.head,
+            Self::Locate(job) => &job.head,
+            Self::Magnitudes(job) => &job.head,
+        }
+    }
+}
+
+/// What every job carries: its id, its cancel flag and the test delay
+/// before it starts.
+pub(super) struct JobHeader {
     id: u64,
+    cancel: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+impl JobHeader {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+pub(super) struct PickJob {
+    head: JobHeader,
     method: PickMethod,
     picker: Option<Arc<Picker>>,
     traces: Vec<Trace>,
@@ -61,13 +91,11 @@ pub(super) struct PickJob {
     /// The workspace when the job started; nothing can change it meanwhile.
     workspace: Workspace,
     data_dir: Option<PathBuf>,
-    cancel: Arc<AtomicBool>,
-    delay: Duration,
     step_delay: Duration,
 }
 
 pub(super) struct LocateJob {
-    id: u64,
+    head: JobHeader,
     event: Event,
     stations: Vec<Station>,
     traces: Vec<Trace>,
@@ -76,19 +104,15 @@ pub(super) struct LocateJob {
     data_dir: Option<PathBuf>,
     start: Option<Hypocenter>,
     fallback_1d: bool,
-    cancel: Arc<AtomicBool>,
-    delay: Duration,
 }
 
 pub(super) struct MagnitudeJob {
-    id: u64,
+    head: JobHeader,
     event: Event,
     stations: Vec<Station>,
     traces: Vec<Trace>,
     model: ResolvedModel,
     data_dir: Option<PathBuf>,
-    cancel: Arc<AtomicBool>,
-    delay: Duration,
 }
 
 pub(super) enum AnalysisResult {
@@ -125,8 +149,7 @@ impl Actor {
     /// settle like auto-pick does. Without a scope there is nothing to wait for.
     pub(super) fn compute_magnitudes(&mut self) {
         if let Some(why) = self.session.magnitude_block() {
-            self.session.set_message(why);
-            self.emit_event();
+            self.say(why);
             return;
         }
         if self.session.channels().is_empty() {
@@ -182,15 +205,12 @@ impl Actor {
                 };
                 self.finish_loading(now);
                 self.reset_progress_gate();
-                self.session.fail(message);
-                self.emit_event();
+                self.fail(message);
             }
             WindowData::Ready { missing } => {
                 if self.stations.is_empty() {
                     self.reset_progress_gate();
-                    self.session
-                        .fail(MessageView::new("event.no_station_coordinates"));
-                    self.emit_event();
+                    self.fail(MessageView::new("event.no_station_coordinates"));
                     return;
                 }
                 let method = self.session.autopick.take().unwrap_or_default();
@@ -339,8 +359,7 @@ impl Actor {
         if !self.session.is_busy() {
             return false;
         }
-        self.session.set_message(MessageView::new("event.busy"));
-        self.emit_event();
+        self.say(MessageView::new("event.busy"));
         true
     }
 
@@ -369,15 +388,13 @@ impl Actor {
         }
     }
 
+    /// The running job when its id is `id`.
+    fn active_job(&self, id: u64) -> Option<&ActiveJob> {
+        self.active.as_ref().filter(|job| job.id == id)
+    }
+
     pub(super) fn on_analysis_progress(&mut self, id: u64, stage: String, done: u32, total: u32) {
-        if self.active.as_ref().map(|job| job.id) != Some(id) {
-            return;
-        }
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|job| job.cancel.load(Ordering::SeqCst))
-        {
+        if self.active_job(id).is_none_or(ActiveJob::cancelled) {
             return;
         }
         self.update_progress(&stage, done, total);
@@ -392,10 +409,7 @@ impl Actor {
     ///
     /// [`EventSession::update_row`]: crate::event::EventSession::update_row
     pub(super) fn on_analysis_row(&mut self, id: u64, station: &str, update: RowUpdate) {
-        let Some(job) = self.active.as_ref().filter(|job| job.id == id) else {
-            return;
-        };
-        if job.cancel.load(Ordering::SeqCst) {
+        if self.active_job(id).is_none_or(ActiveJob::cancelled) {
             return;
         }
         let finished = matches!(update, RowUpdate::Done | RowUpdate::Failed(_));
@@ -410,18 +424,13 @@ impl Actor {
     }
 
     pub(super) fn on_analysis_done(&mut self, id: u64, result: AnalysisResult) {
-        if self.active.as_ref().map(|job| job.id) != Some(id) {
+        let Some(job) = self.active.take_if(|job| job.id == id) else {
             return;
-        }
-        let cancelled = self
-            .active
-            .as_ref()
-            .is_some_and(|job| job.cancel.load(Ordering::SeqCst));
-        let (missing, target) = self
-            .active
-            .take()
-            .map(|job| (job.missing, job.target))
-            .unwrap_or_default();
+        };
+        let cancelled = job.cancelled();
+        let ActiveJob {
+            missing, target, ..
+        } = job;
         let target = target.unwrap_or_else(|| self.session.current_id().to_string());
         self.reset_progress_gate();
         if cancelled {
@@ -441,8 +450,7 @@ impl Actor {
                 self.emit_frames();
             }
             AnalysisResult::Pick(Err(message)) => {
-                self.session.fail(message);
-                self.emit_event();
+                self.fail(message);
             }
             AnalysisResult::Locate(Ok(located)) => {
                 self.session.set_origin_and_magnitudes_for(
@@ -459,8 +467,7 @@ impl Actor {
                 self.emit_frames();
             }
             AnalysisResult::Locate(Err(message)) => {
-                self.session.fail(message);
-                self.emit_event();
+                self.fail(message);
             }
             AnalysisResult::Magnitudes {
                 magnitudes,
@@ -485,30 +492,33 @@ impl Actor {
         }
     }
 
-    fn next_job(&mut self) -> (u64, Arc<AtomicBool>) {
+    fn next_job(&mut self) -> JobHeader {
         self.job_seq = self.job_seq.wrapping_add(1);
-        (self.job_seq, Arc::new(AtomicBool::new(false)))
+        JobHeader {
+            id: self.job_seq,
+            cancel: Arc::new(AtomicBool::new(false)),
+            delay: self.cfg.job_delay,
+        }
     }
 
-    fn launch(&mut self, id: u64, cancel: Arc<AtomicBool>, missing: Vec<Nslc>, job: AnalysisJob) {
+    fn launch(&mut self, missing: Vec<Nslc>, job: AnalysisJob) {
         let target = match &job {
             AnalysisJob::Pick(_) => None,
             AnalysisJob::Locate(_) | AnalysisJob::Magnitudes(_) => {
                 Some(self.session.current_id().to_string())
             }
         };
+        let head = job.head();
         self.active = Some(ActiveJob {
-            id,
-            cancel,
+            id: head.id,
+            cancel: Arc::clone(&head.cancel),
             missing,
             target,
         });
         if self.analysis_tx.send(job).is_err() {
             self.active = None;
             self.reset_progress_gate();
-            self.session
-                .fail(MessageView::new("event.error").arg("text", "analysis worker has stopped"));
-            self.emit_event();
+            self.fail(MessageView::new("event.error").arg("text", "analysis worker has stopped"));
         }
     }
 
@@ -536,16 +546,13 @@ impl Actor {
 
     fn start_pick(&mut self, method: PickMethod, missing: Vec<Nslc>) {
         let Some(window) = self.session.window() else {
-            self.session.fail(MessageView::new("event.no_channels"));
-            self.emit_event();
+            self.fail(MessageView::new("event.no_channels"));
             return;
         };
         let model = match self.monitor_model() {
             Ok(model) => model,
             Err(text) => {
-                self.session
-                    .fail(MessageView::new("event.error").arg("text", text));
-                self.emit_event();
+                self.fail(MessageView::new("event.error").arg("text", text));
                 return;
             }
         };
@@ -558,7 +565,6 @@ impl Actor {
         let stations = self.stations.clone();
         let workspace = self.session.workspace().clone();
         let data_dir = self.cfg.data_dir.clone();
-        let delay = self.cfg.job_delay;
         let step_delay = self.cfg.step_delay;
         self.session.mark_pending("picking");
         if method == PickMethod::PhaseNet && picker.is_none() {
@@ -566,9 +572,8 @@ impl Actor {
         } else {
             self.update_progress("picking", 0, 0);
         }
-        let (id, cancel) = self.next_job();
         let job = AnalysisJob::Pick(PickJob {
-            id,
+            head: self.next_job(),
             method,
             picker,
             traces,
@@ -578,24 +583,20 @@ impl Actor {
             model,
             workspace,
             data_dir,
-            cancel: Arc::clone(&cancel),
-            delay,
             step_delay,
         });
-        self.launch(id, cancel, missing, job);
+        self.launch(missing, job);
     }
 
     pub(super) fn start_locate(&mut self, model: String, station_terms: bool) {
         if let Some(why) = self.session.locate_block() {
-            self.session.set_message(why);
-            self.emit_event();
+            self.say(why);
             return;
         }
         let choice = match model_choice(&model, station_terms) {
             Ok(choice) => choice,
             Err(err) => {
-                self.session.set_message(err);
-                self.emit_event();
+                self.say(err);
                 return;
             }
         };
@@ -615,28 +616,22 @@ impl Actor {
             match registry.resolve(&choice) {
                 Ok(model) => model,
                 Err(err) => {
-                    self.session.fail(error_text(err));
-                    self.emit_event();
+                    self.fail(error_text(err));
                     return;
                 }
             }
         };
         let fallback_1d = choice.is_3d() && resolved.tables_ready() == 0;
-        let event = self.session.event().clone();
+        let event = self.session.event();
         let stations = self.stations.clone();
         let traces = self.locate_traces(&event);
-        let mag_model = self
-            .registry
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
-            .ok();
+        let mag_model = self.resolve_1d().ok();
         let data_dir = self.cfg.data_dir.clone();
         let start = self.session.start();
-        let delay = self.cfg.job_delay;
         self.session.mark_pending("locating");
         self.update_progress("locating", 0, 0);
-        let (id, cancel) = self.next_job();
         let job = AnalysisJob::Locate(LocateJob {
-            id,
+            head: self.next_job(),
             event,
             stations,
             traces,
@@ -645,10 +640,8 @@ impl Actor {
             data_dir,
             start,
             fallback_1d,
-            cancel: Arc::clone(&cancel),
-            delay,
         });
-        self.launch(id, cancel, Vec::new(), job);
+        self.launch(Vec::new(), job);
     }
 
     /// Waveforms for computing magnitudes & CMT: in offline file/history mode,
@@ -713,35 +706,27 @@ impl Actor {
     /// [`Self::compute_magnitudes`] has checked the prerequisites; nothing can
     /// change them while the data loads because edits are refused then.
     fn start_magnitudes(&mut self, missing: Vec<Nslc>) {
-        let resolved = match self
-            .registry
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
-        {
+        let resolved = match self.resolve_1d() {
             Ok(model) => model,
             Err(err) => {
-                self.session.fail(error_text(err));
-                self.emit_event();
+                self.fail(error_text(err));
                 return;
             }
         };
-        let event = self.session.event().clone();
+        let event = self.session.event();
         let stations = self.stations.clone();
         let traces = self.locate_traces(&event);
-        let delay = self.cfg.job_delay;
         self.session.mark_pending("magnitudes");
         self.update_progress("magnitudes", 0, 0);
-        let (id, cancel) = self.next_job();
         let job = AnalysisJob::Magnitudes(MagnitudeJob {
-            id,
+            head: self.next_job(),
             event,
             stations,
             traces,
             model: resolved,
             data_dir: self.cfg.data_dir.clone(),
-            cancel: Arc::clone(&cancel),
-            delay,
         });
-        self.launch(id, cancel, missing, job);
+        self.launch(missing, job);
     }
 }
 
@@ -766,6 +751,25 @@ fn report(tx: &Sender<Msg>, id: u64, stage: &str, done: u32, total: u32) {
 
 fn finish(tx: &Sender<Msg>, id: u64, result: AnalysisResult) {
     let _ = tx.send(Msg::AnalysisDone { id, result });
+}
+
+/// `true` when the job was cancelled; it has then reported so.
+fn stopped(tx: &Sender<Msg>, job: &JobHeader) -> bool {
+    let stop = job.cancelled();
+    if stop {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+    }
+    stop
+}
+
+/// Sits out the job's test delay first: `true` when it was cancelled
+/// meanwhile; it has then reported so.
+fn stopped_in_delay(tx: &Sender<Msg>, job: &JobHeader) -> bool {
+    let stop = cancelled_during(job.delay, &job.cancel);
+    if stop {
+        finish(tx, job.id, AnalysisResult::Cancelled);
+    }
+    stop
 }
 
 /// `true` when the job should stop. The wait is the test delay, checked often
@@ -800,18 +804,18 @@ fn load_picker(method: PickMethod) -> Result<Arc<Picker>, MessageView> {
 }
 
 fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
-    if cancelled_during(job.delay, &job.cancel) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    let head = &job.head;
+    let id = head.id;
+    if stopped_in_delay(tx, head) {
         return;
     }
     let picker = if let Some(picker) = job.picker {
         picker
     } else {
         if job.method == PickMethod::PhaseNet {
-            report(tx, job.id, "model", 0, 0);
+            report(tx, id, "model", 0, 0);
         }
-        if job.cancel.load(Ordering::SeqCst) {
-            finish(tx, job.id, AnalysisResult::Cancelled);
+        if stopped(tx, head) {
             return;
         }
         match load_picker(job.method) {
@@ -820,14 +824,13 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
                     method: job.method,
                     picker: Arc::clone(&picker),
                 });
-                if job.cancel.load(Ordering::SeqCst) {
-                    finish(tx, job.id, AnalysisResult::Cancelled);
+                if stopped(tx, head) {
                     return;
                 }
                 picker
             }
             Err(message) => {
-                finish(tx, job.id, AnalysisResult::Pick(Err(message)));
+                finish(tx, id, AnalysisResult::Pick(Err(message)));
                 return;
             }
         }
@@ -835,29 +838,27 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
     let instruments = match group_traces(&job.traces, Some(job.window), &GroupConfig::default()) {
         Ok(instruments) => instruments,
         Err(err) => {
-            finish(tx, job.id, AnalysisResult::Pick(Err(error_text(err))));
+            finish(tx, id, AnalysisResult::Pick(Err(error_text(err))));
             return;
         }
     };
     if instruments.is_empty() {
         finish(
             tx,
-            job.id,
+            id,
             AnalysisResult::Pick(Err(missing_message(&job.channels))),
         );
         return;
     }
-    if job.cancel.load(Ordering::SeqCst) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    if stopped(tx, head) {
         return;
     }
     let total = as_u32(instruments.len());
     // The only count message: after it, each finished instrument's row
     // message is its count (`on_station`'s counts, sent from several threads,
     // could overtake one another and the rows).
-    report(tx, job.id, "picking", 0, total);
+    report(tx, id, "picking", 0, total);
     let index = StationIndex::new(job.stations);
-    let id = job.id;
     let row_tx = tx.clone();
     let row = move |station: &StationId, update: RowUpdate| {
         let _ = row_tx.send(Msg::AnalysisRow {
@@ -887,20 +888,19 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
         },
         &PickControl {
             on_station: None,
-            cancel: Some(&job.cancel),
+            cancel: Some(&head.cancel),
             on_start: Some(&on_start),
             on_position: Some(&on_position),
             on_finish: Some(&on_finish),
             on_failure: Some(&on_failure),
         },
     );
-    if picked.cancelled || job.cancel.load(Ordering::SeqCst) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    if picked.cancelled || head.cancelled() {
+        finish(tx, id, AnalysisResult::Cancelled);
         return;
     }
-    report(tx, job.id, "associating", 0, 0);
-    if job.cancel.load(Ordering::SeqCst) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    report(tx, id, "associating", 0, 0);
+    if stopped(tx, head) {
         return;
     }
     let mut workspace = job.workspace;
@@ -919,13 +919,11 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
         locate: &locate,
         magnitude: Some(&magnitude),
         gf_store: gf_store.as_deref(),
-        curves: None,
-        cancel: Some(&job.cancel),
+        cancel: Some(&head.cancel),
     };
     let mut progress = |stage: &str, done: u32, total: u32| report(tx, id, stage, done, total);
     let result = integrate(&mut workspace, picked.picks, &window, &ctx, &mut progress);
-    if job.cancel.load(Ordering::SeqCst) {
-        finish(tx, id, AnalysisResult::Cancelled);
+    if stopped(tx, head) {
         return;
     }
     match result {
@@ -944,8 +942,8 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
 }
 
 fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
-    if cancelled_during(job.delay, &job.cancel) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    let head = &job.head;
+    if stopped_in_delay(tx, head) {
         return;
     }
     let stations = StationIndex::new(job.stations.clone());
@@ -956,8 +954,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
         &LocateConfig::default(),
         job.start,
     );
-    if job.cancel.load(Ordering::SeqCst) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    if stopped(tx, head) {
         return;
     }
     match located {
@@ -974,34 +971,32 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     )
                 })
                 .collect();
-            let (magnitudes, diagnostics, cmt) =
-                if !job.traces.is_empty() && !job.cancel.load(Ordering::SeqCst) {
-                    let mut located_event = job.event;
-                    located_event.origin = Some(origin.clone());
-                    let mut mag_stations = job.stations;
-                    enrich_stations_from_response_db(&mut mag_stations, origin.hypo.time);
-                    let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
-                    compute_magnitudes_full(
-                        &located_event,
-                        &mag_stations,
-                        &job.traces,
-                        job.mag_model
-                            .as_ref()
-                            .map(|m| m as &dyn qn_velocity::TravelTimeModel),
-                        &[],
-                        &MagnitudeConfig::default(),
-                        gf_store.as_deref(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new(), None)
-                };
-            if job.cancel.load(Ordering::SeqCst) {
-                finish(tx, job.id, AnalysisResult::Cancelled);
+            let (magnitudes, diagnostics, cmt) = if !job.traces.is_empty() && !head.cancelled() {
+                let mut located_event = job.event;
+                located_event.origin = Some(origin.clone());
+                let mut mag_stations = job.stations;
+                enrich_stations_from_response_db(&mut mag_stations, origin.hypo.time);
+                let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
+                compute_magnitudes_full(
+                    &located_event,
+                    &mag_stations,
+                    &job.traces,
+                    job.mag_model
+                        .as_ref()
+                        .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+                    &[],
+                    &MagnitudeConfig::default(),
+                    gf_store.as_deref(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), None)
+            };
+            if stopped(tx, head) {
                 return;
             }
             finish(
                 tx,
-                job.id,
+                head.id,
                 AnalysisResult::Locate(Ok(Box::new(Located {
                     origin,
                     arrivals,
@@ -1012,13 +1007,13 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                 }))),
             );
         }
-        Err(err) => finish(tx, job.id, AnalysisResult::Locate(Err(error_text(err)))),
+        Err(err) => finish(tx, head.id, AnalysisResult::Locate(Err(error_text(err)))),
     }
 }
 
 fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
-    if cancelled_during(job.delay, &job.cancel) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    let head = &job.head;
+    if stopped_in_delay(tx, head) {
         return;
     }
     let mut stations = job.stations;
@@ -1035,13 +1030,12 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         &MagnitudeConfig::default(),
         gf_store.as_deref(),
     );
-    if job.cancel.load(Ordering::SeqCst) {
-        finish(tx, job.id, AnalysisResult::Cancelled);
+    if stopped(tx, head) {
         return;
     }
     finish(
         tx,
-        job.id,
+        head.id,
         AnalysisResult::Magnitudes {
             magnitudes,
             diagnostics,
@@ -1063,4 +1057,317 @@ fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, MessageV
     let model = BundledModel::from_name(name)
         .ok_or_else(|| MessageView::new("event.unknown_model").arg("name", name))?;
     Ok(ModelChoice::new(model).with_terms(station_terms))
+}
+
+#[cfg(test)]
+mod tests {
+    use crossbeam_channel::unbounded;
+    use qn_velocity::LayeredModel;
+
+    use super::*;
+    use crate::service::{EngineConfig, EngineEvent, ManualClock};
+
+    /// An actor whose analysis worker has stopped, with no sources.
+    fn actor() -> (Actor, Receiver<EngineEvent>) {
+        let (events, rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let actor = Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(100_000.0)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, rx)
+    }
+
+    fn model() -> ResolvedModel {
+        let layered = LayeredModel::from_vel_str(
+            "TW-H14",
+            include_str!("../../../../assets/velocity/taiwan_h14_1d.vel"),
+        )
+        .expect("H14 model");
+        ResolvedModel::layered_only(layered)
+    }
+
+    fn active(actor: &mut Actor, id: u64) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        actor.active = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+            missing: Vec::new(),
+            target: None,
+        });
+        cancel
+    }
+
+    fn stage(actor: &Actor) -> Option<(String, u32, u32)> {
+        actor
+            .session
+            .progress()
+            .map(|progress| (progress.stage.clone(), progress.done, progress.total))
+    }
+
+    fn message(actor: &Actor) -> Option<String> {
+        actor.session.view().message.map(|message| message.key)
+    }
+
+    /// The analysis messages a runner sent, as `(kind, id)`.
+    fn sent(rx: &Receiver<Msg>) -> Vec<(String, u64)> {
+        rx.try_iter()
+            .map(|msg| match msg {
+                Msg::AnalysisProgress { id, stage, .. } => (format!("progress {stage}"), id),
+                Msg::AnalysisRow { id, .. } => ("row".into(), id),
+                Msg::AnalysisDone { id, result } => {
+                    let kind = match result {
+                        AnalysisResult::Cancelled => "cancelled".to_string(),
+                        AnalysisResult::Pick(Ok(_)) => "picked".into(),
+                        AnalysisResult::Pick(Err(message)) => {
+                            format!("pick failed {}", message.key)
+                        }
+                        AnalysisResult::Locate(Ok(_)) => "located".into(),
+                        AnalysisResult::Locate(Err(message)) => {
+                            format!("locate failed {}", message.key)
+                        }
+                        AnalysisResult::Magnitudes { .. } => "magnitudes".into(),
+                    };
+                    (kind, id)
+                }
+                Msg::PickerReady { .. } => ("picker".into(), 0),
+                _ => ("other".into(), 0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_active_job_reports_until_it_is_cancelled() {
+        let (mut actor, _rx) = actor();
+        let cancel = active(&mut actor, 7);
+        actor.session.mark_pending("locating");
+        actor.on_analysis_progress(8, "locating".into(), 1, 2);
+        assert_eq!(stage(&actor), None, "another job's progress");
+        actor.on_analysis_progress(7, "locating".into(), 1, 2);
+        assert_eq!(stage(&actor), Some(("locating".into(), 1, 2)));
+        actor.on_analysis_done(8, AnalysisResult::Cancelled);
+        assert!(actor.active.is_some(), "another job's result");
+        actor.on_analysis_row(8, "TW.NACB", RowUpdate::Started);
+        assert!(!actor.progress_dirty, "another job's row");
+        cancel.store(true, Ordering::SeqCst);
+        actor.on_analysis_progress(7, "locating".into(), 2, 2);
+        assert_eq!(stage(&actor), Some(("locating".into(), 1, 2)), "cancelled");
+        actor.on_analysis_row(7, "TW.NACB", RowUpdate::Started);
+        assert!(!actor.progress_dirty, "a cancelled job's row");
+        actor.on_analysis_done(
+            7,
+            AnalysisResult::Magnitudes {
+                magnitudes: Vec::new(),
+                diagnostics: Vec::new(),
+                cmt: None,
+            },
+        );
+        assert!(actor.active.is_none());
+        assert_eq!(stage(&actor), None);
+        assert_eq!(message(&actor).as_deref(), Some("event.cancelled"));
+    }
+
+    #[test]
+    fn a_failed_result_of_the_active_job_is_shown() {
+        let (mut actor, _rx) = actor();
+        active(&mut actor, 3);
+        actor.session.mark_pending("locating");
+        actor.on_analysis_done(
+            3,
+            AnalysisResult::Locate(Err(MessageView::new("event.error").arg("text", "no"))),
+        );
+        assert!(actor.active.is_none());
+        assert!(!actor.session.is_busy());
+        assert_eq!(message(&actor).as_deref(), Some("event.error"));
+    }
+
+    #[test]
+    fn jobs_cancelled_before_they_start_only_report_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = unbounded();
+        run_pick_job(
+            PickJob {
+                head: JobHeader {
+                    id: 1,
+                    cancel: Arc::clone(&cancel),
+                    delay: Duration::ZERO,
+                },
+                method: PickMethod::StaLta,
+                picker: None,
+                traces: Vec::new(),
+                window: (0.0, 60.0),
+                channels: Vec::new(),
+                stations: Vec::new(),
+                model: model(),
+                workspace: Workspace::default(),
+                data_dir: None,
+                step_delay: Duration::ZERO,
+            },
+            &tx,
+        );
+        run_locate_job(
+            LocateJob {
+                head: JobHeader {
+                    id: 2,
+                    cancel: Arc::clone(&cancel),
+                    delay: Duration::ZERO,
+                },
+                event: Event::default(),
+                stations: Vec::new(),
+                traces: Vec::new(),
+                model: model(),
+                mag_model: None,
+                data_dir: None,
+                start: None,
+                fallback_1d: false,
+            },
+            &tx,
+        );
+        run_magnitude_job(
+            MagnitudeJob {
+                head: JobHeader {
+                    id: 3,
+                    cancel,
+                    delay: Duration::from_secs(60),
+                },
+                event: Event::default(),
+                stations: Vec::new(),
+                traces: Vec::new(),
+                model: model(),
+                data_dir: None,
+            },
+            &tx,
+        );
+        assert_eq!(
+            sent(&rx),
+            [
+                ("cancelled".to_string(), 1),
+                ("cancelled".to_string(), 2),
+                ("cancelled".to_string(), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pick_job_without_data_loads_its_picker_then_fails() {
+        let (tx, rx) = unbounded();
+        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+        run_pick_job(
+            PickJob {
+                head: JobHeader {
+                    id: 4,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    delay: Duration::ZERO,
+                },
+                method: PickMethod::StaLta,
+                picker: None,
+                traces: Vec::new(),
+                window: (0.0, 60.0),
+                channels: vec![nslc],
+                stations: Vec::new(),
+                model: model(),
+                workspace: Workspace::default(),
+                data_dir: None,
+                step_delay: Duration::ZERO,
+            },
+            &tx,
+        );
+        assert_eq!(
+            sent(&rx),
+            [
+                ("picker".to_string(), 0),
+                ("pick failed event.no_data".to_string(), 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_locate_job_without_picks_fails() {
+        let (tx, rx) = unbounded();
+        run_locate_job(
+            LocateJob {
+                head: JobHeader {
+                    id: 5,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    delay: Duration::ZERO,
+                },
+                event: Event::default(),
+                stations: Vec::new(),
+                traces: Vec::new(),
+                model: model(),
+                mag_model: None,
+                data_dir: None,
+                start: None,
+                fallback_1d: false,
+            },
+            &tx,
+        );
+        assert_eq!(sent(&rx), [("locate failed event.error".to_string(), 5)]);
+    }
+
+    #[test]
+    fn a_magnitude_job_without_waveforms_has_no_magnitudes() {
+        let (tx, rx) = unbounded();
+        run_magnitude_job(
+            MagnitudeJob {
+                head: JobHeader {
+                    id: 6,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    delay: Duration::ZERO,
+                },
+                event: Event::default(),
+                stations: Vec::new(),
+                traces: Vec::new(),
+                model: model(),
+                data_dir: None,
+            },
+            &tx,
+        );
+        assert_eq!(sent(&rx), [("magnitudes".to_string(), 6)]);
+    }
+
+    #[test]
+    fn a_job_the_worker_cannot_take_fails() {
+        let (mut actor, rx) = actor();
+        actor.start_magnitudes(Vec::new());
+        assert!(actor.active.is_none());
+        assert!(!actor.session.is_busy());
+        let view = actor.session.view();
+        assert_eq!(
+            view.message,
+            Some(MessageView::new("event.error").arg("text", "analysis worker has stopped"))
+        );
+        assert_eq!(actor.job_seq, 1);
+        let changed = rx
+            .try_iter()
+            .filter(|event| matches!(event, EngineEvent::EventChanged(_)))
+            .count();
+        assert!(changed >= 1);
+    }
+
+    #[test]
+    fn blocked_jobs_say_why_and_do_not_start() {
+        let (mut actor, rx) = actor();
+        let locate = actor.session.locate_block();
+        let magnitudes = actor.session.magnitude_block();
+        assert!(locate.is_some() && magnitudes.is_some());
+        actor.start_locate("nope".into(), false);
+        actor.compute_magnitudes();
+        assert_eq!(actor.job_seq, 0);
+        let messages: Vec<Option<MessageView>> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                EngineEvent::EventChanged(view) => Some(view.message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages, [locate, magnitudes]);
+    }
 }

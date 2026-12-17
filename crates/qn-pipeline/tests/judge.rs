@@ -110,7 +110,7 @@ fn quiet_near_stations_reject_a_three_station_candidate_only_when_online() {
     let lcfg = cfg.likelihood_config();
     let judge = |traces: &[Trace]| {
         let ev = EvidenceSource::from_traces(traces, &idx, t0 + 300.0, &picks, 600.0, 300.0, &lcfg);
-        associate_and_judge(&picks, &idx, &model(), &cfg, None, None, Some(&ev)).unwrap()
+        associate_and_judge(&picks, &idx, &model(), &cfg, None, Some(&ev)).unwrap()
     };
 
     let offline = judge(&traces);
@@ -193,7 +193,7 @@ fn a_hole_after_the_quake_does_not_take_its_stations_out() {
     let judge = |traces: &[Trace]| {
         let ev = EvidenceSource::from_traces(traces, &idx, t0 + 600.0, &picks, 600.0, 600.0, &lcfg);
         let sd = &ev.stations[&picked[0].id];
-        let out = associate_and_judge(&picks, &idx, &model(), &cfg, None, None, Some(&ev)).unwrap();
+        let out = associate_and_judge(&picks, &idx, &model(), &cfg, None, Some(&ev)).unwrap();
         (sd.clone(), out)
     };
     let (sd_whole, whole) = judge(&whole);
@@ -258,7 +258,7 @@ fn the_occam_time_range_is_capped_at_the_calibrated_span() {
     let judge = |window_s: f64| {
         let ev =
             EvidenceSource::from_traces(&traces, &idx, t0 + 600.0, &picks, 600.0, window_s, &lcfg);
-        let out = associate_and_judge(&picks, &idx, &model(), &cfg, None, None, Some(&ev)).unwrap();
+        let out = associate_and_judge(&picks, &idx, &model(), &cfg, None, Some(&ev)).unwrap();
         near(&out.judged, &q).unwrap().score.clone()
     };
     let (w300, w6h, w100) = (judge(300.0), judge(21_600.0), judge(100.0));
@@ -314,7 +314,7 @@ fn rescans_keep_the_pick_with_the_most_evidence_not_the_nearest() {
         let mut all = picks.clone();
         all.extend(order.iter().map(|p| (*p).clone()));
         all.sort_by(|a, b| a.time.total_cmp(&b.time));
-        let out = associate_and_judge(&all, &idx, &model(), &cfg, None, None, None).unwrap();
+        let out = associate_and_judge(&all, &idx, &model(), &cfg, None, None).unwrap();
         assert_eq!(out.events.len(), 1, "one event");
         let ev = &out.events[0];
         let at_wpl: Vec<&Pick> = ev

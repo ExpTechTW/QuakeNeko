@@ -100,15 +100,13 @@ impl Actor {
             })
             .is_err()
         {
-            self.finish_catalog(id, Err("archive workers have stopped".into()));
+            self.on_catalog(id, Err("archive workers have stopped".into()));
         }
     }
 
+    /// The answer to catalogue request `id`; any other than the one in
+    /// flight is dropped.
     pub(super) fn on_catalog(&mut self, id: u64, result: Result<Vec<EventSummary>, String>) {
-        self.finish_catalog(id, result);
-    }
-
-    fn finish_catalog(&mut self, id: u64, result: Result<Vec<EventSummary>, String>) {
         if !self.catalog.in_flight || id != self.catalog.request {
             return;
         }
@@ -183,5 +181,112 @@ fn catalog_item(event: EventSummary) -> CatalogItem {
             Some(mag_type.to_string())
         },
         place: event.location_name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crossbeam_channel::{Receiver, unbounded};
+
+    use super::*;
+    use crate::service::{EngineConfig, ManualClock};
+
+    const NOW: Epoch = 100_000.0;
+
+    /// An actor whose job queue is closed, on a hand-set clock at [`NOW`].
+    fn actor() -> (Actor, Arc<ManualClock>, Receiver<EngineEvent>) {
+        let (events, rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let clock = Arc::new(ManualClock::new(NOW));
+        let actor = Actor::new(
+            EngineConfig::default(),
+            clock.clone(),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, clock, rx)
+    }
+
+    fn views(rx: &Receiver<EngineEvent>) -> Vec<CatalogView> {
+        rx.try_iter()
+            .filter_map(|event| match event {
+                EngineEvent::Catalog(view) => Some(view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn summary(id: &str, time: Epoch) -> EventSummary {
+        EventSummary {
+            id: id.into(),
+            time,
+            lat: 23.5,
+            lon: 121.0,
+            depth_km: f64::NAN,
+            magnitude: Some(4.2),
+            mag_type: " ML ".into(),
+            location_name: "Hualien".into(),
+            ..EventSummary::default()
+        }
+    }
+
+    #[test]
+    fn a_catalogue_that_cannot_be_sent_fails_and_backs_off() {
+        let (mut actor, clock, rx) = actor();
+        actor.poll_catalog(false);
+        let sent = views(&rx);
+        let states: Vec<&str> = sent.iter().map(|view| view.state.as_str()).collect();
+        assert_eq!(states, ["loading", "failed"]);
+        assert_eq!(
+            sent[1].message,
+            Some(
+                MessageView::new("catalog.fetch_failed")
+                    .arg("text", "archive workers have stopped")
+            )
+        );
+        actor.poll_catalog(false);
+        assert!(views(&rx).is_empty(), "waits out the backoff");
+        clock.set(NOW + CATALOG_BACKOFF_MIN_S);
+        actor.poll_catalog(false);
+        assert_eq!(views(&rx).len(), 2, "tried again");
+        assert_eq!(actor.catalog.backoff_s, 4.0 * CATALOG_BACKOFF_MIN_S);
+    }
+
+    #[test]
+    fn only_the_answer_to_the_request_in_flight_counts() {
+        let (mut actor, _clock, rx) = actor();
+        actor.on_catalog(1, Ok(vec![summary("a", NOW)]));
+        assert!(views(&rx).is_empty(), "nothing in flight");
+        actor.catalog.in_flight = true;
+        actor.catalog.request = 5;
+        actor.on_catalog(4, Ok(vec![summary("a", NOW)]));
+        assert!(views(&rx).is_empty(), "a stale answer");
+        actor.on_catalog(
+            5,
+            Ok(vec![
+                summary("old", NOW - 600.0),
+                summary("new", NOW - 60.0),
+            ]),
+        );
+        let sent = views(&rx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].state, "ready");
+        assert_eq!(sent[0].fetched_at, Some(NOW));
+        assert!(sent[0].message.is_none());
+        let ids: Vec<&str> = sent[0].items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["new", "old"], "newest first");
+        let item = &sent[0].items[0];
+        assert_eq!(item.depth_km, None);
+        assert_eq!(item.mag_type.as_deref(), Some("ML"));
+        assert_eq!(actor.catalog.next_at, Some(NOW + CATALOG_REFRESH_S));
+        actor.on_catalog(5, Ok(Vec::new()));
+        assert!(views(&rx).is_empty(), "answered already");
     }
 }

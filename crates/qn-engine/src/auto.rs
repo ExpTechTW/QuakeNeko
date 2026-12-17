@@ -37,7 +37,6 @@ use qn_core::traveltime::TravelTimeModel;
 use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, StationId, Trace};
 use qn_magnitude::{GfStore, MagnitudeConfig};
 use qn_pipeline::assoc::{AssocStation, assoc_stations};
-use qn_pipeline::autopick::StationCurves;
 use qn_pipeline::likelihood::EvidenceSource;
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
 use qn_pipeline::magnitude::{compute_magnitudes_full, other_hypocenters};
@@ -81,8 +80,6 @@ pub struct AutoContext<'a> {
     pub magnitude: Option<&'a MagnitudeConfig>,
     /// Optional Green's-function store for CMT (`Mw*` / focal mechanism / waveform fit).
     pub gf_store: Option<&'a GfStore>,
-    /// Optional PhaseNet probability curves for rescanning weaker arrivals.
-    pub curves: Option<&'a [StationCurves]>,
     /// Checked between steps and events.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -391,7 +388,6 @@ fn associate(
             ctx.stations,
             ctx.model,
             &cfg,
-            ctx.curves,
             None,
             Some(evidence),
         )
@@ -741,7 +737,6 @@ mod tests {
                 locate: &self.locate,
                 magnitude: None,
                 gf_store: None,
-                curves: None,
                 cancel,
             }
         }

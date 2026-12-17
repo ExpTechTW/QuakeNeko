@@ -46,26 +46,25 @@ impl Actor {
         // Once per connection, pull the recent `window_s` (1 h) of 3-C data
         // from FDSN so the very first auto-locate immediately covers the last
         // hour instead of waiting for live SeedLink packets to accumulate.
-        let fdsn_clients = self.monitor_fdsn_clients();
-        if !self.monitor.backfilled
-            && !self.monitor.backfilling
-            && !instruments.is_empty()
-            && !fdsn_clients.is_empty()
-        {
-            self.monitor.backfill_seq = self.monitor.backfill_seq.wrapping_add(1);
-            let generation = self.monitor.backfill_seq;
-            let chunks = replay_requests(&instruments, now, now, self.monitor.settings.window_s);
-            let job = MonitorJob::Backfill {
-                generation,
-                clients: fdsn_clients,
-                chunks,
-            };
-            if self.monitor_tx.send(job).is_ok() {
-                self.monitor.backfilling = true;
-                self.emit_monitor_view(true);
-                return;
+        if !self.monitor.backfilled && !self.monitor.backfilling && !instruments.is_empty() {
+            let fdsn_clients = self.monitor_fdsn_clients();
+            if !fdsn_clients.is_empty() {
+                self.monitor.backfill_seq = self.monitor.backfill_seq.wrapping_add(1);
+                let generation = self.monitor.backfill_seq;
+                let chunks =
+                    replay_requests(&instruments, now, now, self.monitor.settings.window_s);
+                let job = MonitorJob::Backfill {
+                    generation,
+                    clients: fdsn_clients,
+                    chunks,
+                };
+                if self.monitor_tx.send(job).is_ok() {
+                    self.monitor.backfilling = true;
+                    self.emit_monitor_view(true);
+                    return;
+                }
+                self.monitor.backfilled = true;
             }
-            self.monitor.backfilled = true;
         }
         if self.monitor.rebuild {
             let changes = self.monitor.rebuild_live(now);
@@ -145,6 +144,13 @@ impl Actor {
         }
     }
 
+    /// The bundled TW-H14 1-D model: magnitudes, the location circles, and
+    /// association before any 3-D table is built.
+    pub(super) fn resolve_1d(&self) -> qn_pipeline::Result<ResolvedModel> {
+        self.registry
+            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+    }
+
     /// The event panel's association model: TW-H14 1-D, or the 3-D tables
     /// once some have been built (stations without one use the 1-D model).
     pub(super) fn monitor_model(&self) -> Result<ResolvedModel, String> {
@@ -154,9 +160,7 @@ impl Actor {
             .filter(|registry| registry.table_progress().ready > 0);
         match three_d {
             Some(registry) => registry.resolve(&ModelChoice::new(BundledModel::TwPsH14_3D)),
-            None => self
-                .registry
-                .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D)),
+            None => self.resolve_1d(),
         }
         .map_err(|err| err.to_string())
     }
