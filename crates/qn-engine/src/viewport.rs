@@ -3722,6 +3722,12 @@ mod tests {
         let now = 100_000.0;
         let (t0, t1) = (now - 700.0, now - 100.0);
         let mut store = ChannelStore::new();
+        // A live channel: samples arrived after the window, so a recent empty
+        // there is the archive lag.
+        store.insert_live(
+            qn_core::Trace::new(nslc("BHZ"), t1, 1.0, vec![1.0; 50]),
+            now,
+        );
         store.set_visible(vec![VisibleWindow {
             viewer: "main".into(),
             nslc: nslc("BHZ"),

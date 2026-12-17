@@ -817,9 +817,14 @@ impl ChannelStore {
                 Kind::Requested { .. } => return Coverage::Loading,
                 Kind::Failed { .. } => return Coverage::Failed,
                 Kind::Empty { .. } => {
-                    // A near-now empty is the archive lag, not a confirmed gap.
-                    // The same window is what `empty_expired` will recheck.
-                    if now - entry.t1 <= self.policy.empty_near_secs {
+                    // A near-now empty is the archive lag, not a confirmed gap,
+                    // but only on a channel that has had samples in that same
+                    // window. A station that went quiet earlier (nothing held
+                    // since) has no data, and drawing it as loading would hatch
+                    // the recent minutes of a dead station for ever.
+                    // `empty_expired` still rechecks the window either way.
+                    let near = now - self.policy.empty_near_secs;
+                    if entry.t1 >= near && held.iter().any(|iv| iv.t1 >= near) {
                         return Coverage::Loading;
                     }
                     return Coverage::Empty;
@@ -1467,6 +1472,8 @@ mod tests {
         let mut store = ChannelStore::new();
         let z = ch("BHZ");
         let now = 10_000.0;
+        // A live channel: samples arrived after the hole.
+        store.insert_live(ones(z.clone(), 9_600.0, 9_700.0), now);
         // One absolute 10-minute chunk whose end is still inside the 15-minute lag window.
         store.set_visible(vec![window("wave", z.clone(), 9_000.0, 9_600.0)]);
         let req = single(&mut store, now);
@@ -1491,6 +1498,8 @@ mod tests {
         let z = ch("BHZ");
         let now = 20_000.0;
         let limits = FetchLimits::default();
+        // The channel is alive: samples arrived after the hole, inside the window.
+        store.insert_live(ones(z.clone(), 19_200.0, 19_500.0), now);
         // One absolute chunk whose end is still inside the 15-minute recheck window.
         store.set_visible(vec![window("wave", z.clone(), 18_600.0, 19_200.0)]);
         let near = single(&mut store, now);
@@ -1514,6 +1523,53 @@ mod tests {
                 .all(|s| s.state == Coverage::Empty)
         );
         assert_held_matches_buffer(&store, &z, 0.0, 19_200.0, now);
+    }
+
+    #[test]
+    fn near_now_empty_on_a_quiet_channel_is_empty_and_still_rechecked() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let now = 20_000.0;
+        let limits = FetchLimits::default();
+        // The station went quiet long before the window: the last samples end
+        // more than 15 minutes ago.
+        store.insert_live(ones(z.clone(), 17_000.0, 18_000.0), now);
+        store.set_visible(vec![window("wave", z.clone(), 18_600.0, 19_200.0)]);
+        let near = single(&mut store, now);
+        store.apply_fetch_reply(near.id, Vec::new(), now);
+        assert!(now - near.t1 <= limits.empty_near_secs);
+        assert!(
+            store
+                .coverage(&z, near.t0, near.t1, now)
+                .iter()
+                .all(|s| s.state == Coverage::Empty),
+            "a dead station's recent minutes are no data, not loading"
+        );
+
+        // The window is still rechecked after the TTL, and data that turns up
+        // fills it.
+        let later = now + limits.empty_ttl_secs;
+        let again = single(&mut store, later);
+        assert_eq!((again.t0, again.t1), (near.t0, near.t1));
+        store.apply_fetch_reply(again.id, vec![ones(z.clone(), near.t0, near.t1)], later);
+        assert!(
+            store
+                .coverage(&z, near.t0, near.t1, later)
+                .iter()
+                .all(|s| s.state == Coverage::Held)
+        );
+
+        // A channel with nothing held at all is quiet too.
+        let n = ch("BHN");
+        store.set_visible(vec![window("wave", n.clone(), 18_600.0, 19_200.0)]);
+        let none = single(&mut store, later);
+        store.apply_fetch_reply(none.id, Vec::new(), later);
+        assert!(
+            store
+                .coverage(&n, none.t0, none.t1, later)
+                .iter()
+                .all(|s| s.state == Coverage::Empty)
+        );
     }
 
     #[test]
@@ -1640,6 +1696,8 @@ mod tests {
         assert!(!empty.archive_pending(&z, 1_000.0, 1_100.0, now));
 
         let mut lag = ChannelStore::new();
+        // A live channel: samples arrived after the hole.
+        lag.insert_live(ones(z.clone(), now - 300.0, now - 200.0), now);
         lag.set_visible(vec![window("analyze", z.clone(), now - 600.0, now - 300.0)]);
         for req in lag.next_requests(now, &limits) {
             lag.apply_fetch_reply(req.id, Vec::new(), now);
