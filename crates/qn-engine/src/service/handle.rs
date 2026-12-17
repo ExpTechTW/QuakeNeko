@@ -86,6 +86,24 @@ impl Engine {
     }
 }
 
+/// How long a round trip waits for the engine's reply, unless it says
+/// otherwise.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why a round trip to the engine thread failed.
+enum AskError {
+    /// The engine thread has exited.
+    Stopped,
+    /// No reply in time.
+    TimedOut,
+}
+
+impl From<AskError> for EngineStopped {
+    fn from(_: AskError) -> Self {
+        EngineStopped
+    }
+}
+
 impl EngineHandle {
     /// Runs `cmd` on the engine thread and waits until it has been applied.
     /// `Shutdown` also joins the thread.
@@ -94,7 +112,7 @@ impl EngineHandle {
             self.shutdown();
             return Ok(());
         }
-        self.roundtrip(cmd)
+        Ok(self.ask(|ack| Msg::Cmd(cmd, ack), REPLY_TIMEOUT)?)
     }
 
     pub fn events(&self) -> Receiver<EngineEvent> {
@@ -107,51 +125,31 @@ impl EngineHandle {
         t0: Epoch,
         t1: Epoch,
     ) -> Result<Vec<CoverageSpan>, EngineStopped> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::Coverage {
-                nslc: nslc.clone(),
+        let nslc = nslc.clone();
+        Ok(self.ask(
+            |reply| Msg::Coverage {
+                nslc,
                 t0,
                 t1,
                 reply,
-            })
-            .map_err(|_| EngineStopped)?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| EngineStopped)
+            },
+            REPLY_TIMEOUT,
+        )?)
     }
 
     pub fn inspect(&self) -> Result<Inspect, EngineStopped> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::Inspect(reply))
-            .map_err(|_| EngineStopped)?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| EngineStopped)
+        Ok(self.ask(Msg::Inspect, REPLY_TIMEOUT)?)
     }
 
     pub fn samples(&self, nslc: &Nslc) -> Result<usize, EngineStopped> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::Samples {
-                nslc: nslc.clone(),
-                reply,
-            })
-            .map_err(|_| EngineStopped)?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| EngineStopped)
+        let nslc = nslc.clone();
+        Ok(self.ask(|reply| Msg::Samples { nslc, reply }, REPLY_TIMEOUT)?)
     }
 
     /// The viewport's window at the engine clock, after clamping.
     pub fn viewport_window(&self, id: &str) -> Result<Option<TimeView>, EngineStopped> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::Viewport {
-                id: id.to_string(),
-                reply,
-            })
-            .map_err(|_| EngineStopped)?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| EngineStopped)
+        let id = id.to_string();
+        Ok(self.ask(|reply| Msg::Viewport { id, reply }, REPLY_TIMEOUT)?)
     }
 
     /// Renders a 1920×1080 headless PNG location report for the active event.
@@ -161,17 +159,16 @@ impl EngineHandle {
         tz_offset_secs: i32,
         version: String,
     ) -> Result<Vec<u8>, String> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::RenderReport {
+        self.ask_text(
+            |reply| Msg::RenderReport {
                 theme,
                 tz_offset_secs,
                 version,
                 reply,
-            })
-            .map_err(|_| "engine has stopped".to_string())?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "report rendering timed out".to_string())?
+            },
+            REPLY_TIMEOUT,
+            "report rendering timed out",
+        )?
     }
 
     /// Searches all discovered (not yet subscribed) streams from connected
@@ -181,27 +178,25 @@ impl EngineHandle {
         query: String,
         limit: usize,
     ) -> Result<Vec<Nslc>, String> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::SearchStreams {
+        self.ask_text(
+            |reply| Msg::SearchStreams {
                 query,
                 limit,
                 reply,
-            })
-            .map_err(|_| "engine has stopped".to_string())?;
-        rx.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "stream search timed out".to_string())
+            },
+            Duration::from_secs(5),
+            "stream search timed out",
+        )
     }
 
     /// Lists every station advertised by connected SeedLink servers, enriched
     /// with coordinates and site names from FDSN or the offline global catalog.
     pub fn list_available_stations(&self) -> Result<Vec<AvailableServerStation>, String> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::ListAvailableStations { reply })
-            .map_err(|_| "engine has stopped".to_string())?;
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "available stations query timed out".to_string())
+        self.ask_text(
+            |reply| Msg::ListAvailableStations { reply },
+            Duration::from_secs(10),
+            "available stations query timed out",
+        )
     }
 
     /// Runs comprehensive ground-motion & multi-country intensity analysis on
@@ -213,18 +208,17 @@ impl EngineHandle {
         t1: Option<Epoch>,
         calibration: crate::channel_analysis::CalibrationMode,
     ) -> Result<crate::channel_analysis::ChannelAnalysisReport, String> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::AnalyzeChannel {
+        self.ask_text(
+            |reply| Msg::AnalyzeChannel {
                 nslc,
                 t0,
                 t1,
                 calibration,
                 reply,
-            })
-            .map_err(|_| "engine has stopped".to_string())?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "channel analysis timed out".to_string())?
+            },
+            REPLY_TIMEOUT,
+            "channel analysis timed out",
+        )?
     }
 
     /// Returns a comprehensive diagnostic report for one channel: station metadata,
@@ -236,17 +230,16 @@ impl EngineHandle {
         t0: Option<Epoch>,
         t1: Option<Epoch>,
     ) -> Result<ChannelDetailsReport, String> {
-        let (reply, rx) = bounded(1);
-        self.tx
-            .send(Msg::InspectChannel {
+        self.ask_text(
+            |reply| Msg::InspectChannel {
                 nslc,
                 t0,
                 t1,
                 reply,
-            })
-            .map_err(|_| "engine has stopped".to_string())?;
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "channel inspection timed out".to_string())
+            },
+            Duration::from_secs(10),
+            "channel inspection timed out",
+        )
     }
 
     pub fn shutdown(&self) {
@@ -263,18 +256,111 @@ impl EngineHandle {
             .is_none_or(|thread| thread.is_finished())
     }
 
-    fn roundtrip(&self, cmd: EngineCommand) -> Result<(), EngineStopped> {
-        let (ack, rx) = bounded(1);
-        self.tx
-            .send(Msg::Cmd(cmd, ack))
-            .map_err(|_| EngineStopped)?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| EngineStopped)
+    /// Sends the message `make` builds around a reply channel and waits up
+    /// to `timeout` for the reply.
+    fn ask<T>(
+        &self,
+        make: impl FnOnce(Sender<T>) -> Msg,
+        timeout: Duration,
+    ) -> Result<T, AskError> {
+        let (reply, rx) = bounded(1);
+        self.tx.send(make(reply)).map_err(|_| AskError::Stopped)?;
+        rx.recv_timeout(timeout).map_err(|_| AskError::TimedOut)
+    }
+
+    /// [`Self::ask`] with its errors as text: "engine has stopped", or
+    /// `timed_out`.
+    fn ask_text<T>(
+        &self,
+        make: impl FnOnce(Sender<T>) -> Msg,
+        timeout: Duration,
+        timed_out: &str,
+    ) -> Result<T, String> {
+        self.ask(make, timeout).map_err(|err| match err {
+            AskError::Stopped => "engine has stopped".to_string(),
+            AskError::TimedOut => timed_out.to_string(),
+        })
     }
 }
 
 impl Drop for EngineHandle {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::channel_analysis::CalibrationMode;
+    use crate::service::ManualClock;
+
+    /// Every round trip answers while the engine runs; once it has stopped,
+    /// each fails at once: `EngineStopped`, or "engine has stopped".
+    #[test]
+    fn round_trips_answer_then_fail_once_stopped() {
+        let config = EngineConfig {
+            offline: true,
+            // Refused at once: never the real catalogue.
+            catalog_url: Some("http://127.0.0.1:1".into()),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::spawn(config, Arc::new(ManualClock::new(1.7e9)));
+        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+        let stopped = Err("engine has stopped".to_string());
+
+        assert_eq!(engine.send(EngineCommand::Disconnect), Ok(()));
+        assert!(engine.coverage(&nslc, 0.0, 1.0).is_ok());
+        assert!(engine.inspect().is_ok());
+        assert_eq!(engine.samples(&nslc), Ok(0));
+        assert_eq!(engine.viewport_window("none"), Ok(None));
+        assert_eq!(
+            engine.search_available_streams("NACB".into(), 5),
+            Ok(Vec::new())
+        );
+        assert_eq!(engine.list_available_stations(), Ok(Vec::new()));
+        let report = engine.inspect_channel(nslc.clone(), None, None).unwrap();
+        assert_eq!(report.nslc, "TW.NACB..BHZ");
+        let png = engine.render_report_png(qn_report::Theme::Dark, 0, "test".into());
+        assert!(png.is_err_and(|err| err != "engine has stopped" && !err.contains("timed out")));
+        let analysis = engine.analyze_channel(nslc.clone(), None, None, CalibrationMode::Auto);
+        assert!(
+            analysis
+                .err()
+                .is_none_or(|err| err != "engine has stopped" && !err.contains("timed out"))
+        );
+
+        engine.shutdown();
+        assert!(engine.is_finished());
+        assert_eq!(engine.send(EngineCommand::Disconnect), Err(EngineStopped));
+        assert_eq!(engine.coverage(&nslc, 0.0, 1.0), Err(EngineStopped));
+        assert!(matches!(engine.inspect(), Err(EngineStopped)));
+        assert_eq!(engine.samples(&nslc), Err(EngineStopped));
+        assert_eq!(engine.viewport_window("none"), Err(EngineStopped));
+        assert_eq!(
+            engine.search_available_streams("NACB".into(), 5),
+            stopped.clone().map(|()| Vec::new())
+        );
+        assert_eq!(
+            engine.list_available_stations(),
+            stopped.clone().map(|()| Vec::new())
+        );
+        assert_eq!(
+            engine.inspect_channel(nslc.clone(), None, None).err(),
+            stopped.clone().err()
+        );
+        assert_eq!(
+            engine
+                .render_report_png(qn_report::Theme::Dark, 0, "test".into())
+                .err(),
+            stopped.clone().err()
+        );
+        assert_eq!(
+            engine
+                .analyze_channel(nslc, None, None, CalibrationMode::Auto)
+                .err(),
+            stopped.err()
+        );
     }
 }

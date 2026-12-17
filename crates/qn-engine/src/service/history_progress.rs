@@ -1,11 +1,12 @@
 //! Progress tracking for a history fetch across several sources.
 
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use qn_core::Epoch;
 
+use super::PROGRESS_INTERVAL;
 use super::api::HistoryProgressView;
 use super::jobs::JobOut;
 
@@ -154,13 +155,12 @@ impl HistoryProgressState {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct HistoryProgressTracker {
     seq: u64,
     t0: Epoch,
     t1: Epoch,
     tx: Sender<JobOut>,
-    inner: Arc<std::sync::Mutex<HistoryProgressState>>,
+    inner: Mutex<HistoryProgressState>,
 }
 
 impl HistoryProgressTracker {
@@ -171,45 +171,62 @@ impl HistoryProgressTracker {
             t0,
             t1,
             tx,
-            inner: Arc::new(std::sync::Mutex::new(HistoryProgressState {
+            inner: Mutex::new(HistoryProgressState {
                 started: now,
                 targets: Vec::new(),
                 last_emit: now - Duration::from_secs(1),
-            })),
+            }),
         };
-        tracker.emit_locked(true);
+        tracker.update(|_, _| true);
         tracker
     }
 
-    pub(super) fn init_targets(&self, count: usize) {
-        if let Ok(mut st) = self.inner.lock() {
-            let now = Instant::now();
-            st.targets = (0..count).map(|_| TargetProgress::new(now)).collect();
-            drop(st);
-            self.emit_locked(true);
+    /// Applies `change` to the state and sends a snapshot, under one lock:
+    /// always when `change` returns true, else only once
+    /// [`PROGRESS_INTERVAL`] has passed since the last one. A poisoned lock
+    /// changes and sends nothing.
+    fn update(&self, change: impl FnOnce(&mut HistoryProgressState, Instant) -> bool) {
+        let Ok(mut st) = self.inner.lock() else {
+            return;
+        };
+        let force = change(&mut st, Instant::now());
+        let now = Instant::now();
+        if force || now.duration_since(st.last_emit) >= PROGRESS_INTERVAL {
+            st.last_emit = now;
+            let progress = st.snapshot(now);
+            let _ = self.tx.send(JobOut::HistoryProgress {
+                seq: self.seq,
+                t0: self.t0,
+                t1: self.t1,
+                progress,
+            });
         }
+    }
+
+    pub(super) fn init_targets(&self, count: usize) {
+        self.update(|st, now| {
+            st.targets = (0..count).map(|_| TargetProgress::new(now)).collect();
+            true
+        });
     }
 
     /// Adds `count` fallback targets after the existing ones and returns
     /// the index of the first.
     pub(super) fn add_fallback_targets(&self, count: usize) -> usize {
-        let Ok(mut st) = self.inner.lock() else {
-            return 0;
-        };
-        let now = Instant::now();
-        let base = st.targets.len();
-        st.targets.extend((0..count).map(|_| TargetProgress {
-            fallback: true,
-            ..TargetProgress::new(now)
-        }));
-        drop(st);
-        self.emit_locked(true);
+        let mut base = 0;
+        self.update(|st, now| {
+            base = st.targets.len();
+            st.targets.extend((0..count).map(|_| TargetProgress {
+                fallback: true,
+                ..TargetProgress::new(now)
+            }));
+            true
+        });
         base
     }
 
     pub(super) fn add_work(&self, target_idx: usize, stage: &'static str, units: u32) {
-        if let Ok(mut st) = self.inner.lock() {
-            let now = Instant::now();
+        self.update(|st, now| {
             let t = st.ensure_target(target_idx, now);
             let changed =
                 HistoryProgressState::stage_rank(stage) > HistoryProgressState::stage_rank(t.stage);
@@ -220,14 +237,12 @@ impl HistoryProgressTracker {
                 t.work_started = Some(now);
             }
             t.total = t.total.saturating_add(units);
-            drop(st);
-            self.emit_locked(changed || units > 0);
-        }
+            changed || units > 0
+        });
     }
 
     pub(super) fn advance(&self, target_idx: usize, stage: &'static str, delta: u32) {
-        if let Ok(mut st) = self.inner.lock() {
-            let now = Instant::now();
+        self.update(|st, now| {
             let t = st.ensure_target(target_idx, now);
             let changed =
                 HistoryProgressState::stage_rank(stage) > HistoryProgressState::stage_rank(t.stage);
@@ -246,52 +261,89 @@ impl HistoryProgressTracker {
                 t.advances = t.advances.saturating_add(1);
             }
             let finished = t.total > 0 && t.done >= t.total;
-            drop(st);
-            self.emit_locked(changed || finished);
-        }
+            changed || finished
+        });
     }
 
     pub(super) fn finish_target(&self, target_idx: usize) {
-        if let Ok(mut st) = self.inner.lock() {
-            let now = Instant::now();
+        self.update(|st, now| {
             let t = st.ensure_target(target_idx, now);
             t.finished = true;
             if t.done < t.total {
                 t.done = t.total;
             }
-            drop(st);
-            self.emit_locked(true);
-        }
+            true
+        });
     }
 
     /// Periodic 1 s heartbeat so elapsed time and ETA recalculate continuously
     /// even while a slow FDSN HTTP chunk is in flight.
     pub(super) fn tick(&self) {
-        self.emit_locked(true);
-    }
-
-    fn emit_locked(&self, force: bool) {
-        let Ok(mut st) = self.inner.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        if !force && now.duration_since(st.last_emit) < Duration::from_millis(100) {
-            return;
-        }
-        st.last_emit = now;
-        let progress = st.snapshot(now);
-        let _ = self.tx.send(JobOut::HistoryProgress {
-            seq: self.seq,
-            t0: self.t0,
-            t1: self.t1,
-            progress,
-        });
+        self.update(|_, _| true);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// New work, stage changes, finished targets, fallback targets and the
+    /// heartbeat are always sent; other updates only once the interval has
+    /// passed since the last snapshot.
+    #[test]
+    fn tracker_sends_forced_updates_and_throttles_the_rest() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let tracker = HistoryProgressTracker::new(7, 10.0, 20.0, tx);
+        // The last snapshot is "just sent" until an hour from now.
+        let hold = || {
+            tracker.inner.lock().unwrap().last_emit = Instant::now() + Duration::from_secs(3600);
+        };
+        tracker.init_targets(2);
+        tracker.add_work(0, "waveforms", 4);
+        hold();
+        tracker.advance(0, "waveforms", 1);
+        hold();
+        tracker.add_work(0, "waveforms", 0);
+        tracker.advance(1, "responses", 0);
+        assert_eq!(tracker.add_fallback_targets(1), 2);
+        tracker.advance(0, "waveforms", 3);
+        tracker.finish_target(2);
+        tracker.tick();
+        // Long after the last snapshot, a plain update is sent too.
+        tracker.inner.lock().unwrap().last_emit = Instant::now() - Duration::from_secs(1);
+        tracker.advance(1, "responses", 0);
+        hold();
+        tracker.advance(1, "responses", 0);
+
+        let sent: Vec<(String, u32, u32)> = rx
+            .try_iter()
+            .map(|out| match out {
+                JobOut::HistoryProgress {
+                    seq,
+                    t0,
+                    t1,
+                    progress,
+                } => {
+                    assert_eq!((seq, t0, t1), (7, 10.0, 20.0));
+                    (progress.stage, progress.done, progress.total)
+                }
+                _ => panic!("not a progress update"),
+            })
+            .collect();
+        let want = [
+            ("discovering", 0, 0),
+            ("discovering", 0, 0),
+            ("discovering", 0, 4),
+            ("waveforms", 1, 4),
+            ("fallback", 1, 4),
+            ("fallback", 4, 4),
+            ("waveforms", 4, 4),
+            ("waveforms", 4, 4),
+            ("waveforms", 4, 4),
+        ]
+        .map(|(stage, done, total)| (stage.to_string(), done, total));
+        assert_eq!(sent, want);
+    }
 
     #[test]
     fn history_progress_tracks_per_target_stage_and_recalculates_eta_when_stalled() {

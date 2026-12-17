@@ -487,7 +487,7 @@ pub struct ChannelBufferInfo {
 }
 
 /// Detailed instrument response metadata for one channel at the inspected timestamp.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ChannelResponseDetails {
     /// `"matched_db"`, `"matched_metadata"`, `"out_of_range"`, or `"missing"`.
     pub status: String,

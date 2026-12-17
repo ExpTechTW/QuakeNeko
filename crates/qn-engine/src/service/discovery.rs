@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qn_core::{Nslc, Station};
-use qn_net::{FdsnClient, SeedLinkConn, StationQuery, StreamFilter, StreamInfo, WaveServerClient};
+use qn_net::{FdsnClient, SeedLinkConn, StreamFilter, StreamInfo, WaveMenuEntry, WaveServerClient};
 use qn_store::{Store, StoreError};
 use rusqlite::{OptionalExtension, params};
 
@@ -18,6 +18,7 @@ use super::MAX_AUTO_DISCOVER_CHANNELS;
 use super::jobs::DiscoverHostItem;
 use super::streams::{
     is_regional_default_stream, is_taiwan_stream, sort_unique, taiwan_fallback_streams,
+    tw_broadband_query,
 };
 
 /// The store table the `INFO STREAMS` listings are cached in. Regenerable,
@@ -142,6 +143,11 @@ fn write_seedlink_cache(store: &Store, host: &str, streams: &[StreamInfo]) {
     }
 }
 
+/// A data stream of an `INFO STREAMS` listing (type `D`, or none given).
+pub(super) fn is_data_stream(s: &StreamInfo) -> bool {
+    s.kind == 'D' || s.kind == '\0'
+}
+
 fn filter_seedlink_streams(
     list: &[StreamInfo],
     config: &DataSourceConfig,
@@ -149,7 +155,7 @@ fn filter_seedlink_streams(
     let filter = StreamFilter::parse(&config.filter);
     let mut streams: Vec<Nslc> = list
         .iter()
-        .filter(|s| s.kind == 'D' || s.kind == '\0')
+        .filter(|s| is_data_stream(s))
         .map(|s| s.nslc())
         .filter(|n| {
             if !filter.is_empty() {
@@ -193,11 +199,32 @@ fn filter_seedlink_streams(
 fn data_nslcs_from_info(list: &[StreamInfo]) -> Vec<Nslc> {
     let mut out: Vec<Nslc> = list
         .iter()
-        .filter(|s| s.kind == 'D' || s.kind == '\0')
+        .filter(|s| is_data_stream(s))
         .map(StreamInfo::nslc)
         .collect();
     sort_unique(&mut out);
     out
+}
+
+/// One item per source from the listing `list`, each with its filtered
+/// streams and the warning `warning` gives for it.
+fn items_from_listing(
+    list: &[StreamInfo],
+    sources: &[(usize, DataSourceConfig)],
+    warning: impl Fn(&DataSourceConfig) -> Option<String>,
+) -> Vec<DiscoverHostItem> {
+    sources
+        .iter()
+        .map(|(idx, cfg)| {
+            let (streams, error) = filter_seedlink_streams(list, cfg);
+            DiscoverHostItem {
+                source_idx: *idx,
+                streams,
+                warning: warning(cfg),
+                error,
+            }
+        })
+        .collect()
 }
 
 pub(super) fn discover_seedlink_host(
@@ -228,20 +255,8 @@ pub(super) fn discover_seedlink_host(
             "seedlink: using cached INFO STREAMS for {host} ({} streams)",
             cached.len()
         );
-        let all_streams = data_nslcs_from_info(&cached);
-        let items = sources
-            .iter()
-            .map(|(idx, cfg)| {
-                let (streams, error) = filter_seedlink_streams(&cached, cfg);
-                DiscoverHostItem {
-                    source_idx: *idx,
-                    streams,
-                    warning: None,
-                    error,
-                }
-            })
-            .collect();
-        return (items, all_streams, None);
+        let items = items_from_listing(&cached, sources, |_| None);
+        return (items, data_nslcs_from_info(&cached), None);
     }
 
     match qn_net::list_streams_keep_conn(host, timeout, cancel) {
@@ -249,42 +264,20 @@ pub(super) fn discover_seedlink_host(
             if let Some(store) = cache {
                 write_seedlink_cache(store, host, &list);
             }
-            let all_streams = data_nslcs_from_info(&list);
-            let items = sources
-                .iter()
-                .map(|(idx, cfg)| {
-                    let (streams, error) = filter_seedlink_streams(&list, cfg);
-                    DiscoverHostItem {
-                        source_idx: *idx,
-                        streams,
-                        warning: None,
-                        error,
-                    }
-                })
-                .collect();
-            (items, all_streams, Some(conn))
+            let items = items_from_listing(&list, sources, |_| None);
+            (items, data_nslcs_from_info(&list), Some(conn))
         }
         Err(err) => {
             if let Some(store) = cache
                 && let Some(stale) = read_seedlink_cache(store, host, STALE_TTL)
             {
-                let all_streams = data_nslcs_from_info(&stale);
-                let items = sources
-                    .iter()
-                    .map(|(idx, cfg)| {
-                        let (streams, error) = filter_seedlink_streams(&stale, cfg);
-                        DiscoverHostItem {
-                            source_idx: *idx,
-                            streams,
-                            warning: Some(format!(
-                                "{}: INFO STREAMS failed ({err}); using cached stream list",
-                                cfg.name
-                            )),
-                            error,
-                        }
-                    })
-                    .collect();
-                return (items, all_streams, None);
+                let items = items_from_listing(&stale, sources, |cfg| {
+                    Some(format!(
+                        "{}: INFO STREAMS failed ({err}); using cached stream list",
+                        cfg.name
+                    ))
+                });
+                return (items, data_nslcs_from_info(&stale), None);
             }
             let items = sources
                 .iter()
@@ -333,6 +326,29 @@ pub(super) fn is_broadband_or_short(cha: &str) -> bool {
         && matches!(bytes[1], b'H' | b'L' | b'N')
 }
 
+/// The channels of a WaveServer `MENU` that `filter` matches (broadband
+/// and short-period ones without a filter), sorted, each once, at most `cap`.
+pub(super) fn menu_streams(
+    entries: Vec<WaveMenuEntry>,
+    filter: &StreamFilter,
+    cap: usize,
+) -> Vec<Nslc> {
+    let mut streams: Vec<Nslc> = entries
+        .into_iter()
+        .map(|e| e.nslc)
+        .filter(|n| {
+            if filter.is_empty() {
+                is_broadband_or_short(&n.cha)
+            } else {
+                filter.matches(n)
+            }
+        })
+        .collect();
+    sort_unique(&mut streams);
+    streams.truncate(cap);
+    streams
+}
+
 pub(super) fn discover_source_streams(
     config: &DataSourceConfig,
     timeout: Duration,
@@ -340,78 +356,16 @@ pub(super) fn discover_source_streams(
     let filter = StreamFilter::parse(&config.filter);
     match config.protocol {
         SourceProtocol::Seedlink => {
+            // SeedLink sources are discovered per host (`Job::DiscoverSeedlinkHost`);
+            // this is the same discovery for one source, without a cache.
+            let never = AtomicBool::new(false);
+            let sources = [(0, config.clone())];
             let host = config.effective_host();
-            if host.is_empty() {
-                return (
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Some("empty SeedLink host".into()),
-                );
-            }
-            match qn_net::list_streams(&host, timeout) {
-                Ok(list) => {
-                    let mut streams: Vec<Nslc> = list
-                        .iter()
-                        .filter(|s| s.kind == 'D' || s.kind == '\0')
-                        .map(|s| s.nslc())
-                        .filter(|n| {
-                            if !filter.is_empty() {
-                                filter.matches(n)
-                            } else if config.discover_taiwan {
-                                is_taiwan_stream(n)
-                            } else {
-                                is_broadband_or_short(&n.cha)
-                            }
-                        })
-                        .collect();
-                    if streams.is_empty() && !filter.is_empty() {
-                        streams = filter.exact_nslcs();
-                    }
-                    sort_unique(&mut streams);
-                    if filter.is_empty()
-                        && !config.discover_taiwan
-                        && streams.len() > MAX_AUTO_DISCOVER_CHANNELS
-                    {
-                        let regional: Vec<Nslc> = streams
-                            .iter()
-                            .filter(|n| is_regional_default_stream(n))
-                            .cloned()
-                            .collect();
-                        if !regional.is_empty() {
-                            streams = regional;
-                        }
-                        if streams.len() > MAX_AUTO_DISCOVER_CHANNELS {
-                            streams.truncate(MAX_AUTO_DISCOVER_CHANNELS);
-                        }
-                    }
-                    if streams.is_empty() {
-                        let msg = if config.discover_taiwan && filter.is_empty() {
-                            "discovery returned no Taiwan streams".to_string()
-                        } else {
-                            format!("{}: no matching streams found", config.name)
-                        };
-                        (Vec::new(), Vec::new(), None, Some(msg))
-                    } else {
-                        (streams, Vec::new(), None, None)
-                    }
-                }
-                Err(err) => {
-                    let exact = filter.exact_nslcs();
-                    if !exact.is_empty() {
-                        let warn = format!(
-                            "{}: INFO STREAMS failed ({err}); subscribing explicit filter channels",
-                            config.name
-                        );
-                        (exact, Vec::new(), Some(warn), None)
-                    } else if config.discover_taiwan {
-                        let warn =
-                            format!("INFO STREAMS failed ({err}); using the fallback station list");
-                        (taiwan_fallback_streams(), Vec::new(), Some(warn), None)
-                    } else {
-                        (Vec::new(), Vec::new(), None, Some(format!("{host}: {err}")))
-                    }
-                }
+            let (items, _, _) =
+                discover_seedlink_host(&host, &sources, timeout, None, Duration::ZERO, &never);
+            match items.into_iter().next() {
+                Some(item) => (item.streams, Vec::new(), item.warning, item.error),
+                None => (Vec::new(), Vec::new(), None, None),
             }
         }
         SourceProtocol::Fdsn => {
@@ -420,11 +374,7 @@ pub(super) fn discover_source_streams(
             };
             let client = FdsnClient::new(url).with_timeout(timeout);
             let queries = if filter.is_empty() {
-                vec![StationQuery {
-                    network: Some("TW".into()),
-                    channel: Some("BH?".into()),
-                    ..Default::default()
-                }]
+                vec![tw_broadband_query()]
             } else {
                 filter.to_station_queries()
             };
@@ -484,21 +434,7 @@ pub(super) fn discover_source_streams(
                     return (Vec::new(), Vec::new(), None, Some(format!("{host}: {err}")));
                 }
             };
-            let mut streams: Vec<Nslc> = entries
-                .into_iter()
-                .map(|e| e.nslc)
-                .filter(|n| {
-                    if !filter.is_empty() {
-                        filter.matches(n)
-                    } else {
-                        is_broadband_or_short(&n.cha)
-                    }
-                })
-                .collect();
-            sort_unique(&mut streams);
-            if streams.len() > MAX_AUTO_DISCOVER_CHANNELS {
-                streams.truncate(MAX_AUTO_DISCOVER_CHANNELS);
-            }
+            let streams = menu_streams(entries, &filter, MAX_AUTO_DISCOVER_CHANNELS);
             let stations = if config.protocol == SourceProtocol::Winston {
                 client.winston_channels().unwrap_or_default()
             } else {

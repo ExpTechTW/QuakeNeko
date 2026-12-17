@@ -1,9 +1,10 @@
 //! Stream lists: the Taiwan defaults, grouping, and search over discovered streams.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use qn_core::{Nslc, Station, StationId};
-use qn_net::{StationQuery, StreamRequest};
+use qn_net::{GlobalStationCatalog, StationQuery, StreamRequest};
 use serde::Serialize;
 
 use super::Actor;
@@ -41,6 +42,16 @@ pub(super) fn station_query_for(channels: &[Nslc]) -> Option<StationQuery> {
         channel: (chas.len() <= 32).then(|| chas.join(",")),
         ..StationQuery::default()
     })
+}
+
+/// The station query when a source names no streams: Taiwan broadband
+/// (`TW`, `BH?`).
+pub(super) fn tw_broadband_query() -> StationQuery {
+    StationQuery {
+        network: Some("TW".into()),
+        channel: Some("BH?".into()),
+        ..StationQuery::default()
+    }
 }
 
 /// `TW.*.*.BH?` or `IU.TATO.00.BH?`. Other networks, location `10`, and
@@ -131,47 +142,17 @@ impl Actor {
             return Vec::new();
         }
         let max_items = limit.min(200);
-        let local_meta = self.station_meta_lookup();
-        let global = qn_net::global_catalog();
+        let mut code = String::new();
+        let mut site_names = SiteNameMatch::new(self, &needle);
         let mut ranked: Vec<(u8, &Nslc)> = Vec::new();
         for nslc in &self.available_streams {
             if self.subscribed.binary_search(nslc).is_ok() {
                 continue;
             }
-            let sta = nslc.sta.to_ascii_uppercase();
-            let net = nslc.net.to_ascii_uppercase();
-            let cha = nslc.cha.to_ascii_uppercase();
-            let loc = nslc.loc.to_ascii_uppercase();
-            let rank = if sta == needle {
-                0
-            } else if sta.starts_with(&needle) {
-                1
-            } else if format!("{net}.{sta}").starts_with(&needle)
-                || format!("{net}.{sta}.{loc}.{cha}").starts_with(&needle)
-            {
-                2
-            } else if sta.contains(&needle)
-                || net == needle
-                || format!("{net}.{sta}.{loc}.{cha}").contains(&needle)
-            {
-                3
-            } else {
-                let sid = StationId::new(&nslc.net, &nslc.sta);
-                let name = local_meta
-                    .get(&sid)
-                    .map(|s| s.name.as_str())
-                    .or_else(|| {
-                        global
-                            .as_ref()
-                            .and_then(|g| g.get(&sid))
-                            .map(|e| e.name.as_str())
-                    })
-                    .unwrap_or("");
-                if !name.is_empty() && name.to_ascii_uppercase().contains(&needle) {
-                    4
-                } else {
-                    continue;
-                }
+            let rank = match code_rank(nslc, &needle, &mut code) {
+                Some(rank) => rank,
+                None if site_names.matches(nslc) => 4,
+                None => continue,
             };
             ranked.push((rank, nslc));
         }
@@ -231,6 +212,93 @@ impl Actor {
     }
 }
 
+/// How the code of `nslc` matches `needle` (in ASCII upper case): 0 for the
+/// station code, 1 for a prefix of it, 2 for a prefix of
+/// `NET.STA.LOC.CHA`, 3 for any part of that; `None` otherwise. `code` is
+/// scratch space for the upper-case code.
+fn code_rank(nslc: &Nslc, needle: &str, code: &mut String) -> Option<u8> {
+    code.clear();
+    for (i, part) in [&nslc.net, &nslc.sta, &nslc.loc, &nslc.cha]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            code.push('.');
+        }
+        code.push_str(part);
+    }
+    code.make_ascii_uppercase();
+    let sta_start = nslc.net.len() + 1;
+    let sta = &code[sta_start..sta_start + nslc.sta.len()];
+    if sta == needle {
+        Some(0)
+    } else if sta.starts_with(needle) {
+        Some(1)
+    } else if code.starts_with(needle) {
+        Some(2)
+    } else if code.contains(needle) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Station metadata by id ([`Actor::station_meta_lookup`]) and the global
+/// catalogue.
+type SiteLookup = (
+    HashMap<StationId, Station>,
+    Option<Arc<GlobalStationCatalog>>,
+);
+
+/// Whether the site name of a stream's station holds the search text: the
+/// name of this engine's station, else the shared registry's, else the
+/// global catalogue's. The lookup is built when first needed, and a
+/// station's answer is kept for its next streams.
+struct SiteNameMatch<'a> {
+    actor: &'a Actor,
+    needle: &'a str,
+    lookup: Option<SiteLookup>,
+    last: Option<(&'a Nslc, bool)>,
+}
+
+impl<'a> SiteNameMatch<'a> {
+    fn new(actor: &'a Actor, needle: &'a str) -> Self {
+        Self {
+            actor,
+            needle,
+            lookup: None,
+            last: None,
+        }
+    }
+
+    fn matches(&mut self, nslc: &'a Nslc) -> bool {
+        if let Some((prev, hit)) = self.last
+            && prev.net == nslc.net
+            && prev.sta == nslc.sta
+        {
+            return hit;
+        }
+        let actor = self.actor;
+        let (local, global) = self
+            .lookup
+            .get_or_insert_with(|| (actor.station_meta_lookup(), qn_net::global_catalog()));
+        let sid = nslc.station_id();
+        let name = local
+            .get(&sid)
+            .map(|s| s.name.as_str())
+            .or_else(|| {
+                global
+                    .as_ref()
+                    .and_then(|g| g.get(&sid))
+                    .map(|e| e.name.as_str())
+            })
+            .unwrap_or("");
+        let hit = !name.is_empty() && name.to_ascii_uppercase().contains(self.needle);
+        self.last = Some((nslc, hit));
+        hit
+    }
+}
+
 pub(super) fn group_streams(nslcs: &[Nslc]) -> Vec<StreamRequest> {
     let mut ordered = nslcs.to_vec();
     ordered.sort();
@@ -256,6 +324,130 @@ pub(super) fn sort_unique(nslcs: &mut Vec<Nslc>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crossbeam_channel::unbounded;
+
+    use crate::service::{EngineConfig, ManualClock};
+
+    /// An actor with no worker threads or sources.
+    fn actor() -> Actor {
+        let (events, _) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(1.7e9)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        )
+    }
+
+    fn located(net: &str, sta: &str, name: &str) -> Station {
+        Station {
+            id: StationId::new(net, sta),
+            lat: 24.0,
+            lon: 121.0,
+            elev_m: 0.0,
+            name: name.into(),
+            channels: Vec::new(),
+        }
+    }
+
+    /// Ranks: station code equal (0), station code prefix (1), `NET.STA`
+    /// or full-code prefix (2), substring of the code (3), then site name
+    /// (4); ties in code order, ASCII case ignored, subscribed streams
+    /// left out. A site name comes from this engine's station, else the
+    /// shared registry's, even when this engine's is empty.
+    #[test]
+    fn stream_search_ranks_code_matches_before_site_names() {
+        let mut actor = actor();
+        let n = Nslc::new;
+        let mut streams = vec![
+            n("QZ", "AB", "", "HHZ"),
+            n("QZ", "ABC", "", "HHZ"),
+            n("QZ", "ABD", "", "HHZ"),
+            n("AB", "XYZ", "", "HHZ"),
+            n("qz", "cab", "", "hhz"),
+            n("QZ", "XYZ", "AB", "HHZ"),
+            n("QZ", "NAME", "", "HHZ"),
+            n("QZ", "NAME", "", "HHE"),
+            n("QZ", "REG", "", "HHZ"),
+            n("QZ", "SHAD", "", "HHZ"),
+            n("QZ", "SHAD", "", "HHE"),
+            n("QZ", "NONE", "", "HHZ"),
+        ];
+        streams.sort();
+        actor.available_streams = streams;
+        actor.subscribed = vec![n("QZ", "ABD", "", "HHZ")];
+        actor.stations = vec![
+            located("QZ", "NAME", "Abbey Road"),
+            located("QZ", "SHAD", ""),
+        ];
+        actor.station_registry.record(&[
+            located("QZ", "REG", "Grab Hill"),
+            located("QZ", "SHAD", "Abc"),
+            located("QZ", "NAME", "Other"),
+        ]);
+        let search = |query: &str, limit: usize| -> Vec<String> {
+            actor
+                .search_available_streams(query, limit)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let by_rank = [
+            "QZ.AB..HHZ",
+            "QZ.ABC..HHZ",
+            "AB.XYZ..HHZ",
+            "QZ.XYZ.AB.HHZ",
+            "qz.cab..hhz",
+            "QZ.NAME..HHE",
+            "QZ.NAME..HHZ",
+            "QZ.REG..HHZ",
+        ];
+        assert_eq!(search("ab", 50), by_rank);
+        assert_eq!(search(" AB ", 50), by_rank);
+        assert_eq!(search("ab", 3), by_rank[..3]);
+        assert_eq!(search("qz.ab", 50), ["QZ.AB..HHZ", "QZ.ABC..HHZ"]);
+        assert_eq!(search("QZ.XYZ.A", 50), ["QZ.XYZ.AB.HHZ"]);
+        assert_eq!(search("cab", 50), ["qz.cab..hhz"]);
+        assert_eq!(search("Z.c", 50), ["qz.cab..hhz"]);
+        assert_eq!(search("road", 50), ["QZ.NAME..HHE", "QZ.NAME..HHZ"]);
+        assert_eq!(search("other", 50), Vec::<String>::new());
+        assert_eq!(
+            search("hhz", 50),
+            [
+                "AB.XYZ..HHZ",
+                "QZ.AB..HHZ",
+                "QZ.ABC..HHZ",
+                "QZ.NAME..HHZ",
+                "QZ.NONE..HHZ",
+                "QZ.REG..HHZ",
+                "QZ.SHAD..HHZ",
+                "QZ.XYZ.AB.HHZ",
+                "qz.cab..hhz",
+            ]
+        );
+        assert!(search("  ", 50).is_empty());
+        assert!(search("ab", 0).is_empty());
+
+        // At most 200 results.
+        actor.available_streams = (0..250)
+            .map(|i| n("QZ", &format!("S{i:03}"), "", "HHZ"))
+            .collect();
+        let many: Vec<String> = actor
+            .search_available_streams("qz", 500)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(many.len(), 200);
+        assert_eq!(many[0], "QZ.S000..HHZ");
+        assert_eq!(many[199], "QZ.S199..HHZ");
+    }
 
     #[test]
     fn taiwan_filter_keeps_only_the_broadband_set() {

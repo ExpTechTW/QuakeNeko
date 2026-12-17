@@ -142,6 +142,28 @@ pub(super) struct DiscoverHostItem {
     pub(super) error: Option<String>,
 }
 
+/// `nslcs` over `[t0, t1]` from WaveServer `client`, one request each:
+/// every trace returned, or the last error when there are none.
+fn fetch_waveserver(
+    client: &WaveServerClient,
+    nslcs: &[Nslc],
+    t0: Epoch,
+    t1: Epoch,
+) -> Result<Vec<Trace>, String> {
+    let mut all = Vec::new();
+    let mut last_err = None;
+    for nslc in nslcs {
+        match client.get_raw(nslc, t0, t1) {
+            Ok(mut traces) => all.append(&mut traces),
+            Err(err) => last_err = Some(err.to_string()),
+        }
+    }
+    match last_err {
+        Some(err) if all.is_empty() => Err(err),
+        _ => Ok(all),
+    }
+}
+
 pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
     while let Ok(job) = rx.recv() {
         let out = match job {
@@ -175,24 +197,7 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                                 Err(errs.join("; "))
                             }
                         }
-                        ArchiveClient::WaveServer(c) => {
-                            let mut got = Vec::new();
-                            let mut ws_err = None;
-                            for nslc in &remaining {
-                                match c.get_raw(nslc, t0, t1) {
-                                    Ok(mut traces) => got.append(&mut traces),
-                                    Err(err) => ws_err = Some(err.to_string()),
-                                }
-                            }
-                            if got.is_empty() {
-                                match ws_err {
-                                    Some(err) => Err(err),
-                                    None => Ok(got),
-                                }
-                            } else {
-                                Ok(got)
-                            }
-                        }
+                        ArchiveClient::WaveServer(c) => fetch_waveserver(&c, &remaining, t0, t1),
                     };
                     match res {
                         Ok(mut traces) => {
@@ -286,24 +291,7 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                             .collect();
                         c.dataselect(&reqs).map_err(|e| e.to_string())
                     }
-                    ArchiveClient::WaveServer(c) => {
-                        let mut all = Vec::new();
-                        let mut last_err = None;
-                        for nslc in &nslcs {
-                            match c.get_raw(nslc, t0, t1) {
-                                Ok(mut traces) => all.append(&mut traces),
-                                Err(err) => last_err = Some(err.to_string()),
-                            }
-                        }
-                        if all.is_empty() {
-                            match last_err {
-                                Some(err) => Err(err),
-                                None => Ok(all),
-                            }
-                        } else {
-                            Ok(all)
-                        }
-                    }
+                    ArchiveClient::WaveServer(c) => fetch_waveserver(&c, &nslcs, t0, t1),
                 };
                 JobOut::PollSource {
                     generation,
@@ -344,6 +332,157 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
         };
         if tx.send(out).is_err() {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use crossbeam_channel::unbounded;
+
+    use super::*;
+
+    /// One TRACEBUF2 packet of `i4` samples.
+    fn tracebuf2(nslc: &Nslc, start: f64, rate: f64, samples: &[i32]) -> Vec<u8> {
+        const HEADER: usize = 64;
+        let mut buf = vec![0u8; HEADER + samples.len() * 4];
+        buf[4..8].copy_from_slice(&(samples.len() as i32).to_le_bytes());
+        buf[8..16].copy_from_slice(&start.to_le_bytes());
+        let end = start + (samples.len().saturating_sub(1) as f64) / rate;
+        buf[16..24].copy_from_slice(&end.to_le_bytes());
+        buf[24..32].copy_from_slice(&rate.to_le_bytes());
+        buf[32..32 + nslc.sta.len()].copy_from_slice(nslc.sta.as_bytes());
+        buf[39..39 + nslc.net.len()].copy_from_slice(nslc.net.as_bytes());
+        buf[48..48 + nslc.cha.len()].copy_from_slice(nslc.cha.as_bytes());
+        buf[52..54].copy_from_slice(b"--");
+        buf[55..57].copy_from_slice(b"20");
+        buf[57..59].copy_from_slice(b"i4");
+        for (i, s) in samples.iter().enumerate() {
+            let off = HEADER + i * 4;
+            buf[off..off + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        buf
+    }
+
+    /// A loopback WaveServer: station `GOOD` has four samples, `NONE` no
+    /// data (`FN`), and any other station answers its own name as an
+    /// unknown flag.
+    fn mock_wave_server() -> WaveServerClient {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let Ok(mut writer) = stream.try_clone() else {
+                    continue;
+                };
+                let mut line = String::new();
+                if BufReader::new(stream).read_line(&mut line).is_err() {
+                    continue;
+                }
+                // GETSCNLRAW: 1 STA CHA NET LOC t0 t1
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                let (sta, cha, net) = (tokens[2], tokens[3], tokens[4]);
+                let reply = match sta {
+                    "GOOD" => {
+                        let nslc = Nslc::new(net, sta, "", cha);
+                        let payload = tracebuf2(&nslc, 1000.0, 20.0, &[1, -2, 3, 4]);
+                        let mut out = format!(
+                            "1 1 {sta} {cha} {net} -- F i4 1000.0 1000.15 {}\n",
+                            payload.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&payload);
+                        out
+                    }
+                    "NONE" => format!("1 1 {sta} {cha} {net} -- FN\n").into_bytes(),
+                    other => format!("1 1 {sta} {cha} {net} -- X{other}\n").into_bytes(),
+                };
+                let _ = writer.write_all(&reply);
+            }
+        });
+        WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5))
+    }
+
+    /// What the worker answers to a poll and to a one-client fetch of
+    /// `stations` (`TW.<sta>..BHZ`) over [990, 1010].
+    fn poll_and_fetch(
+        client: &WaveServerClient,
+        stations: &[&str],
+    ) -> [Result<Vec<String>, String>; 2] {
+        let (job_tx, job_rx) = unbounded();
+        let (out_tx, out_rx) = unbounded();
+        let worker = std::thread::spawn(move || fetch_worker(job_rx, out_tx));
+        let nslcs: Vec<Nslc> = stations
+            .iter()
+            .map(|sta| Nslc::new("TW", sta, "", "BHZ"))
+            .collect();
+        job_tx
+            .send(Job::PollSource {
+                generation: 1,
+                source_idx: 0,
+                client: ArchiveClient::WaveServer(client.clone()),
+                nslcs: nslcs.clone(),
+                t0: 990.0,
+                t1: 1010.0,
+            })
+            .unwrap();
+        job_tx
+            .send(Job::Fetch {
+                id: 2,
+                clients: vec![ArchiveClient::WaveServer(client.clone())],
+                nslcs,
+                t0: 990.0,
+                t1: 1010.0,
+            })
+            .unwrap();
+        drop(job_tx);
+        let names = |result: Result<Vec<Trace>, String>| {
+            result.map(|traces| {
+                traces
+                    .iter()
+                    .map(|t| format!("{} {} {:?}", t.nslc, t.start, t.data))
+                    .collect()
+            })
+        };
+        let mut poll = None;
+        let mut fetch = None;
+        for out in out_rx.iter() {
+            match out {
+                JobOut::PollSource { result, .. } => poll = Some(names(result)),
+                JobOut::Fetch { result, .. } => fetch = Some(names(result)),
+                _ => panic!("unexpected job output"),
+            }
+        }
+        worker.join().unwrap();
+        [poll.unwrap(), fetch.unwrap()]
+    }
+
+    /// Traces of every channel that has some; the last error only when no
+    /// channel had any.
+    #[test]
+    fn wave_server_polls_and_fetches_keep_traces_over_errors() {
+        let client = mock_wave_server();
+        let good = Ok(vec!["TW.GOOD..BHZ 1000 [1.0, -2.0, 3.0, 4.0]".to_string()]);
+        for stations in [&["BAD", "GOOD", "NONE"][..], &["GOOD"]] {
+            assert_eq!(
+                poll_and_fetch(&client, stations),
+                [good.clone(), good.clone()]
+            );
+        }
+        let last = Err("server flag XBAD2".to_string());
+        assert_eq!(
+            poll_and_fetch(&client, &["BAD1", "NONE", "BAD2"]),
+            [last.clone(), last]
+        );
+        let empty = Ok(Vec::new());
+        for stations in [&["NONE"][..], &[]] {
+            assert_eq!(
+                poll_and_fetch(&client, stations),
+                [empty.clone(), empty.clone()]
+            );
         }
     }
 }

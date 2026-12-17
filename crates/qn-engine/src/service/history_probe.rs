@@ -20,6 +20,42 @@ pub struct HistorySourceCatalog {
     pub error: Option<String>,
 }
 
+impl HistorySourceCatalog {
+    /// No stations from source `id`, because of `error`.
+    fn failed(id: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            stations: Vec::new(),
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Runs `f` on each of `items`, one scoped thread each, and returns the
+/// results in item order; an item whose thread panicked gets `on_panic`.
+pub(super) fn scoped_map<I, R>(
+    items: I,
+    f: impl Fn(I::Item) -> R + Sync,
+    on_panic: impl Fn(I::Item) -> R,
+) -> Vec<R>
+where
+    I: IntoIterator,
+    I::Item: Copy + Send,
+    R: Send,
+{
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .into_iter()
+            .map(|item| (item, scope.spawn(move || f(item))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|(item, handle)| handle.join().unwrap_or_else(|_| on_panic(item)))
+            .collect()
+    })
+}
+
 /// One source and its selected channels for a multi-source historical fetch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryFetchTarget {
@@ -147,11 +183,7 @@ fn probe_one_history_source(
 
     let endpoint = src.endpoint.trim();
     if endpoint.is_empty() {
-        return HistorySourceCatalog {
-            id: src.id.clone(),
-            stations: Vec::new(),
-            error: Some("empty endpoint".into()),
-        };
+        return HistorySourceCatalog::failed(&src.id, "empty endpoint");
     }
 
     let lo_lat = min_lat.min(max_lat).clamp(-90.0, 90.0);
@@ -173,11 +205,7 @@ fn probe_one_history_source(
         SourceProtocol::Winston | SourceProtocol::Earthworm => {
             let client = WaveServerClient::new(endpoint).with_timeout(timeout);
             let Ok(entries) = client.menu() else {
-                return HistorySourceCatalog {
-                    id: src.id.clone(),
-                    stations: Vec::new(),
-                    error: Some("menu query failed".into()),
-                };
+                return HistorySourceCatalog::failed(&src.id, "menu query failed");
             };
             let mut by_id: HashMap<StationId, Station> = HashMap::new();
             if src.protocol == SourceProtocol::Winston
@@ -251,11 +279,7 @@ fn probe_one_history_source(
         }
         SourceProtocol::Fdsn | SourceProtocol::Seedlink => {
             if let Err(err) = validate_http_base_url(endpoint) {
-                return HistorySourceCatalog {
-                    id: src.id.clone(),
-                    stations: Vec::new(),
-                    error: Some(err),
-                };
+                return HistorySourceCatalog::failed(&src.id, err);
             }
             let client = FdsnClient::new(endpoint).with_timeout(timeout);
             let rects: Vec<(f64, f64)> = if full_world {
@@ -339,32 +363,24 @@ fn probe_one_history_source(
                 })
                 .collect();
 
-            let verified_ids: HashSet<StationId> = std::thread::scope(|scope| {
-                let handles: Vec<_> = reqs
-                    .chunks(PROBE_CHUNK)
-                    .map(|chunk| {
-                        let c = client.clone();
-                        scope.spawn(move || {
-                            let mut ok = HashSet::new();
-                            if let Ok(traces) = c.dataselect(chunk) {
-                                for tr in traces {
-                                    if !tr.data.is_empty() {
-                                        ok.insert(tr.nslc.station_id());
-                                    }
-                                }
+            let verified_ids: HashSet<StationId> = scoped_map(
+                reqs.chunks(PROBE_CHUNK),
+                |chunk| {
+                    let mut ok = HashSet::new();
+                    if let Ok(traces) = client.dataselect(chunk) {
+                        for tr in traces {
+                            if !tr.data.is_empty() {
+                                ok.insert(tr.nslc.station_id());
                             }
-                            ok
-                        })
-                    })
-                    .collect();
-                let mut merged = HashSet::new();
-                for h in handles {
-                    if let Ok(part) = h.join() {
-                        merged.extend(part);
+                        }
                     }
-                }
-                merged
-            });
+                    ok
+                },
+                |_| HashSet::new(),
+            )
+            .into_iter()
+            .flatten()
+            .collect();
 
             let mut verified: Vec<Station> = candidates
                 .into_iter()
@@ -397,33 +413,41 @@ pub fn probe_history_region(
     if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
         return sources
             .iter()
-            .map(|s| HistorySourceCatalog {
-                id: s.id.clone(),
-                stations: Vec::new(),
-                error: Some("invalid time range".into()),
-            })
+            .map(|s| HistorySourceCatalog::failed(&s.id, "invalid time range"))
             .collect();
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = sources
-            .iter()
-            .map(|src| {
-                scope.spawn(move || {
-                    probe_one_history_source(
-                        src, min_lat, max_lat, min_lon, max_lon, t0, t1, timeout,
-                    )
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| HistorySourceCatalog {
-                    id: String::new(),
-                    stations: Vec::new(),
-                    error: Some("region probe panicked".into()),
-                })
-            })
-            .collect()
-    })
+    scoped_map(
+        sources,
+        |src| probe_one_history_source(src, min_lat, max_lat, min_lon, max_lon, t0, t1, timeout),
+        |_| HistorySourceCatalog::failed("", "region probe panicked"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Results come back in item order, each from its own thread; a thread
+    /// that panics gets the fallback for its item.
+    #[test]
+    fn scoped_map_keeps_the_order_and_replaces_panics() {
+        let items = [3_u64, 1, 4, 1, 5];
+        let out = scoped_map(
+            &items,
+            |&n| {
+                assert_ne!(n, 4, "a worker panics");
+                (n * 10, std::thread::current().id())
+            },
+            |&n| (n + 1000, std::thread::current().id()),
+        );
+        let values: Vec<u64> = out.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, [30, 10, 1004, 10, 50]);
+        let caller = std::thread::current().id();
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, (_, id))| (*id == caller) == (i == 2))
+        );
+        assert!(scoped_map(Vec::<u8>::new(), |n| n, |n| n).is_empty());
+    }
 }

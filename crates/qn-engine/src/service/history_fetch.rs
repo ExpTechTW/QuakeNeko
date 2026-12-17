@@ -1,5 +1,6 @@
 //! History waveform and response fetches, run off the actor thread.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,8 +14,10 @@ use crate::history::{
 };
 use crate::sources::SourceProtocol;
 
-use super::discovery::{is_broadband_or_short, now_unix_secs};
-use super::history_probe::{HistoryFetchTarget, history_fdsn_queries, keep_latest_station_epochs};
+use super::discovery::{menu_streams, now_unix_secs};
+use super::history_probe::{
+    HistoryFetchTarget, history_fdsn_queries, keep_latest_station_epochs, scoped_map,
+};
 use super::history_progress::HistoryProgressTracker;
 use super::source_test::validate_http_base_url;
 use super::streams::{sort_unique, station_query_for, taiwan_fallback_streams};
@@ -107,22 +110,7 @@ fn fetch_history_waveforms(
                 target.channels.clone()
             } else {
                 match client.menu() {
-                    Ok(entries) => {
-                        let mut found: Vec<Nslc> = entries
-                            .into_iter()
-                            .map(|e| e.nslc)
-                            .filter(|n| {
-                                if !sf.is_empty() {
-                                    sf.matches(n)
-                                } else {
-                                    is_broadband_or_short(&n.cha)
-                                }
-                            })
-                            .collect();
-                        sort_unique(&mut found);
-                        found.truncate(60);
-                        found
-                    }
+                    Ok(entries) => menu_streams(entries, &sf, 60),
                     Err(_) => sf.exact_nslcs(),
                 }
             };
@@ -184,19 +172,16 @@ fn fetch_history_waveforms(
                     }
                 }
                 if !wildcards.is_empty() {
-                    let mut nets: Vec<String> = wildcards.iter().map(|s| s.net.clone()).collect();
-                    nets.sort();
-                    nets.dedup();
-                    let mut stas: Vec<String> = wildcards.iter().map(|s| s.sta.clone()).collect();
-                    stas.sort();
-                    stas.dedup();
-                    let q_window = StationQuery {
-                        network: Some(nets.join(",")),
-                        station: Some(stas.join(",")),
+                    let q_any = StationQuery {
+                        network: Some(join_unique(wildcards.iter().map(|s| s.net.as_str()))),
+                        station: Some(join_unique(wildcards.iter().map(|s| s.sta.as_str()))),
                         channel: Some("BH?,HH?,SH?,EH?".into()),
+                        ..StationQuery::default()
+                    };
+                    let q_window = StationQuery {
                         start: Some(t0 - HISTORY_MARGIN_S),
                         end: Some(t1 + HISTORY_MARGIN_S),
-                        ..StationQuery::default()
+                        ..q_any.clone()
                     };
                     // The last lookup error stands only when no later
                     // lookup answered.
@@ -222,12 +207,6 @@ fn fetch_history_waveforms(
                     };
                     let mut found = lookup(&q_window);
                     if found.is_empty() {
-                        let q_any = StationQuery {
-                            network: Some(nets.join(",")),
-                            station: Some(stas.join(",")),
-                            channel: Some("BH?,HH?,SH?,EH?".into()),
-                            ..StationQuery::default()
-                        };
                         found = lookup(&q_any);
                     }
                     let mid = 0.5 * (t0 + t1);
@@ -307,56 +286,40 @@ fn fetch_history_waveforms(
                 }
             } else {
                 let next_idx = AtomicUsize::new(0);
-                type Part = (Vec<Trace>, Option<String>, Answers);
-                let part_results: Vec<Part> = std::thread::scope(|scope| {
-                    let next_idx = &next_idx;
-                    let chunks = &chunks;
-                    let client = &client;
-                    let source = &source;
-                    let handles: Vec<_> = (0..workers)
-                        .map(|_| {
-                            scope.spawn(move || {
-                                let mut local_traces = Vec::new();
-                                let mut local_err = None;
-                                let mut local_answers = Answers::default();
-                                loop {
-                                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                                    let Some(chunk) = chunks.get(i) else {
-                                        break;
-                                    };
-                                    let mut got = Vec::new();
-                                    let err = crate::history::fetch_chunk(
-                                        client,
-                                        source,
-                                        chunk,
-                                        &mut got,
-                                        &mut local_answers,
-                                    );
-                                    local_traces.append(&mut got);
-                                    if err.is_some() {
-                                        local_err = err;
-                                    }
-                                    if let Some(tr) = tracker {
-                                        tr.advance(target_idx, "waveforms", chunk.len() as u32);
-                                    }
-                                }
-                                (local_traces, local_err, local_answers)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                (
-                                    Vec::new(),
-                                    Some("history fetch worker panicked".into()),
-                                    Answers::default(),
-                                )
-                            })
-                        })
-                        .collect()
-                });
+                let part_results = scoped_map(
+                    0..workers,
+                    |_| {
+                        let mut local_traces = Vec::new();
+                        let mut local_err = None;
+                        let mut local_answers = Answers::default();
+                        while let Some(chunk) = chunks.get(next_idx.fetch_add(1, Ordering::Relaxed))
+                        {
+                            let mut got = Vec::new();
+                            let err = crate::history::fetch_chunk(
+                                &client,
+                                &source,
+                                chunk,
+                                &mut got,
+                                &mut local_answers,
+                            );
+                            local_traces.append(&mut got);
+                            if err.is_some() {
+                                local_err = err;
+                            }
+                            if let Some(tr) = tracker {
+                                tr.advance(target_idx, "waveforms", chunk.len() as u32);
+                            }
+                        }
+                        (local_traces, local_err, local_answers)
+                    },
+                    |_| {
+                        (
+                            Vec::new(),
+                            Some("history fetch worker panicked".to_string()),
+                            Answers::default(),
+                        )
+                    },
+                );
                 for (mut traces, err, part_answers) in part_results {
                     all_traces.append(&mut traces);
                     answers.merge(part_answers);
@@ -416,23 +379,35 @@ fn fetch_and_cache_fdsn_responses(
     t1: Epoch,
     tracker: Option<&HistoryProgressTracker>,
 ) -> Vec<Station> {
-    const RESP_STATION_CHUNK: usize = 12;
-    const RESP_BATCH_WEIGHT: u32 = 2;
-    if channels.is_empty() {
-        return Vec::new();
-    }
     let t_mid = 0.5 * (t0 + t1);
     let missing: Vec<&Nslc> = channels
         .iter()
         .filter(|n| !crate::responses::has_response_at(n, t_mid))
         .collect();
+    cache_fdsn_responses(target_idx, client, endpoint, &missing, t0, t1, tracker)
+}
+
+/// [`fetch_and_cache_fdsn_responses`] for `missing`, channels already known
+/// to have no stored epoch at `0.5 * (t0 + t1)`.
+fn cache_fdsn_responses(
+    target_idx: usize,
+    client: &FdsnClient,
+    endpoint: &str,
+    missing: &[&Nslc],
+    t0: Epoch,
+    t1: Epoch,
+    tracker: Option<&HistoryProgressTracker>,
+) -> Vec<Station> {
+    const RESP_STATION_CHUNK: usize = 12;
+    const RESP_BATCH_WEIGHT: u32 = 2;
     if missing.is_empty() {
         return Vec::new();
     }
+    let t_mid = 0.5 * (t0 + t1);
 
     // Group missing channels by (net, sta) so StationXML queries stay tight and fast.
     let mut by_sta: BTreeMap<StationId, Vec<&Nslc>> = BTreeMap::new();
-    for n in missing {
+    for &n in missing {
         by_sta.entry(n.station_id()).or_default().push(n);
     }
     let sta_entries: Vec<(StationId, Vec<&Nslc>)> = by_sta.into_iter().collect();
@@ -448,23 +423,14 @@ fn fetch_and_cache_fdsn_responses(
     let mut out_stations = Vec::new();
 
     for (batch_idx, chunk) in sta_entries.chunks(RESP_STATION_CHUNK).enumerate() {
-        let mut nets: Vec<String> = chunk.iter().map(|(sid, _)| sid.net.clone()).collect();
-        nets.sort();
-        nets.dedup();
-        let mut stas: Vec<String> = chunk.iter().map(|(sid, _)| sid.sta.clone()).collect();
-        stas.sort();
-        stas.dedup();
-        let mut chas: Vec<String> = chunk
-            .iter()
-            .flat_map(|(_, list)| list.iter().map(|n| n.cha.clone()))
-            .collect();
-        chas.sort();
-        chas.dedup();
-
         let q = StationQuery {
-            network: Some(nets.join(",")),
-            station: Some(stas.join(",")),
-            channel: Some(chas.join(",")),
+            network: Some(join_unique(chunk.iter().map(|(sid, _)| sid.net.as_str()))),
+            station: Some(join_unique(chunk.iter().map(|(sid, _)| sid.sta.as_str()))),
+            channel: Some(join_unique(
+                chunk
+                    .iter()
+                    .flat_map(|(_, list)| list.iter().map(|n| n.cha.as_str())),
+            )),
             start: Some(t0),
             end: Some(t1),
             ..StationQuery::default()
@@ -536,56 +502,70 @@ pub fn fetch_fdsn_responses_for_channels(
         if ep.is_empty() || validate_http_base_url(ep).is_err() {
             continue;
         }
-        let remaining: Vec<Nslc> = channels
+        let remaining: Vec<&Nslc> = channels
             .iter()
             .filter(|n| !crate::responses::has_response_at(n, t_mid))
-            .cloned()
             .collect();
         if remaining.is_empty() {
             break;
         }
         let client = FdsnClient::new(ep).with_timeout(Duration::from_secs(15));
-        let _ = fetch_and_cache_fdsn_responses(0, &client, ep, &remaining, t0, t1, None);
+        let _ = cache_fdsn_responses(0, &client, ep, &remaining, t0, t1, None);
     }
     crate::responses::responses_summary()
         .epoch_count
         .saturating_sub(before)
 }
 
-fn merge_station_responses(target: &mut Vec<Station>, incoming: Vec<Station>) {
-    for st in incoming {
-        if let Some(existing) = target.iter_mut().find(|s| s.id == st.id) {
-            if (!existing.lat.is_finite() || !existing.lon.is_finite())
-                && st.lat.is_finite()
-                && st.lon.is_finite()
-            {
-                existing.lat = st.lat;
-                existing.lon = st.lon;
-                existing.elev_m = st.elev_m;
-            }
-            if existing.name.is_empty() {
-                existing.name = st.name;
-            }
-            for ch in st.channels {
-                if let Some(ex_ch) = existing
-                    .channels
-                    .iter_mut()
-                    .find(|c| c.loc == ch.loc && c.cha == ch.cha)
-                {
-                    if ex_ch.paz.is_none() && ch.paz.is_some() {
-                        ex_ch.paz = ch.paz;
-                        ex_ch.sensitivity = ch.sensitivity;
-                        ex_ch.sensitivity_freq = ch.sensitivity_freq;
-                        ex_ch.units = ch.units;
-                    }
-                } else {
-                    existing.channels.push(ch);
+/// Fills in what `existing` lacks from `incoming`, the same station:
+/// coordinates when it has none, the name when empty, the response of a
+/// channel without one, and the channels it does not have.
+fn merge_station_into(existing: &mut Station, incoming: Station) {
+    if (!existing.lat.is_finite() || !existing.lon.is_finite())
+        && incoming.lat.is_finite()
+        && incoming.lon.is_finite()
+    {
+        existing.lat = incoming.lat;
+        existing.lon = incoming.lon;
+        existing.elev_m = incoming.elev_m;
+    }
+    if existing.name.is_empty() {
+        existing.name = incoming.name;
+    }
+    for ch in incoming.channels {
+        match existing
+            .channels
+            .iter_mut()
+            .find(|c| c.loc == ch.loc && c.cha == ch.cha)
+        {
+            Some(known) => {
+                if known.paz.is_none() && ch.paz.is_some() {
+                    known.paz = ch.paz;
+                    known.sensitivity = ch.sensitivity;
+                    known.sensitivity_freq = ch.sensitivity_freq;
+                    known.units = ch.units;
                 }
             }
-        } else {
-            target.push(st);
+            None => existing.channels.push(ch),
         }
     }
+}
+
+/// Merges each of `incoming` into the station of `target` with its id
+/// ([`merge_station_into`]), or adds it at the end.
+fn merge_station_responses(target: &mut Vec<Station>, incoming: Vec<Station>) {
+    for st in incoming {
+        match target.iter_mut().find(|s| s.id == st.id) {
+            Some(existing) => merge_station_into(existing, st),
+            None => target.push(st),
+        }
+    }
+}
+
+/// `codes` sorted, each once, joined with commas.
+fn join_unique<'a>(codes: impl IntoIterator<Item = &'a str>) -> String {
+    let unique: BTreeSet<&str> = codes.into_iter().collect();
+    unique.into_iter().collect::<Vec<_>>().join(",")
 }
 
 /// Fetches every history target in parallel (one thread per source, each
@@ -691,38 +671,12 @@ pub(super) fn fetch_history_targets(
             Err(err) => errors.push(err),
         }
         for st in fetch.stations {
-            stations_by_id
-                .entry(st.id.clone())
-                .and_modify(|existing| {
-                    if (!existing.lat.is_finite() || !existing.lon.is_finite())
-                        && st.lat.is_finite()
-                        && st.lon.is_finite()
-                    {
-                        existing.lat = st.lat;
-                        existing.lon = st.lon;
-                        existing.elev_m = st.elev_m;
-                    }
-                    if existing.name.is_empty() {
-                        existing.name = st.name.clone();
-                    }
-                    for ch in &st.channels {
-                        if let Some(ex_ch) = existing
-                            .channels
-                            .iter_mut()
-                            .find(|c| c.loc == ch.loc && c.cha == ch.cha)
-                        {
-                            if ex_ch.paz.is_none() && ch.paz.is_some() {
-                                ex_ch.paz = ch.paz.clone();
-                                ex_ch.sensitivity = ch.sensitivity;
-                                ex_ch.sensitivity_freq = ch.sensitivity_freq;
-                                ex_ch.units = ch.units.clone();
-                            }
-                        } else {
-                            existing.channels.push(ch.clone());
-                        }
-                    }
-                })
-                .or_insert(st);
+            match stations_by_id.entry(st.id.clone()) {
+                Entry::Occupied(mut known) => merge_station_into(known.get_mut(), st),
+                Entry::Vacant(slot) => {
+                    slot.insert(st);
+                }
+            }
         }
     }
     let traces = if all_traces.is_empty() && !errors.is_empty() {
@@ -743,52 +697,152 @@ fn run_history_targets(
     t1: Epoch,
     tracker: Option<&HistoryProgressTracker>,
 ) -> Vec<TargetFetch> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .enumerate()
-            .map(|(i, target)| {
-                let target_idx = base + i;
-                scope.spawn(move || {
-                    let out =
-                        fetch_one_history_target(target_idx, target, timeout, t0, t1, tracker);
-                    if let Some(tr) = tracker {
-                        tr.finish_target(target_idx);
-                    }
-                    out
+    scoped_map(
+        targets.iter().enumerate(),
+        |(i, target)| {
+            let target_idx = base + i;
+            let out = fetch_one_history_target(target_idx, target, timeout, t0, t1, tracker);
+            if let Some(tr) = tracker {
+                tr.finish_target(target_idx);
+            }
+            out
+        },
+        |(_, target)| {
+            let err = "history fetch panicked".to_string();
+            let label = history_source_label(target);
+            let mut sids: Vec<StationId> = target.channels.iter().map(Nslc::station_id).collect();
+            sids.sort();
+            sids.dedup();
+            let attempts = sids
+                .into_iter()
+                .map(|sid| {
+                    let attempt =
+                        Answers::default().attempt(&sid, false, (&label, &target.name), Some(&err));
+                    (sid, attempt)
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .zip(targets)
-            .map(|(h, target)| {
-                h.join().unwrap_or_else(|_| {
-                    let err = "history fetch panicked".to_string();
-                    let label = history_source_label(target);
-                    let mut sids: Vec<StationId> =
-                        target.channels.iter().map(Nslc::station_id).collect();
-                    sids.sort();
-                    sids.dedup();
-                    let attempts = sids
-                        .into_iter()
-                        .map(|sid| {
-                            let attempt = Answers::default().attempt(
-                                &sid,
-                                false,
-                                (&label, &target.name),
-                                Some(&err),
-                            );
-                            (sid, attempt)
-                        })
-                        .collect();
-                    TargetFetch {
-                        traces: Err(err),
-                        stations: Vec::new(),
-                        attempts,
-                    }
-                })
-            })
-            .collect()
-    })
+                .collect();
+            TargetFetch {
+                traces: Err(err),
+                stations: Vec::new(),
+                attempts,
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use qn_core::{ChannelInfo, Paz, ResponseUnits};
+
+    use super::*;
+
+    fn paz(gain: f64) -> Paz {
+        Paz {
+            zeros: Vec::new(),
+            poles: Vec::new(),
+            normalization: 1.0,
+            normalization_freq: 1.0,
+            sensitivity: gain,
+            sensitivity_freq: 1.0,
+            input_units: ResponseUnits::Velocity,
+            hertz: false,
+        }
+    }
+
+    fn channel(cha: &str, gain: Option<f64>) -> ChannelInfo {
+        ChannelInfo {
+            cha: cha.into(),
+            rate: 20.0,
+            sensitivity: gain,
+            sensitivity_freq: gain.map(|_| 1.0),
+            units: if gain.is_some() {
+                ResponseUnits::Acceleration
+            } else {
+                ResponseUnits::Velocity
+            },
+            paz: gain.map(paz),
+            ..ChannelInfo::default()
+        }
+    }
+
+    fn station(sta: &str, lat: f64, name: &str, channels: Vec<ChannelInfo>) -> Station {
+        Station {
+            id: StationId::new("TW", sta),
+            lat,
+            lon: if lat.is_finite() { 121.0 } else { f64::NAN },
+            elev_m: if lat.is_finite() { 100.0 } else { 0.0 },
+            name: name.into(),
+            channels,
+        }
+    }
+
+    /// A station seen again takes coordinates and name only where it had
+    /// none, a response only on a channel without one, and channels it
+    /// lacked; a new station is added at the end.
+    #[test]
+    fn merging_stations_fills_only_what_is_missing() {
+        let mut target = vec![
+            station(
+                "NACB",
+                f64::NAN,
+                "",
+                vec![channel("BHZ", None), channel("HHZ", Some(1.0))],
+            ),
+            station("SSLB", 23.0, "Kept", vec![channel("BHZ", None)]),
+        ];
+        let incoming = vec![
+            station(
+                "NACB",
+                24.0,
+                "Nanao",
+                vec![
+                    channel("HHZ", Some(9.0)),
+                    // Only the response is taken, not the rate.
+                    ChannelInfo {
+                        rate: 50.0,
+                        ..channel("BHZ", Some(2.0))
+                    },
+                    channel("EHZ", None),
+                ],
+            ),
+            station("SSLB", 25.0, "Other", Vec::new()),
+            station("YULB", 22.0, "Yuli", vec![channel("BHZ", None)]),
+        ];
+        merge_station_responses(&mut target, incoming);
+
+        let nacb = station(
+            "NACB",
+            24.0,
+            "Nanao",
+            vec![
+                channel("BHZ", Some(2.0)),
+                channel("HHZ", Some(1.0)),
+                channel("EHZ", None),
+            ],
+        );
+        let want = vec![
+            nacb,
+            station("SSLB", 23.0, "Kept", vec![channel("BHZ", None)]),
+            station("YULB", 22.0, "Yuli", vec![channel("BHZ", None)]),
+        ];
+        assert_eq!(target, want);
+
+        // One station at a time, as the merge of every source's stations.
+        let mut one = station("NACB", f64::NAN, "", vec![channel("BHZ", None)]);
+        merge_station_into(
+            &mut one,
+            station("NACB", 24.0, "Nanao", vec![channel("BHZ", Some(2.0))]),
+        );
+        assert_eq!(
+            one,
+            station("NACB", 24.0, "Nanao", vec![channel("BHZ", Some(2.0))])
+        );
+    }
+
+    #[test]
+    fn join_unique_sorts_and_drops_repeats() {
+        assert_eq!(join_unique(["TW", "IU", "TW", "BH"]), "BH,IU,TW");
+        assert_eq!(join_unique(["BHZ"]), "BHZ");
+        assert_eq!(join_unique(std::iter::empty()), "");
+    }
 }

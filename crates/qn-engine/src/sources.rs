@@ -233,6 +233,39 @@ pub struct SourceTestResult {
     pub detail: String,
 }
 
+impl SourceTestResult {
+    /// A passed test of `protocol` at `endpoint` that found `channels` and
+    /// `stations`.
+    pub(crate) fn ok(
+        protocol: SourceProtocol,
+        endpoint: impl Into<String>,
+        channels: usize,
+        stations: usize,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: true,
+            protocol,
+            endpoint: endpoint.into(),
+            channels,
+            stations,
+            detail: detail.into(),
+        }
+    }
+
+    /// A failed test of `protocol` at `endpoint` that counted nothing.
+    pub(crate) fn fail(
+        protocol: SourceProtocol,
+        endpoint: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: false,
+            ..Self::ok(protocol, endpoint, 0, 0, detail)
+        }
+    }
+}
+
 /// Source descriptor used to discover queryable stations in History mode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistorySourceQuery {

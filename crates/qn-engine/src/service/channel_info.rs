@@ -17,12 +17,7 @@ impl Actor {
             let Some((s0, s1)) = self.offline_span else {
                 return;
             };
-            if s1 - s0 > 600.0 {
-                let mid = 0.5 * (s0 + s1);
-                ((mid - 300.0).max(s0), (mid + 300.0).min(s1))
-            } else {
-                (s0, s1)
-            }
+            qc_window(s0, s1)
         } else {
             (now - 180.0, now)
         };
@@ -35,16 +30,17 @@ impl Actor {
                 traces.extend(buffer.extract(t0, t1));
             }
         }
-        let flagged_stations = qn_pipeline::qc::scan_station_qc(&traces);
-        let flagged_channels = qn_pipeline::qc::scan_channel_qc(&traces);
-        let issues: Vec<StationQcIssue> = flagged_stations
+        let flagged = qn_pipeline::qc::scan_qc(&traces);
+        let issues: Vec<StationQcIssue> = flagged
+            .stations
             .into_iter()
             .map(|(sid, issue)| StationQcIssue {
                 station: sid.to_string(),
                 reason: issue.code().to_string(),
             })
             .collect();
-        let channels: Vec<ChannelQcIssue> = flagged_channels
+        let channels: Vec<ChannelQcIssue> = flagged
+            .channels
             .into_iter()
             .map(|(nslc, issue)| ChannelQcIssue {
                 nslc: nslc.to_string(),
@@ -112,26 +108,13 @@ impl Actor {
 
         // Choose inspection window for QC & response lookup
         let (inspect_t0, inspect_t1) = match (req_t0, req_t1) {
-            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > a => {
-                if b - a > 600.0 {
-                    let mid = 0.5 * (a + b);
-                    (Some((mid - 300.0).max(a)), Some((mid + 300.0).min(b)))
-                } else {
-                    (Some(a), Some(b))
-                }
-            }
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && b > a => Some(qc_window(a, b)),
             _ => match (buf_start, buf_end) {
-                (Some(a), Some(b)) if b > a => {
-                    if b - a > 600.0 {
-                        let mid = 0.5 * (a + b);
-                        (Some((mid - 300.0).max(a)), Some((mid + 300.0).min(b)))
-                    } else {
-                        (Some(a), Some(b))
-                    }
-                }
-                _ => (None, None),
+                (Some(a), Some(b)) if b > a => Some(qc_window(a, b)),
+                _ => None,
             },
-        };
+        }
+        .unzip();
 
         // Run quantitative QC on the longest contiguous trace in the inspected window
         let qc = match (self.store.buffer(nslc), inspect_t0, inspect_t1) {
@@ -286,54 +269,10 @@ impl Actor {
                 }
             }
             crate::responses::ResponseLookup::OutOfRange(spans) => {
-                if let Some(ch) = ch_info
-                    && (ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0)
-                        || ch.paz.is_some())
-                {
-                    response_from_channel_info(ch)
-                } else {
-                    ChannelResponseDetails {
-                        status: "out_of_range".into(),
-                        format: String::new(),
-                        source_file: String::new(),
-                        sensitivity: None,
-                        sensitivity_freq: None,
-                        input_units: String::new(),
-                        epoch_start: None,
-                        epoch_end: None,
-                        stage_count: 0,
-                        has_paz: false,
-                        zeros_count: 0,
-                        poles_count: 0,
-                        normalization_a0: None,
-                        available_epochs: spans,
-                    }
-                }
+                metadata_response_or(ch_info, "out_of_range", spans)
             }
             crate::responses::ResponseLookup::NotFound => {
-                if let Some(ch) = ch_info
-                    && (ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0)
-                        || ch.paz.is_some())
-                {
-                    response_from_channel_info(ch)
-                } else {
-                    ChannelResponseDetails {
-                        status: "missing".into(),
-                        format: String::new(),
-                        source_file: String::new(),
-                        sensitivity: None,
-                        sensitivity_freq: None,
-                        input_units: String::new(),
-                        epoch_start: None,
-                        epoch_end: None,
-                        stage_count: 0,
-                        has_paz: false,
-                        zeros_count: 0,
-                        poles_count: 0,
-                        normalization_a0: None,
-                        available_epochs: Vec::new(),
-                    }
-                }
+                metadata_response_or(ch_info, "missing", Vec::new())
             }
         };
 
@@ -447,6 +386,38 @@ impl Actor {
     }
 }
 
+/// The QC window of `[t0, t1]`: its centred 600 s when it is longer.
+fn qc_window(t0: Epoch, t1: Epoch) -> (Epoch, Epoch) {
+    if t1 - t0 > 600.0 {
+        let mid = 0.5 * (t0 + t1);
+        ((mid - 300.0).max(t0), (mid + 300.0).min(t1))
+    } else {
+        (t0, t1)
+    }
+}
+
+/// The response of the station metadata `ch` when it has a gain or poles
+/// and zeros; else none, with `status` and the store's epochs at other
+/// times `available_epochs`.
+fn metadata_response_or(
+    ch: Option<&ChannelInfo>,
+    status: &str,
+    available_epochs: Vec<crate::responses::ResponseEpochSpan>,
+) -> ChannelResponseDetails {
+    match ch {
+        Some(ch)
+            if ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0) || ch.paz.is_some() =>
+        {
+            response_from_channel_info(ch)
+        }
+        _ => ChannelResponseDetails {
+            status: status.into(),
+            available_epochs,
+            ..ChannelResponseDetails::default()
+        },
+    }
+}
+
 fn response_from_channel_info(ch: &ChannelInfo) -> ChannelResponseDetails {
     let units = match &ch.units {
         qn_core::ResponseUnits::Velocity => "M/S".to_string(),
@@ -479,7 +450,6 @@ fn response_from_channel_info(ch: &ChannelInfo) -> ChannelResponseDetails {
     ChannelResponseDetails {
         status: "matched_metadata".into(),
         format: "StationXML".into(),
-        source_file: String::new(),
         sensitivity: sens,
         sensitivity_freq: sens_freq,
         input_units: units,
@@ -490,6 +460,486 @@ fn response_from_channel_info(ch: &ChannelInfo) -> ChannelResponseDetails {
         zeros_count,
         poles_count,
         normalization_a0,
-        available_epochs: Vec::new(),
+        ..ChannelResponseDetails::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, PoisonError};
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use qn_core::{Paz, Phase, ResponseUnits, Station, StationId, Trace};
+
+    use crate::responses::{
+        INSTALL_TEST_LOCK, ResponseStore, import_stationxml_str, install_responses,
+    };
+    use crate::service::{EngineConfig, ManualClock};
+
+    use super::*;
+
+    /// 2023-01-01T00:00:00Z.
+    const NOW: Epoch = 1_672_531_200.0;
+
+    /// An actor with no worker threads or sources, on a clock at [`NOW`].
+    fn actor() -> (Actor, Receiver<EngineEvent>) {
+        let (events, rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let actor = Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(NOW)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, rx)
+    }
+
+    fn wave(n: usize, a: f64) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i as f64 * 0.31).sin() * a + (i as f64 * 0.017).cos() * a * 0.3) as f32)
+            .collect()
+    }
+
+    fn insert(actor: &mut Actor, nslc: &Nslc, t0: Epoch, rate: f64, data: Vec<f32>) {
+        actor
+            .store
+            .insert_live(Trace::new(nslc.clone(), t0, rate, data), NOW);
+    }
+
+    /// QZ.SNAP: HHZ has a multi-stage response in the store, HHN only an
+    /// epoch that ended in 2015, HH2 the same plus poles and zeros in the
+    /// station metadata, HHE a gain in the station metadata only, HH1
+    /// nothing.
+    const RESPONSES_XML: &str = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="QZ"><Station code="SNAP">
+    <Channel code="HHZ" locationCode="" startDate="2020-01-01T00:00:00Z">
+      <Response>
+        <InstrumentSensitivity><Value>1500.0</Value><Frequency>1.0</Frequency>
+          <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity>
+        <Stage number="1">
+          <PolesZeros>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name>V</Name></OutputUnits>
+            <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+            <NormalizationFactor>2.0</NormalizationFactor>
+            <NormalizationFrequency>1.0</NormalizationFrequency>
+            <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+            <Pole number="0"><Real>-0.037</Real><Imaginary>0.037</Imaginary></Pole>
+            <Pole number="1"><Real>-0.037</Real><Imaginary>-0.037</Imaginary></Pole>
+          </PolesZeros>
+          <StageGain><Value>1500.0</Value><Frequency>1.0</Frequency></StageGain>
+        </Stage>
+      </Response>
+    </Channel>
+    <Channel code="HHN" locationCode="" startDate="2010-01-01T00:00:00Z" endDate="2015-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>700.0</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+    <Channel code="HH2" locationCode="" startDate="2010-01-01T00:00:00Z" endDate="2015-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>700.0</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#;
+
+    fn snap(cha: &str) -> Nslc {
+        Nslc::new("QZ", "SNAP", "", cha)
+    }
+
+    fn snap_station() -> Station {
+        let channel = |cha: &str| ChannelInfo {
+            cha: cha.into(),
+            rate: 20.0,
+            azimuth: 0.0,
+            dip: -90.0,
+            start: Some(1.5e9),
+            ..ChannelInfo::default()
+        };
+        Station {
+            id: StationId::new("QZ", "SNAP"),
+            lat: 24.5,
+            lon: 121.25,
+            elev_m: 150.0,
+            name: "Snapshot Hill".into(),
+            channels: vec![
+                channel("HHZ"),
+                channel("HHN"),
+                ChannelInfo {
+                    sensitivity: Some(900.0),
+                    sensitivity_freq: Some(5.0),
+                    units: ResponseUnits::Acceleration,
+                    azimuth: 90.0,
+                    dip: 0.0,
+                    ..channel("HHE")
+                },
+                ChannelInfo {
+                    paz: Some(Paz {
+                        zeros: vec![num_complex::Complex64::new(0.0, 0.0)],
+                        poles: vec![num_complex::Complex64::new(-1.0, 1.0)],
+                        normalization: 3.0,
+                        normalization_freq: 1.0,
+                        sensitivity: 800.0,
+                        sensitivity_freq: 2.0,
+                        input_units: ResponseUnits::Velocity,
+                        hertz: false,
+                    }),
+                    ..channel("HH2")
+                },
+            ],
+        }
+    }
+
+    const CHANNEL_DETAILS_SNAPSHOT: &str = r#"{
+  "nslc": "QZ.SNAP..HHZ",
+  "net": "QZ",
+  "sta": "SNAP",
+  "loc": "",
+  "cha": "HHZ",
+  "station_name": "Snapshot Hill",
+  "lat": 24.5,
+  "lon": 121.25,
+  "elev_m": 150.0,
+  "sample_rate": 20.0,
+  "azimuth": 0.0,
+  "dip": -90.0,
+  "sibling_channels": [
+    "QZ.SNAP..HH2",
+    "QZ.SNAP..HHE",
+    "QZ.SNAP..HHN",
+    "QZ.SNAP..HHZ",
+    "QZ.SNAP..HHZ1"
+  ],
+  "source": {
+    "mode": "live",
+    "name": "",
+    "protocol": "seedlink",
+    "endpoint": "",
+    "files": [],
+    "latency_s": 100.0
+  },
+  "buffer": {
+    "start": 1672530300.0,
+    "end": 1672531100.0,
+    "duration_s": 800.0,
+    "segments": 2,
+    "gaps": 1,
+    "samples": 15800,
+    "inspect_t0": 1672530400.0,
+    "inspect_t1": 1672531000.0
+  },
+  "qc_status": "pass",
+  "station_qc_issue": null,
+  "qc": {
+    "issue": null,
+    "sample_count": 8000,
+    "finite_count": 8000,
+    "sample_rate": 20.0,
+    "duration_s": 400.0,
+    "min": -1039.452392578125,
+    "max": 1039.7366943359375,
+    "mean": -0.33723968231491747,
+    "rms": 590.973518596499,
+    "peak_to_peak": 2079.1890869140625,
+    "all_integer": false,
+    "same_consecutive_pct": 0.0,
+    "clipped_pct": 0.0125,
+    "local_ac_2s": 1493.4615478515625,
+    "baseline_iqr_2s": 336.4263000488281,
+    "baseline_p95_2s": 493.4261474609375,
+    "baseline_p95_10s": 273.8383560180664,
+    "drift_iqr_ratio": 0.22526612789783462,
+    "drift_p95_ratio": 0.33039092849143775,
+    "drift_10s_ratio": 0.1833581563663289
+  },
+  "response": {
+    "status": "matched_db",
+    "format": "StationXML",
+    "source_file": "FDSN (test)",
+    "sensitivity": 1500.0,
+    "sensitivity_freq": 1.0,
+    "input_units": "M/S",
+    "epoch_start": 1577836800.0,
+    "epoch_end": null,
+    "stage_count": 1,
+    "has_paz": true,
+    "zeros_count": 1,
+    "poles_count": 2,
+    "normalization_a0": 2.0,
+    "available_epochs": []
+  },
+  "event": {
+    "has_origin": false,
+    "dist_km": null,
+    "azimuth_deg": null,
+    "used_in_locate": false,
+    "used_in_magnitudes": [],
+    "picks": [
+      {
+        "phase": "P",
+        "time": 1672530600.0,
+        "nslc": "QZ.SNAP..HHZ",
+        "method": "manual",
+        "weight": 0,
+        "residual": null,
+        "used": false
+      },
+      {
+        "phase": "S",
+        "time": 1672530620.0,
+        "nslc": "QZ.SNAP..HHN",
+        "method": "manual",
+        "weight": 0,
+        "residual": null,
+        "used": false
+      }
+    ]
+  }
+}"#;
+
+    const MISSING_RESPONSE: &str = r#"{"status":"missing","format":"","source_file":"","sensitivity":null,"sensitivity_freq":null,"input_units":"","epoch_start":null,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[]}"#;
+
+    /// The report of a station with a store response, a buffer with a gap,
+    /// QC over the centred 600 s, and two picks.
+    #[test]
+    fn channel_details_report_snapshot() {
+        let _guard = INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        install_responses(ResponseStore::open_in_memory().unwrap());
+        assert_eq!(
+            import_stationxml_str(RESPONSES_XML, "FDSN (test)").unwrap(),
+            3
+        );
+
+        let (mut actor, _rx) = actor();
+        actor.stations = vec![snap_station()];
+        actor.subscribed = vec![snap("HHE"), snap("HHZ"), snap("HHZ1")];
+        insert(
+            &mut actor,
+            &snap("HHZ"),
+            NOW - 900.0,
+            20.0,
+            wave(20 * 500, 800.0),
+        );
+        insert(
+            &mut actor,
+            &snap("HHZ"),
+            NOW - 390.0,
+            20.0,
+            vec![7.0; 20 * 290],
+        );
+        let _ = actor.session.place(snap("HHZ"), Phase::P, NOW - 600.0);
+        let _ = actor.session.place(snap("HHN"), Phase::S, NOW - 580.0);
+
+        let report = actor.inspect_channel_details(&snap("HHZ"), None, None);
+        assert_eq!(
+            serde_json::to_string_pretty(&report).unwrap(),
+            CHANNEL_DETAILS_SNAPSHOT
+        );
+
+        let response = |nslc: &Nslc| {
+            let report = actor.inspect_channel_details(nslc, None, None);
+            serde_json::to_string(&report.response).unwrap()
+        };
+        // Only an epoch that ended: its span.
+        let ended = r#"{"status":"out_of_range","format":"","source_file":"","sensitivity":null,"sensitivity_freq":null,"input_units":"","epoch_start":null,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[{"start":1262304000.0,"end":1420070400.0,"source_file":"FDSN (test)","format":"StationXML"}]}"#;
+        assert_eq!(response(&snap("HHN")), ended);
+        // An ended epoch and poles and zeros in the metadata: the metadata.
+        assert_eq!(
+            response(&snap("HH2")),
+            r#"{"status":"matched_metadata","format":"StationXML","source_file":"","sensitivity":800.0,"sensitivity_freq":2.0,"input_units":"M/S","epoch_start":1500000000.0,"epoch_end":null,"stage_count":1,"has_paz":true,"zeros_count":1,"poles_count":1,"normalization_a0":3.0,"available_epochs":[]}"#
+        );
+        // No epoch, a gain in the metadata: the metadata.
+        assert_eq!(
+            response(&snap("HHE")),
+            r#"{"status":"matched_metadata","format":"StationXML","source_file":"","sensitivity":900.0,"sensitivity_freq":5.0,"input_units":"M/S**2","epoch_start":1500000000.0,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[]}"#
+        );
+        // No epoch of its own, but one of its station's HH channels ended.
+        assert_eq!(response(&snap("HH1")), ended);
+        // Nothing anywhere.
+        assert_eq!(
+            response(&Nslc::new("QZ", "GONE", "", "BHZ")),
+            MISSING_RESPONSE
+        );
+    }
+
+    /// The inspected window: the request when valid, else the buffer, each
+    /// cut to the centred 600 s when longer.
+    #[test]
+    fn channel_details_inspect_the_centred_600_seconds() {
+        let (mut actor, _rx) = actor();
+        let hhz = snap("HHZ");
+        insert(&mut actor, &hhz, NOW - 1000.0, 20.0, wave(20 * 1000, 500.0));
+        let hhn = snap("HHN");
+        insert(&mut actor, &hhn, NOW - 100.0, 20.0, wave(20 * 50, 500.0));
+        let window = |nslc: &Nslc, t0: Option<Epoch>, t1: Option<Epoch>| {
+            let report = actor.inspect_channel_details(nslc, t0, t1);
+            (report.buffer.inspect_t0, report.buffer.inspect_t1)
+        };
+        // A long request: its centred 600 s.
+        assert_eq!(
+            window(&hhz, Some(NOW - 2000.0), Some(NOW)),
+            (Some(NOW - 1300.0), Some(NOW - 700.0))
+        );
+        // A short one as it is, even where there is no data.
+        assert_eq!(
+            window(&hhz, Some(NOW + 10.0), Some(NOW + 70.0)),
+            (Some(NOW + 10.0), Some(NOW + 70.0))
+        );
+        // Exactly 600 s is not cut.
+        assert_eq!(
+            window(&hhz, Some(NOW - 600.0), Some(NOW)),
+            (Some(NOW - 600.0), Some(NOW))
+        );
+        // Without a valid request: the buffer's centred 600 s.
+        for (t0, t1) in [
+            (None, None),
+            (Some(NOW), Some(NOW - 10.0)),
+            (Some(f64::NAN), Some(NOW)),
+            (Some(NOW - 10.0), None),
+        ] {
+            assert_eq!(
+                window(&hhz, t0, t1),
+                (Some(NOW - 800.0), Some(NOW - 200.0)),
+                "{t0:?} {t1:?}"
+            );
+        }
+        // A short buffer as it is; no buffer, no window.
+        assert_eq!(
+            window(&hhn, None, None),
+            (Some(NOW - 100.0), Some(NOW - 50.0))
+        );
+        assert_eq!(window(&snap("HHE"), None, None), (None, None));
+        assert_eq!(
+            window(&snap("HHE"), Some(NOW - 10.0), Some(NOW)),
+            (Some(NOW - 10.0), Some(NOW))
+        );
+    }
+
+    fn qc_traces(actor: &mut Actor, t0: Epoch, secs: usize) {
+        let n = |sta: &str, loc: &str, cha: &str| Nslc::new("QZ", sta, loc, cha);
+        let len = 20 * secs;
+        let channels = [
+            (n("DEAD", "", "HHZ"), vec![5.0; len]),
+            (n("DEAD", "", "HHN"), wave(len, 900.0)),
+            (n("MULTI", "10", "HNZ"), vec![12.0; len]),
+            (n("MULTI", "00", "BHZ"), wave(len, 1500.0)),
+            (n("MULTI", "00", "BHN"), vec![1.0; len]),
+            (n("HORIZ", "", "HHN"), vec![3.0; len]),
+            (n("HORIZ", "", "HHE"), vec![4.0; len]),
+            (n("OK", "", "HHZ"), wave(len, 2000.0)),
+        ];
+        for (nslc, data) in channels {
+            insert(actor, &nslc, t0, 20.0, data);
+            actor.subscribed.push(nslc);
+        }
+        // Dead, but not subscribed: not judged.
+        insert(actor, &n("UNSUB", "", "HHZ"), t0, 20.0, vec![9.0; len]);
+        actor.subscribed.sort();
+    }
+
+    fn qc_event(rx: &Receiver<EngineEvent>) -> Option<(Vec<String>, Vec<String>)> {
+        let mut out = None;
+        for event in rx.try_iter() {
+            if let EngineEvent::StationQc { stations, channels } = event {
+                out = Some((
+                    stations
+                        .iter()
+                        .map(|s| format!("{} {}", s.station, s.reason))
+                        .collect(),
+                    channels
+                        .iter()
+                        .map(|c| format!("{} {}", c.nslc, c.reason))
+                        .collect(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Live: the last 180 s of the subscribed channels; the event is sent
+    /// when forced or when the flags change.
+    #[test]
+    fn station_qc_snapshot_live() {
+        let (mut actor, rx) = actor();
+        qc_traces(&mut actor, NOW - 300.0, 300);
+        actor.refresh_station_qc(false);
+        let want = (
+            vec![
+                "QZ.DEAD dead_channel".to_string(),
+                "QZ.HORIZ dead_channel".to_string(),
+            ],
+            vec![
+                "QZ.DEAD..HHZ dead_channel".to_string(),
+                "QZ.HORIZ..HHE dead_channel".to_string(),
+                "QZ.HORIZ..HHN dead_channel".to_string(),
+                "QZ.MULTI.00.BHN dead_channel".to_string(),
+                "QZ.MULTI.10.HNZ dead_channel".to_string(),
+            ],
+        );
+        assert_eq!(qc_event(&rx), Some(want.clone()));
+        actor.refresh_station_qc(false);
+        assert_eq!(qc_event(&rx), None, "nothing changed");
+        actor.refresh_station_qc(true);
+        assert_eq!(qc_event(&rx), Some(want));
+
+        // The flags equal the two scans of the last 180 s.
+        let mut traces = Vec::new();
+        for nslc in &actor.subscribed {
+            traces.extend(actor.store.extract(nslc, NOW - 180.0, NOW));
+        }
+        let stations: Vec<StationQcIssue> = qn_pipeline::qc::scan_station_qc(&traces)
+            .into_iter()
+            .map(|(sid, issue)| StationQcIssue {
+                station: sid.to_string(),
+                reason: issue.code().to_string(),
+            })
+            .collect();
+        let channels: Vec<ChannelQcIssue> = qn_pipeline::qc::scan_channel_qc(&traces)
+            .into_iter()
+            .map(|(nslc, issue)| ChannelQcIssue {
+                nslc: nslc.to_string(),
+                reason: issue.code().to_string(),
+            })
+            .collect();
+        assert_eq!(actor.last_station_qc, stations);
+        assert_eq!(actor.last_channel_qc, channels);
+    }
+
+    /// Offline: the file span, cut to its centred 600 s when longer; no
+    /// span, no scan.
+    #[test]
+    fn station_qc_snapshot_offline() {
+        let (mut actor, rx) = actor();
+        actor.offline_mode = true;
+        actor.refresh_station_qc(true);
+        assert_eq!(qc_event(&rx), None, "no span yet");
+
+        let s0 = NOW - 1000.0;
+        // Dead for the first 400 s, then healthy after a 10 s gap: the
+        // centred window [s0 + 200, s0 + 800] holds more healthy record.
+        let edge = Nslc::new("QZ", "EDGE", "", "HHZ");
+        insert(&mut actor, &edge, s0, 20.0, vec![6.0; 20 * 400]);
+        insert(&mut actor, &edge, s0 + 410.0, 20.0, wave(20 * 590, 700.0));
+        actor.subscribed.push(edge);
+        actor.offline_span = Some((s0, NOW));
+        actor.refresh_station_qc(true);
+        assert_eq!(qc_event(&rx), Some((Vec::new(), Vec::new())));
+
+        // A 600 s span is scanned whole: more dead record than healthy.
+        actor.offline_span = Some((s0, s0 + 600.0));
+        actor.refresh_station_qc(false);
+        assert_eq!(
+            qc_event(&rx),
+            Some((
+                vec!["QZ.EDGE dead_channel".to_string()],
+                vec!["QZ.EDGE..HHZ dead_channel".to_string()]
+            ))
+        );
     }
 }
