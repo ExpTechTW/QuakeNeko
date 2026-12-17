@@ -126,7 +126,7 @@ QuakeNeko/
 │   ├── qn-dsp/          # DSP (Butterworth, FFT, response removal, Wood-Anderson)
 │   ├── qn-mseed/        # MiniSEED 2/3 parser
 │   ├── qn-net/          # SeedLink, FDSN (StationXML / Dataselect / Event), SNTP
-│   ├── qn-picker/       # PhaseNet ONNX & STA/LTA phase pickers
+│   ├── qn-picker/       # PhaseNet ONNX phase picker
 │   ├── qn-velocity/     # 1-D & 3-D (TW-PS-H14) travel-time engine
 │   ├── qn-locate/       # Grid associator & HYPO71 / Geiger locator
 │   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md calculators

@@ -1,9 +1,9 @@
 # QuakeNeko
 
 A modern, Swarm-like seismic waveform viewer and earthquake locator in Rust:
-real-time IRIS streaming (SeedLink / FDSN), manual and automatic (STA/LTA+AIC,
-PhaseNet ETHZ) P/S picking, HYPO71-style location in 1-D or 3-D velocity
-models, magnitudes, i18n, deep customisation. GUI: Tauri 2 desktop app with a
+real-time IRIS streaming (SeedLink / FDSN), manual and automatic (PhaseNet
+ETHZ) P/S picking, HYPO71-style location in 1-D or 3-D velocity models,
+magnitudes, i18n, deep customisation. GUI: Tauri 2 desktop app with a
 React frontend (`apps/desktop`).
 
 ## Crates (`crates/`)
@@ -17,7 +17,7 @@ React frontend (`apps/desktop`).
 | `qn-magnitude` | ML (Shin 1993, CWA), Mw, Mpd — ported from `../gdms-eq/internal/magnitude` |
 | `qn-velocity` | 1-D layered (HYPO71), 3-D TW-PS-H14 fast-marching tables, station terms — ported from `../gdms-eq/internal/{velmodel,tt3d}` |
 | `qn-locate` | HYPO71-style Geiger location (HypoGo `geiger` port, `../HypoGo`), quality A–D |
-| `qn-picker` | STA/LTA+AIC picker; PhaseNet ETHZ 100 Hz via `tract-onnx` — ported from `../gdms-eq/internal/picker` |
+| `qn-picker` | PhaseNet ETHZ 100 Hz via `tract-onnx` (the only automatic picker), first-motion polarity, arrival SNR — ported from `../gdms-eq/internal/picker` |
 | `qn-pipeline` | glue the app's real backend calls: 3-C grouping, parallel auto-picking, association (gdms-eq `assoc` port), locate with model registry (1-D / 3-D with background table builds), magnitudes, RESP parsing, HYPO71/JSON export |
 | `qn-engine` | application core. No GUI or Tauri dependency; the desktop shell calls into it |
 | `quakeneko-desktop` (`apps/desktop/src-tauri`) | the app (binary): Tauri 2 shell around `qn-engine` — commands, windows, tray, updater; the React frontend is `apps/desktop/src` |

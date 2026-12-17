@@ -46,11 +46,6 @@ export function modelChoices(t: Translate): { value: string; label: string }[] {
   return MODELS.map((item) => ({ value: item.value, label: t(item.labelKey) }))
 }
 
-export const METHODS = [
-  { value: "phasenet", label: "AI" },
-  { value: "sta_lta", label: "STA/LTA" },
-] as const
-
 /** Localized label for a pick method (hides internal ML model branding). */
 export function formatPickMethod(method: string, t: Translate): string {
   const lower = method.trim().toLowerCase()
@@ -531,7 +526,6 @@ function compare(a: number, b: number): number {
  */
 export function autoPickCommand(
   view: { rows: { nslc: string }[]; window: TimeWindow },
-  method: string,
   now: number
 ): { cmd: EventCommand } | { reason: MessageView } {
   const channels = view.rows.flatMap((row) => {
@@ -545,5 +539,5 @@ export function autoPickCommand(
     return { reason: { key: "event.autopick_no_clock", args: {} } }
   }
   const { t0, t1 } = windowEdges(view.window, now)
-  return { cmd: { type: "auto_pick", method, channels, t0, t1 } }
+  return { cmd: { type: "auto_pick", channels, t0, t1 } }
 }

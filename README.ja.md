@@ -126,7 +126,7 @@ QuakeNeko/
 │   ├── qn-dsp/          # 信号処理（Butterworth, FFT, 計器特性除去, Wood-Anderson）
 │   ├── qn-mseed/        # MiniSEED 2/3 パーサー
 │   ├── qn-net/          # SeedLink、FDSN（StationXML / Dataselect / Event）、SNTP
-│   ├── qn-picker/       # PhaseNet ONNX・STA/LTA 自動検測器
+│   ├── qn-picker/       # PhaseNet ONNX 自動検測器
 │   ├── qn-velocity/     # 1 次元・3 次元（TW-PS-H14）走時計算エンジン
 │   ├── qn-locate/       # グリッド関連付け・HYPO71 / Geiger 震源決定
 │   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md 計算

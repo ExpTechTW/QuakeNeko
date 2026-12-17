@@ -66,10 +66,10 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use qn_core::{Epoch, Nslc, Station, StationId, Trace};
 use qn_net::{FdsnClient, SeedLinkConn, SeedLinkEvent, SeedLinkHandle, WaveServerClient};
-use qn_picker::Picker;
+use qn_picker::PhaseNet;
 use qn_pipeline::models::{ModelRegistry, TableProgress};
 
-use crate::event::{EventSession, MessageView, PickMethod, RowUpdate, TableView};
+use crate::event::{EventSession, MessageView, RowUpdate, TableView};
 use crate::helicorder::Helicorders;
 use crate::monitor::{MonitorJob, MonitorOutcome, MonitorRuntime};
 use crate::shared::TableRegistry;
@@ -126,10 +126,9 @@ enum Msg {
         id: u64,
         result: AnalysisResult,
     },
-    /// The job thread loaded a picker. Cached for the next auto-pick.
+    /// The job thread loaded PhaseNet. Cached for the next auto-pick.
     PickerReady {
-        method: PickMethod,
-        picker: Arc<Picker>,
+        picker: Arc<PhaseNet>,
     },
     RenderReport {
         theme: qn_report::Theme,
@@ -333,8 +332,7 @@ struct Actor {
     /// [`crate::SharedState::tables`], so every engine shares each station's
     /// build (docs/STATE.md D24), or a private one without shared state.
     table_registry: TableRegistry,
-    phasenet: Option<Arc<Picker>>,
-    stalta: Option<Arc<Picker>>,
+    phasenet: Option<Arc<PhaseNet>>,
     catalog: CatalogState,
     monitor: MonitorRuntime,
     monitor_tx: Sender<MonitorJob>,
@@ -426,7 +424,6 @@ impl Actor {
             tables: None,
             table_registry,
             phasenet: None,
-            stalta: None,
             catalog: CatalogState::new(),
             monitor: MonitorRuntime::new(),
             monitor_tx: unbounded().0,
@@ -577,7 +574,7 @@ impl Actor {
                 update,
             } => self.on_analysis_row(id, &station, update),
             Msg::AnalysisDone { id, result } => self.on_analysis_done(id, result),
-            Msg::PickerReady { method, picker } => self.store_picker(method, picker),
+            Msg::PickerReady { picker } => self.store_picker(picker),
             Msg::Coverage {
                 nslc,
                 t0,
@@ -746,16 +743,11 @@ impl Actor {
                 let applied = self.session.redo();
                 self.finish_history(applied, MessageView::new("event.nothing_to_redo"));
             }
-            EngineCommand::AutoPick {
-                method,
-                channels,
-                t0,
-                t1,
-            } => {
+            EngineCommand::AutoPick { channels, t0, t1 } => {
                 if self.refuse_if_busy() {
                     return;
                 }
-                self.auto_pick(method, channels, t0, t1);
+                self.auto_pick(channels, t0, t1);
             }
             EngineCommand::Locate {
                 model,

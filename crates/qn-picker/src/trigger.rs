@@ -1,8 +1,6 @@
-//! Characteristic functions and triggers: ObsPy-equivalent STA/LTA, trigger
-//! on/off detection and Maeda's direct AIC, plus the peak extraction PhaseNet
-//! picks with (gdms-eq `peaks`).
+//! Triggers: ObsPy-equivalent on/off detection and the peak extraction
+//! PhaseNet picks with (gdms-eq `peaks`).
 
-use crate::error::{PickerError, Result};
 use std::collections::VecDeque;
 
 /// Trigger on/off detection — `obspy.signal.trigger.trigger_onset(c, on, off)`
@@ -68,131 +66,6 @@ pub fn trigger_onset(c: &[f64], on: f64, off: f64) -> Vec<(usize, usize)> {
         };
         out.push((o as usize, f as usize));
     }
-    out
-}
-
-/// Classic STA/LTA — `obspy.signal.trigger.classic_sta_lta(x, nsta, nlta)`:
-/// the mean of `x²` over the last `nsta` samples over its mean over the last
-/// `nlta`, both windows ending at the sample. The first `nlta − 1` values are 0
-/// and an LTA below the smallest positive normal `f64` is clamped to it.
-///
-/// Errors when `nsta` or `nlta` is 0 or `x` is shorter than `nlta` (ObsPy
-/// raises there too).
-pub fn classic_sta_lta(x: &[f64], nsta: usize, nlta: usize) -> Result<Vec<f64>> {
-    if nsta == 0 || nlta == 0 {
-        return Err(PickerError::InvalidArgument(format!(
-            "STA/LTA lengths must be positive (nsta {nsta}, nlta {nlta})"
-        )));
-    }
-    if x.len() < nlta {
-        return Err(PickerError::InvalidArgument(format!(
-            "STA/LTA needs at least nlta = {nlta} samples, have {}",
-            x.len()
-        )));
-    }
-    let mut out = vec![0.0; x.len()];
-    let (mut sta, mut lta) = (0.0, 0.0);
-    let inv_nsta = 1.0 / nsta as f64;
-    let ratio_scale = nlta as f64 * inv_nsta;
-    let min_lta = f64::MIN_POSITIVE * nlta as f64;
-    for i in 0..x.len() {
-        let sq = x[i] * x[i];
-        sta += sq;
-        lta += sq;
-        if i >= nsta {
-            let old = x[i - nsta];
-            sta -= old * old;
-        }
-        if i >= nlta {
-            let old = x[i - nlta];
-            lta -= old * old;
-        }
-        if i + 1 >= nlta {
-            // (sta / nsta) / (lta / nlta) == (sta * (nlta / nsta)) / lta: 1 div instead of 3.
-            out[i] = if lta > min_lta {
-                (sta * ratio_scale) / lta
-            } else {
-                (sta * inv_nsta) / f64::MIN_POSITIVE
-            };
-        }
-    }
-    Ok(out)
-}
-
-/// Recursive STA/LTA — `obspy.signal.trigger.recursive_sta_lta(x, nsta, nlta)`
-/// (Withers et al. 1998): exponential averages of `x²` with weights `1/nsta`
-/// and `1/nlta`; the first `nlta` values are 0.
-///
-/// Errors when `nsta` or `nlta` is 0.
-pub fn recursive_sta_lta(x: &[f64], nsta: usize, nlta: usize) -> Result<Vec<f64>> {
-    if nsta == 0 || nlta == 0 {
-        return Err(PickerError::InvalidArgument(format!(
-            "STA/LTA lengths must be positive (nsta {nsta}, nlta {nlta})"
-        )));
-    }
-    let csta = 1.0 / nsta as f64;
-    let clta = 1.0 / nlta as f64;
-    let (icsta, iclta) = (1.0 - csta, 1.0 - clta);
-    let (mut sta, mut lta) = (0.0, f64::MIN_POSITIVE);
-    let mut out = vec![0.0; x.len()];
-    for i in 1..x.len() {
-        let sq = x[i] * x[i];
-        sta = csta * sq + icsta * sta;
-        lta = clta * sq + iclta * lta;
-        if i >= nlta {
-            out[i] = sta / lta;
-        }
-    }
-    Ok(out)
-}
-
-/// Maeda's (1985) direct AIC — `obspy.signal.trigger.aic_simple(x)`:
-///
-/// `AIC(k) = k·ln Var(x[..k]) + (n − k − 1)·ln Var(x[k..])` for `k = 1 … n−1`,
-/// written at index `k − 1`, with the last value repeated so the output has
-/// `n` samples. As in ObsPy, the left term is left out at `k = 1` and the right
-/// term at `k = n − 1` (a one-sample variance); a zero variance elsewhere gives
-/// `−∞`. Fewer than three samples give zeros. The minimum marks the onset: the
-/// split where the two sides are best explained as two different stationary
-/// processes.
-pub fn aic_simple(x: &[f64]) -> Vec<f64> {
-    let n = x.len();
-    if n <= 2 {
-        return vec![0.0; n];
-    }
-    // Shift by the mean so the running moments do not cancel catastrophically.
-    let mu = x.iter().sum::<f64>() / n as f64;
-    let (mut s1, mut q1) = (0.0, 0.0);
-    let (mut s2, mut q2) = x.iter().fold((0.0, 0.0), |(s, q), &v| {
-        let d = v - mu;
-        (s + d, q + d * d)
-    });
-    // q/m - (s/m)^2 == (q - s*s*inv_m) * inv_m: 1 division instead of 2.
-    let var = |s: f64, q: f64, m: f64| {
-        let inv_m = 1.0 / m;
-        ((q - s * s * inv_m) * inv_m).max(0.0)
-    };
-    let mut out = vec![0.0; n];
-    for k in 1..n {
-        let d = x[k - 1] - mu;
-        s1 += d;
-        q1 += d * d;
-        s2 -= d;
-        q2 -= d * d;
-        let left = if k > 1 {
-            k as f64 * var(s1, q1, k as f64).ln()
-        } else {
-            0.0
-        };
-        let r = n - k - 1;
-        let right = if r > 0 {
-            r as f64 * var(s2, q2, (n - k) as f64).ln()
-        } else {
-            0.0
-        };
-        out[k - 1] = left + right;
-    }
-    out[n - 1] = out[n - 2];
     out
 }
 
@@ -342,14 +215,6 @@ mod tests {
         serde_json::from_slice(&std::fs::read(fixture(rel)).expect("fixture")).expect("json")
     }
 
-    fn rel_diff(a: &[f64], b: &[f64]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs() / y.abs().max(1e-12))
-            .fold(0.0, f64::max)
-    }
-
     #[test]
     fn trigger_onset_hand_made() {
         let c = [0.0, 0.5, 0.6, 0.2, 0.1, 0.7, 0.4, 0.4, 0.0];
@@ -400,100 +265,6 @@ mod tests {
                 assert!((g.prob - w["prob"].as_f64().expect("prob")).abs() < 1e-15);
             }
         }
-    }
-
-    #[test]
-    fn trigger_matches_obspy() {
-        let x = read_f64("obspy/stalta_in.f64");
-        let t = json("obspy/trigger.json");
-        let pairs = |v: &serde_json::Value| -> Vec<(usize, usize)> {
-            v.as_array()
-                .expect("array")
-                .iter()
-                .map(|p| {
-                    (
-                        p[0].as_u64().expect("on") as usize,
-                        p[1].as_u64().expect("off") as usize,
-                    )
-                })
-                .collect()
-        };
-        let c = classic_sta_lta(&x, 50, 500).expect("sta/lta");
-        assert_eq!(trigger_onset(&c, 3.0, 1.5), pairs(&t["classic_50_500"]));
-        let r = recursive_sta_lta(&x, 50, 500).expect("sta/lta");
-        assert_eq!(trigger_onset(&r, 3.0, 1.5), pairs(&t["recursive_50_500"]));
-        let c = classic_sta_lta(&x, 100, 1000).expect("sta/lta");
-        assert_eq!(trigger_onset(&c, 2.5, 1.0), pairs(&t["classic_100_1000"]));
-    }
-
-    #[test]
-    fn sta_lta_matches_obspy() {
-        let x = read_f64("obspy/stalta_in.f64");
-        let c = classic_sta_lta(&x, 50, 500).expect("sta/lta");
-        assert!(rel_diff(&c, &read_f64("obspy/classic_50_500.f64")) < 1e-9);
-        let c = classic_sta_lta(&x, 100, 1000).expect("sta/lta");
-        assert!(rel_diff(&c, &read_f64("obspy/classic_100_1000.f64")) < 1e-9);
-        let r = recursive_sta_lta(&x, 50, 500).expect("sta/lta");
-        assert!(rel_diff(&r, &read_f64("obspy/recursive_50_500.f64")) < 1e-9);
-        // Real broadband counts (EAH Z, first 6000 samples).
-        let raw = crate::dsp::tests::read_i32("station/EAH.i32");
-        let z: Vec<f64> = raw[..6000].iter().map(|&v| v as f64).collect();
-        let c = classic_sta_lta(&z, 50, 500).expect("sta/lta");
-        assert!(rel_diff(&c, &read_f64("obspy/real_classic_50_500.f64")) < 1e-9);
-        let r = recursive_sta_lta(&z, 50, 500).expect("sta/lta");
-        assert!(rel_diff(&r, &read_f64("obspy/real_recursive_50_500.f64")) < 1e-9);
-    }
-
-    #[test]
-    fn sta_lta_edges() {
-        assert!(classic_sta_lta(&[1.0; 10], 0, 5).is_err());
-        assert!(classic_sta_lta(&[1.0; 10], 2, 0).is_err());
-        assert!(classic_sta_lta(&[1.0; 4], 2, 5).is_err());
-        assert!(recursive_sta_lta(&[1.0; 4], 0, 5).is_err());
-        let c = classic_sta_lta(&[2.0; 10], 2, 5).expect("ok");
-        assert_eq!(&c[..4], &[0.0; 4]);
-        assert!(c[4..].iter().all(|v| (v - 1.0).abs() < 1e-12));
-        let z = classic_sta_lta(&[0.0; 10], 2, 5).expect("ok");
-        assert!(z.iter().all(|&v| v == 0.0));
-        let r = recursive_sta_lta(&[1.0; 10], 2, 5).expect("ok");
-        assert_eq!(&r[..5], &[0.0; 5]);
-        assert!(recursive_sta_lta(&[], 2, 5).expect("ok").is_empty());
-    }
-
-    #[test]
-    fn aic_matches_obspy() {
-        let x = read_f64("obspy/aic_in.f64");
-        let got = aic_simple(&x);
-        let want = read_f64("obspy/aic_out.f64");
-        assert!(rel_diff(&got, &want) < 1e-9, "{}", rel_diff(&got, &want));
-        let meta = json("obspy/meta.json");
-        let small_in: Vec<f64> = meta["aic_small"]["in"]
-            .as_array()
-            .expect("in")
-            .iter()
-            .map(|v| v.as_f64().expect("f64"))
-            .collect();
-        let small_out: Vec<f64> = meta["aic_small"]["out"]
-            .as_array()
-            .expect("out")
-            .iter()
-            .map(|v| v.as_f64().expect("f64"))
-            .collect();
-        assert!(rel_diff(&aic_simple(&small_in), &small_out) < 1e-12);
-        assert_eq!(aic_simple(&[1.0, 2.0]), vec![0.0, 0.0]);
-        assert!(aic_simple(&[]).is_empty());
-        let c = aic_simple(&[3.0; 6]);
-        assert!(c[1].is_infinite() && c[1] < 0.0);
-        // the minimum sits at a variance change
-        let mut s: Vec<f64> = (0..200).map(|i| ((i * 7919) % 13) as f64 * 0.1).collect();
-        for (i, v) in s.iter_mut().enumerate().skip(120) {
-            *v += if i % 2 == 0 { 30.0 } else { -30.0 };
-        }
-        let a = aic_simple(&s);
-        let imin = (0..a.len() - 1)
-            .min_by(|&i, &j| a[i].total_cmp(&a[j]))
-            .expect("min");
-        assert!((119..=121).contains(&imin), "{imin}");
     }
 
     #[test]

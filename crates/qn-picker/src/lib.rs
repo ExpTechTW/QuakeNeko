@@ -1,9 +1,9 @@
 //! Automatic P/S picking for QuakeNeko: PhaseNet ETHZ (a neural network, via
-//! `tract-onnx`) and a classic STA/LTA + AIC picker.
+//! `tract-onnx`), with first-motion polarity and arrival SNR.
 //!
-//! Both are ports of, or modelled on, the Go service `gdms-eq`
-//! (`internal/picker`, `internal/focal`) and checked against it, against
-//! SeisBench/onnxruntime and against ObsPy (see `tests/fixtures/README.md`).
+//! A port of the Go service `gdms-eq` (`internal/picker`, `internal/focal`),
+//! checked against it and against SeisBench/onnxruntime (see
+//! `tests/fixtures/README.md`).
 //!
 //! ```no_run
 //! use qn_picker::{PhaseNet, PhaseNetConfig, ThreeComponent};
@@ -16,26 +16,22 @@
 //! # Ok::<(), qn_picker::PickerError>(())
 //! ```
 //!
-//! Each call is single-threaded; every picker is `Send + Sync`, so an
+//! Each call is single-threaded; [`PhaseNet`] is `Send + Sync`, so an
 //! application parallelises over stations.
 
 mod dsp;
 pub mod error;
 pub mod input;
 pub mod phasenet;
-pub mod picker;
 pub mod polarity;
 pub mod snr;
-pub mod stalta;
 pub mod stream;
 pub mod trigger;
 
 pub use error::{PickerError, Result};
 pub use input::ThreeComponent;
 pub use phasenet::{Curves, PhaseNet, PhaseNetConfig, PhaseNetOutput, RunStats, Stacking};
-pub use picker::Picker;
 pub use polarity::{FirstMotion, FirstMotionStatus, first_motion, repick_aic};
 pub use snr::arrival_snr;
-pub use stalta::{StaLtaConfig, StaLtaKind, StaLtaPicker};
 pub use stream::{StreamOutput, StreamState};
-pub use trigger::{aic_simple, classic_sta_lta, recursive_sta_lta, trigger_onset};
+pub use trigger::trigger_onset;

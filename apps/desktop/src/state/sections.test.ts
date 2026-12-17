@@ -33,7 +33,6 @@ const general: GeneralPrefs = {
 }
 
 const locate: LocatePrefs = {
-  method: "sta_lta",
   model: "tw_ps_h14",
   stationTerms: false,
 }
@@ -145,7 +144,6 @@ it("gives the store's field names", () => {
     hardware_acceleration: true,
   })
   expect(toSection("locate", locate)).toEqual({
-    method: locate.method,
     model: locate.model,
     station_terms: false,
   })

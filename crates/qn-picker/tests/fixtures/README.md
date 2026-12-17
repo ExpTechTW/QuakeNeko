@@ -1,9 +1,9 @@
 # qn-picker test fixtures
 
 Golden data that pin `qn-picker` against its references: the Go service
-`gdms-eq` (whose picker this crate ports), SeisBench / onnxruntime (the model)
-and ObsPy (STA/LTA, trigger, AIC). Everything is little-endian raw binary
-(`.f32`, `.f64`, `.i32`) plus small JSON. Total ≈ 1.9 MB.
+`gdms-eq` (whose picker this crate ports) and SeisBench / onnxruntime (the
+model). Everything is little-endian raw binary (`.f32`, `.f64`, `.i32`) plus
+small JSON. Total ≈ 1.6 MB.
 
 All files were produced on 2026-11-07 by the scripts in `gen/`, run from a
 scratch directory outside the repo with
@@ -17,7 +17,6 @@ zstd -dc ../gdms-eq/20260928_18_borehole.mseed.zst > $S/borehole.mseed
 export SEISBENCH_CACHE_ROOT=$S/sbcache          # PhaseNet "ethz" v2 is downloaded once
 python -I $FX/gen/make_station_fixtures.py $S/surface.mseed $S/borehole.mseed $FX
 python -I $FX/gen/make_model_fixtures.py  $FX     # needs station/ECB.*
-python -I $FX/gen/make_obspy_fixtures.py  $FX     # needs station/EAH.*
 cp $FX/gen/go/* $S/go/ && (cd $S/go && go run . $FX/go)
 ```
 
@@ -90,14 +89,3 @@ whitespace/comment-insensitive diff against `internal/dsp/dsp.go`,
 Rust agreement: coefficients ≤ 1e-15, filters ≤ 1e-9, resampling ≤ 1e-12,
 triggers/peaks/onsets/repicks exact.
 
-## `obspy/` — ObsPy reference (unit tests in src/trigger.rs)
-
-| file | content |
-|---|---|
-| `stalta_in.f64` | 6000 samples at 100 Hz: `default_rng(1)` noise ×10 + a Ricker (5 Hz) at 20 s + a 4 Hz decaying burst at 35 s |
-| `classic_50_500.f64`, `classic_100_1000.f64`, `recursive_50_500.f64` | `classic_sta_lta` / `recursive_sta_lta` (the C versions) |
-| `trigger.json` | `trigger_onset` of those with (3, 1.5) and (2.5, 1.0) |
-| `aic_in.f64`, `aic_out.f64` | `aic_simple` on `stalta_in[1500:2500]`; `meta.json` also holds `aic_simple([1,2,3])` |
-| `real_classic_50_500.f64`, `real_recursive_50_500.f64` | the same on `station/EAH.i32` row Z, first 6000 samples, as float64 |
-
-Rust agreement: relative ≤ 1e-9 (asserted), triggers identical.

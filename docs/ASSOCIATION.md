@@ -198,8 +198,8 @@ terms are skipped.
 triggers". It is the sum over counting sites (a station alone is its own site) of:
 
 1. *Triggered, time.* For each phase φ with an associated pick at time `t` and
-   PhaseNet probability `q` (manual and STA/LTA picks use their weight-derived
-   probability, as `assoc.rs` does):
+   PhaseNet probability `q` (manual picks use their weight-derived probability,
+   as `assoc.rs` does):
 
    `ℓt = log( q·f(t − τφ) / rate[s][φ] + (1 − q) )`
 

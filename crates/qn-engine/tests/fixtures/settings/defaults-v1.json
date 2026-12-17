@@ -87,7 +87,6 @@
     "locate": {
       "schema": 1,
       "data": {
-        "method": "phasenet",
         "model": "taiwan_h14_1d",
         "station_terms": true
       }

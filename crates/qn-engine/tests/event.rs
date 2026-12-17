@@ -13,8 +13,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{
     DisplayOptions, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
-    EventView, ExportFormat, FetchLimits, ManualClock, PickMethod, RowKind, RowSpec, RowState,
-    SavedEventsView, TimeWindow, ViewportSpec, decode_frame,
+    EventView, ExportFormat, FetchLimits, ManualClock, RowKind, RowSpec, RowState, SavedEventsView,
+    TimeWindow, ViewportSpec, decode_frame,
 };
 
 use common::{HttpReply, MockHttp, MockSeedlink, fixture, sl_packets, warm_gf_store};
@@ -342,7 +342,6 @@ fn autopick_waits_for_the_archive_instead_of_failing() {
     // Ends well before `now`. An empty reply inside `empty_near_secs` of the
     // clock is reported as still loading, so this window has to be older.
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: vec![channel.clone()],
         t0: 1_000.0,
         t1: 2_000.0,
@@ -535,7 +534,6 @@ fn autopick_waits_for_every_archive_chunk_of_the_scope() {
     assert_eq!(verticals.len(), 8);
     let (t0, t1) = (nov8(49, 30.0), nov8(52, 0.0));
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::PhaseNet,
         channels: verticals,
         t0,
         t1,
@@ -726,7 +724,6 @@ fn the_loading_count_never_goes_back_when_near_now_gaps_are_rechecked() {
     )))
     .unwrap();
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: channels.clone(),
         t0: nov8(52, 0.0),
         t1: nov8(56, 0.0),
@@ -807,7 +804,6 @@ fn a_live_scope_does_not_wait_for_a_channel_without_data() {
     picked.push(dead.clone());
     // What the page sends for a live 150 s window: it ends at the engine's now.
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::PhaseNet,
         channels: picked,
         t0: now - 150.0,
         t1: now,
@@ -901,7 +897,6 @@ fn a_live_scope_does_not_wait_for_the_latency_tail_with_a_running_clock() {
     let now = clock.now();
     let started = Instant::now();
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: channels.clone(),
         t0: now - 300.0,
         t1: now,
@@ -965,7 +960,6 @@ fn autopick_waits_for_stations_while_discovery_runs() {
     )))
     .unwrap();
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: channels.clone(),
         t0: nov8(47, 0.0),
         t1: nov8(54, 0.0),
@@ -1128,7 +1122,6 @@ fn event_20261108_1350_through_engine_commands() {
     )))
     .unwrap();
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::PhaseNet,
         channels: channels.clone(),
         t0: nov8(47, 0.0),
         t1: nov8(54, 0.0),
@@ -1239,7 +1232,6 @@ fn event_20261108_1350_through_engine_commands() {
     // Picking a quiet window keeps the edited event and all its picks, and
     // makes that window the scope.
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::PhaseNet,
         channels: channels.clone(),
         t0: nov8(47, 0.0),
         t1: nov8(49, 30.0),
@@ -1447,7 +1439,6 @@ fn locked_commands() -> Vec<(&'static str, EngineCommand)> {
         (
             "autopick",
             EngineCommand::AutoPick {
-                method: PickMethod::StaLta,
                 channels: vec![nslc.clone()],
                 t0: 1_000.0,
                 t1: 1_100.0,
@@ -1755,7 +1746,6 @@ fn auto_pick_scopes_every_component_and_keeps_manual_picks() {
         "a manual pick brings its instrument's components"
     );
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: vec![Nslc::new("TW", "NACB", "", "BHZ")],
         t0: 1_000.0,
         t1: 2_000.0,
@@ -1778,7 +1768,6 @@ fn auto_pick_scopes_every_component_and_keeps_manual_picks() {
 
     // A window in the future is clamped so it ends at now.
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: vec![Nslc::new("TW", "NACB", "", "BHZ")],
         t0: 20_000.0,
         t1: 20_500.0,
@@ -1792,7 +1781,6 @@ fn auto_pick_scopes_every_component_and_keeps_manual_picks() {
     assert_eq!(clamped.scope.unwrap().t0, 9_500.0);
     eng.send(EngineCommand::CancelJob).unwrap();
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::StaLta,
         channels: Vec::new(),
         t0: 1_000.0,
         t1: 2_000.0,
@@ -2157,7 +2145,6 @@ fn read_heads_follow_the_picker_station_by_station() {
     bench
         .eng
         .send(EngineCommand::AutoPick {
-            method: PickMethod::PhaseNet,
             channels: bench.verticals.clone(),
             t0,
             t1,
@@ -2306,7 +2293,6 @@ fn cancel_stops_the_read_heads() {
     bench
         .eng
         .send(EngineCommand::AutoPick {
-            method: PickMethod::PhaseNet,
             channels: bench.verticals.clone(),
             t0,
             t1,
@@ -2359,46 +2345,6 @@ fn cancel_stops_the_read_heads() {
             assert!(view.progress.is_none(), "{:?}", view.progress);
         }
     }
-    bench.eng.shutdown();
-}
-
-/// STA/LTA has no read position: its rows run and finish without `t`.
-#[test]
-fn stalta_rows_have_no_read_position() {
-    let bench = heads_bench(Duration::ZERO);
-    let (t0, t1) = (nov8(HEADS_T0.0, HEADS_T0.1), nov8(HEADS_T1.0, HEADS_T1.1));
-    bench
-        .eng
-        .send(EngineCommand::AutoPick {
-            method: PickMethod::StaLta,
-            channels: bench.verticals.clone(),
-            t0,
-            t1,
-        })
-        .unwrap();
-    let views = autopick_views(&bench.events, Duration::from_secs(120));
-    let picking: Vec<&qn_engine::ProgressView> = views
-        .iter()
-        .filter_map(|view| view.progress.as_ref())
-        .filter(|progress| progress.stage == "picking")
-        .collect();
-    assert!(!picking.is_empty());
-    assert!(
-        picking
-            .iter()
-            .flat_map(|progress| &progress.rows)
-            .all(|row| row.t.is_none()),
-        "STA/LTA reported a position"
-    );
-    let last = picking.last().unwrap();
-    assert_eq!(last.done, last.total);
-    assert!(
-        last.rows
-            .iter()
-            .all(|row| row.state == RowState::Done || row.station == "TW.BADB"),
-        "{:?}",
-        last.rows
-    );
     bench.eng.shutdown();
 }
 
@@ -2528,7 +2474,6 @@ impl TwoQuakes {
     fn autopick(&self) -> EventView {
         self.eng
             .send(EngineCommand::AutoPick {
-                method: PickMethod::PhaseNet,
                 channels: self.verticals.clone(),
                 t0: nov8(47, 0.0),
                 t1: nov8(47, 0.0) + 2.0 * self.shift,
@@ -2785,7 +2730,6 @@ fn a_catalogue_event_takes_the_auto_picks_of_its_earthquake() {
         .cloned()
         .collect();
     eng.send(EngineCommand::AutoPick {
-        method: PickMethod::PhaseNet,
         channels: verticals,
         t0: reference_time - 30.0,
         t1: reference_time + 150.0,

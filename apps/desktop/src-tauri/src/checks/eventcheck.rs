@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use qn_core::Nslc;
-use qn_engine::{EngineCommand, PickMethod, decode_frame, taiwan_bhz};
+use qn_engine::{EngineCommand, decode_frame, taiwan_bhz};
 use serde_json::Value;
 use tauri::Manager;
 
@@ -374,7 +374,6 @@ fn run_eventcheck(shell: &Shell) -> i32 {
         shell,
         "autopick",
         EngineCommand::AutoPick {
-            method: PickMethod::PhaseNet,
             channels: event_channels(),
             t0,
             t1,

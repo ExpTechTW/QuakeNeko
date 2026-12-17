@@ -474,7 +474,7 @@ const INSPECTOR_EVENT = eventView({
       source: "phasenet",
     }),
     eventPick("TW.YULB..BHZ", "P", LIVE_T0 + 14.2, { weight: 1 }),
-    eventPick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "sta_lta" }),
+    eventPick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "phasenet" }),
   ],
   prerequisites: READY,
   origin: locatedOrigin({

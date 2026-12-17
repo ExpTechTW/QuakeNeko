@@ -201,7 +201,6 @@ export type EventCommand =
    */
   | {
       type: "auto_pick"
-      method: string
       channels: Nslc[]
       t0: number
       t1: number
@@ -241,7 +240,7 @@ export interface PickItem {
   polarity: string
   /** "Manual" or "Automatic". */
   source: string
-  /** "PhaseNet", "STA/LTA" or "manual". */
+  /** "PhaseNet" or "manual" (or another model's name). */
   method: string
   /** Model probability for automatic picks (0-1). */
   probability: number | null
@@ -491,7 +490,7 @@ export interface ProgressRow {
   /**
    * How far the engine has really read this station: the end (epoch s) of
    * the last PhaseNet window it finished. Null when the stage has no time
-   * position (STA/LTA, magnitudes) or nothing is finished yet.
+   * position (magnitudes) or nothing is finished yet.
    */
   t: number | null
   /** The failure text when `state` is `failed`. */
@@ -827,7 +826,7 @@ export interface ConfigView {
   }
   /** What the engine accepted. */
   monitor: MonitorSettings
-  locate: { method: string; model: string; station_terms: boolean }
+  locate: { model: string; station_terms: boolean }
   display: DisplaySettings
   /** Keyed by NSLC, upper-case, with an empty location as `--`. */
   channel_prefs: Record<string, ChannelPrefs>
@@ -952,8 +951,8 @@ export type BackupSummary =
       window_s: number
       notify_magnitude: number
     }
-  /** Pick method and velocity model ids. */
-  | { kind: "locate"; method: string; model: string; station_terms: boolean }
+  /** Velocity model id. */
+  | { kind: "locate"; model: string; station_terms: boolean }
   | {
       kind: "display"
       density: Density
@@ -1210,7 +1209,7 @@ export function defaultConfigView(): ConfigView {
     subscriptions: { pinned: [], unpinned: [] },
     stations: { history_selection: [], picker_mode: "map", favourites: [] },
     monitor: { ...DEFAULT_MONITOR_SETTINGS, exclude: [] },
-    locate: { method: "phasenet", model: "taiwan_h14_1d", station_terms: true },
+    locate: { model: "taiwan_h14_1d", station_terms: true },
     display: {
       density: "compact",
       pick_display: "all",
@@ -1527,7 +1526,6 @@ function backupSummary(
     case "locate":
       return {
         kind: "locate",
-        method: pick(data.method, defaults.locate.method),
         model: pick(data.model, defaults.locate.model),
         station_terms: pick(data.station_terms, defaults.locate.station_terms),
       }

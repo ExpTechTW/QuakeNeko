@@ -148,7 +148,6 @@ fn write_event(out: &mut String, e: &Event, n: usize) {
         }
         let (mode, method) = match &p.source {
             PickSource::Manual => ("manual", None),
-            PickSource::StaLta => ("automatic", Some("sta_lta_aic".to_owned())),
             PickSource::Ml(m) => ("automatic", Some(rid(m))),
         };
         if let Some(m) = method {

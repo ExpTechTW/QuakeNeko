@@ -19,7 +19,6 @@ import {
 } from "./helpers-event.ts"
 import { openWave } from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
-import { settingsSent, storedSettings, storeSettings } from "./helpers-prefs.ts"
 
 /**
  * 挑選 (docs/DESIGN.md, "Event panel (right)"): the pick table of the
@@ -53,7 +52,7 @@ const YULB_P = pick("TW.YULB..BHZ", "P", LIVE_T0 + 33.25, {
 })
 const TATO_P = pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 35, {
   ...AUTO,
-  method: "STA/LTA",
+  method: "PhaseNet",
 })
 const PICKS: EventView["picks"] = [NACB_P, NACB_S, YULB_P, TATO_P]
 
@@ -253,7 +252,7 @@ test("the table lists 站 震相 時間 極性 權重 殘差 in the display zone
   )
   await expect(row(page, TATO_P)).toHaveAttribute(
     "title",
-    "IU.TATO.00.BHZ · 自動 (STA/LTA —)"
+    "IU.TATO.00.BHZ · 自動 (AI 挑選 —)"
   )
   const phaseColor = (item: { id: string }) =>
     row(page, item)
@@ -429,34 +428,28 @@ test("polarity and weight cells cycle, ✕ deletes, and undo / redo sit in the h
   expect(await commandsOf(page, "redo")).toHaveLength(1)
 })
 
-test("auto-pick in the wave toolbar sends the wave rows and window on screen with the chosen method", async ({
+// PhaseNet is the only picker: there is no method to choose.
+test("auto-pick in the wave toolbar sends the wave rows and window on screen", async ({
   page,
 }) => {
   await openManual(page)
   await pushEvent(page, event())
   await showPicks(page)
   const auto = page.locator("[data-wave-toolbar] [data-action=autopick]")
-  const method = page.locator("[data-event-panel] [data-choice=method]")
   await expect(auto).toHaveText("自動挑選")
   await expect(auto).toHaveAttribute(
     "title",
     "用波形窗格目前的 8 列與畫面上的時間窗自動挑選"
   )
-  await expect(method).toHaveText("AI 挑選")
+  await expect(page.locator("[data-choice=method]")).toHaveCount(0)
   await auto.click()
   expect(await commandsOf(page, "auto_pick")).toEqual([
     {
       type: "auto_pick",
-      method: "phasenet",
       channels: DEFAULT_ROWS.map(nslc),
       ...FILE,
     },
   ])
-
-  await method.click()
-  await page.locator("[data-choice-item=sta_lta]").click()
-  await expect(method).toHaveAttribute("data-value", "sta_lta")
-  await expect(method).toHaveText("STA/LTA")
 
   // Remove a wave row: auto-pick follows what is on screen.
   await removeRow(page, "TW.NACB..BHZ")
@@ -467,34 +460,9 @@ test("auto-pick in the wave toolbar sends the wave rows and window on screen wit
   await auto.click()
   expect((await commandsOf(page, "auto_pick")).at(-1)).toEqual({
     type: "auto_pick",
-    method: "sta_lta",
     channels: DEFAULT_ROWS.filter((item) => item !== "TW.NACB..BHZ").map(nslc),
     ...FILE,
   })
-})
-
-// docs/DESIGN.md:247: the auto-pick method is remembered. It is the
-// engine's `locate.method`, shared by every window and outliving them
-// (docs/STATE.md P12). Only the manual window offers it
-// (src/event/PicksSection.tsx); a new manual window starts from the stored
-// method.
-test("the auto-pick method is remembered across reloads", async ({ page }) => {
-  await openManual(page)
-  await showPicks(page)
-  const method = page.locator("[data-event-panel] [data-choice=method]")
-  await method.click()
-  await page.locator("[data-choice-item=sta_lta]").click()
-  await expect(method).toHaveAttribute("data-value", "sta_lta")
-  expect(await settingsSent(page, "locate")).toEqual([{ method: "sta_lta" }])
-  const saved = (await storedSettings(page)).locate
-  expect(saved.method).toBe("sta_lta")
-
-  // A new page starts a fresh mock engine; the shell sends it the store.
-  await openManual(page)
-  await showPicks(page)
-  await expect(method).toHaveAttribute("data-value", "phasenet")
-  await storeSettings(page, { type: "set", section: "locate", patch: saved })
-  await expect(method).toHaveAttribute("data-value", "sta_lta")
 })
 
 test("auto-pick says why it cannot run without wave rows", async ({ page }) => {

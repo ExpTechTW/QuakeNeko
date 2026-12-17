@@ -1,6 +1,6 @@
 [package]
 name = "qn-picker"
-description = "Automatic P/S picking: STA/LTA+AIC and PhaseNet (ETHZ)"
+description = "Automatic P/S picking with PhaseNet (ETHZ)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -77,8 +77,6 @@ impl Onset {
 pub enum PickSource {
     #[default]
     Manual,
-    /// Classic STA/LTA trigger refined by AIC.
-    StaLta,
     /// A neural-network picker, named by model (e.g. `"PhaseNet ETHZ"`).
     Ml(String),
 }
@@ -100,8 +98,8 @@ pub struct Pick {
     /// Model probability for ML picks (0–1).
     pub probability: Option<f32>,
     /// Signal-to-noise ratio the automatic picker measured at the pick
-    /// (PhaseNet: 1–8 Hz RMS of the 3 s after over the 9.5 s before; STA/LTA:
-    /// its own onset SNR). `None` for manual picks, which are never gated on it.
+    /// (PhaseNet: 1–8 Hz RMS of the 3 s after over the 9.5 s before). `None`
+    /// for manual picks, which are never gated on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snr: Option<f32>,
 }

@@ -49,8 +49,6 @@ use crate::spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO
 
 /// Largest `keybindings` or `workspace` document, as compact JSON.
 pub const APP_SECTION_MAX_BYTES: usize = 1 << 20;
-/// Pick methods the engine knows (`locate.method`).
-pub const PICK_METHODS: [&str; 2] = ["phasenet", "sta_lta"];
 /// `display.row_height_px` range, CSS px.
 pub const ROW_HEIGHT_RANGE: (u32, u32) = (16, 2000);
 /// Longest `display.startup_span_s`, s.
@@ -1368,12 +1366,10 @@ impl ConfigSection for MonitorSection {
 
 // ------------------------------------------------------------------ locate
 
-/// Picking and location choices (format 4.7).
+/// Location choices (format 4.7).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocateSettings {
-    /// One of [`PICK_METHODS`].
-    pub method: String,
     /// A bundled velocity model id (see [`model_ids`]).
     pub model: String,
     pub station_terms: bool,
@@ -1382,7 +1378,6 @@ pub struct LocateSettings {
 impl Default for LocateSettings {
     fn default() -> Self {
         LocateSettings {
-            method: "phasenet".into(),
             model: "taiwan_h14_1d".into(),
             station_terms: true,
         }
@@ -1405,7 +1400,6 @@ impl JsonDocument for LocateSettings {
 impl ConfigSection for LocateSettings {
     fn backup_summary(&self) -> SectionSummary {
         SectionSummary::Locate {
-            method: self.method.clone(),
             model: self.model.clone(),
             station_terms: self.station_terms,
         }
@@ -1413,16 +1407,6 @@ impl ConfigSection for LocateSettings {
 
     fn rules(&self) -> Vec<Problem> {
         let mut out = Vec::new();
-        if !PICK_METHODS.contains(&self.method.as_str()) {
-            out.push(invalid(
-                "method",
-                format!(
-                    "{:?} is not a picker method this build knows ({})",
-                    self.method,
-                    PICK_METHODS.join(", ")
-                ),
-            ));
-        }
         let models = model_ids();
         if !models.contains(&self.model.as_str()) {
             out.push(invalid(

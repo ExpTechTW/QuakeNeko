@@ -219,7 +219,6 @@ export function formatBackupSummary(
       })
     case "locate":
       return fill(t("backup.summary.locate"), {
-        method: summary.method,
         model: summary.model,
         terms: summary.station_terms
           ? t("backup.summary.station_terms_on")

@@ -28,14 +28,6 @@ const RMS_UNRELIABLE_S: f64 = 3.0;
 pub const SCOPE_PICK_PRE_S: f64 = 60.0;
 /// A manual pick widens the scope to end this long after the last pick.
 pub const SCOPE_PICK_POST_S: f64 = 120.0;
-/// Which picker [`crate::EngineCommand::AutoPick`] runs. PhaseNet is the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PickMethod {
-    StaLta,
-    #[default]
-    PhaseNet,
-}
-
 /// What the engine loads data for, and what auto-pick and magnitudes use.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
@@ -301,15 +293,14 @@ fn polarity_name(polarity: Polarity) -> &'static str {
 fn source_name(source: &PickSource) -> &'static str {
     match source {
         PickSource::Manual => "Manual",
-        PickSource::StaLta | PickSource::Ml(_) => "Automatic",
+        PickSource::Ml(_) => "Automatic",
     }
 }
 
-/// `manual`, `STA/LTA`, `PhaseNet` (any PhaseNet export), or the model's name.
+/// `manual`, `PhaseNet` (any PhaseNet export), or the model's name.
 fn method_name(source: &PickSource) -> String {
     match source {
         PickSource::Manual => "manual".into(),
-        PickSource::StaLta => "STA/LTA".into(),
         PickSource::Ml(name) if name.starts_with("PhaseNet") => "PhaseNet".into(),
         PickSource::Ml(name) => name.clone(),
     }
@@ -342,7 +333,7 @@ pub struct ProgressRow {
     pub state: RowState,
     /// How far the picker has really read this station: the end (epoch s)
     /// of the last PhaseNet window it finished, inside the scope. `None`
-    /// before the first window and for STA/LTA, which has no position.
+    /// before the first window.
     pub t: Option<f64>,
     /// The picker's error when `state` is `failed`.
     pub error: Option<String>,
@@ -466,7 +457,7 @@ pub struct PickItem {
     pub polarity: String,
     /// `Manual` or `Automatic`.
     pub source: String,
-    /// `PhaseNet`, `STA/LTA` or `manual`.
+    /// `PhaseNet` or `manual` (or another model's name).
     pub method: String,
     pub probability: Option<f64>,
 }
@@ -717,7 +708,7 @@ pub struct EventSession {
     associated: Option<usize>,
     tables: TableView,
     /// Set while [`crate::EngineCommand::AutoPick`] is waiting on the store.
-    pub autopick: Option<PickMethod>,
+    pub autopick: bool,
     /// Set while [`crate::EngineCommand::ComputeMagnitudes`] is waiting on the store.
     pub magnitudes_waiting: bool,
     /// [`Self::overlay`] at this [`Self::revision`]: built on first use,
@@ -1211,7 +1202,7 @@ impl EventSession {
 
     /// Drops the running-job flags without touching picks or the origin.
     pub fn stop_running(&mut self) {
-        self.autopick = None;
+        self.autopick = false;
         self.magnitudes_waiting = false;
         self.pending = None;
         self.progress = None;
@@ -1235,7 +1226,7 @@ impl EventSession {
     }
 
     pub fn fail(&mut self, message: MessageView) {
-        self.autopick = None;
+        self.autopick = false;
         self.magnitudes_waiting = false;
         self.pending = None;
         self.progress = None;
@@ -1275,7 +1266,7 @@ impl EventSession {
     /// which scope channels had no data (`missing`, the `_missing` keys with
     /// `channels`) when there were any.
     pub fn apply_auto(&mut self, outcome: AutoOutcome, missing: &[Nslc]) {
-        self.autopick = None;
+        self.autopick = false;
         self.pending = None;
         self.progress = None;
         let AutoOutcome { workspace, summary } = outcome;
@@ -3157,9 +3148,11 @@ mod tests {
     #[test]
     fn methods_name_the_picker() {
         assert_eq!(source_name(&PickSource::Manual), "Manual");
-        assert_eq!(source_name(&PickSource::StaLta), "Automatic");
+        assert_eq!(
+            source_name(&PickSource::Ml("PhaseNet ETHZ".into())),
+            "Automatic"
+        );
         assert_eq!(method_name(&PickSource::Manual), "manual");
-        assert_eq!(method_name(&PickSource::StaLta), "STA/LTA");
         assert_eq!(
             method_name(&PickSource::Ml("PhaseNet ETHZ".into())),
             "PhaseNet"
@@ -3567,7 +3560,7 @@ mod tests {
             });
         }
         overlay_step(s, "flags", |s| {
-            s.autopick = Some(PickMethod::StaLta);
+            s.autopick = true;
             s.magnitudes_waiting = true;
         });
         overlay_step(s, "mark_saved", |s| {

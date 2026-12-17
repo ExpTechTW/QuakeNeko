@@ -6,8 +6,8 @@ use std::sync::Arc;
 use qn_core::{Epoch, Nslc, Phase, Pick};
 
 use crate::event::{
-    EditResult, EventSession, MessageView, PickMethod, Reference, SCOPE_PICK_POST_S,
-    SCOPE_PICK_PRE_S, Scope, nearest_station_channels, with_all_components,
+    EditResult, EventSession, MessageView, Reference, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, Scope,
+    nearest_station_channels, with_all_components,
 };
 use crate::saved::{ExportFormat, SavedEventsView};
 use crate::time_axis::TimeView;
@@ -291,13 +291,7 @@ impl Actor {
         }
     }
 
-    pub(super) fn auto_pick(
-        &mut self,
-        method: PickMethod,
-        channels: Vec<Nslc>,
-        t0: Epoch,
-        t1: Epoch,
-    ) {
+    pub(super) fn auto_pick(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
         if channels.is_empty() {
             self.fail(MessageView::new("event.no_channels"));
             return;
@@ -317,7 +311,7 @@ impl Actor {
         }));
         self.sync_scope();
         self.scope_settled.clear();
-        self.session.autopick = Some(method);
+        self.session.autopick = true;
         // Every branch of the pump emits the event, scope included.
         self.pump_waiting();
     }
@@ -667,15 +661,10 @@ mod tests {
     #[test]
     fn auto_pick_without_channels_or_a_finite_window_fails() {
         let (mut actor, rx) = actor();
-        actor.session.autopick = Some(PickMethod::StaLta);
-        actor.auto_pick(PickMethod::StaLta, Vec::new(), NOW - 60.0, NOW);
-        assert!(actor.session.autopick.is_none(), "a failure ends the job");
-        actor.auto_pick(
-            PickMethod::StaLta,
-            vec![Nslc::new("TW", "NACB", "", "BHZ")],
-            f64::NAN,
-            NOW,
-        );
+        actor.session.autopick = true;
+        actor.auto_pick(Vec::new(), NOW - 60.0, NOW);
+        assert!(!actor.session.autopick, "a failure ends the job");
+        actor.auto_pick(vec![Nslc::new("TW", "NACB", "", "BHZ")], f64::NAN, NOW);
         assert_eq!(
             sent(&rx),
             (

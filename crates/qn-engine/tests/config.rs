@@ -319,10 +319,9 @@ fn every_section_rule_is_checked() {
         ("monitor", json!({ "sound": "yes" }), vec![(Val, "sound")]),
         ("monitor", json!({ "exclude": ["TW.ELD", "not a code"] }), vec![(Val, "exclude[1]")]),
         // locate
-        ("locate", json!({ "method": "sta_lta", "model": "tw_ps_h14", "station_terms": false }), vec![]),
+        ("locate", json!({ "model": "tw_ps_h14", "station_terms": false }), vec![]),
         ("locate", json!({ "model": "taiwan_1d" }), vec![]),
         ("locate", json!({ "model": "swarm_default" }), vec![]),
-        ("locate", json!({ "method": "magic" }), vec![(Val, "method")]),
         ("locate", json!({ "model": "iasp91" }), vec![(Val, "model")]),
         ("locate", json!({ "model": "Taiwan H14 1-D" }), vec![(Val, "model")]),
         // display

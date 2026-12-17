@@ -9,11 +9,8 @@
 //!    grid, each preprocessed from 20 s before it and run once, picks
 //!    committed one window plus 3 s behind the data, so the picks do not
 //!    depend on the cycle's cadence and none sits at the start of a cut. A
-//!    gap or time going backwards restarts the stream at the new data.
-//!    STA/LTA keeps each instrument's picked intervals instead and runs over
-//!    the unpicked data, starting [`MonitorConfig::pick_lead_s`] before them
-//!    (a backfilled hole is picked too). New picks merge into the
-//!    [`PickPool`]: the same station and phase within
+//!    gap or time going backwards restarts the stream at the new data. New
+//!    picks merge into the [`PickPool`]: the same station and phase within
 //!    [`MonitorConfig::dedupe_s`] is one pick, the higher probability kept;
 //!    picks older than [`MonitorConfig::pool_keep_s`] are dropped.
 //! 2. *Close.* Open events whose origin time is before `now − window_s`
@@ -57,7 +54,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use qn_core::traveltime::{Source, TravelTimeModel};
 use qn_core::{Epoch, Event, Magnitude, Origin, Phase, Pick, StationId, Trace};
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, measure_cmt};
-use qn_picker::{PhaseNet, Picker, StreamState};
+use qn_picker::{PhaseNet, StreamState};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +63,7 @@ pub use tracker::Tracker;
 pub use xml::{auto_event_xml, parse_auto_event_xml};
 
 use crate::assoc::{AssocConfig, AssocGrid, AssocStation};
-use crate::autopick::{AutoPickConfig, PickControl, auto_pick_with};
+use crate::autopick::{AutoPickConfig, PickControl};
 use crate::error::{PipelineError, Result};
 use crate::grouping::{GroupConfig, Instrument, group_traces};
 use crate::likelihood::EvidenceSource;
@@ -76,9 +73,8 @@ use crate::stations::{StationIndex, receiver_id};
 use crate::workflow::{AutoLocateConfig, Judgement, associate_and_judge};
 
 /// The monitor's settings. The defaults are the design's: a 15 s cycle, a
-/// 240 s association window, STA/LTA restarted 30 s before its unpicked data
-/// (PhaseNet streams on its own grid), a 10 min pick pool, and the default grouping, picking and
-/// location settings — except that a
+/// 240 s association window, a 10 min pick pool, and the default grouping,
+/// picking and location settings — except that a
 /// monitor station needs a horizontal (`group.vertical_only` false) and no
 /// coverage of a fixed window (`group.min_coverage` 0: the live store's
 /// extent is the window).
@@ -90,10 +86,6 @@ pub struct MonitorConfig {
     /// Association window ending at `now`, s; events whose origin time is
     /// older are final. Default 240.
     pub window_s: f64,
-    /// How far before each instrument's unpicked data STA/LTA restarts, s.
-    /// Default 30. PhaseNet ignores it: its stream has its own 20 s pre-roll
-    /// ([`qn_picker::stream::STREAM_PREROLL_S`]).
-    pub pick_lead_s: f64,
     /// How long picks stay in the pool, s. Default 600.
     pub pool_keep_s: f64,
     /// Picks of one station and phase this close (s) are one pick. Default
@@ -127,7 +119,6 @@ impl Default for MonitorConfig {
         Self {
             step_s: 15.0,
             window_s: 240.0,
-            pick_lead_s: 30.0,
             pool_keep_s: 600.0,
             dedupe_s: 0.5,
             match_share: 0.5,
@@ -149,8 +140,8 @@ impl Default for MonitorConfig {
 
 impl MonitorConfig {
     /// Checks the monitor's own values: durations finite and positive (the
-    /// lead and dedupe interval may be 0), the pool at least as long as the
-    /// window, `match_share` in (0, 1], `withdraw_after` ≥ 1.
+    /// dedupe interval and the match distances may be 0), the pool at least
+    /// as long as the window, `match_share` in (0, 1], `withdraw_after` ≥ 1.
     pub fn validate(&self) -> Result<()> {
         let bad = |what: String| Err(PipelineError::InvalidInput(what));
         for (name, v) in [
@@ -163,7 +154,6 @@ impl MonitorConfig {
             }
         }
         for (name, v) in [
-            ("pick_lead_s", self.pick_lead_s),
             ("dedupe_s", self.dedupe_s),
             ("match_dt_s", self.match_dt_s),
             ("match_km", self.match_km),
@@ -315,8 +305,7 @@ pub struct StepReport {
     pub changes: Vec<EventChange>,
     /// Instruments with data (one per station).
     pub instruments: usize,
-    /// Instruments the picker ran on: PhaseNet those that ran at least one
-    /// new window, STA/LTA those with new data.
+    /// Instruments PhaseNet ran at least one new window on.
     pub instruments_picked: usize,
     /// Picks new to the pool (not merged into one already there).
     pub picks_added: usize,
@@ -386,10 +375,6 @@ pub struct Monitor {
     /// PhaseNet, per instrument (`NET.STA.LOC.BAND`): its place in the stream
     /// (anchor, commit point, the windows it still needs).
     streams: HashMap<String, StreamState>,
-    /// STA/LTA, per instrument: merged intervals already picked, so live
-    /// data advance incrementally and a backfilled hole inside the window is
-    /// picked too.
-    picked: HashMap<String, Vec<(Epoch, Epoch)>>,
     /// Cached association grid so cycles do not rebuild 920k 1-D ray traces
     /// + 41k × N_sta travel times on every tick.
     cached_grid: Option<CachedGrid>,
@@ -455,26 +440,11 @@ fn segment(inst: &Instrument) -> Option<(Epoch, Epoch)> {
     segments(inst).into_iter().last()
 }
 
-/// `inst` cut to `[t0, t1]` (`None` when its vertical has nothing there).
-fn cut(inst: &Instrument, t0: Epoch, t1: Epoch) -> Option<Instrument> {
-    let c = &inst.components;
-    let z = c.z.slice(t0, t1)?;
-    let n = c.n.as_ref().and_then(|t| t.slice(t0, t1));
-    let e = c.e.as_ref().and_then(|t| t.slice(t0, t1));
-    Some(Instrument {
-        station: inst.station.clone(),
-        location: inst.location.clone(),
-        band: inst.band.clone(),
-        components: qn_picker::ThreeComponent::new(z, n, e),
-        coverage: 1.0,
-    })
-}
-
 /// One instrument's PhaseNet stream over its live data: the committed picks
 /// (empty after a flood, see [`AutoPickConfig::max_p_per_station`]), the
 /// windows run, and the error if it failed. Reports progress to `control`
-/// as [`auto_pick_with`] does: started when its first new window runs, the
-/// read head at each window's end, finished or failed after.
+/// as [`crate::autopick::auto_pick_with`] does: started when its first new
+/// window runs, the read head at each window's end, finished or failed after.
 fn stream_one(
     pn: &PhaseNet,
     inst: &Instrument,
@@ -537,7 +507,6 @@ impl Monitor {
             cfg,
             tracker: Tracker::new(),
             streams: HashMap::new(),
-            picked: HashMap::new(),
             cached_grid: None,
             gf_store_path: None,
             gf_store: None,
@@ -585,17 +554,17 @@ impl Monitor {
 
     /// One cycle at `now` (epoch s) over the caller's live `traces` (any
     /// channels, several segments each, gaps allowed; typically the last
-    /// `window_s + pick_lead_s`). `stations` locate the picks (and carry the
-    /// responses magnitudes need); `model` is the association and location
-    /// model. See the module docs for what a cycle does. Errors on a
-    /// non-finite `now` and when association fails (a bad model or grid);
-    /// a station whose picker fails is skipped and logged.
+    /// `window_s` and a lead of half a minute or so). `stations` locate the
+    /// picks (and carry the responses magnitudes need); `model` is the
+    /// association and location model. See the module docs for what a cycle
+    /// does. Errors on a non-finite `now` and when association fails (a bad
+    /// model or grid); a station whose picker fails is skipped and logged.
     pub fn step(
         &mut self,
         now: Epoch,
         traces: &[Trace],
         stations: &StationIndex,
-        picker: &Picker,
+        picker: &PhaseNet,
         model: &ResolvedModel,
     ) -> Result<StepReport> {
         self.step_with_control(now, traces, stations, picker, model, None)
@@ -608,7 +577,7 @@ impl Monitor {
         now: Epoch,
         traces: &[Trace],
         stations: &StationIndex,
-        picker: &Picker,
+        picker: &PhaseNet,
         model: &ResolvedModel,
         control: Option<&PickControl<'_>>,
     ) -> Result<StepReport> {
@@ -620,7 +589,7 @@ impl Monitor {
         }
 
         // 1. Pick.
-        let picked = self.pick(now, traces, stations, picker, control)?;
+        let picked = self.pick(now, traces, picker, control)?;
         self.note_data(now, picked.first_data);
 
         // 2. Events whose origin left the window are final.
@@ -651,16 +620,13 @@ impl Monitor {
         })
     }
 
-    /// Step 1 of a cycle: groups `traces` into instruments, picks each one's
-    /// new data and merges the picks into the pool. PhaseNet streams each
-    /// instrument on its grid; STA/LTA runs over each instrument's unpicked
-    /// data (tail growth and any backfilled hole inside the window).
+    /// Step 1 of a cycle: groups `traces` into instruments, streams each one
+    /// through PhaseNet on its grid and merges the picks into the pool.
     fn pick(
         &mut self,
         now: Epoch,
         traces: &[Trace],
-        stations: &StationIndex,
-        picker: &Picker,
+        picker: &PhaseNet,
         control: Option<&PickControl<'_>>,
     ) -> Result<PickPhase> {
         let cfg = &self.cfg;
@@ -668,7 +634,6 @@ impl Monitor {
         let mut live = 0;
         let mut first_data = f64::INFINITY;
         let mut seen = HashSet::new();
-        let mut to_pick = Vec::new();
         let mut to_stream = Vec::new();
         let mut instruments_picked = 0;
         let mut station_ends: Vec<(StationId, Epoch)> = Vec::new();
@@ -689,78 +654,41 @@ impl Monitor {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            if matches!(picker, Picker::PhaseNet(_)) {
-                let state = self.streams.remove(&key).unwrap_or_default();
-                to_stream.push((key, inst, state));
-                continue;
-            }
-            let tol = 1.5 / inst.components.z.rate;
-            let entry = self.picked.entry(key).or_default();
-            pool::evict_intervals_before(entry, pool_horizon);
-            let spans = pool::unpicked_spans(entry, &segs, cfg.pick_lead_s, 0.0, tol);
-            let mut added_for_inst = false;
-            for (t0, t1) in spans {
-                if let Some(c) = cut(inst, t0, t1) {
-                    to_pick.push(c);
-                    added_for_inst = true;
-                }
-            }
-            if added_for_inst {
-                instruments_picked += 1;
-            }
+            let state = self.streams.remove(&key).unwrap_or_default();
+            to_stream.push((key, inst, state));
         }
         // A station whose data stopped leaves; it restarts at its new data.
-        // (Only the running picker's state is kept.)
         self.streams.clear();
-        if matches!(picker, Picker::PhaseNet(_)) {
-            self.picked.clear();
-        } else {
-            self.picked.retain(|k, _| seen.contains(k));
-        }
         let mut new_picks = Vec::new();
-        if let Picker::PhaseNet(pn) = picker {
-            let total = to_stream.len();
-            let finished = AtomicUsize::new(0);
-            let streamed: Vec<_> = to_stream
-                .into_par_iter()
-                .map(|(key, inst, mut state)| {
-                    let cancelled = control
-                        .and_then(|c| c.cancel)
-                        .is_some_and(|flag| flag.load(Ordering::Acquire));
-                    let one = if cancelled {
-                        (Vec::new(), 0, None)
-                    } else {
-                        stream_one(pn, inst, &mut state, &cfg.pick, control)
-                    };
-                    let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(callback) = control.and_then(|c| c.on_station) {
-                        callback(done, total);
-                    }
-                    (key, inst, state, one)
-                })
-                .collect();
-            for (key, inst, state, (picks, windows, error)) in streamed {
-                if let Some(e) = error {
-                    log::warn!("monitor: {} not picked: {e}", inst.id());
+        let total = to_stream.len();
+        let finished = AtomicUsize::new(0);
+        let streamed: Vec<_> = to_stream
+            .into_par_iter()
+            .map(|(key, inst, mut state)| {
+                let cancelled = control
+                    .and_then(|c| c.cancel)
+                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                let one = if cancelled {
+                    (Vec::new(), 0, None)
+                } else {
+                    stream_one(picker, inst, &mut state, &cfg.pick, control)
+                };
+                let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(callback) = control.and_then(|c| c.on_station) {
+                    callback(done, total);
                 }
-                if windows > 0 {
-                    instruments_picked += 1;
-                }
-                new_picks.extend(picks);
-                self.streams.insert(key, state);
+                (key, inst, state, one)
+            })
+            .collect();
+        for (key, inst, state, (picks, windows, error)) in streamed {
+            if let Some(e) = error {
+                log::warn!("monitor: {} not picked: {e}", inst.id());
             }
-        } else {
-            let default_control = PickControl::default();
-            let c = control.unwrap_or(&default_control);
-            let picked = auto_pick_with(picker, &to_pick, Some(stations), None, &cfg.pick, c);
-            for s in picked.failures() {
-                log::warn!(
-                    "monitor: {} not picked: {}",
-                    s.instrument,
-                    s.error.as_deref().unwrap_or("")
-                );
+            if windows > 0 {
+                instruments_picked += 1;
             }
-            new_picks = picked.picks;
+            new_picks.extend(picks);
+            self.streams.insert(key, state);
         }
         let picks_added = self.pool.merge(new_picks);
         self.pool.evict_before(pool_horizon);
@@ -1089,14 +1017,8 @@ mod tests {
     fn defaults_and_validation() {
         let c = MonitorConfig::default();
         assert_eq!(
-            (
-                c.step_s,
-                c.window_s,
-                c.pick_lead_s,
-                c.pool_keep_s,
-                c.dedupe_s
-            ),
-            (15.0, 240.0, 30.0, 600.0, 0.5)
+            (c.step_s, c.window_s, c.pool_keep_s, c.dedupe_s),
+            (15.0, 240.0, 600.0, 0.5)
         );
         assert_eq!(
             (
@@ -1117,7 +1039,7 @@ mod tests {
         let bad: [fn(&mut MonitorConfig); 6] = [
             |c| c.window_s = 0.0,
             |c| c.step_s = f64::NAN,
-            |c| c.pick_lead_s = -1.0,
+            |c| c.dedupe_s = -1.0,
             |c| c.pool_keep_s = 100.0,
             |c| c.match_share = 0.0,
             |c| c.withdraw_after = 0,
@@ -1162,11 +1084,6 @@ mod tests {
         let (s, e) = segment(&i).unwrap();
         assert!((s - 4.0).abs() < 1e-9, "{s}");
         assert!((e - 8.99).abs() < 1e-9, "{e}");
-        let c = cut(&i, s, e).unwrap();
-        assert_eq!(c.components.z.len(), 500);
-        assert_eq!(c.components.n.as_ref().unwrap().len(), 500);
-        assert_eq!(c.components.e.as_ref().unwrap().start, 4.0);
-        assert!(cut(&i, 20.0, 30.0).is_none());
         // A component without data after the others: no common part.
         let late = inst(
             tr("HHZ", 0.0, vec![1.0; 100]),

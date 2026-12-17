@@ -351,7 +351,7 @@ than 1680 px, so one inspector column):
 │ · 1 站無資料         │ ▌20 Hz ±6k│               ¦ ¦                                              │   [計算規模]               │
 │                      │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~               │   ML 3.30 ±0.20 · 6 站     │
 │                      │  …        │                                                                │ ▾ 3 挑選 15                │
-│                      │           │ 03:42:55   03:43:25   03:43:55   03:44:25                      │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳ │
+│                      │           │ 03:42:55   03:43:25   03:43:55   03:44:25                      │  15 筆 · 8 站 ⟲ ⟳          │
 │                      │                                                                            │   NACB P 03:43:26.31 ▼ 0   │
 │                      │                                                                            │   …                        │
 │                      │                                                                            │   未關聯挑選 3 筆          │
@@ -386,7 +386,7 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
 │ 未儲存 ●  ‹ #1/2 ›                       ✕ 退出事件  ⋯  › │
 ├─────────────────────────────┬─────────────────────────────┤
 │ ▾ 1 摘要                    │ ▾ 3 挑選 15                 │
-│   ML 3.3 B (AB) ◎ ⧉ 分享    │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳  │
+│   ML 3.3 B (AB) ◎ ⧉ 分享    │  15 筆 · 8 站 ⟲ ⟳           │
 │   深度 12 km RMS 0.18 8P/7S │  NACB P 03:43:26.31 ▼ 0     │
 │ ▾ 2 規模                    │ ▾ 4 定位                    │
 │   [計算規模]                │   Taiwan H14 1-D ▾          │
@@ -631,8 +631,8 @@ reading, never a decorative sweep. The engine reports one entry per station in
 - `running` with `t`: the part up to `t` is at full brightness, the rest stays dimmed,
   and a 1 px accent line marks `t`. Stations are picked in parallel, so several heads
   move at once, each at its own real position, in steps of the windows actually done.
-- `running` without `t` (STA/LTA, or a row without a time axis: spectra, particle
-  motion): full brightness, a spinner in the label.
+- `running` without `t` (a row without a time axis: spectra, particle motion): full
+  brightness, a spinner in the label.
 - `done`: full brightness, no line. `failed`: the row stays dimmed (nothing was read),
   the label turns `--danger`, tooltip = error.
 Rows of stations the job does not touch stay dimmed. Stages without a station or time
@@ -699,8 +699,8 @@ unfolds it, and only the user folds it.
   - *1 摘要*: the origin card (magnitude, quality, time, lat/lon, depth, RMS, GAP, P/S
     counts and stations; map, copy, share; the catalogue reference), or `尚未定位`;
   - *2 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit;
-  - *3 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo,
-    redo and the auto-pick method, and `未關聯挑選 n 筆` under it;
+  - *3 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo
+    and redo, and `未關聯挑選 n 筆` under it;
   - *4 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner
     `挑選已變更，結果可能過時`, the location details and the arrivals. A pick edit still
     relocates by itself, but only after the locate inputs (picks, model, station terms) have
@@ -783,8 +783,7 @@ SeisComP's data model:
 - *Pick*:
   - `id`: engine-assigned, unique in the workspace, never reused;
   - channel, phase, time, uncertainty, weight, polarity, onset;
-  - `source` (manual / automatic), `method` (`PhaseNet`, `STA/LTA`, `manual`),
-    `probability`;
+  - `source` (manual / automatic), `method` (`PhaseNet`, `manual`), `probability`;
   - `event_id` (null = unassociated).
 - *Event*:
   - `id`, plus a display number `#n` in origin-time order (first pick time when it has no
@@ -803,8 +802,8 @@ SeisComP's data model:
   manual picks go to it, and Locate, magnitudes, Save and Export act on it.
 - Undo and redo snapshot the whole workspace: picks, events, current event.
 
-**Auto-pick** (`auto_pick{method, channels, t0, t1}`; the engine adds every component of
-each instrument). Stages: `loading`, `model`, `picking` (read heads), `associating`,
+**Auto-pick** (`auto_pick{channels, t0, t1}`; PhaseNet is the only picker; the engine adds
+every component of each instrument). Stages: `loading`, `model`, `picking` (read heads), `associating`,
 `locating`, `magnitudes`.
 1. *Pick*: every pick the picker reports, any number per channel.
 2. *Replace*: delete earlier automatic picks inside `[t0, t1]` on those channels that are
@@ -1074,7 +1073,7 @@ Fields marked (W) are the main window's `workspace` section (docs/SETTINGS_FORMA
 persist. Each save carries the `workspace` revision of the last load or save
 (`base_revision`); the engine refuses it when another window's import replaced the
 layout meanwhile, and the window loads the layout again. Preferences every window shares
-(locate method and model, row height, spectrogram, map base and layers, theme, locale,
+(locate model, row height, spectrogram, map base and layers, theme, locale,
 timezone, keybindings) are the
 `locate`, `display`, `channel_prefs`, `map`, `general` and `keybindings` sections
 (`src/state/prefs.ts`, `src/state/keybindings.ts`).

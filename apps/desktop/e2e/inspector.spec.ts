@@ -40,7 +40,7 @@ const PICKS = [
   pick("TW.NACB..BHZ", "P", LIVE_T0 + 12.345, { polarity: "up" }),
   pick("TW.NACB..BHN", "S", LIVE_T0 + 19.5, { weight: 2, source: "phasenet" }),
   pick("TW.YULB..BHZ", "P", LIVE_T0 + 14.2, { weight: 1 }),
-  pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "sta_lta" }),
+  pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "phasenet" }),
 ]
 
 const MAGNITUDES = [

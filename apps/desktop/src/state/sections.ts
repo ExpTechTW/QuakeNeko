@@ -38,7 +38,6 @@ export interface GeneralPrefs {
 
 /** `locate` in the page's camelCase. */
 export interface LocatePrefs {
-  method: string
   model: string
   stationTerms: boolean
 }
@@ -136,7 +135,6 @@ const FIELDS = {
     ["hardwareAcceleration", "hardware_acceleration"],
   ],
   locate: [
-    ["method", "method"],
     ["model", "model"],
     ["stationTerms", "station_terms"],
   ],

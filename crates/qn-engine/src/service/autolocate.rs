@@ -7,7 +7,6 @@ use qn_core::{Epoch, Trace};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_velocity::BundledModel;
 
-use crate::event::PickMethod;
 use crate::monitor::{
     CycleData, CycleJob, CycleKind, InFlight, MonitorJob, MonitorOutcome, ReplayPhase,
     cycle_traces, monitor_instruments, recent_picks, replay_requests,
@@ -197,7 +196,7 @@ impl Actor {
                 loaded,
             } => {
                 if let Some(picker) = loaded {
-                    self.store_picker(PickMethod::PhaseNet, picker);
+                    self.store_picker(picker);
                 }
                 let flight = self.monitor.in_flight.take().filter(|f| f.kind == kind);
                 if kind == CycleKind::Live {

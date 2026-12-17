@@ -129,7 +129,6 @@ fn parse_phase(s: &str) -> Option<Phase> {
 fn source_str(s: &PickSource) -> String {
     match s {
         PickSource::Manual => "manual".into(),
-        PickSource::StaLta => "stalta".into(),
         PickSource::Ml(name) => format!("ml:{name}"),
     }
 }
@@ -137,7 +136,6 @@ fn source_str(s: &PickSource) -> String {
 fn parse_source(s: &str) -> PickSource {
     match s.trim() {
         "manual" => PickSource::Manual,
-        "stalta" => PickSource::StaLta,
         other => {
             if let Some(name) = other.strip_prefix("ml:") {
                 PickSource::Ml(name.to_string())
@@ -877,7 +875,6 @@ fn write_pick(out: &mut String, base: &str, k: usize, p: &Pick, status: EventSta
     }
     let (mode, method) = match &p.source {
         PickSource::Manual => ("manual", None),
-        PickSource::StaLta => ("automatic", Some("sta_lta_aic".to_owned())),
         PickSource::Ml(m) => ("automatic", Some(rid(m))),
     };
     if let Some(m) = method {
@@ -2252,9 +2249,9 @@ mod tests {
     }
 
     /// Variants of [`sample_event`] for the pins: withdrawn with a verdict,
-    /// SNRs, a CMT-less magnitude list with NaN and an origin of NaN errors,
-    /// an open one without origin, magnitudes or revisions, and one with a
-    /// moment tensor.
+    /// SNRs, a pick by another model, a CMT-less magnitude list with NaN and
+    /// an origin of NaN errors, an open one without origin, magnitudes or
+    /// revisions, and one with a moment tensor.
     fn pin_events() -> Vec<AutoEvent> {
         let a = sample_event();
         let mut b = a.clone();
@@ -2268,7 +2265,7 @@ mod tests {
             }],
         });
         b.event.picks[0].snr = Some(7.25);
-        b.event.picks[1].source = PickSource::StaLta;
+        b.event.picks[1].source = PickSource::Ml("EQTransformer".into());
         b.event.picks[1].polarity = Polarity::Down;
         if let Some(o) = b.event.origin.as_mut() {
             o.erh_km = f64::NAN;
@@ -2338,7 +2335,7 @@ mod tests {
             got,
             [
                 (0x6a6c_bff2_5230_2970, 0x3ae7_3333_eddc_5b17),
-                (0x957f_e332_2fd0_d6e9, 0xe0bb_1a2a_ce63_f4c6),
+                (0xd16b_9315_3db3_775f, 0xb5f4_1dd8_9fd9_e048),
                 (0x2438_0be8_fa67_f7c9, 0xabea_d44c_0bd6_b510),
                 (0x1902_0c7a_81ec_6a57, 0x3ae7_3333_eddc_5b17),
             ],

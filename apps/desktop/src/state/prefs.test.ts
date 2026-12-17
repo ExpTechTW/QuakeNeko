@@ -123,8 +123,8 @@ describe("patches", () => {
     expect(
       locatePatch(view.locate, { model: "tw_ps_h14", station_terms: true })
     ).toEqual({ model: "tw_ps_h14" })
-    expect(locatePatch(view.locate, { method: "sta_lta" })).toEqual({
-      method: "sta_lta",
+    expect(locatePatch(view.locate, { station_terms: false })).toEqual({
+      station_terms: false,
     })
   })
 

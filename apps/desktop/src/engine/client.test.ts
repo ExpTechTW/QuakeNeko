@@ -119,7 +119,6 @@ it("records an event command", async () => {
   await engine.event({ type: "load_catalog_event", id: "us1" })
   await engine.event({
     type: "auto_pick",
-    method: "phasenet",
     channels: [nslc],
     t0: 10,
     t1: 20,
@@ -127,7 +126,7 @@ it("records an event command", async () => {
   await engine.event({ type: "cancel_job" })
   expect(engine.events).toEqual([
     { type: "load_catalog_event", id: "us1" },
-    { type: "auto_pick", method: "phasenet", channels: [nslc], t0: 10, t1: 20 },
+    { type: "auto_pick", channels: [nslc], t0: 10, t1: 20 },
     { type: "cancel_job" },
   ])
 })

@@ -73,7 +73,7 @@ const PICKS = [
     weight: 1,
     source: "phasenet",
   }),
-  pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "sta_lta" }),
+  pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "phasenet" }),
 ]
 
 const MAGNITUDES = [
@@ -1009,11 +1009,7 @@ test("the manual window remembers the velocity model and station terms", async (
     { station_terms: true },
   ])
   const saved = (await storedSettings(page)).locate
-  expect(saved).toEqual({
-    method: "phasenet",
-    model: "tw_ps_h14",
-    station_terms: true,
-  })
+  expect(saved).toEqual({ model: "tw_ps_h14", station_terms: true })
 
   // The next manual window gets the stored settings from the shell.
   await openManual(page)
@@ -1373,7 +1369,6 @@ test("a running job spins its action, locks edits, and leaves 新事件 enabled"
   await expect(row.locator("[data-pick-delete]")).toBeDisabled()
   await expect(page.locator("[data-action=undo]")).toBeDisabled()
   await expect(page.locator("[data-action=redo]")).toBeDisabled()
-  await expect(page.locator("[data-choice=method]")).toBeDisabled()
   await showSection(page, "locate")
   await expect(page.locator("[data-choice=model]")).toBeDisabled()
   await expect(page.locator("[data-station-terms]")).toBeDisabled()

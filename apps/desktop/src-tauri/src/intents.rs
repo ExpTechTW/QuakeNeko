@@ -1,45 +1,27 @@
 //! Event and monitor commands from the page, checked and mapped to engine commands.
 
 use qn_core::{Nslc, Phase, Polarity};
-use qn_engine::{EngineCommand, ExportFormat, MonitorSettings, PickMethod, validate_replay};
+use qn_engine::{EngineCommand, ExportFormat, MonitorSettings, validate_replay};
 use serde::Deserialize;
 
 /// Declares [`EventCommand`], the whitelist of event commands the page can
 /// send, and [`to_engine`]. Every variant listed here maps to the
-/// [`EngineCommand`] variant of the same name with the same fields;
-/// `AutoPick`, whose method is checked, is written out below.
+/// [`EngineCommand`] variant of the same name with the same fields.
 macro_rules! event_commands {
     ($($variant:ident $({ $($field:ident: $ty:ty),* $(,)? })?),* $(,)?) => {
-        /// Event commands the page can send. Pick methods are the two the engine runs.
+        /// Event commands the page can send.
         #[derive(Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         pub(crate) enum EventCommand {
             $($variant $({ $($field: $ty),* })?,)*
-            AutoPick {
-                method: String,
-                channels: Vec<Nslc>,
-                t0: f64,
-                t1: f64,
-            },
         }
 
-        pub(crate) fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
-            Ok(match cmd {
+        pub(crate) fn to_engine(cmd: EventCommand) -> EngineCommand {
+            match cmd {
                 $(EventCommand::$variant $({ $($field),* })? => {
                     EngineCommand::$variant $({ $($field),* })?
                 })*
-                EventCommand::AutoPick {
-                    method,
-                    channels,
-                    t0,
-                    t1,
-                } => EngineCommand::AutoPick {
-                    method: pick_method(&method)?,
-                    channels,
-                    t0,
-                    t1,
-                },
-            })
+            }
         }
     };
 }
@@ -61,6 +43,7 @@ event_commands! {
     ClearWorkspace,
     Undo,
     Redo,
+    AutoPick { channels: Vec<Nslc>, t0: f64, t1: f64 },
     Locate { model: String, station_terms: bool },
     ComputeMagnitudes,
     CancelJob,
@@ -71,15 +54,6 @@ event_commands! {
     ExportEvent { format: ExportFormat },
     ListSavedEvents,
     OpenAutoEvent { id: String },
-}
-
-/// The pick methods the engine runs, by the name the page sends.
-fn pick_method(name: &str) -> Result<PickMethod, String> {
-    match name {
-        "phasenet" => Ok(PickMethod::PhaseNet),
-        "sta_lta" => Ok(PickMethod::StaLta),
-        _ => Err(format!("unknown pick method {name}")),
-    }
 }
 
 /// Auto monitor commands (`MonitorCommand` in `src/engine/client.ts`).
@@ -134,7 +108,7 @@ mod tests {
 
     fn command(value: Value) -> EngineCommand {
         let parsed: EventCommand = serde_json::from_value(value).expect("command json");
-        to_engine(parsed).expect("known command")
+        to_engine(parsed)
     }
 
     #[test]
@@ -234,43 +208,21 @@ mod tests {
         assert_eq!(
             command(json!({
                 "type": "auto_pick",
-                "method": "phasenet",
                 "channels": [nslc()],
                 "t0": 10.0,
                 "t1": 20.0
             })),
             EngineCommand::AutoPick {
-                method: PickMethod::PhaseNet,
                 channels: vec![channel.clone()],
                 t0: 10.0,
                 t1: 20.0,
             }
         );
-        assert_eq!(
-            command(json!({
-                "type": "auto_pick",
-                "method": "sta_lta",
-                "channels": [],
-                "t0": 1.0,
-                "t1": 2.0
-            })),
-            EngineCommand::AutoPick {
-                method: PickMethod::StaLta,
-                channels: Vec::new(),
-                t0: 1.0,
-                t1: 2.0,
-            }
+        assert!(
+            serde_json::from_value::<EventCommand>(json!({"type": "auto_pick", "channels": []}))
+                .is_err(),
+            "the window is required"
         );
-        let unknown: EventCommand = serde_json::from_value(json!({
-            "type": "auto_pick",
-            "method": "aic",
-            "channels": [],
-            "t0": 1.0,
-            "t1": 2.0
-        }))
-        .unwrap();
-        let err = to_engine(unknown).unwrap_err();
-        assert!(err.contains("aic"), "{err}");
         assert_eq!(
             command(json!({"type": "locate", "model": "tw_h14", "station_terms": true})),
             EngineCommand::Locate {

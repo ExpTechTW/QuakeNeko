@@ -36,7 +36,7 @@ use qn_core::{Epoch, Event, MagType, Nslc, PickSource, Station, StationId, Trace
 use qn_dsp::{Band, SosFilter, butter};
 use qn_magnitude::MagnitudeConfig;
 use qn_net::{DataRequest, FdsnClient};
-use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
+use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl};
 use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::realtime::{
@@ -406,7 +406,6 @@ fn pick_method_name(source: &PickSource) -> String {
             "PhaseNet".to_string()
         }
         PickSource::Ml(name) => name.clone(),
-        PickSource::StaLta => "STA/LTA".to_string(),
         PickSource::Manual => "Manual".to_string(),
     }
 }
@@ -947,7 +946,7 @@ pub(crate) struct CycleJob {
     pub traces: Vec<Trace>,
     pub stations: Vec<Station>,
     /// `None`: the worker loads PhaseNet and hands it back.
-    pub picker: Option<Arc<Picker>>,
+    pub picker: Option<Arc<PhaseNet>>,
     pub model: Result<ResolvedModel, String>,
 }
 
@@ -978,7 +977,7 @@ pub(crate) enum MonitorOutcome {
         result: Result<StepReport, String>,
         took: Duration,
         /// PhaseNet, when this cycle loaded it.
-        loaded: Option<Arc<Picker>>,
+        loaded: Option<Arc<PhaseNet>>,
     },
     Fetched {
         generation: u64,
@@ -1044,7 +1043,7 @@ fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
         Some(picker) => Ok(picker),
         None => PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
             .map(|net| {
-                let picker = Arc::new(Picker::from(net));
+                let picker = Arc::new(net);
                 loaded = Some(Arc::clone(&picker));
                 picker
             })

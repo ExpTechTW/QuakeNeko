@@ -11,7 +11,7 @@ use qn_core::{
 };
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
-use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
+use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
@@ -23,8 +23,8 @@ use qn_velocity::BundledModel;
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::event::{
-    AutoOutcome, ChannelFill, MessageView, PickMethod, RowUpdate, WindowData, classify_window,
-    missing_message, settled_count,
+    AutoOutcome, ChannelFill, MessageView, RowUpdate, WindowData, classify_window, missing_message,
+    settled_count,
 };
 use crate::frame::ArrivalMark;
 use crate::stations::enrich_stations_from_response_db;
@@ -80,8 +80,7 @@ impl JobHeader {
 
 pub(super) struct PickJob {
     head: JobHeader,
-    method: PickMethod,
-    picker: Option<Arc<Picker>>,
+    picker: Option<Arc<PhaseNet>>,
     traces: Vec<Trace>,
     window: (Epoch, Epoch),
     channels: Vec<Nslc>,
@@ -187,7 +186,7 @@ impl Actor {
     }
 
     fn pump_autopick(&mut self) {
-        if self.session.autopick.is_none() || self.active.is_some() {
+        if !self.session.autopick || self.active.is_some() {
             return;
         }
         let now = self.settle_now();
@@ -213,9 +212,9 @@ impl Actor {
                     self.fail(MessageView::new("event.no_station_coordinates"));
                     return;
                 }
-                let method = self.session.autopick.take().unwrap_or_default();
+                self.session.autopick = false;
                 self.finish_loading(now);
-                self.start_pick(method, missing);
+                self.start_pick(missing);
             }
         }
     }
@@ -378,10 +377,7 @@ impl Actor {
             self.progress_dirty = false;
             return;
         }
-        if self.session.autopick.is_some()
-            || self.session.magnitudes_waiting
-            || self.session.is_busy()
-        {
+        if self.session.autopick || self.session.magnitudes_waiting || self.session.is_busy() {
             self.reset_progress_gate();
             self.session.finish_cancelled();
             self.emit_event();
@@ -484,11 +480,9 @@ impl Actor {
         }
     }
 
-    pub(super) fn store_picker(&mut self, method: PickMethod, picker: Arc<Picker>) {
-        match method {
-            PickMethod::PhaseNet if self.phasenet.is_none() => self.phasenet = Some(picker),
-            PickMethod::StaLta if self.stalta.is_none() => self.stalta = Some(picker),
-            _ => {}
+    pub(super) fn store_picker(&mut self, picker: Arc<PhaseNet>) {
+        if self.phasenet.is_none() {
+            self.phasenet = Some(picker);
         }
     }
 
@@ -544,7 +538,7 @@ impl Actor {
         traces
     }
 
-    fn start_pick(&mut self, method: PickMethod, missing: Vec<Nslc>) {
+    fn start_pick(&mut self, missing: Vec<Nslc>) {
         let Some(window) = self.session.window() else {
             self.fail(MessageView::new("event.no_channels"));
             return;
@@ -556,10 +550,7 @@ impl Actor {
                 return;
             }
         };
-        let picker = match method {
-            PickMethod::PhaseNet => self.phasenet.clone(),
-            PickMethod::StaLta => self.stalta.clone(),
-        };
+        let picker = self.phasenet.clone();
         let traces = self.window_traces();
         let channels = self.session.channels().to_vec();
         let stations = self.stations.clone();
@@ -567,14 +558,13 @@ impl Actor {
         let data_dir = self.cfg.data_dir.clone();
         let step_delay = self.cfg.step_delay;
         self.session.mark_pending("picking");
-        if method == PickMethod::PhaseNet && picker.is_none() {
+        if picker.is_none() {
             self.update_progress("model", 0, 0);
         } else {
             self.update_progress("picking", 0, 0);
         }
         let job = AnalysisJob::Pick(PickJob {
             head: self.next_job(),
-            method,
             picker,
             traces,
             window,
@@ -788,19 +778,10 @@ fn cancelled_during(delay: Duration, cancel: &AtomicBool) -> bool {
     }
 }
 
-fn load_picker(method: PickMethod) -> Result<Arc<Picker>, MessageView> {
-    match method {
-        PickMethod::StaLta => {
-            let picker = StaLtaPicker::new(StaLtaConfig::default()).map_err(error_text)?;
-            Ok(Arc::new(Picker::from(picker)))
-        }
-        PickMethod::PhaseNet => {
-            let net =
-                PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
-                    .map_err(error_text)?;
-            Ok(Arc::new(Picker::from(net)))
-        }
-    }
+fn load_picker() -> Result<Arc<PhaseNet>, MessageView> {
+    let net = PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
+        .map_err(error_text)?;
+    Ok(Arc::new(net))
 }
 
 fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
@@ -812,16 +793,13 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
     let picker = if let Some(picker) = job.picker {
         picker
     } else {
-        if job.method == PickMethod::PhaseNet {
-            report(tx, id, "model", 0, 0);
-        }
+        report(tx, id, "model", 0, 0);
         if stopped(tx, head) {
             return;
         }
-        match load_picker(job.method) {
+        match load_picker() {
             Ok(picker) => {
                 let _ = tx.send(Msg::PickerReady {
-                    method: job.method,
                     picker: Arc::clone(&picker),
                 });
                 if stopped(tx, head) {
@@ -880,8 +858,6 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
     let picked = auto_pick_with(
         &picker,
         &instruments,
-        Some(&index),
-        None,
         &AutoPickConfig {
             keep_curves: false,
             ..AutoPickConfig::default()
@@ -1199,7 +1175,6 @@ mod tests {
                     cancel: Arc::clone(&cancel),
                     delay: Duration::ZERO,
                 },
-                method: PickMethod::StaLta,
                 picker: None,
                 traces: Vec::new(),
                 window: (0.0, 60.0),
@@ -1266,7 +1241,6 @@ mod tests {
                     cancel: Arc::new(AtomicBool::new(false)),
                     delay: Duration::ZERO,
                 },
-                method: PickMethod::StaLta,
                 picker: None,
                 traces: Vec::new(),
                 window: (0.0, 60.0),
@@ -1282,6 +1256,7 @@ mod tests {
         assert_eq!(
             sent(&rx),
             [
+                ("progress model".to_string(), 4),
                 ("picker".to_string(), 0),
                 ("pick failed event.no_data".to_string(), 4),
             ]

@@ -210,12 +210,8 @@ pub enum SectionSummary {
         window_s: f64,
         notify_magnitude: f64,
     },
-    /// `locate`: the pick method and velocity model ids.
-    Locate {
-        method: String,
-        model: String,
-        station_terms: bool,
-    },
+    /// `locate`: the velocity model id.
+    Locate { model: String, station_terms: bool },
     /// `display`.
     Display {
         density: Density,
@@ -953,7 +949,6 @@ mod tests {
             (
                 "locate",
                 SectionSummary::Locate {
-                    method: "phasenet".into(),
                     model: "taiwan_h14_1d".into(),
                     station_terms: true,
                 },
@@ -1069,7 +1064,6 @@ mod tests {
                 notify_magnitude: 3.5,
             },
             SectionSummary::Locate {
-                method: "sta_lta".into(),
                 model: "taiwan_h14_1d".into(),
                 station_terms: false,
             },

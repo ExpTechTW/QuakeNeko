@@ -558,8 +558,6 @@ function useAutoPick() {
   const now = useEngineNow()
   const rows = useWorkspace((state) => state.rows)
   const timeWindow = useWorkspace((state) => state.window)
-  // The engine keeps it for every window (docs/STATE.md P12).
-  const pickMethod = useConfig((view) => view.locate.method)
   // Only what the toolbar shows, as primitives: a moving pick, a progress
   // tick or a history fetch's progress does not redraw it.
   const pending = useSessionSelector((state) => state.event?.pending ?? null)
@@ -583,7 +581,7 @@ function useAutoPick() {
   const show = mode === "manual" && loaded
   const activeRun = runningSection(pending)
   const autoCmd = show
-    ? autoPickCommand({ rows, window: timeWindow }, pickMethod, now())
+    ? autoPickCommand({ rows, window: timeWindow }, now())
     : null
   const reason = show
     ? disabledReason(
@@ -601,7 +599,7 @@ function useAutoPick() {
 
   function run() {
     const current = store.getState()
-    const next = autoPickCommand(current, pickMethod, now())
+    const next = autoPickCommand(current, now())
     if (!("cmd" in next)) {
       return
     }

@@ -33,6 +33,11 @@ default) in `defaults-v1.json`, `"spacious"` in `settings-v1-all.json.gz`.
 The gzip file was unpacked, edited and packed again with Python's
 `gzip.compress(..., compresslevel=9, mtime=0)`. Nothing else changed.
 
+On 2026-12-17 STA/LTA left the app and PhaseNet became the only picker, so
+the `locate` section lost its `method` field: the `"method": "phasenet"`
+line was taken out of the `locate` data of both archives by hand (the gzip
+file unpacked and packed again as above). Nothing else changed.
+
 To change a fixture, edit it by hand (for the gzip file: `gunzip`, edit,
 `gzip -n -9`) and keep it something the page or the writer could have
 produced.

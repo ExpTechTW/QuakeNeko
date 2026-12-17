@@ -129,7 +129,7 @@ These come from the user's review of the egui app. Each one needs a test.
 - **Event panel** is always available on the right, with numbered sections (pick and
   auto-pick, locate with model picker, magnitude) that only the user folds. Disabled
   buttons say what is missing.
-- **Auto-pick** defaults to PhaseNet (ETHZ), then associates. Nothing associated means no
+- **Auto-pick** runs PhaseNet (ETHZ), the only picker, then associates. Nothing associated means no
   picks and 「此時段未偵測到地震」. Unreliable locations are flagged.
 - **Location:** 1-D and TW-PS-H14 3-D with background table builds and 1-D fallback.
 - **Helicorder** in the top pane with channel picker, time scroll, filter and whole-span

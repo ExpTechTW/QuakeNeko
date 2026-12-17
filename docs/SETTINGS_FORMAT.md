@@ -261,19 +261,18 @@ is never clamped silently.
 
 ### 4.7 `locate`
 
-Picking and location choices.
+Location choices. Auto-pick always runs PhaseNet, so there is no picker to choose.
 
 ```json
-{ "method": "phasenet", "model": "taiwan_h14_1d", "station_terms": true }
+{ "model": "taiwan_h14_1d", "station_terms": true }
 ```
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
-| `method` | string | `"phasenet"` | a picker method the engine knows |
 | `model` | string | `"taiwan_h14_1d"` | a bundled velocity model id (`BundledModel`) |
 | `station_terms` | boolean | `true` | ignored for models without station terms |
 
-**Unknown values:** a `method` or `model` this build does not know fails validation with
+**Unknown values:** a `model` this build does not know fails validation with
 `invalid_value`. The section then cannot be imported, and the local value stays.
 
 ### 4.8 `display`

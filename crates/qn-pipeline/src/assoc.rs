@@ -818,7 +818,7 @@ impl Ord for Ranked {
 /// The associator's probability of a pick: its own when it has one (ML
 /// picks), else the middle of the band PhaseNet's weight code would have
 /// given it (weight 0 → 0.95, 1 → 0.825, 2 → 0.625, 3 → 0.4, 4 → 0), so
-/// STA/LTA and manual picks vote by their quality.
+/// manual picks vote by their quality.
 pub fn pick_probability(p: &Pick) -> f64 {
     match p.probability {
         Some(v) if v.is_finite() => f64::from(v).clamp(0.0, 1.0),

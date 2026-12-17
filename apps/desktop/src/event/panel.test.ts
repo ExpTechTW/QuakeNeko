@@ -509,15 +509,10 @@ describe("auto-pick command", () => {
 
   it("sends the rows on screen and a live window resolved with the engine now", () => {
     expect(
-      autoPickCommand(
-        { rows, window: { kind: "live", span_s: 120 } },
-        "phasenet",
-        5000
-      )
+      autoPickCommand({ rows, window: { kind: "live", span_s: 120 } }, 5000)
     ).toEqual({
       cmd: {
         type: "auto_pick",
-        method: "phasenet",
         channels: [
           { net: "TW", sta: "NACB", loc: "", cha: "BHZ" },
           { net: "IU", sta: "TATO", loc: "00", cha: "BHZ" },
@@ -531,26 +526,20 @@ describe("auto-pick command", () => {
   it("keeps a fixed window as it is, without needing a clock", () => {
     const result = autoPickCommand(
       { rows, window: { kind: "fixed", t0: 100, t1: 280 } },
-      "sta_lta",
       Number.NaN
     )
     expect(result).toMatchObject({
-      cmd: { method: "sta_lta", t0: 100, t1: 280 },
+      cmd: { type: "auto_pick", t0: 100, t1: 280 },
     })
   })
 
   it("says why it cannot run", () => {
     expect(
-      autoPickCommand(
-        { rows: [], window: { kind: "fixed", t0: 0, t1: 1 } },
-        "phasenet",
-        0
-      )
+      autoPickCommand({ rows: [], window: { kind: "fixed", t0: 0, t1: 1 } }, 0)
     ).toEqual({ reason: { key: "event.autopick_no_rows", args: {} } })
     expect(
       autoPickCommand(
         { rows, window: { kind: "live", span_s: 60 } },
-        "phasenet",
         Number.NaN
       )
     ).toEqual({ reason: { key: "event.autopick_no_clock", args: {} } })

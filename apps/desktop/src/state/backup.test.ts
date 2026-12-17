@@ -203,12 +203,7 @@ const EVERY_SUMMARY: BackupSummary[] = [
   { kind: "subscriptions", pinned: 1, unpinned: 2 },
   { kind: "stations", history_stations: 3, picker: "map" },
   { kind: "monitor", step_s: 30, window_s: 300, notify_magnitude: 3.5 },
-  {
-    kind: "locate",
-    method: "phasenet",
-    model: "taiwan_h14_1d",
-    station_terms: true,
-  },
+  { kind: "locate", model: "taiwan_h14_1d", station_terms: true },
   {
     kind: "display",
     density: "compact",
@@ -245,7 +240,7 @@ describe("formatBackupSummary", () => {
       "Channels: 1 pinned, 2 unpinned",
       "3 history stations, Map picker",
       "Every 30 s over 300 s, alert at M3.5",
-      "phasenet, taiwan_h14_1d, station terms on",
+      "taiwan_h14_1d, station terms on",
       "Compact density, picks: All, Inferno palette, 5 s spectrogram window",
       "4 channels",
       "Terrain base map",
@@ -267,11 +262,10 @@ describe("formatBackupSummary", () => {
     expect(
       summaryIn("en", {
         kind: "locate",
-        method: "sta_lta",
         model: "taiwan_h14_1d",
         station_terms: false,
       })
-    ).toBe("sta_lta, taiwan_h14_1d, station terms off")
+    ).toBe("taiwan_h14_1d, station terms off")
   })
 
   it("words every kind in Taiwan Chinese, with the setting values' own labels", () => {
@@ -283,7 +277,7 @@ describe("formatBackupSummary", () => {
       "手動訂閱 1 個頻道、取消訂閱 2 個頻道",
       "歷史資料 3 站，選站模式：地圖",
       "每 30 s 分析最近 300 s，規模 3.5 以上通知",
-      "phasenet、taiwan_h14_1d、使用測站校正",
+      "taiwan_h14_1d、使用測站校正",
       "密度：緊湊、挑選顯示：全部、配色：Inferno（熔岩）、頻譜圖窗長 5 s",
       "4 個頻道",
       "底圖：地形",

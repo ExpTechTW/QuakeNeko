@@ -382,7 +382,7 @@ fn classify_report_source(
     if is_auto_event && !modified && !has_manual {
         return ("自動定位".into(), None);
     }
-    // 2. 自動撿拾：手動選取時段 + 模型（PhaseNet / STA-LTA）自動撿拾
+    // 2. 自動撿拾：手動選取時段 + 模型（PhaseNet）自動撿拾
     if has_auto && !has_manual {
         let mut methods = picks
             .iter()
@@ -818,7 +818,7 @@ mod tests {
             ("自動定位".into(), None)
         );
 
-        // 2. Manual time window + model picks (PhaseNet / STA-LTA) -> 自動撿拾
+        // 2. Manual time window + model picks (PhaseNet) -> 自動撿拾
         let manual_ev = ws(None, false);
         assert_eq!(
             classify_report_source(

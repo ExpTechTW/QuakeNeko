@@ -1,12 +1,12 @@
-//! Times PhaseNet (and the classic picker) on one hour of synthetic 3-C
-//! 100 Hz data, for each batch size.
+//! Times PhaseNet on one hour of synthetic 3-C 100 Hz data, for each batch
+//! size.
 //!
 //! ```text
 //! CARGO_TARGET_DIR=target/pick cargo run --release -p qn-picker --example bench_phasenet
 //! ```
 
 use qn_core::{Nslc, Trace};
-use qn_picker::{PhaseNet, PhaseNetConfig, StaLtaConfig, StaLtaPicker, ThreeComponent};
+use qn_picker::{PhaseNet, PhaseNetConfig, ThreeComponent};
 use std::time::Instant;
 
 const MODEL: &str = concat!(
@@ -104,13 +104,5 @@ fn main() {
         "40 Hz input (resampled): {:.3} s/hour, {} picks",
         t.elapsed().as_secs_f64(),
         out.picks.len()
-    );
-    let classic = StaLtaPicker::new(StaLtaConfig::default()).expect("picker");
-    let t = Instant::now();
-    let picks = classic.pick(&tc).expect("pick");
-    println!(
-        "STA/LTA+AIC: {:.3} s/hour, {} picks",
-        t.elapsed().as_secs_f64(),
-        picks.len()
     );
 }

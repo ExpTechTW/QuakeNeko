@@ -772,7 +772,7 @@ CREATE TABLE cache_seedlink_streams (
 | `subscriptions` | pinned, unpinned | engine | yes |
 | `stations` | history_selection, picker_mode, favourites (reserved) | engine | yes |
 | `monitor` | monitor settings | engine | yes |
-| `locate` | picker method, velocity model, station terms | engine | yes |
+| `locate` | velocity model, station terms | engine | yes |
 | `display` | pick display, row height, startup span, spectrogram palette, dB, window | engine | yes |
 | `channel_prefs` | per-NSLC spectrogram dB and window | engine | yes |
 | `map` | base map, layer toggles | engine | yes |

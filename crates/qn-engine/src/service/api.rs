@@ -8,7 +8,7 @@ use qn_core::{Epoch, Nslc, Phase, Polarity, Station};
 use qn_velocity::BuildParams;
 use serde::{Deserialize, Serialize};
 
-use crate::event::{EventView, MessageView, PickMethod};
+use crate::event::{EventView, MessageView};
 use crate::helicorder::HelicorderSpec;
 use crate::history::{HistoryFallbackSource, HistoryReport};
 use crate::monitor::{
@@ -248,7 +248,6 @@ pub enum EngineCommand {
     /// and associate (DESIGN.md "Workspace", Auto-pick): unedited automatic
     /// results are replaced, edited events and manual picks stay.
     AutoPick {
-        method: PickMethod,
         channels: Vec<Nslc>,
         t0: Epoch,
         t1: Epoch,

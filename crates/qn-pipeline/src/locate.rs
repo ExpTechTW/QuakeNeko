@@ -11,9 +11,9 @@
 //! solution predicts — within `tol + frac × travel time` — so the caller can
 //! relocate with what was found. Where gdms-eq looks only in its pool
 //! of picks (every PhaseNet pick of the hour, including those below the
-//! associator's probability floor), the sources here are any of: a pool of
-//! picks, PhaseNet probability curves (the highest peak in the window,
-//! however weak), or Maeda's AIC on the vertical near the predicted P.
+//! associator's probability floor), the sources here are either or both of:
+//! a pool of picks, and PhaseNet probability curves (the highest peak in the
+//! window, however weak).
 
 use std::collections::BTreeMap;
 
@@ -22,13 +22,12 @@ use qn_core::{
     Epoch, Event, Hypocenter, Onset, Origin, Phase, Pick, PickSource, Polarity, StationId,
 };
 use qn_locate::{LocateConfig, Observation, TheoreticalArrival, observations_from_picks};
-use qn_picker::{PhaseNet, repick_aic};
+use qn_picker::PhaseNet;
 use qn_velocity::LayeredModel;
 use serde::{Deserialize, Serialize};
 
 use crate::autopick::StationCurves;
 use crate::error::Result;
-use crate::grouping::Instrument;
 use crate::models::{ModelChoice, ModelRegistry};
 use crate::stations::{SITE_ELEV_M, SITE_RADIUS_KM, Sites, StationIndex, receiver_of};
 
@@ -180,9 +179,6 @@ pub struct RescanConfig {
     pub reselect: bool,
     /// Lowest PhaseNet probability a curve peak may have. Default 0.1.
     pub min_probability: f64,
-    /// Lowest SNR (RMS of the first difference 1 s after / 1 s before) of an
-    /// AIC onset. Default 3.
-    pub min_aic_snr: f64,
     /// Probabilities at or above which a curve pick gets weight 0, 1, 2;
     /// below the last, 3 (PhaseNet's default). Default `[0.9, 0.75, 0.5]`.
     pub weight_probabilities: [f64; 3],
@@ -198,7 +194,6 @@ impl Default for RescanConfig {
             min_phases: 6,
             reselect: false,
             min_probability: 0.1,
-            min_aic_snr: 3.0,
             weight_probabilities: [0.9, 0.75, 0.5],
         }
     }
@@ -231,9 +226,6 @@ pub enum RescanSource<'a> {
     /// PhaseNet curves per station: the highest local maximum in the window,
     /// if it reaches [`RescanConfig::min_probability`].
     Curves(&'a [StationCurves]),
-    /// Waveforms: Maeda's AIC on the vertical near the predicted P (P only),
-    /// if the onset's SNR reaches [`RescanConfig::min_aic_snr`].
-    Waveforms(&'a [Instrument]),
 }
 
 /// One prediction: where to look.
@@ -286,7 +278,6 @@ fn source_stations(sources: &[RescanSource]) -> Vec<StationId> {
         match s {
             RescanSource::Picks(p) => v.extend(p.iter().map(|k| k.nslc.station_id())),
             RescanSource::Curves(c) => v.extend(c.iter().map(|k| k.station.clone())),
-            RescanSource::Waveforms(w) => v.extend(w.iter().map(|k| k.station.clone())),
         }
     }
     v.sort();
@@ -380,60 +371,6 @@ fn from_curves(curves: &[StationCurves], p: &Predicted, cfg: &RescanConfig) -> O
     })
 }
 
-fn rms_diff(x: &[f64]) -> f64 {
-    if x.len() < 2 {
-        return 0.0;
-    }
-    let s: f64 = x.windows(2).map(|w| (w[1] - w[0]) * (w[1] - w[0])).sum();
-    (s / (x.len() - 1) as f64).sqrt()
-}
-
-/// Maeda AIC on the vertical within the window (P only).
-fn from_waveforms(insts: &[Instrument], p: &Predicted, cfg: &RescanConfig) -> Option<Pick> {
-    if p.phase != Phase::P {
-        return None;
-    }
-    let inst = insts.iter().find(|i| i.station == p.station)?;
-    let z = &inst.components.z;
-    if !(z.rate > 0.0 && z.rate.is_finite()) {
-        return None;
-    }
-    let x: Vec<f64> = z.to_f64();
-    let pred = (p.time - z.start) * z.rate;
-    if !(pred >= 0.0 && pred < x.len() as f64) {
-        return None;
-    }
-    let win = (p.tol * z.rate).round() as usize;
-    let k = repick_aic(&x, z.rate, pred.round() as usize, win)?;
-    let w = z.rate.round().max(2.0) as usize;
-    let (a, b) = (k.checked_sub(w)?, k + w);
-    if b > x.len() {
-        return None;
-    }
-    let (before, after) = (rms_diff(&x[a..k]), rms_diff(&x[k..b]));
-    let snr = if before > 0.0 {
-        after / before
-    } else {
-        f64::INFINITY
-    };
-    if snr.is_nan() || snr < cfg.min_aic_snr {
-        return None;
-    }
-    let weight = if snr >= 4.0 * cfg.min_aic_snr { 2 } else { 3 };
-    Some(Pick {
-        nslc: z.nslc.clone(),
-        phase: Phase::P,
-        time: z.start + k as f64 / z.rate,
-        uncertainty: qn_core::pick::DEFAULT_WEIGHT_BOUNDS[weight as usize],
-        weight,
-        polarity: Polarity::Unknown,
-        onset: Onset::Emergent,
-        source: PickSource::StaLta,
-        probability: None,
-        snr: snr.is_finite().then_some(snr as f32),
-    })
-}
-
 /// The arrivals the sources hold near `origin`'s predictions, one per
 /// station and phase (the first source that has one wins). With
 /// `cfg.reselect` every station is looked at and the result is the new pick
@@ -461,7 +398,6 @@ pub fn rescan(
         let found = sources.iter().find_map(|s| match s {
             RescanSource::Picks(pool) => from_pool(pool, &p),
             RescanSource::Curves(c) => from_curves(c, &p, cfg),
-            RescanSource::Waveforms(w) => from_waveforms(w, &p, cfg),
         });
         out.extend(found);
     }
@@ -610,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn curves_and_waveforms_sources() {
+    fn curves_and_pool_sources() {
         let m = Homogeneous::new(6.0, 3.5);
         let idx = net();
         let ev = Event {
@@ -680,49 +616,8 @@ mod tests {
             )
             .is_empty()
         );
-        // Waveforms: a noisy vertical with an onset at the true P.
-        let mut seed = 1u64;
-        let z: Vec<f32> = (0..4000)
-            .map(|i| {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let n = ((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 20.0;
-                let t = start + i as f64 / 100.0;
-                let s = if t >= tp {
-                    2000.0
-                        * (-(t - tp) / 2.0).exp()
-                        * (std::f64::consts::TAU * 6.0 * (t - tp)).sin()
-                } else {
-                    0.0
-                };
-                (n + s) as f32
-            })
-            .collect();
-        let inst = Instrument {
-            station: StationId::new("TW", "S3"),
-            location: String::new(),
-            band: "HH".into(),
-            components: qn_picker::ThreeComponent::vertical_only(qn_core::Trace::new(
-                Nslc::new("TW", "S3", "", "HHZ"),
-                start,
-                100.0,
-                z,
-            )),
-            coverage: 1.0,
-        };
-        let found = rescan(
-            &sparse,
-            &o,
-            &idx,
-            &m,
-            &[RescanSource::Waveforms(std::slice::from_ref(&inst))],
-            &cfg,
-        );
-        assert_eq!(found.len(), 1, "P only");
-        assert!((found[0].time - tp).abs() < 0.05, "{}", found[0].time - tp);
-        assert_eq!(found[0].source, PickSource::StaLta);
-        // the first source with an answer wins
+        // The first source with an answer wins.
+        let pool = vec![Pick::manual(Nslc::new("TW", "S3", "", "HHZ"), Phase::P, tp)];
         let both = rescan(
             &sparse,
             &o,
@@ -730,12 +625,26 @@ mod tests {
             &m,
             &[
                 RescanSource::Curves(std::slice::from_ref(&sc)),
-                RescanSource::Waveforms(std::slice::from_ref(&inst)),
+                RescanSource::Picks(&pool),
             ],
             &cfg,
         );
         assert_eq!(both.len(), 1);
         assert!(matches!(both[0].source, PickSource::Ml(_)));
+        let both = rescan(
+            &sparse,
+            &o,
+            &idx,
+            &m,
+            &[
+                RescanSource::Picks(&pool),
+                RescanSource::Curves(std::slice::from_ref(&sc)),
+            ],
+            &cfg,
+        );
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].source, PickSource::Manual);
+        assert_eq!(both[0].time, tp);
     }
 
     #[test]

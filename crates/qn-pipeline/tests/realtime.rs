@@ -1,6 +1,6 @@
 //! The automatic monitor (`qn_pipeline::realtime`) driven as the engine
-//! will drive it: every 15 s, the last `window_s + pick_lead_s` of every
-//! channel, cut as a live store would hold it.
+//! will drive it: every 15 s, the last `window_s` + 30 s of every channel,
+//! cut as a live store would hold it.
 //!
 //! - The real M5.0 of 2026-09-28 off Hualien (`fixtures/gdms_m5.mseed`, 120 s
 //!   of 23 CWA stations; see `fixtures/README.md`) replayed through the
@@ -11,7 +11,7 @@
 //!   an absolute grid); none within 5 s of a cut start or after a gap; time
 //!   going backwards restarts the stream on the same grid.
 //! - Synthetic noise (seeded) through PhaseNet: no event.
-//! - A synthetic quake through STA/LTA: one event near the truth; cursors
+//! - A synthetic quake through PhaseNet: one event near the truth; streams
 //!   that restart on gaps and when time goes backwards; too few stations.
 //! - Persistence: JSON round trip and restore.
 
@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use common::*;
 use qn_core::{Event, MagType, Pick, Station, Trace};
 use qn_magnitude::{MagnitudeConfig, MlConfig};
-use qn_picker::{PhaseNet, PhaseNetConfig, Picker, StaLtaConfig, StaLtaPicker};
+use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::realtime::{
     AutoEvent, ChangeKind, EventChange, EventStatus, Monitor, MonitorConfig, StepReport,
@@ -57,18 +57,12 @@ fn gdms_index() -> StationIndex {
     StationIndex::new(all)
 }
 
-fn phasenet() -> Picker {
-    Picker::from(
-        PhaseNet::from_path(
-            assets().join("models/phasenet_ethz_100hz.onnx"),
-            PhaseNetConfig::default(),
-        )
-        .unwrap(),
+fn phasenet() -> PhaseNet {
+    PhaseNet::from_path(
+        assets().join("models/phasenet_ethz_100hz.onnx"),
+        PhaseNetConfig::default(),
     )
-}
-
-fn stalta() -> Picker {
-    Picker::from(StaLtaPicker::new(StaLtaConfig::default()).unwrap())
+    .unwrap()
 }
 
 fn resolve(model: BundledModel, terms: bool) -> ResolvedModel {
@@ -103,11 +97,11 @@ fn replay(
     traces: &[Trace],
     (t0, t1): (f64, f64),
     stations: &StationIndex,
-    picker: &Picker,
+    picker: &PhaseNet,
     model: &ResolvedModel,
 ) -> Vec<(f64, StepReport)> {
     let cfg = monitor.config().clone();
-    let keep = cfg.window_s + cfg.pick_lead_s;
+    let keep = cfg.window_s + 30.0;
     let mut out = Vec::new();
     let mut k = 1;
     while t0 + cfg.step_s * k as f64 <= t1 + 1e-9 {
@@ -474,10 +468,10 @@ fn dense_glitches_finalize_no_more_than_the_batch_accepts() {
     assert!(finals.len() <= batch.events.len());
 }
 
-/// A synthetic M~3 inside a 14-station network through STA/LTA (cheap): one
-/// event, near the truth, final in the end.
+/// A synthetic M~3 inside a 14-station network through PhaseNet: one event,
+/// near the truth, final in the end.
 #[test]
-fn synthetic_quake_through_stalta() {
+fn synthetic_quake_through_phasenet() {
     let (sts, idx) = network();
     let m = h14();
     let t0 = 1_800_000_000.0;
@@ -491,13 +485,13 @@ fn synthetic_quake_through_stalta() {
     let traces = records(&m, &sts, &[q], t0, 420.0, 7);
     let model = resolve(BundledModel::TaiwanH14_1D, false);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
-    eprintln!("synthetic quake (14 stations, STA/LTA):");
+    eprintln!("synthetic quake (14 stations, PhaseNet):");
     let steps = replay(
         &mut monitor,
         &traces,
         (t0, t0 + 420.0),
         &idx,
-        &stalta(),
+        &phasenet(),
         &model,
     );
     check_ids(&monitor, &all_changes(&steps));
@@ -517,16 +511,17 @@ fn synthetic_quake_through_stalta() {
     assert!((o.hypo.time - q.time).abs() < 0.5);
 }
 
-/// The cursors at the monitor level: no new data → nothing picked; a gap →
-/// the new data are picked; time going backwards → picked again from the
-/// new data; fewer than 4 stations → no association.
+/// The streams at the monitor level: no new data → nothing picked; a gap →
+/// the new data are picked once they hold the 20 s pre-roll and a window;
+/// time going backwards → picked again from the new data; fewer than 4
+/// stations → no association.
 #[test]
-fn cursors_gaps_time_going_back_and_too_few_stations() {
+fn streams_gaps_time_going_back_and_too_few_stations() {
     let (sts, idx) = network();
     let t0 = 1_800_000_000.0;
     let traces = records(&h14(), &sts, &[], t0, 240.0, 11);
     let model = resolve(BundledModel::TaiwanH14_1D, false);
-    let picker = stalta();
+    let picker = phasenet();
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
     let cut = |a: f64, b: f64| -> Vec<Trace> {
         traces
@@ -545,13 +540,18 @@ fn cursors_gaps_time_going_back_and_too_few_stations() {
         (r.instruments, r.instruments_picked, r.picks_added),
         (14, 0, 0)
     );
-    // A 30 s gap, then 30 s of data: picked from the new data.
+    // A 30 s gap, then 30 s of data: the stream restarts at the new data,
+    // too short for its pre-roll and a window, and picks them once they are
+    // long enough.
     let gap: Vec<Trace> = cut(0.0, 60.0).into_iter().chain(cut(90.0, 120.0)).collect();
     let r = step(120.0, &gap);
-    assert_eq!(r.instruments_picked, 14);
+    assert_eq!(r.instruments_picked, 0);
     let r = step(135.0, &gap);
     assert_eq!(r.instruments_picked, 0);
-    // A replay restarted earlier: the data end before the cursors.
+    let longer: Vec<Trace> = cut(0.0, 60.0).into_iter().chain(cut(90.0, 150.0)).collect();
+    let r = step(150.0, &longer);
+    assert_eq!(r.instruments_picked, 14);
+    // A replay restarted earlier: the data end before the streams.
     let r = step(60.0, &cut(0.0, 60.0));
     assert_eq!(r.instruments_picked, 14);
     // A station whose data stop leaves the pick step.

@@ -402,7 +402,7 @@ test("several P picks on one station: owners, labels, solid or dashed, 45% for o
   const looseS = pick(E, "S", 90, {
     event_id: null,
     source: "Automatic",
-    method: "STA/LTA",
+    method: "PhaseNet",
   })
   await pushEvent(
     page,
@@ -524,7 +524,7 @@ test("several P picks on one station: owners, labels, solid or dashed, 45% for o
   await expect(tip).toHaveText("未關聯 · AI 挑選 · 機率 0.42")
   await page.mouse.move((await xOf(page, 90)) - 3, await rowMidY(page, 3))
   await expect(tip).toHaveAttribute("data-pick-tip", looseS.id)
-  await expect(tip).toHaveText("未關聯 · STA/LTA · 機率 —")
+  await expect(tip).toHaveText("未關聯 · AI 挑選 · 機率 —")
   await page.mouse.move(5, 5)
   await expect(tip).toHaveCount(0)
 })
@@ -1200,7 +1200,7 @@ test("未關聯挑選: the count, unfolding the table, a row selects and centres
   const u3 = pick(SSLB, "S", 90, {
     event_id: null,
     source: "Automatic",
-    method: "STA/LTA",
+    method: "PhaseNet",
   })
   await pushEvent(
     page,
@@ -1253,7 +1253,7 @@ test("未關聯挑選: the count, unfolding the table, a row selects and centres
     "SSLBZ",
     "S",
     "08:01:30.000",
-    "STA/LTA",
+    "AI 挑選",
     "—",
     "",
   ])
@@ -2024,13 +2024,13 @@ test("a busy workspace on the waves and in the event panel (screenshots with QN_
         pick(Z, "P", 76.0, {
           event_id: null,
           source: "Automatic",
-          method: "STA/LTA",
+          method: "PhaseNet",
         }),
         pick(SSLB, "S", 44.5, { event_id: null, ...auto(0.38) }),
         pick(YULB, "P", 104.2, {
           event_id: null,
           source: "Automatic",
-          method: "STA/LTA",
+          method: "PhaseNet",
         }),
       ],
       events: [

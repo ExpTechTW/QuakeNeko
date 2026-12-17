@@ -7,7 +7,7 @@
 //! | step | module | reference |
 //! |---|---|---|
 //! | channels → one 3-C instrument per station, cut to a window | [`grouping`] | gdms-eq `choose` (band preference) |
-//! | auto-picking in parallel (PhaseNet / STA-LTA) | [`autopick`] | gdms-eq `pipeline.Run` |
+//! | auto-picking in parallel (PhaseNet) | [`autopick`] | gdms-eq `pipeline.Run` |
 //! | picks → candidate events (REAL-style grid, best first) | [`assoc`] | gdms-eq `internal/assoc` (parity-tested) |
 //! | velocity models by name; 3-D tables built in the background; station terms | [`models`] | `qn_velocity` |
 //! | locate an event; predicted arrivals; rescan stations | [`locate`] | gdms-eq `pipeline.associate` |
@@ -26,16 +26,16 @@
 //! use qn_pipeline::models::{ModelChoice, ModelRegistry};
 //! use qn_pipeline::stations::{StationIndex, load_station_csv};
 //! use qn_pipeline::workflow::{AutoLocateConfig, associate_and_locate};
-//! use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
+//! use qn_picker::{PhaseNet, PhaseNetConfig};
 //! use qn_velocity::BundledModel;
 //! # fn traces() -> Vec<qn_core::Trace> { Vec::new() }
 //! let stations = StationIndex::new(load_station_csv("assets/stations/GDMSstations.csv", Some("TW"))?);
 //! let models = ModelRegistry::new("assets/velocity");
 //! let model = models.resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true))?;
-//! let picker = Picker::from(PhaseNet::from_path("assets/models/phasenet_ethz_100hz.onnx", PhaseNetConfig::default())?);
+//! let picker = PhaseNet::from_path("assets/models/phasenet_ethz_100hz.onnx", PhaseNetConfig::default())?;
 //! let (t0, t1) = (1.79e9, 1.79e9 + 120.0);
 //! let instruments = group_traces(&traces(), Some((t0, t1)), &GroupConfig::default())?;
-//! let picks = auto_pick(&picker, &instruments, Some(&stations), None, &AutoPickConfig::default());
+//! let picks = auto_pick(&picker, &instruments, &AutoPickConfig::default());
 //! let events = associate_and_locate(&picks.picks, &stations, &model, &AutoLocateConfig::default())?;
 //! for e in &events {
 //!     println!("{}", qn_pipeline::hypo71::hypo71_summary_line(e)?);

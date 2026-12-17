@@ -28,6 +28,9 @@ pub(crate) fn butter_highpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
 }
 
 /// The low-pass counterpart of [`butter_highpass`] (gdms-eq `ButterLowpass`).
+/// No picker filters with it; the tests keep it to pin the shared section
+/// builder against gdms-eq.
+#[cfg(test)]
 pub(crate) fn butter_lowpass(order: usize, fc: f64, fs: f64) -> Vec<Sos> {
     butter_sections(order, fc, fs, false)
 }

@@ -97,9 +97,6 @@ export function locatePatch(
   patch: Partial<LocateSettings>
 ): Partial<LocateSettings> | null {
   const out: Partial<LocateSettings> = {}
-  if (patch.method !== undefined && patch.method !== current.method) {
-    out.method = patch.method
-  }
   if (patch.model !== undefined && patch.model !== current.model) {
     out.model = patch.model
   }

@@ -1877,7 +1877,6 @@ fn offline_mseed_import_populates_stations_and_runs_autopick() {
         .cloned()
         .collect();
     eng.send(EngineCommand::AutoPick {
-        method: qn_engine::PickMethod::PhaseNet,
         channels: verticals,
         t0: mseed.t0,
         t1: mseed.t1,
@@ -1956,7 +1955,6 @@ fn history_fetch_pulls_fdsn_waveforms_and_runs_autopick() {
         .cloned()
         .collect();
     eng.send(EngineCommand::AutoPick {
-        method: qn_engine::PickMethod::PhaseNet,
         channels: verticals,
         t0,
         t1,

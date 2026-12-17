@@ -528,7 +528,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   const loose = pick("TW.SSLB..BHZ", "S", 90, {
     event_id: null,
     source: "Automatic",
-    method: "STA/LTA",
+    method: "PhaseNet",
   })
   // Unassociated, 0.4 s from the current event's P: the P wins the pointer.
   const near = pick("TW.NACB..BHZ", "P", 30.4, { event_id: null })
@@ -612,7 +612,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect(tip).toHaveText("Event #2 · AI Picker · probability 0.87")
   await page.mouse.move(xAt(plot, WINDOW, 90) - 3, await rowMidY(page, 4))
   await expect(unassociated).toHaveAttribute("data-highlighted", "true")
-  await expect(tip).toHaveText("Unassociated · STA/LTA · probability —")
+  await expect(tip).toHaveText("Unassociated · AI Picker · probability —")
 
   // Picks: Show current event hides every other pick, and is remembered.
   // Off live the toolbar line has no room for it at 1280 px: it waits in ⋯

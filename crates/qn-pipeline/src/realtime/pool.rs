@@ -118,93 +118,6 @@ pub(crate) struct Span {
     pub span: Option<(Epoch, Epoch)>,
 }
 
-/// Unpicked sub-spans of `segments` (each `[start, end]`, sorted and disjoint)
-/// given the instrument's already-`picked` intervals (sorted, merged).
-///
-/// - If all segments end before the latest picked end minus `tol` (time went
-///   backwards, e.g. a replay restarted), `picked` is cleared first.
-/// - Each uncovered sub-interval `(u0, u1)` wider than `tol` is padded by
-///   `lead_s` on the left (clamped to its segment's `start`) and — when
-///   filling an interior hole before an already-picked interval — by `lead_s`
-///   on the right (clamped to `end`).
-/// - A padded span shorter than `min_span_s` is deferred (not marked picked)
-///   so it is picked once enough contiguous data arrive.
-pub(crate) fn unpicked_spans(
-    picked: &mut Vec<(Epoch, Epoch)>,
-    segments: &[(Epoch, Epoch)],
-    lead_s: f64,
-    min_span_s: f64,
-    tol: f64,
-) -> Vec<(Epoch, Epoch)> {
-    let Some(max_end) = segments.iter().map(|&(_, e)| e).reduce(f64::max) else {
-        return Vec::new();
-    };
-    if picked.last().is_some_and(|&(_, e)| max_end < e - tol) {
-        picked.clear();
-    }
-    let mut out = Vec::new();
-    let mut newly_picked = Vec::new();
-    for &(seg_start, seg_end) in segments {
-        if seg_end <= seg_start {
-            continue;
-        }
-        // Walk uncovered pieces of [seg_start, seg_end] against `picked`.
-        let mut cursor = seg_start;
-        for &(p0, p1) in picked.iter() {
-            if p1 <= cursor + tol {
-                continue;
-            }
-            if p0 >= seg_end - tol {
-                break;
-            }
-            if p0 > cursor + tol {
-                // Uncovered piece [cursor, p0] before an already-picked span.
-                let from = (cursor - lead_s).max(seg_start);
-                let to = (p0 + lead_s).min(seg_end);
-                if to - from >= min_span_s - 1e-6 && to > from {
-                    out.push((from, to));
-                    newly_picked.push((from, to));
-                }
-            }
-            cursor = cursor.max(p1);
-        }
-        if seg_end > cursor + tol {
-            let from = (cursor - lead_s).max(seg_start);
-            if seg_end - from >= min_span_s - 1e-6 && seg_end > from {
-                out.push((from, seg_end));
-                newly_picked.push((from, seg_end));
-            }
-        }
-    }
-    if !newly_picked.is_empty() {
-        picked.extend(newly_picked);
-        merge_intervals(picked, tol);
-    }
-    out
-}
-
-pub(crate) fn merge_intervals(intervals: &mut Vec<(Epoch, Epoch)>, tol: f64) {
-    if intervals.len() <= 1 {
-        return;
-    }
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut write = 0;
-    for read in 1..intervals.len() {
-        let (s, e) = intervals[read];
-        if s <= intervals[write].1 + tol {
-            intervals[write].1 = intervals[write].1.max(e);
-        } else {
-            write += 1;
-            intervals[write] = (s, e);
-        }
-    }
-    intervals.truncate(write + 1);
-}
-
-pub(crate) fn evict_intervals_before(intervals: &mut Vec<(Epoch, Epoch)>, horizon: Epoch) {
-    intervals.retain(|&(_, end)| end >= horizon);
-}
-
 /// The next span to pick on an instrument whose latest contiguous data are
 /// `segment` (`[start, end]`, the components' common part), given its
 /// cursor. A missing cursor, a cursor before the segment (a gap after it)
@@ -361,7 +274,7 @@ mod tests {
         // The caller's cut may move the segment's start past cursor − lead.
         let s = next_span(Some(1055.0), (1040.0, 1070.0), 30.0, 30.0, TOL);
         assert_eq!(s.span, Some((1040.0, 1070.0)));
-        // STA/LTA has no minimum span.
+        // Without a minimum span, a short span is picked at once.
         let s = next_span(None, (1000.0, 1005.0), 30.0, 0.0, TOL);
         assert_eq!(s.span, Some((1000.0, 1005.0)));
     }

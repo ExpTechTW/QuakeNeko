@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::*;
 use qn_core::{Event, MagType, Phase, Pick, Station};
 use qn_magnitude::{MagnitudeConfig, MlConfig};
-use qn_picker::{PhaseNet, PhaseNetConfig, Picker};
+use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::resp::{RespSet, attach_responses};
 use qn_pipeline::stations::StationIndex;
@@ -85,20 +85,18 @@ fn stations() -> (Vec<Station>, StationIndex) {
 /// rule. QuakeNeko's defaults (0.5/0.4, SNR ≥ 2, docs/ASSOCIATION.md) still
 /// make the one event here, but with fewer phases than gdms-eq's pick pool:
 /// measured on its grid, 22 P 7 S at 22 stations against 23 P 13 S at 23.
-fn phasenet() -> Picker {
-    Picker::from(
-        PhaseNet::from_path(
-            assets().join("models/phasenet_ethz_100hz.onnx"),
-            PhaseNetConfig {
-                p_threshold: 0.3,
-                s_threshold: 0.3,
-                min_snr: 0.0,
-                s_near_p_s: 0.0,
-                ..PhaseNetConfig::default()
-            },
-        )
-        .unwrap(),
+fn phasenet() -> PhaseNet {
+    PhaseNet::from_path(
+        assets().join("models/phasenet_ethz_100hz.onnx"),
+        PhaseNetConfig {
+            p_threshold: 0.3,
+            s_threshold: 0.3,
+            min_snr: 0.0,
+            s_near_p_s: 0.0,
+            ..PhaseNetConfig::default()
+        },
     )
+    .unwrap()
 }
 
 fn config() -> WindowConfig {
@@ -200,7 +198,6 @@ fn pick_differences(d: &Doc, picks: &[Pick]) -> Vec<(f64, Option<f64>)> {
 /// stacked probabilities depend on where its windows fall.
 #[test]
 fn phasenet_picks_match_gdms_eq() {
-    let (_, idx) = stations();
     let d = doc();
     let tr = traces();
     let insts = qn_pipeline::grouping::group_traces(
@@ -223,7 +220,7 @@ fn phasenet_picks_match_gdms_eq() {
     }
     let pn = phasenet();
     let cfg = qn_pipeline::autopick::AutoPickConfig::default();
-    let aligned = qn_pipeline::autopick::auto_pick(&pn, &insts, Some(&idx), None, &cfg);
+    let aligned = qn_pipeline::autopick::auto_pick(&pn, &insts, &cfg);
     assert_eq!(aligned.failures().count(), 0);
     let tail = d.window[1] - 30.0;
     let mut worst = (0.0f64, 0.0f64);
@@ -251,7 +248,7 @@ fn phasenet_picks_match_gdms_eq() {
         &qn_pipeline::grouping::GroupConfig::default(),
     )
     .unwrap();
-    let off = qn_pipeline::autopick::auto_pick(&pn, &insts, Some(&idx), None, &cfg);
+    let off = qn_pipeline::autopick::auto_pick(&pn, &insts, &cfg);
     let diffs = pick_differences(&d, &off.picks);
     let event: Vec<f64> = diffs
         .iter()
@@ -358,7 +355,7 @@ fn rescan_on_phasenet_curves() {
         keep_curves: true,
         ..Default::default()
     };
-    let auto = qn_pipeline::autopick::auto_pick(&phasenet(), &insts, Some(&idx), None, &cfg);
+    let auto = qn_pipeline::autopick::auto_pick(&phasenet(), &insts, &cfg);
     let curves = auto.curves();
     assert_eq!(curves.len(), 23);
     let near = ["SHUL", "EGC", "HWA", "ESL", "ETM", "ECB"];
@@ -554,8 +551,6 @@ fn phasenet_on_the_whole_hour_matches_gdms_eq() {
     let r = qn_pipeline::autopick::auto_pick(
         &phasenet(),
         &insts,
-        None,
-        None,
         &qn_pipeline::autopick::AutoPickConfig::default(),
     );
     let diffs = pick_differences(&d, &r.picks);

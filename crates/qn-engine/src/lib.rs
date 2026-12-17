@@ -37,10 +37,10 @@ pub use channel_analysis::{
 pub use config::{ConfigCommand, ConfigError, ConfigStore, ConfigView};
 pub use event::{
     AutoOutcome, AutoSummary, ChannelFill, CmtFitView, CmtView, EditResult, EventMagnitude,
-    EventSession, EventSource, EventView, FocalPlaneView, MessageView, PickItem, PickMethod,
-    ProgressRow, ProgressView, Reference, RowState, RowUpdate, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S,
-    SavedState, Scope, ScopeView, SourceKind, WindowData, WorkspaceEvent, classify_window,
-    file_safe_id, nearest_station_channels, origin_unreliable, settled_count, with_all_components,
+    EventSession, EventSource, EventView, FocalPlaneView, MessageView, PickItem, ProgressRow,
+    ProgressView, Reference, RowState, RowUpdate, SCOPE_PICK_POST_S, SCOPE_PICK_PRE_S, SavedState,
+    Scope, ScopeView, SourceKind, WindowData, WorkspaceEvent, classify_window, file_safe_id,
+    nearest_station_channels, origin_unreliable, settled_count, with_all_components,
 };
 pub use frame::{
     AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,

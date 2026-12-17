@@ -142,7 +142,7 @@ describe("unassociatedRows", () => {
       other_picks: [
         pick({ id: "a", time: 30, nslc: "TW.SSLB..HHN", phase: "S" }),
         pick({ id: "b", time: 10, event_id: "e2" }),
-        pick({ id: "c", time: 20, method: "STA/LTA", probability: null }),
+        pick({ id: "c", time: 20, method: "manual", probability: null }),
         pick({ id: "d", time: 20, nslc: "TW.ELD..EHZ" }),
       ],
     })
@@ -154,7 +154,7 @@ describe("unassociatedRows", () => {
       component: "Z",
       phase: "P",
       time: 20,
-      method: "STA/LTA",
+      method: "manual",
       probability: null,
     })
     expect(rows[2]).toMatchObject({ code: "SSLB", component: "N", phase: "S" })

@@ -86,7 +86,7 @@ impl Shell {
     }
 
     pub(crate) fn event_command(&self, cmd: EventCommand) -> Result<(), String> {
-        self.send(to_engine(cmd)?)
+        self.send(to_engine(cmd))
     }
 
     /// `monitor_replay` is for the bridge and the browser harness only: the

@@ -5,9 +5,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Kbd } from "@/components/ui/kbd.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { useSection } from "@/state/config.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
-import { usePrefsActions } from "@/state/prefs.ts"
 import {
   useActions,
   useAppMode,
@@ -18,14 +16,12 @@ import {
 } from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
 import { cn } from "cn"
-import { ChoiceMenu } from "./controls.tsx"
 import { UnassociatedTray } from "./EventsSection.tsx"
 import { clockMs, signed } from "./format.ts"
 import {
   formatPickMethod,
   isManual,
   isPhase,
-  METHODS,
   nextPolarity,
   nextWeight,
   pickRows,
@@ -37,7 +33,7 @@ import {
   type Translate,
 } from "./panel.ts"
 
-/** Full-height Picks sub-tab: pick table, undo/redo, method selector, and unassociated tray. */
+/** Full-height Picks sub-tab: pick table, undo/redo, and unassociated tray. */
 export function PicksTabView({
   event,
   t,
@@ -53,9 +49,6 @@ export function PicksTabView({
   const history = useSessionSelector((state) => state.history)
   const showAutoPick =
     mode === "manual" && (mseed !== null || history?.state === "ready")
-  // The engine keeps it for every window (docs/STATE.md P12).
-  const method = useSection("locate").method
-  const prefs = usePrefsActions()
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const locked = event.pending !== null
   const rows = pickRows(event)
@@ -96,22 +89,6 @@ export function PicksTabView({
         </span>
         {!readOnly ? (
           <div className="flex shrink-0 items-center gap-1">
-            {showAutoPick ? (
-              <ChoiceMenu
-                data="method"
-                value={method}
-                choices={METHODS.map((item) => ({
-                  value: item.value,
-                  label:
-                    item.value === "phasenet"
-                      ? t("event.method_ai")
-                      : item.label,
-                }))}
-                disabled={locked}
-                title={t("inspector.auto_method")}
-                onChange={(value) => void prefs.setLocate({ method: value })}
-              />
-            ) : null}
             <Button
               data-ui="control"
               data-action="undo"

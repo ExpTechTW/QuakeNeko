@@ -10,7 +10,7 @@ use qn_core::traveltime::TravelTimeModel;
 use qn_core::{Epoch, Event, Hypocenter, Nslc, Phase, Pick, Station, StationId, Trace, geo};
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
-use qn_picker::Picker;
+use qn_picker::PhaseNet;
 use qn_pipeline::Result;
 use qn_pipeline::autopick::{AutoPickConfig, AutoPickResult, auto_pick};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
@@ -215,12 +215,12 @@ pub fn process_window(
     traces: &[Trace],
     window: (Epoch, Epoch),
     stations: &StationIndex,
-    picker: &Picker,
+    picker: &PhaseNet,
     model: &ResolvedModel,
     cfg: &WindowConfig,
 ) -> Result<WindowOutput> {
     let instruments = group_traces(traces, Some(window), &cfg.group)?;
-    let picks = auto_pick(picker, &instruments, Some(stations), None, &cfg.pick);
+    let picks = auto_pick(picker, &instruments, &cfg.pick);
     let span = window.1 - window.0;
     let evidence = EvidenceSource::from_traces(
         traces,
