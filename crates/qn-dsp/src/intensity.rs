@@ -1882,6 +1882,11 @@ mod tests {
     fn assert_bits(a: &[f64], b: &[f64], what: &str) {
         assert_eq!(a.len(), b.len(), "{what}: length");
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            // A NaN's sign and payload depend on the CPU (x86 makes the
+            // default NaN negative, ARM positive), so any NaN matches any NaN.
+            if x.is_nan() && y.is_nan() {
+                continue;
+            }
             assert_eq!(x.to_bits(), y.to_bits(), "{what}[{i}]: {x} vs {y}");
         }
     }
