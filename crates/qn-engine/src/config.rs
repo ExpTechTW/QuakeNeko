@@ -817,8 +817,6 @@ impl Default for SourcesSettings {
 /// view form) instead of `Nslc` objects (the engine command form). Reading
 /// accepts both.
 pub mod source_list {
-    use serde::de::Error as _;
-
     use super::*;
 
     pub fn serialize<S: Serializer>(list: &[DataSourceConfig], s: S) -> Result<S::Ok, S::Error> {
