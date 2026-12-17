@@ -109,6 +109,7 @@ const LIVE_GROUPS = [
   "sort",
   "rowHeight",
   "channels",
+  "legend",
 ]
 const DESK_GROUPS = [
   "live",
@@ -141,7 +142,7 @@ for (const width of [900, 1280, 1920]) {
           "[data-span]",
           "[data-zoom=in]",
           "[data-history-back]",
-          "[data-toolbar-more]",
+          "[data-toolbar-part=more]",
         ]) {
           await expect(
             page.locator(`[data-toolbar-line] ${selector}`)
@@ -160,12 +161,14 @@ for (const width of [900, 1280, 1920]) {
         }
         const more = page.locator("[data-toolbar-more]")
         if (moved.length === 0) {
-          // Everything fits: ⋯ stays, disabled with its reason.
+          // Everything fits: nothing to open, so ⋯ is hidden and keeps its
+          // room on the line.
+          await expect(more).toBeHidden()
           await expect(more).toBeDisabled()
-          await expect(more.locator("xpath=..")).toHaveAttribute(
-            "title",
-            "Every control fits on the toolbar"
-          )
+          expect(
+            (await page.locator("[data-toolbar-part=more]").boundingBox())
+              ?.width ?? 0
+          ).toBeGreaterThan(20)
         } else {
           await expect(more).toBeEnabled()
           await expect(more).toHaveAccessibleName("More tools")

@@ -25,7 +25,6 @@ import {
   useAppMode,
   useEngineNow,
   useLocale,
-  useSessionSelector,
   useWorkspace,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
@@ -90,15 +89,9 @@ export const WaveToolbar = memo(function WaveToolbar() {
   const hasSpectro = useWorkspace((state) =>
     state.rows.some((row) => row.kind === "spectrogram")
   )
-  const showsPhases = useSessionSelector(
-    (state) =>
-      state.event !== null &&
-      (state.event.origin !== null || state.event.picks.length > 0)
-  )
   const locating = useAutoLocating()
   const hasLive = liveVariant !== null
   const hasPicks = mode === "manual"
-  const hasLegend = mode === "manual" || showsPhases
   const present = useMemo(
     () =>
       LINE_ORDER.filter((id) => {
@@ -109,13 +102,11 @@ export const WaveToolbar = memo(function WaveToolbar() {
             return hasPicks
           case "spectro":
             return hasSpectro
-          case "legend":
-            return hasLegend
           default:
             return true
         }
       }),
-    [hasLive, hasPicks, hasSpectro, hasLegend]
+    [hasLive, hasPicks, hasSpectro]
   )
   const fit = useToolbarFit(present, locating)
   // Only groups still offered: a fit is a render behind a group withdrawn.
@@ -293,62 +284,64 @@ export const WaveToolbar = memo(function WaveToolbar() {
             onLine("legend") ? null : "ml-auto"
           )}
         >
-          <Why reason={empty ? t("wave.toolbar.more_empty") : null}>
-            <Menu.Root
-              open={menuOpen && !empty}
-              onOpenChange={setMenuOpen}
-              onOpenChangeComplete={(open) => {
-                if (!open && pendingPanel.current !== null) {
-                  setPanel(pendingPanel.current)
-                  pendingPanel.current = null
-                }
-              }}
+          <Menu.Root
+            open={menuOpen && !empty}
+            onOpenChange={setMenuOpen}
+            onOpenChangeComplete={(open) => {
+              if (!open && pendingPanel.current !== null) {
+                setPanel(pendingPanel.current)
+                pendingPanel.current = null
+              }
+            }}
+          >
+            <Menu.Trigger
+              ref={moreRef}
+              data-ui="control"
+              data-toolbar-more
+              data-moved={moved.join(" ")}
+              disabled={empty}
+              aria-hidden={empty ? true : undefined}
+              aria-label={t("wave.toolbar.more")}
+              title={t("wave.toolbar.more")}
+              className={cn(
+                buttonVariants({ variant: "ghost", size: "icon" }),
+                // Nothing waits in it: hidden, its room kept, so the line
+                // does not move when a group starts to wait.
+                empty && "invisible"
+              )}
             >
-              <Menu.Trigger
-                ref={moreRef}
-                data-ui="control"
-                data-toolbar-more
-                data-moved={moved.join(" ")}
-                disabled={empty}
-                aria-label={t("wave.toolbar.more")}
-                title={empty ? undefined : t("wave.toolbar.more")}
-                className={buttonVariants({ variant: "ghost", size: "icon" })}
+              <EllipsisIcon />
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner
+                align="end"
+                sideOffset={2}
+                className={POSITIONER}
               >
-                <EllipsisIcon />
-              </Menu.Trigger>
-              <Menu.Portal>
-                <Menu.Positioner
-                  align="end"
-                  sideOffset={2}
-                  className={POSITIONER}
+                <Menu.Popup
+                  aria-label={t("wave.toolbar.more")}
+                  data-toolbar-menu
+                  className={cn(POPUP, "min-w-52")}
+                  finalFocus={() => pendingPanel.current === null}
                 >
-                  <Menu.Popup
-                    aria-label={t("wave.toolbar.more")}
-                    data-toolbar-menu
-                    className={cn(POPUP, "min-w-52")}
-                    finalFocus={() => pendingPanel.current === null}
-                  >
-                    {entries.map((id, i) => (
-                      <Fragment key={id}>
-                        {i > 0 ? (
-                          <Menu.Separator className={SEPARATOR} />
-                        ) : null}
-                        {entry(id)}
-                      </Fragment>
-                    ))}
-                    {legendInMenu ? (
-                      <>
-                        {entries.length > 0 ? (
-                          <Menu.Separator className={SEPARATOR} />
-                        ) : null}
-                        <Legend menu />
-                      </>
-                    ) : null}
-                  </Menu.Popup>
-                </Menu.Positioner>
-              </Menu.Portal>
-            </Menu.Root>
-          </Why>
+                  {entries.map((id, i) => (
+                    <Fragment key={id}>
+                      {i > 0 ? <Menu.Separator className={SEPARATOR} /> : null}
+                      {entry(id)}
+                    </Fragment>
+                  ))}
+                  {legendInMenu ? (
+                    <>
+                      {entries.length > 0 ? (
+                        <Menu.Separator className={SEPARATOR} />
+                      ) : null}
+                      <Legend menu />
+                    </>
+                  ) : null}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
         </div>
       </div>
       {panel === "channels" ? (

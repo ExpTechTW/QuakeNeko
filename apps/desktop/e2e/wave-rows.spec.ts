@@ -11,7 +11,6 @@ import {
   kinds,
   openToolbarMenu,
   openWave,
-  origin,
   pick,
   PLOT,
   plotBox,
@@ -651,29 +650,23 @@ test("sort menu: station code, epicentral distance (needs an origin), P arrival"
     ])
 })
 
-test("the toolbar legend shows in the manual window, and in the live one while the event has picks or a location", async ({
+test("the toolbar legend shows in both windows, whether or not anything is picked yet", async ({
   page,
 }) => {
   // Wide enough for the legend on the toolbar line: it is the first group to
-  // wait in ⋯ when the line is short (docs/UI_REDESIGN.md 3.1).
+  // wait in ⋯ when the line is short (docs/UI_REDESIGN.md 3.1). The live
+  // window draws the monitor's picks without a workspace event, so the
+  // legend does not wait for one.
   await openWave(page, { width: 1920, height: 1080 })
   const legend = page.locator("[data-wave-legend]")
   await expect(page.locator("[data-wave-toolbar]")).toBeVisible()
-  await expect(legend).toHaveCount(0)
+  await expect(legend).toBeVisible()
+  // P, S, unassociated, theoretical P, theoretical S.
+  await expect(legend.locator(":scope > span")).toHaveCount(5)
   await pushEvent(page, eventView({ picks: [pick("TW.NACB..BHZ", "P", 20)] }))
   await expect(legend).toBeVisible()
   await pushEvent(page, eventView())
-  await expect(legend).toHaveCount(0)
-  await pushEvent(page, eventView({ origin: origin() }))
   await expect(legend).toBeVisible()
-  // A pick moving or a job running leaves it shown.
-  await pushEvent(
-    page,
-    eventView({ origin: origin(), pending: "locating", revision: 2 })
-  )
-  await expect(legend).toBeVisible()
-  await pushEvent(page, eventView({ revision: 3 }))
-  await expect(legend).toHaveCount(0)
 })
 
 test("符合範圍 sets the manual window to the loaded files' range", async ({
@@ -1100,7 +1093,7 @@ test("the toolbar reads left to right as designed", async ({ page }) => {
     const waits = (selector: string) => moved.includes(groupOf(selector) ?? "")
     const line = [
       ...order.filter((item) => !waits(item)),
-      "[data-toolbar-more]",
+      "[data-toolbar-part=more]",
     ]
     const boxes: { x: number; y: number }[] = []
     for (const selector of line) {
@@ -1202,7 +1195,7 @@ for (const item of [
     expect(bar?.height).toBe(30)
     expect(await toolbarMoved(page)).not.toContain("filter")
     const filter = await trigger.boundingBox()
-    const more = await page.locator("[data-toolbar-more]").boundingBox()
+    const more = await page.locator("[data-toolbar-part=more]").boundingBox()
     expect(filter && more && filter.x + filter.width).toBeLessThanOrEqual(
       more?.x ?? 0
     )

@@ -572,7 +572,7 @@ windows:
 | pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step; starting it shows 地圖 and 4 定位 (see *Right column, manual window*) |
 | display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
-| legend | `P` `S` `未關聯` `理論 P` `理論 S` drawn as on the rows (see *Phase colours*), when picks are shown |
+| legend | `P` `S` `未關聯` `理論 P` `理論 S` drawn as on the rows (see *Phase colours*), always, in both windows (the monitor wall draws its live picks without a workspace event) |
 | overflow | `⋯` (`data-toolbar-more`): the groups that do not fit, in the same order |
 
 What does not fit moves into `⋯` from the least essential end. The time group and `⋯` always
@@ -585,8 +585,8 @@ measured width. When even the time group and `⋯` do not fit, the span label tr
 each group is a menu entry with the same action, state and `data-*` selector
 (`src/wave/toolbarGroups.tsx`): view and pick tools as radio items, filter, `挑選`, `排序` and
 row height as submenus, the spectrogram's dB and the channel presets as entries that open
-their popover at `⋯`, the legend as a footer. `⋯` is disabled, with a reason, when everything
-fits. The 自動定位中 status takes the room the controls leave and is left out otherwise. Keys
+their popover at `⋯`, the legend as a footer. When everything fits there is nothing to open: `⋯` is hidden and
+keeps its room, so the line does not move when a group starts to wait in it. The 自動定位中 status takes the room the controls leave and is left out otherwise. Keys
 work the same whether their control is on the line or in `⋯` (they act through the pane).
 At 1280 px the live window keeps time, 即時, view, filter and `挑選 ▾` on the line; the review
 desk, between both open panels, keeps time, 完整波形, filter and the pick tools.
