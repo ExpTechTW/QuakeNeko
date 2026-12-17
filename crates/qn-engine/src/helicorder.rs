@@ -671,6 +671,8 @@ fn render_spectrogram(
                     db_max: grid.db_max,
                     freq_ticks: grid.freq_ticks.clone(),
                     has_payload: send,
+                    patch_k0: None,
+                    patch_cols: None,
                 },
             )
         } else {
@@ -688,6 +690,8 @@ fn render_spectrogram(
                     db_max: 0.0,
                     freq_ticks: Vec::new(),
                     has_payload: false,
+                    patch_k0: None,
+                    patch_cols: None,
                 },
             )
         };

@@ -164,6 +164,11 @@ interface SpectroSlot {
   yMax: number
   dbMin: number
   dbMax: number
+  /**
+   * The row samples last uploaded whole or patched in. A patched row whose
+   * `patchBase` is this very array needs only its patch columns.
+   */
+  uploaded: Float32Array | null
 }
 
 /**
@@ -717,8 +722,83 @@ export class GlPlot implements PlotRenderer {
       if (row.samples.length < count) {
         continue
       }
+      if (this.patchSpectro(index, row.label, row.samples, grid)) {
+        continue
+      }
       this.uploadSpectro(index, row.label, row.samples.subarray(0, count), grid)
+      const uploaded = this.spectros[index]
+      if (uploaded) {
+        uploaded.uploaded = row.samples
+      }
     }
+  }
+
+  /**
+   * Uploads only a patched row's patch columns, when this texture holds
+   * exactly the grid the patch was written over (`grid.patchBase`) at full
+   * size. The texels are the ones a whole upload of `samples` would give.
+   */
+  private patchSpectro(
+    index: number,
+    label: string,
+    samples: Float32Array,
+    grid: NonNullable<Row["grid"]>
+  ): boolean {
+    const slot = this.spectros[index]
+    const { patchK0, patchCols, patchBase } = grid
+    if (
+      !slot ||
+      patchK0 === undefined ||
+      patchCols === undefined ||
+      !patchBase ||
+      slot.uploaded !== patchBase ||
+      slot.label !== label ||
+      slot.k0 !== grid.k0 ||
+      slot.dt !== grid.dt ||
+      slot.cols !== grid.cols ||
+      slot.bins !== grid.bins ||
+      grid.cols > this.maxTextureSize ||
+      grid.bins > this.maxTextureSize
+    ) {
+      return false
+    }
+    const first = patchK0 - grid.k0
+    if (
+      !Number.isInteger(first) ||
+      first < 0 ||
+      patchCols < 1 ||
+      first + patchCols > grid.cols
+    ) {
+      return false
+    }
+    const gl = this.gl
+    const sanitized = sanitizeSpectroForGpu(
+      samples.subarray(first * grid.bins, (first + patchCols) * grid.bins),
+      this.spectroScratch
+    )
+    this.spectroScratch = sanitized.scratch
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+    gl.bindTexture(gl.TEXTURE_2D, slot.texture)
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      first,
+      grid.bins,
+      patchCols,
+      gl.RED,
+      gl.FLOAT,
+      sanitized.upload
+    )
+    gl.bindTexture(gl.TEXTURE_2D, null)
+    const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
+    slot.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
+    slot.yMax = nyq > 0 ? Math.min(1, Math.max(slot.yMin, grid.fMax / nyq)) : 1
+    slot.dbMin = grid.dbMin
+    slot.dbMax = grid.dbMax
+    slot.uploaded = samples
+    return true
   }
 
   private uploadSpectro(
@@ -815,6 +895,7 @@ export class GlPlot implements PlotRenderer {
       yMax,
       dbMin: grid.dbMin,
       dbMax: grid.dbMax,
+      uploaded: null,
     }
   }
 

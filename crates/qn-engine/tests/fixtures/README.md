@@ -14,6 +14,14 @@ after an intentional layout change. The test compares with `include_bytes!`.
 test (`apps/desktop/src/engine/frame.test.ts`) reads the same bytes.
 Regenerate it the same way.
 
+`frame_v1_patch.bin` is a wave frame whose spectrogram row sends a patch: the
+grid is four columns of two bins from column 10, and the payload is only
+columns 11 and 12 (`patch_k0: 11`, `patch_cols: 2`, `count` 2), from
+`frame::tests::patch_frame` as `golden_patch_frame_matches_the_fixture`
+builds it. It was added on purpose with the patch fields (R10): no older
+fixture changed, because both fields are omitted on a whole grid. The
+TypeScript decoder test reads the same bytes. Regenerate it the same way.
+
 ## Recorded Taiwan fixtures
 
 Moved here from the removed egui app (`crates/quakeneko/tests/fixtures`).

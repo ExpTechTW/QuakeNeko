@@ -146,11 +146,15 @@ pub(crate) fn is_helicorder_window(label: &str) -> bool {
 }
 
 /// `bytes` as a frame that stands alone. A helicorder frame leaves out the
-/// lines its page already holds (`kept` rows); what is kept for a page that
-/// subscribes later, or for a recording, gets them back from `previous`, the
-/// frame kept before it for the same viewport.
+/// lines its page already holds (`kept` rows), and a spectrogram row may send
+/// only the columns that changed (a patch) or no grid at all; what is kept
+/// for a page that subscribes later, or for a recording, gets them back from
+/// `previous`, the frame kept before it for the same viewport.
 fn whole_frame(previous: Option<&Vec<u8>>, bytes: &[u8]) -> Vec<u8> {
-    qn_engine::fill_kept_rows(previous.map(Vec::as_slice), bytes).unwrap_or_else(|| bytes.to_vec())
+    let previous = previous.map(Vec::as_slice);
+    qn_engine::fill_kept_rows(previous, bytes)
+        .or_else(|| qn_engine::fill_spectro_patches(previous, bytes))
+        .unwrap_or_else(|| bytes.to_vec())
 }
 
 pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
@@ -1324,6 +1328,81 @@ pub(crate) mod tests {
         );
         assert_eq!(lock(&shell.frames_by_id).get("helicorder-1"), Some(&whole));
         // The replay to a page that subscribes now is the whole frame.
+        shell.replay_frames();
+        let mut replayed = Vec::new();
+        while let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let OutputItem::Frame(bytes) = item {
+                replayed.push(bytes);
+            }
+        }
+        assert_eq!(replayed, vec![whole]);
+        shell.shutdown();
+    }
+
+    /// A main-window frame with one spectrogram row of three columns of two
+    /// bins: the whole grid, a patch of `(first column, columns)`, or none.
+    fn spectro_frame(patch: Option<(i64, u32)>, values: &[f32]) -> Vec<u8> {
+        let has_payload = !values.is_empty();
+        let row = qn_engine::RowMeta {
+            label: "TW.NACB..BHZ".into(),
+            rate: 20.0,
+            y_min: 0.0,
+            y_max: 80.0,
+            latency_s: None,
+            mode: "spectrogram".into(),
+            count: values.len() / 2,
+            coverage: Vec::new(),
+            picks: Vec::new(),
+            arrivals: Vec::new(),
+            grid: Some(qn_engine::GridMeta {
+                k0: 5,
+                dt: 1.0,
+                cols: 3,
+                bins: 2,
+                f_min: 0.0,
+                f_max: 10.0,
+                f_nyq: None,
+                db_min: 0.0,
+                db_max: 80.0,
+                has_payload,
+                patch_k0: patch.map(|(k0, _)| k0),
+                patch_cols: patch.map(|(_, cols)| cols),
+                freq_ticks: Vec::new(),
+            }),
+            xy: None,
+            kept: false,
+        };
+        let meta = qn_engine::FrameMeta {
+            viewport: "main".into(),
+            now: 700.0,
+            t0: 0.0,
+            t1: 300.0,
+            dt: 1.0,
+            k0: 0,
+            rows: vec![row],
+            ticks: Vec::new(),
+            helicorder: None,
+        };
+        qn_engine::encode_frame(&meta, values).expect("frame")
+    }
+
+    #[test]
+    fn a_page_gets_spectrogram_patches_but_a_later_page_gets_the_whole_grid() {
+        let shell = shell_with(Mode::Normal, None);
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        let first = spectro_frame(None, &[1.0, 2.0, 3.0, 4.0, f32::NAN, f32::NAN]);
+        let withheld = spectro_frame(None, &[]);
+        let patch = spectro_frame(Some((7, 1)), &[5.0, 6.0]);
+        for frame in [&first, &withheld, &patch] {
+            publish_frame(&shell, frame.clone(), true);
+        }
+        for frame in [&first, &withheld, &patch] {
+            assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if &bytes == frame));
+        }
+        let whole = spectro_frame(None, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(*lock(&shell.last_frame), whole);
+        assert_eq!(lock(&shell.frames_by_id).get("main"), Some(&whole));
         shell.replay_frames();
         let mut replayed = Vec::new();
         while let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {

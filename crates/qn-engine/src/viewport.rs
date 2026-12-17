@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::frame::FreqTick;
 use crate::pyramid::{ColumnGrid, EnvelopeCache, MinMaxPyramid, RangeStats};
 use crate::scale::{AmplitudeScale, AmplitudeTransform, HeldRange, ScaleInputs};
-use crate::spectro::{PayloadChoice, SpectroCache};
+use crate::spectro::{GridLayout, PayloadChoice, SpectroCache};
 use crate::store::{ChannelStore, CoverageSpan, VisibleWindow};
 use crate::time_axis::{DisplayTz, TickConfig, TimeView, ViewLimits, time_ticks};
 
@@ -462,9 +462,13 @@ pub(crate) struct SpectroDraw {
     pub freq_ticks: Vec<FreqTick>,
     /// Cached column count. Present even when `values` is empty.
     pub cols: u32,
-    /// Column-major samples. Filled only when this frame sends the payload.
+    /// Column-major samples. Filled only when this frame sends the payload:
+    /// the whole grid, or the columns `patch` names.
     pub values: Vec<f32>,
     pub has_payload: bool,
+    /// `(first column, columns)` when `values` is a patch over the grid the
+    /// page holds, `None` when it is the whole grid.
+    pub patch: Option<(i64, u32)>,
 }
 
 /// One row after a draw. `lo_hi` is the cached column range, wider than the view.
@@ -1175,10 +1179,32 @@ fn assign_payloads(slot: &mut Slot, draw: &mut ViewportDraw, now: Epoch) -> bool
         let Some(spec) = drawn.spectro.as_mut() else {
             continue;
         };
-        match cache.spectro.payload(now, force) {
+        let bins = spec.bins as usize;
+        let whole = bins.saturating_mul(spec.cols as usize);
+        let values = cache.spectro.values();
+        if whole == 0 || !bins.is_multiple_of(2) || values.len() != whole {
+            // No grid to send: whatever the page held, the next one goes whole.
+            cache.spectro.forget_sent();
+            spec.has_payload = false;
+            continue;
+        }
+        let layout = GridLayout {
+            k0: spec.k0,
+            cols: spec.cols,
+            bins: spec.bins,
+            dt: spec.dt,
+        };
+        match cache.spectro.payload(now, force, layout) {
             PayloadChoice::Send => {
                 spec.has_payload = true;
                 spec.values = cache.spectro.values().to_vec();
+            }
+            PayloadChoice::Patch { k0, cols } => {
+                let from = usize::try_from(k0 - spec.k0).unwrap_or(0) * bins;
+                let to = from + cols as usize * bins;
+                spec.has_payload = true;
+                spec.values = cache.spectro.values()[from..to].to_vec();
+                spec.patch = Some((k0, cols));
             }
             PayloadChoice::Defer => {
                 spec.has_payload = false;
@@ -1790,6 +1816,7 @@ fn draw_spectro(
             cols: grid.cols,
             values: Vec::new(),
             has_payload: false,
+            patch: None,
         }),
         xy: None,
         deps,
@@ -1829,6 +1856,7 @@ fn empty_spectro(nslc: &Nslc, view: TimeView, reach: f64) -> RowDraw {
             cols: 0,
             values: Vec::new(),
             has_payload: false,
+            patch: None,
         }),
         xy: None,
         deps: (view.t0 - reach, view.t1 + reach),
@@ -1848,7 +1876,8 @@ fn spectro_payload(
     };
     let bins = spec.bins as usize;
     let cols = spec.cols as usize;
-    let expected = cols.checked_mul(bins).unwrap_or(0);
+    let sent_cols = spec.patch.map_or(cols, |(_, patch)| patch as usize);
+    let expected = sent_cols.checked_mul(bins).unwrap_or(0);
     let aligned = bins > 0 && spec.values.len() == expected && expected.is_multiple_of(2);
     let send = spec.has_payload && aligned;
     let count = if send { spec.values.len() / 2 } else { 0 };
@@ -1857,6 +1886,7 @@ fn spectro_payload(
     } else {
         Vec::new()
     };
+    let patch = spec.patch.filter(|_| send);
     let grid = crate::frame::GridMeta {
         k0: spec.k0,
         dt: spec.dt,
@@ -1868,6 +1898,8 @@ fn spectro_payload(
         db_min: spec.db_min,
         db_max: spec.db_max,
         has_payload: send,
+        patch_k0: patch.map(|(k0, _)| k0),
+        patch_cols: patch.map(|(_, cols)| cols),
         freq_ticks: spec.freq_ticks.clone(),
     };
     ("spectrogram", count, pairs, Some(grid))
@@ -4044,19 +4076,84 @@ mod tests {
         assert!(samples.iter().any(|sample| sample.is_finite()));
     }
 
+    /// The grid a page holds for one spectrogram row: a whole payload
+    /// replaces it, a patch is written over it.
+    #[derive(Default)]
+    struct PageGrid {
+        layout: Option<(i64, u32, u32, u64)>,
+        values: Vec<f32>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Got {
+        Whole,
+        Patch(u32),
+        Nothing,
+    }
+
+    impl PageGrid {
+        /// Takes row `row` of `frame` and says what it carried.
+        fn take(&mut self, frame: &[u8], row: usize) -> Got {
+            let (meta, samples) = crate::frame::decode_frame(frame).unwrap();
+            let at: usize = meta.rows[..row].iter().map(|r| r.count * 2).sum();
+            let payload = &samples[at..at + meta.rows[row].count * 2];
+            let grid = meta.rows[row].grid.as_ref().unwrap();
+            if !grid.has_payload {
+                assert!(payload.is_empty() && grid.patch().is_none());
+                return Got::Nothing;
+            }
+            let bins = grid.bins as usize;
+            let layout = (grid.k0, grid.cols, grid.bins, grid.dt.to_bits());
+            match grid.patch() {
+                None => {
+                    assert_eq!(payload.len(), grid.cols as usize * bins);
+                    self.layout = Some(layout);
+                    self.values = payload.to_vec();
+                    Got::Whole
+                }
+                Some((k0, cols)) => {
+                    assert_eq!(
+                        self.layout,
+                        Some(layout),
+                        "a patch needs the grid it was cut from"
+                    );
+                    assert!(cols > 0 && cols < grid.cols);
+                    assert_eq!(payload.len(), cols as usize * bins);
+                    let from = usize::try_from(k0 - grid.k0).unwrap() * bins;
+                    self.values[from..from + payload.len()].copy_from_slice(payload);
+                    Got::Patch(cols)
+                }
+            }
+        }
+    }
+
+    fn same_bits(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    fn tone(t0: f64, rate: f64, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = t0 + i as f64 / rate;
+                (100.0 * (std::f64::consts::TAU * 3.0 * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    /// The grid the engine holds for row 0 of the first viewport.
+    fn engine_grid(ports: &Viewports) -> &[f32] {
+        ports.slots[0].rows[0].spectro.values()
+    }
+
     /// The R10 measurement: one live spectrogram row on the default 600 s
-    /// span, 1 s packets, polled every 0.1 s. A packet changes the grid, and
-    /// each payload then carries every cached column, not the new ones.
+    /// span, 1 s packets, polled every 0.1 s. A packet rewrites the columns
+    /// at the live edge, and the payload carries those columns only. The
+    /// page, writing each patch over the grid it holds, and the shell's
+    /// whole frame for a page that subscribes later both end on the engine's
+    /// grid, bit for bit, after every payload. "Whole" is that stored frame:
+    /// what the payload frame was before R10.
     #[test]
-    fn a_live_spectrogram_payload_carries_the_whole_grid() {
-        let tone = |t0: f64, rate: f64, n: usize| -> Vec<f32> {
-            (0..n)
-                .map(|i| {
-                    let t = t0 + i as f64 / rate;
-                    (100.0 * (std::f64::consts::TAU * 3.0 * t).sin()) as f32
-                })
-                .collect()
-        };
+    fn a_live_spectrogram_payload_carries_only_the_columns_that_changed() {
         let overlay = crate::event::FrameOverlay::default();
         for (rate, bins) in [(20.0, 64u32), (40.0, 128), (100.0, 256)] {
             let start = 10_000.0;
@@ -4072,8 +4169,13 @@ mod tests {
             let mut spec = spectro_spec(TimeWindow::Live { span_s: 600.0 });
             spec.px_width = 1600.0;
             ports.set(spec);
-            assert_eq!(ports.poll_frames(&store, now0, &overlay).len(), 1);
-            let (mut frames, mut payloads, mut payload_bytes, mut other_bytes) = (0, 0, 0, 0);
+            let first = ports.poll_frames(&store, now0, &overlay);
+            assert_eq!(first.len(), 1);
+            let mut page = PageGrid::default();
+            assert_eq!(page.take(&first[0], 0), Got::Whole);
+            let mut stored = first[0].clone();
+            let (mut frames, mut payloads, mut patches, mut columns) = (0, 0, 0, 0);
+            let (mut sent_bytes, mut whole_bytes, mut other_bytes) = (0, 0, 0);
             for tick in 1..=600 {
                 let now = now0 + f64::from(tick) * 0.1;
                 if tick % 10 == 0 {
@@ -4083,24 +4185,38 @@ mod tests {
                 }
                 for frame in ports.poll_frames(&store, now, &overlay) {
                     frames += 1;
-                    let (meta, _) = crate::frame::decode_frame(&frame).unwrap();
-                    let grid = meta.rows[0].grid.as_ref().unwrap();
-                    assert_eq!(grid.bins, bins);
-                    if grid.has_payload {
-                        assert_eq!(meta.rows[0].count * 2, (grid.cols * grid.bins) as usize);
-                        assert!(grid.cols >= 600, "{rate} Hz: {} columns", grid.cols);
-                        payloads += 1;
-                        payload_bytes += frame.len();
-                    } else {
+                    stored = crate::frame::fill_spectro_patches(Some(&stored), &frame)
+                        .unwrap_or_else(|| frame.clone());
+                    let got = page.take(&frame, 0);
+                    if got == Got::Nothing {
                         other_bytes += frame.len();
+                        continue;
                     }
+                    payloads += 1;
+                    if let Got::Patch(cols) = got {
+                        patches += 1;
+                        columns += cols as usize;
+                    }
+                    sent_bytes += frame.len();
+                    whole_bytes += stored.len();
+                    let engine = engine_grid(&ports);
+                    assert!(same_bits(&page.values, engine), "{rate} Hz tick {tick}");
+                    let mut later = PageGrid::default();
+                    assert_eq!(later.take(&stored, 0), Got::Whole);
+                    assert!(same_bits(&later.values, engine), "{rate} Hz tick {tick}");
                 }
             }
+            let cols = page.values.len() / bins as usize;
             println!(
-                "live spectrogram {rate} Hz, {bins} bins, 60 s: {frames} frames, {payloads} with \
-                 the grid at {} bytes each ({} bytes/s), {} bytes per frame without it",
-                payload_bytes / payloads.max(1),
-                payload_bytes / 60,
+                "live spectrogram {rate} Hz, {bins} bins, {cols} columns, 60 s: {frames} frames, \
+                 {payloads} payloads ({patches} patches of {} columns on average) at {} bytes \
+                 each ({} bytes/s), whole grid {} bytes each ({} bytes/s); {} bytes per frame \
+                 without a payload",
+                columns / patches.max(1),
+                sent_bytes / payloads.max(1),
+                sent_bytes / 60,
+                whole_bytes / payloads.max(1),
+                whole_bytes / 60,
                 other_bytes / (frames - payloads).max(1),
             );
             // One payload per packet: the 0.5 s pacing never holds a 1 s packet back.
@@ -4108,7 +4224,177 @@ mod tests {
                 (55..=61).contains(&payloads),
                 "{rate} Hz: {payloads} payloads"
             );
+            // Only a scroll past the padding sends the grid whole again.
+            assert!(
+                patches + 2 >= payloads,
+                "{rate} Hz: {patches} of {payloads}"
+            );
+            assert!(
+                sent_bytes * 20 < whole_bytes,
+                "{rate} Hz: {sent_bytes} of {whole_bytes}"
+            );
         }
+    }
+
+    /// Polls once at `now` and takes row 0 of each frame.
+    fn take_all(
+        ports: &mut Viewports,
+        store: &ChannelStore,
+        now: f64,
+        page: &mut PageGrid,
+    ) -> Vec<Got> {
+        let overlay = crate::event::FrameOverlay::default();
+        ports
+            .poll_frames(store, now, &overlay)
+            .iter()
+            .map(|frame| page.take(frame, 0))
+            .collect()
+    }
+
+    /// Every reset sends the grid whole: the first payload, a spec change
+    /// (what each page sends when it opens, so also a page that subscribes
+    /// later), a zoom, a filter, another window length, and a scroll that
+    /// moves the cached columns. Between resets a packet sends a patch.
+    #[test]
+    fn a_reset_always_sends_the_whole_grid() {
+        let rate = 20.0;
+        let start = 10_000.0;
+        let mut now = start + 700.0;
+        let mut store = ChannelStore::new();
+        put(
+            &mut store,
+            start,
+            rate,
+            tone(start, rate, (700.0 * rate) as usize),
+        );
+        let spec = |span_s: f64, filter: WaveFilter, window_s: Option<f64>| {
+            let mut spec = spectro_spec(TimeWindow::Live { span_s });
+            spec.px_width = 1600.0;
+            spec.display.filter = filter;
+            spec.rows[0].spectro_window_s = window_s;
+            spec
+        };
+        let mut ports = Viewports::default();
+        let mut page = PageGrid::default();
+        let packet = |store: &mut ChannelStore, ports: &mut Viewports, now: f64| {
+            let t0 = now - 1.0;
+            put(store, t0, rate, tone(t0, rate, rate as usize));
+            ports.note_samples(&nslc("BHZ"), t0, now);
+        };
+        let steps: [(&str, ViewportSpec); 5] = [
+            ("first", spec(600.0, WaveFilter::None, None)),
+            ("same spec again", spec(600.0, WaveFilter::None, None)),
+            ("zoom", spec(300.0, WaveFilter::None, None)),
+            ("filter", spec(300.0, WaveFilter::bandpass(1.0, 8.0), None)),
+            (
+                "window",
+                spec(300.0, WaveFilter::bandpass(1.0, 8.0), Some(2.0)),
+            ),
+        ];
+        let mut bins = Vec::new();
+        for (what, spec) in steps {
+            ports.set(spec);
+            // The spec change goes out at once, inside the 0.5 s gap.
+            now += 0.05;
+            assert_eq!(
+                take_all(&mut ports, &store, now, &mut page),
+                [Got::Whole],
+                "{what}"
+            );
+            assert!(same_bits(&page.values, engine_grid(&ports)), "{what}");
+            bins.push(page.layout.unwrap().2);
+            now += 1.0;
+            packet(&mut store, &mut ports, now);
+            let got = take_all(&mut ports, &store, now, &mut page);
+            assert!(matches!(got[..], [Got::Patch(_)]), "{what}: {got:?}");
+            assert!(same_bits(&page.values, engine_grid(&ports)), "{what}");
+        }
+        assert_ne!(bins[3], bins[4], "a shorter window has fewer bins");
+
+        // Live time runs on until the cached columns move: that payload is
+        // whole, every one before it on the same columns a patch.
+        let k0 = page.layout.unwrap().0;
+        let mut moved = false;
+        for _ in 0..400 {
+            now += 1.0;
+            packet(&mut store, &mut ports, now);
+            for got in take_all(&mut ports, &store, now, &mut page) {
+                let same = page.layout.unwrap().0 == k0;
+                match got {
+                    Got::Whole => {
+                        assert!(!same, "a whole grid with nothing moved");
+                        moved = true;
+                    }
+                    Got::Patch(_) => assert!(same),
+                    Got::Nothing => {}
+                }
+                assert!(same_bits(&page.values, engine_grid(&ports)));
+            }
+            if moved {
+                break;
+            }
+        }
+        assert!(moved, "the live edge never left the padding");
+        now += 1.0;
+        packet(&mut store, &mut ports, now);
+        let got = take_all(&mut ports, &store, now, &mut page);
+        assert!(matches!(got[..], [Got::Patch(_)]), "{got:?}");
+    }
+
+    /// Packets closer together than the 0.5 s pacing, and a gap filled far
+    /// behind the live edge: the patches the page gets, written in order,
+    /// still give the engine's grid after every payload.
+    #[test]
+    fn patches_applied_in_order_give_the_whole_grid() {
+        let rate = 40.0;
+        let start = 10_000.0;
+        let mut now = start + 400.0;
+        let mut store = ChannelStore::new();
+        let hole = (start + 200.0, start + 230.0);
+        put(
+            &mut store,
+            start,
+            rate,
+            tone(start, rate, ((hole.0 - start) * rate) as usize),
+        );
+        put(
+            &mut store,
+            hole.1,
+            rate,
+            tone(hole.1, rate, ((now - hole.1) * rate) as usize),
+        );
+        let mut ports = Viewports::default();
+        let mut spec = spectro_spec(TimeWindow::Live { span_s: 600.0 });
+        spec.px_width = 1600.0;
+        ports.set(spec);
+        let mut page = PageGrid::default();
+        assert_eq!(take_all(&mut ports, &store, now, &mut page), [Got::Whole]);
+        let mut patches = 0;
+        let mut deferred = 0;
+        for step in 0..40 {
+            now += 0.3;
+            let t0 = now - 0.3;
+            put(&mut store, t0, rate, tone(t0, rate, (0.3 * rate) as usize));
+            ports.note_samples(&nslc("BHZ"), t0, now);
+            if step == 20 {
+                let n = ((hole.1 - hole.0) * rate) as usize;
+                put(&mut store, hole.0, rate, tone(hole.0, rate, n));
+                ports.note_samples(&nslc("BHZ"), hole.0, hole.1);
+            }
+            let got = take_all(&mut ports, &store, now, &mut page);
+            for item in &got {
+                match item {
+                    Got::Patch(_) => patches += 1,
+                    Got::Nothing => deferred += 1,
+                    Got::Whole => panic!("step {step}: nothing moved the grid"),
+                }
+            }
+            if got.iter().any(|item| matches!(item, Got::Patch(_))) {
+                assert!(same_bits(&page.values, engine_grid(&ports)), "step {step}");
+            }
+        }
+        assert!(patches >= 15, "{patches} patches");
+        assert!(deferred >= 5, "{deferred} frames held their payload back");
     }
 
     fn put_cha(store: &mut ChannelStore, cha: &str, start: f64, rate: f64, data: Vec<f32>) {

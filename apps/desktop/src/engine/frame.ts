@@ -63,6 +63,21 @@ export interface SpectroGrid {
   dbMax: number
   hasPayload: boolean
   freqTicks: FreqTick[]
+  /**
+   * Set when the payload changed only columns `[patchK0, patchK0 + patchCols)`
+   * of a grid with the same `k0`, `cols`, `bins` and `dt`. As decoded, the
+   * row's samples are just those columns. `FrameStore` writes them over the
+   * grid it holds, so every reader sees the whole grid, and keeps these
+   * fields as a hint for the renderer.
+   */
+  patchK0?: number
+  patchCols?: number
+  /**
+   * Set by `FrameStore` on a patched row: the whole grid the patch was
+   * written over. A renderer that uploaded exactly this array may upload
+   * only the patch columns.
+   */
+  patchBase?: Float32Array
 }
 
 export interface Row {
@@ -153,6 +168,8 @@ interface GridJson {
   db_min: number
   db_max: number
   has_payload: boolean
+  patch_k0?: number
+  patch_cols?: number
   freq_ticks?: { f: number; label: string }[]
 }
 
@@ -313,6 +330,9 @@ export function decodeFrame(input: FrameInput): Frame {
               f: tick.f,
               label: tick.label,
             })),
+            ...(grid.patch_k0 !== undefined && grid.patch_cols !== undefined
+              ? { patchK0: grid.patch_k0, patchCols: grid.patch_cols }
+              : {}),
           }
         : undefined,
       xy: xy

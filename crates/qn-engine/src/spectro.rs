@@ -298,12 +298,26 @@ fn percentile_select(values: &mut [f32], p: f64) -> f32 {
 /// Whether this row's spectrogram bytes go out with the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PayloadChoice {
-    /// Content changed, or the viewport spec changed.
+    /// The whole grid: the viewport spec changed, or the page holds no grid
+    /// of this layout.
     Send,
+    /// Only columns `[k0, k0 + cols)`, the ones that changed since the last
+    /// payload. The page holds every other column of the same layout.
+    Patch { k0: i64, cols: u32 },
     /// Content changed, but a payload went out less than 0.5 s ago.
     Defer,
     /// Nothing new to send.
     Skip,
+}
+
+/// Where a grid sits: its first column, its columns and bins, and the column
+/// width. A patch applies only to a grid of the same layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GridLayout {
+    pub k0: i64,
+    pub cols: u32,
+    pub bins: u32,
+    pub dt: f64,
 }
 
 /// One draw of the cached grid, without the sample array.
@@ -339,6 +353,12 @@ pub(crate) struct SpectroCache {
     generation: u64,
     sent_generation: u64,
     payload_at: Option<Epoch>,
+    /// Columns `[lo, hi)` written since the last payload went out.
+    dirty: Option<(i64, i64)>,
+    /// Layout of the grid the last payload left on the page. `None` until a
+    /// whole grid goes out, and again once the cache moves or a frame goes out
+    /// without a grid it could carry: the next payload is whole.
+    sent: Option<GridLayout>,
     db: Option<(f32, f32)>,
     db_key: Option<(i64, i64, u64)>,
     fft: FftSlot,
@@ -366,6 +386,8 @@ impl SpectroCache {
             generation: 0,
             sent_generation: 0,
             payload_at: None,
+            dirty: None,
+            sent: None,
             db: None,
             db_key: None,
             fft: FftSlot::default(),
@@ -458,6 +480,10 @@ impl SpectroCache {
         if moved || !todo.is_empty() {
             self.generation = self.generation.saturating_add(1);
         }
+        if moved {
+            self.sent = None;
+        }
+        self.note_dirty(&todo);
         #[cfg(test)]
         {
             self.recomputed_ks = todo.clone();
@@ -486,20 +512,61 @@ impl SpectroCache {
         &self.values
     }
 
-    /// `force` is a viewport spec change: the payload goes out even inside the 0.5 s gap.
-    pub(crate) fn payload(&mut self, now: Epoch, force: bool) -> PayloadChoice {
-        let changed = self.generation != self.sent_generation;
+    /// Widens the dirty range over the columns `ks` just wrote.
+    fn note_dirty(&mut self, ks: &[i64]) {
+        let (Some(&lo), Some(&hi)) = (ks.iter().min(), ks.iter().max()) else {
+            return;
+        };
+        let (lo, hi) = (lo.max(self.k0), hi.saturating_add(1).min(self.k1));
+        if lo >= hi {
+            return;
+        }
+        self.dirty = Some(match self.dirty {
+            Some((a, b)) => (a.min(lo), b.max(hi)),
+            None => (lo, hi),
+        });
+    }
+
+    /// What this frame sends of the grid drawn at `layout`.
+    ///
+    /// `force` is a viewport spec change: the whole grid goes out, even inside
+    /// the 0.5 s gap. Otherwise a grid whose layout is the one the page holds
+    /// sends only the columns written since, and any other sends whole.
+    pub(crate) fn payload(&mut self, now: Epoch, force: bool, layout: GridLayout) -> PayloadChoice {
+        let changed = self.generation != self.sent_generation || self.sent.is_none();
         if !force && !changed {
             return PayloadChoice::Skip;
         }
         let due = self.payload_at.is_none_or(|sent| now - sent + 1e-6 >= 0.5);
-        if force || due {
-            self.sent_generation = self.generation;
-            self.payload_at = Some(now);
-            PayloadChoice::Send
-        } else {
-            PayloadChoice::Defer
+        if !force && !due {
+            return PayloadChoice::Defer;
         }
+        let end = layout.k0.saturating_add(i64::from(layout.cols));
+        let patch = self
+            .dirty
+            .filter(|&(lo, hi)| {
+                !force
+                    && self.sent == Some(layout)
+                    && layout.k0 <= lo
+                    && lo < hi
+                    && hi <= end
+                    && hi - lo < i64::from(layout.cols)
+            })
+            .and_then(|(lo, hi)| Some((lo, u32::try_from(hi - lo).ok()?)));
+        self.sent_generation = self.generation;
+        self.payload_at = Some(now);
+        self.sent = Some(layout);
+        self.dirty = None;
+        match patch {
+            Some((k0, cols)) => PayloadChoice::Patch { k0, cols },
+            None => PayloadChoice::Send,
+        }
+    }
+
+    /// A frame went out without this row's grid (it had none to send): the
+    /// page may hold none, so the next payload is whole.
+    pub(crate) fn forget_sent(&mut self) {
+        self.sent = None;
     }
 
     #[cfg(test)]

@@ -728,8 +728,18 @@ export async function canvasHash(
   }, selector)
 }
 
+interface GridMetaJson {
+  k0: number
+  dt: number
+  cols: number
+  bins: number
+  has_payload: boolean
+  patch_k0?: number
+  patch_cols?: number
+}
+
 interface FrameMetaRows {
-  rows: { count: number; kept?: boolean }[]
+  rows: { count: number; kept?: boolean; mode?: string; grid?: GridMetaJson }[]
 }
 
 /** A frame's JSON metadata and each row's payload bytes. */
@@ -833,4 +843,154 @@ export async function bandColours(
     },
     { selector, bands, band }
   )
+}
+
+/** The index of a frame's first spectrogram row, and its grid. */
+export function spectroGrid(frame: Buffer): {
+  row: number
+  k0: number
+  dt: number
+  cols: number
+  bins: number
+} {
+  const { meta } = frameRows(frame)
+  const row = meta.rows.findIndex((item) => item.mode === "spectrogram")
+  const grid = meta.rows[row]?.grid
+  if (!grid) {
+    throw new Error("no spectrogram row")
+  }
+  return { row, k0: grid.k0, dt: grid.dt, cols: grid.cols, bins: grid.bins }
+}
+
+/**
+ * `frame` with every value of spectrogram row `row` in columns
+ * `[first, first + cols)` (counted from the grid's `k0`) mapped through `map`.
+ */
+export function mapSpectroColumns(
+  frame: Buffer,
+  row: number,
+  first: number,
+  cols: number,
+  map: (value: number) => number
+): Buffer {
+  const { meta, payloads } = frameRows(frame)
+  const bins = meta.rows[row]?.grid?.bins ?? 0
+  const grid = Buffer.from(payloads[row] ?? Buffer.alloc(0))
+  for (let at = first * bins * 4; at < (first + cols) * bins * 4; at += 4) {
+    grid.writeFloatLE(map(grid.readFloatLE(at)), at)
+  }
+  return joinRows(
+    meta,
+    payloads.map((payload, i) => (i === row ? grid : payload))
+  )
+}
+
+/**
+ * A whole frame as the engine sends it to a page that holds the grid
+ * before: spectrogram row `row` carries only columns `[first, first + cols)`.
+ */
+export function spectroPatch(
+  frame: Buffer,
+  row: number,
+  first: number,
+  cols: number
+): Buffer {
+  const { meta, payloads } = frameRows(frame)
+  const item = meta.rows[row]
+  const grid = item?.grid
+  if (!item || !grid) {
+    throw new Error("no spectrogram row")
+  }
+  const bins = grid.bins
+  const rows = meta.rows.map((other, i) =>
+    i === row
+      ? {
+          ...other,
+          count: (cols * bins) / 2,
+          grid: { ...grid, patch_k0: grid.k0 + first, patch_cols: cols },
+        }
+      : other
+  )
+  return joinRows(
+    { ...meta, rows },
+    payloads.map((payload, i) =>
+      i === row
+        ? payload.subarray(first * bins * 4, (first + cols) * bins * 4)
+        : payload
+    )
+  )
+}
+
+/** `frame` with no spectrogram row sending its grid. */
+export function withholdGrids(frame: Buffer): Buffer {
+  const { meta, payloads } = frameRows(frame)
+  const withheld = (index: number) =>
+    meta.rows[index]?.mode === "spectrogram" && meta.rows[index]?.grid
+  const rows = meta.rows.map((row, index) =>
+    withheld(index) && row.grid
+      ? { ...row, count: 0, grid: { ...row.grid, has_payload: false } }
+      : row
+  )
+  return joinRows(
+    { ...meta, rows },
+    payloads.map((payload, index) =>
+      withheld(index) ? Buffer.alloc(0) : payload
+    )
+  )
+}
+
+/**
+ * Records each `texSubImage2D` on the canvas's WebGL context as
+ * `[yoffset, height]`, rows of the texture: one row per spectrogram column.
+ */
+export async function recordTexUploads(page: Page, selector: string) {
+  await page.evaluate((selector) => {
+    const canvas = document.querySelector(selector) as
+      | (HTMLCanvasElement & {
+          __qnGl?: WebGL2RenderingContext
+          __qnUploads?: number[][]
+        })
+      | null
+    const gl = canvas?.__qnGl
+    if (!canvas || !gl || canvas.__qnUploads) {
+      return
+    }
+    const uploads: number[][] = []
+    canvas.__qnUploads = uploads
+    const upload = gl.texSubImage2D.bind(gl) as (...args: unknown[]) => void
+    ;(gl as unknown as { texSubImage2D: unknown }).texSubImage2D = (
+      ...args: unknown[]
+    ) => {
+      uploads.push([Number(args[3]), Number(args[5])])
+      upload(...args)
+    }
+  }, selector)
+}
+
+/** The uploads `recordTexUploads` saw since the last call. */
+export async function texUploads(
+  page: Page,
+  selector: string
+): Promise<number[][]> {
+  return page.evaluate((selector) => {
+    const canvas = document.querySelector(selector) as
+      (HTMLCanvasElement & { __qnUploads?: number[][] }) | null
+    const uploads = canvas?.__qnUploads ?? []
+    return uploads.splice(0, uploads.length)
+  }, selector)
+}
+
+/** Hides or shows the page the way minimising the window does. */
+export async function setPageHidden(page: Page, hidden: boolean) {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (value ? "hidden" : "visible"),
+    })
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => value,
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+  }, hidden)
 }

@@ -224,6 +224,33 @@ it("decodes the kept golden frame: a kept line has no samples", () => {
   expect(sent?.samples.buffer).toBe(buffer)
 })
 
+// The Rust golden `frame::tests::golden_patch_frame_matches_the_fixture`
+// writes the same bytes: a spectrogram row that sends only columns 11 and 12
+// of its four-column grid.
+it("decodes the patch golden frame: a patch carries only its columns", () => {
+  const buffer = alignedFixture("frame_v1_patch.bin")
+  const frame = decodeFrame(buffer)
+  expect(frame.viewport).toBe("main")
+  expect(frame.rows).toHaveLength(2)
+  const [wave, spectro] = frame.rows
+  expect(wave?.grid).toBeUndefined()
+  expect(Array.from(wave?.samples ?? [])).toEqual([1, 2.5, -3, 4])
+  expect(spectro?.mode).toBe("spectrogram")
+  expect(spectro?.count).toBe(2)
+  expect(spectro?.grid).toMatchObject({
+    k0: 10,
+    dt: 2,
+    cols: 4,
+    bins: 2,
+    hasPayload: true,
+    patchK0: 11,
+    patchCols: 2,
+  })
+  expect(spectro?.grid?.patchBase).toBeUndefined()
+  expect(Array.from(spectro?.samples ?? [])).toEqual([30, -40, NaN, 60])
+  expect(spectro?.samples.buffer).toBe(buffer)
+})
+
 it("decodes a spectrogram row beside a wave row, with and without a payload", () => {
   const wave = {
     label: "TW.NACB..BHZ",

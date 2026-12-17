@@ -21,7 +21,13 @@ import {
   SIZES,
 } from "./helpers-event.ts"
 import { seedStore, settingsSent, storeSettings } from "./helpers-prefs.ts"
-import { canvasHash, keepLines } from "./helpers-wave.ts"
+import {
+  canvasHash,
+  keepLines,
+  recordTexUploads,
+  setPageHidden,
+  texUploads,
+} from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
@@ -651,21 +657,6 @@ test("hover shows the time in the status bar, and the wheel does nothing", async
   await expect(page.locator("[data-heli-band]")).toHaveCount(0)
 })
 
-/** Hides or shows the page the way minimising the window does. */
-async function setPageHidden(page: Page, hidden: boolean) {
-  await page.evaluate((value) => {
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => (value ? "hidden" : "visible"),
-    })
-    Object.defineProperty(document, "hidden", {
-      configurable: true,
-      get: () => value,
-    })
-    document.dispatchEvent(new Event("visibilitychange"))
-  }, hidden)
-}
-
 /** The now line's place along its line, in percent. */
 const nowLeft = (page: Page) =>
   page
@@ -748,6 +739,114 @@ test("kept lines draw what whole frames draw, even after a frame the hidden wind
   await setPageHidden(page, false)
   await expect.poll(() => canvasHash(page, canvas)).toBe(second)
   expect(await traceInk(page)).toBe("ok")
+})
+
+/** Bins per helicorder spectrogram column; one column per 900 s / 32. */
+const SPECTRO_BINS = 8
+const SPECTRO_DT = LINE_S / COLS
+
+/**
+ * The helicorder as a spectrogram: one grid per line. A line `sent` picks
+ * carries its grid, the others withhold it; `newest` shifts the newest line.
+ */
+function helicorderSpectroFrame(
+  sent: (index: number) => boolean,
+  newest = 0
+): Buffer {
+  const lines = Array.from(
+    { length: LINES },
+    (_, index) => START + index * LINE_S
+  )
+  const samples: number[] = []
+  for (let line = 0; line < LINES; line += 1) {
+    if (!sent(line)) {
+      continue
+    }
+    const shift = line === LINES - 1 ? newest : 0
+    for (let col = 0; col < COLS; col += 1) {
+      for (let bin = 0; bin < SPECTRO_BINS; bin += 1) {
+        samples.push(
+          20 +
+            (60 * bin) / (SPECTRO_BINS - 1) +
+            15 * Math.sin(col / 3 + line * 0.5 + shift)
+        )
+      }
+    }
+  }
+  const rows = lines.map((start, index) => ({
+    label: lineLabel(index),
+    rate: 40,
+    y_min: 0,
+    y_max: 0,
+    latency_s: null,
+    mode: "spectrogram",
+    count: sent(index) ? (COLS * SPECTRO_BINS) / 2 : 0,
+    coverage: [],
+    grid: {
+      k0: start / SPECTRO_DT,
+      dt: SPECTRO_DT,
+      cols: COLS,
+      bins: SPECTRO_BINS,
+      f_max: 20,
+      db_min: 0,
+      db_max: 100,
+      has_payload: sent(index),
+      freq_ticks: [],
+    },
+  }))
+  return encodeFrame(
+    {
+      viewport: "helicorder",
+      now: NOW,
+      t0: 0,
+      t1: LINE_S,
+      dt: SPECTRO_DT,
+      k0: 0,
+      rows,
+      ticks: [],
+      helicorder: {
+        line_s: LINE_S,
+        lines,
+        now_line: NOW_LINE,
+        now_offset_s: NOW_OFFSET,
+        half: 1,
+      },
+    },
+    samples
+  )
+}
+
+// R10: the helicorder spectrogram sends a line's grid only when it changed.
+// A frame that sends the newest line and is never drawn (the window is
+// hidden) hands that line on to the frame after, which sends none.
+test("a spectrogram line sent while the window is hidden is drawn when it shows", async ({
+  page,
+}) => {
+  const canvas = "[data-heli] canvas"
+  const every = () => true
+  const newest = (index: number) => index === LINES - 1
+  await openHeli(page)
+  const wave = await canvasHash(page, canvas)
+  await pushFrame(page, helicorderSpectroFrame(every))
+  await expect.poll(() => canvasHash(page, canvas)).not.toBe(wave)
+  const first = await canvasHash(page, canvas)
+  await pushFrame(page, helicorderSpectroFrame(every, 1.3))
+  await expect.poll(() => canvasHash(page, canvas)).not.toBe(first)
+  const second = await canvasHash(page, canvas)
+  await pushFrame(page, helicorderSpectroFrame(every))
+  await expect.poll(() => canvasHash(page, canvas)).toBe(first)
+
+  await recordTexUploads(page, canvas)
+  await setPageHidden(page, true)
+  await pushFrame(page, helicorderSpectroFrame(newest, 1.3))
+  await pushFrame(
+    page,
+    helicorderSpectroFrame(() => false)
+  )
+  await setPageHidden(page, false)
+  await expect.poll(() => canvasHash(page, canvas)).toBe(second)
+  // Only the newest line was uploaded again.
+  expect(await texUploads(page, canvas)).toEqual([[0, COLS]])
 })
 
 test("without a channel the helicorder asks for one until stations arrive", async ({

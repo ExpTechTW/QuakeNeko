@@ -414,3 +414,64 @@ it("rewrites each label's spectrogram copy in place, frame after frame", () => {
   expect(Array.from(foreign)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
   expect(given[0]!.values.buffer).not.toBe(foreign.buffer)
 })
+
+// R10: patches the page writes over the grid it holds give every reader the
+// whole grid, and the texels of a patch are those of the same columns of the
+// whole grid.
+it("the CPU copy and the readout follow patches as they follow whole grids", () => {
+  const label = "TW.NACB..BHZ"
+  /** Two columns of two bins; `patch` names one column to send alone. */
+  const sent = (values: number[], patch?: number): Row => {
+    const row = spectroRow(
+      label,
+      patch === undefined ? values : values.slice(patch * 2, patch * 2 + 2),
+      true
+    )
+    return patch === undefined
+      ? row
+      : { ...row, grid: { ...row.grid!, patchK0: 100 + patch, patchCols: 1 } }
+  }
+  const store = new FrameStore()
+  let copies: (SpectroCopy | null)[] = []
+  const take = (row: Row) => {
+    store.set("wave", spectroFrame([row]))
+    copies = rememberSpectro(copies, store.wave.frame!.rows)
+    store.markSynced("wave", store.wave.frame!)
+    return copies[0]!
+  }
+  take(sent([1, 2, Number.NaN, Number.NaN]))
+  let copy = take(sent([1, 2, 30, 40], 1))
+  expect(Array.from(copy.values)).toEqual([1, 2, 30, 40])
+  copy = take(sent([-5, -6, 30, 40], 0))
+  expect(Array.from(copy.values)).toEqual([-5, -6, 30, 40])
+  // Column 101 now reads what the patch wrote.
+  expect(spectroCell(copy, 101.5, 0.9).db).toBe(40)
+  expect(spectroCell(copy, 100.5, 0.9).db).toBe(-6)
+})
+
+it("a patch sanitised alone gives the texels of those columns of the whole grid", () => {
+  const whole = Float32Array.from([
+    1,
+    Number.NaN,
+    3,
+    Number.POSITIVE_INFINITY,
+    -2e9,
+    6,
+    7,
+    8,
+  ])
+  const all = Array.from(sanitizeSpectroForGpu(whole).upload)
+  for (const [first, cols] of [
+    [0, 1],
+    [1, 2],
+    [3, 1],
+  ] as const) {
+    // A scratch already holding a longer upload, as the renderer reuses it.
+    const scratch = new Float32Array(16).fill(99)
+    const part = sanitizeSpectroForGpu(
+      whole.subarray(first * 2, (first + cols) * 2),
+      scratch
+    ).upload
+    expect(Array.from(part)).toEqual(all.slice(first * 2, (first + cols) * 2))
+  }
+})

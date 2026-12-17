@@ -11,11 +11,18 @@ import {
   canvasHash,
   keepLines,
   mapLine,
+  mapSpectroColumns,
   openWave,
   PLOT,
   pushClock,
   pushFrame,
+  recordTexUploads,
+  setPageHidden,
   shownWindow,
+  spectroGrid,
+  spectroPatch,
+  texUploads,
+  withholdGrids,
 } from "./helpers-wave.ts"
 
 // Frames recorded from EarthScope with QN_RECORD=1 (fixtures/README.md),
@@ -179,6 +186,85 @@ for (const theme of ["dark", "light"] as const) {
     expect(await bandColours(page, WAVE, 2, 0)).toBeGreaterThan(40)
     expect((await bandInk(page, WAVE, 2))[1] ?? 0).toBeGreaterThan(0.02)
     await shoot(page, `spectro-${theme}`)
+  })
+
+  // R10: a live spectrogram row sends only the columns that changed. The
+  // page writes them over the grid it holds and uploads just those texture
+  // rows, pixel for pixel what the whole grid draws, also after a hidden
+  // window coalesced several patches into one paint.
+  test(`patched spectrogram columns draw what the whole grid draws (${theme})`, async ({
+    page,
+  }) => {
+    const whole = fixture("spectro-30m.bin")
+    const { now, t0, t1 } = header(whole)
+    await openWave(page, {
+      theme,
+      manual: { t0, t1, channels: ["TW.NACB..BHZ"] },
+    })
+    await pushClock(page, now)
+    await expect
+      .poll(async () => {
+        const shown = await shownWindow(page)
+        return shown?.kind === "fixed"
+          ? Math.abs(shown.t0 - t0) + Math.abs(shown.t1 - t1)
+          : 1e9
+      })
+      .toBeLessThan(0.01)
+    const { row, k0, dt, cols } = spectroGrid(whole)
+    // Columns a third and two thirds into the view, both on screen.
+    const at = (fraction: number) =>
+      Math.max(0, Math.floor((t0 + fraction * (t1 - t0)) / dt) - k0)
+    const firstA = Math.min(at(1 / 3), cols - 40)
+    const firstB = Math.min(at(2 / 3), cols - 40)
+    const quieter = mapSpectroColumns(whole, row, firstA, 24, (v) => v - 30)
+    const both = mapSpectroColumns(quieter, row, firstB, 16, (v) => v + 20)
+
+    await pushFrame(page, whole)
+    await expect
+      .poll(async () => (await bandInk(page, WAVE, 2))[row] ?? 0)
+      .toBeGreaterThan(0.5)
+    const plain = await canvasHash(page, WAVE)
+    for (const [frame, name] of [
+      [quieter, "quieter"],
+      [both, "both"],
+    ] as const) {
+      await pushFrame(page, frame)
+      await expect.poll(() => canvasHash(page, WAVE), name).not.toBe(plain)
+    }
+    const wantBoth = await canvasHash(page, WAVE)
+    await pushFrame(page, quieter)
+    await expect.poll(() => canvasHash(page, WAVE)).not.toBe(wantBoth)
+    const wantQuieter = await canvasHash(page, WAVE)
+    await pushFrame(page, whole)
+    await expect.poll(() => canvasHash(page, WAVE)).toBe(plain)
+
+    // One patch, then one back: each uploads its own columns only.
+    await recordTexUploads(page, WAVE)
+    const patch = spectroPatch(quieter, row, firstA, 24)
+    // The wave row still travels whole; the grid sends 24 of its columns.
+    expect(patch.length * 5).toBeLessThan(whole.length)
+    await pushFrame(page, patch)
+    await expect.poll(() => canvasHash(page, WAVE)).toBe(wantQuieter)
+    await pushFrame(page, spectroPatch(whole, row, firstA, 24))
+    await expect.poll(() => canvasHash(page, WAVE)).toBe(plain)
+    expect(await texUploads(page, WAVE)).toEqual([
+      [firstA, 24],
+      [firstA, 24],
+    ])
+
+    // Hidden: two patches and frames without the grid, drawn as one when
+    // the window shows, over both patches' columns.
+    await setPageHidden(page, true)
+    await pushFrame(page, spectroPatch(quieter, row, firstA, 24))
+    await pushFrame(page, withholdGrids(quieter))
+    await pushFrame(page, spectroPatch(both, row, firstB, 16))
+    await pushFrame(page, withholdGrids(both))
+    await setPageHidden(page, false)
+    await expect.poll(() => canvasHash(page, WAVE)).toBe(wantBoth)
+    expect(await texUploads(page, WAVE)).toEqual([
+      [firstA, firstB + 16 - firstA],
+    ])
+    await shoot(page, `spectro-patched-${theme}`)
   })
 
   test(`real spectra and particle motion draw (${theme})`, async ({ page }) => {
