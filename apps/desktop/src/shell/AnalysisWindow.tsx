@@ -143,6 +143,7 @@ export function AnalysisWindow({
   const t = useCallback((key: string) => translate(locale, key), [locale])
   const { offsetSeconds } = useTimeZone()
   const dark = useResolvedTheme() === "dark"
+  const componentColors = COMPONENT_COLORS[dark ? "dark" : "light"]
 
   const [calibration, setCalibration] = useState<CalibrationMode>("auto")
   const [useViewportSpan, setUseViewportSpan] = useState(
@@ -546,17 +547,17 @@ export function AnalysisWindow({
                       {
                         label: "NS",
                         values: a.fourier.ns,
-                        color: COMPONENT_COLORS.ns,
+                        color: componentColors.ns,
                       },
                       {
                         label: "EW",
                         values: a.fourier.ew,
-                        color: COMPONENT_COLORS.ew,
+                        color: componentColors.ew,
                       },
                       {
                         label: "UD",
                         values: a.fourier.ud,
-                        color: COMPONENT_COLORS.ud,
+                        color: componentColors.ud,
                       },
                     ]}
                     dark={dark}
@@ -616,17 +617,17 @@ export function AnalysisWindow({
                             {
                               label: "NS",
                               values: a.response_spectra.sv_ns,
-                              color: COMPONENT_COLORS.ns,
+                              color: componentColors.ns,
                             },
                             {
                               label: "EW",
                               values: a.response_spectra.sv_ew,
-                              color: COMPONENT_COLORS.ew,
+                              color: componentColors.ew,
                             },
                             {
                               label: "UD",
                               values: a.response_spectra.sv_ud,
-                              color: COMPONENT_COLORS.ud,
+                              color: componentColors.ud,
                             },
                             {
                               label: t("analysis.horizontal"),
@@ -642,17 +643,17 @@ export function AnalysisWindow({
                             {
                               label: "NS",
                               values: a.response_spectra.sa_ns_gal,
-                              color: COMPONENT_COLORS.ns,
+                              color: componentColors.ns,
                             },
                             {
                               label: "EW",
                               values: a.response_spectra.sa_ew_gal,
-                              color: COMPONENT_COLORS.ew,
+                              color: componentColors.ew,
                             },
                             {
                               label: "UD",
                               values: a.response_spectra.sa_ud_gal,
-                              color: COMPONENT_COLORS.ud,
+                              color: componentColors.ud,
                             },
                             {
                               label: t("analysis.horizontal"),

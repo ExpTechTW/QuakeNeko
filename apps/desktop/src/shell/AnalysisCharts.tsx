@@ -13,16 +13,16 @@ const CHART_MONO = "ui-monospace, SFMono-Regular, monospace"
 const CHART_SANS = "system-ui, sans-serif"
 
 /**
- * The NS / EW / UD component colours: the seismological red / green / blue
- * convention, the same in both themes. Not page tokens (red here is a
- * component, not an error); the analysis window's own redesign is open
- * (docs/UI_REDESIGN.md section 1, "Smaller").
+ * The NS / EW / UD component colours, one set per theme: the Okabe–Ito
+ * colour-blind-safe orange / bluish green / blue, chosen so that no
+ * component is red (red is `--danger`, errors only). Each is at least 4:1
+ * on the charts' `--panel` and on the share image's plot
+ * (`src/lib/contrast.test.ts`). The share image draws the same set.
  */
 export const COMPONENT_COLORS = {
-  ns: "#ef4444",
-  ew: "#22c55e",
-  ud: "#3b82f6",
-} as const
+  dark: { ns: "#e69f00", ew: "#009e73", ud: "#56b4e9" },
+  light: { ns: "#a36200", ew: "#00805c", ud: "#0072b2" },
+} as const satisfies Record<ThemeName, { ns: string; ew: string; ud: string }>
 
 /** CWA intensity levels 0–7 as plot-band tints, dark theme (the scale's hues). */
 const INTENSITY_BAND_COLORS_DARK = [
@@ -135,9 +135,9 @@ function themeColors(dark: boolean) {
     muted: token(theme, "--muted-foreground"),
     wave: token(theme, "--trace"),
     zero: tokenCss(theme, "--muted-foreground", 0.45),
-    ns: COMPONENT_COLORS.ns,
-    ew: COMPONENT_COLORS.ew,
-    ud: COMPONENT_COLORS.ud,
+    ns: COMPONENT_COLORS[theme].ns,
+    ew: COMPONENT_COLORS[theme].ew,
+    ud: COMPONENT_COLORS[theme].ud,
     horizon: token(theme, "--foreground"),
     peak: token(theme, "--accent"),
     halo: token(theme, "--background"),

@@ -39,7 +39,7 @@ const ALLOWED: { file: string; constant: string; why: string }[] = [
   {
     file: "shell/AnalysisCharts.tsx",
     constant: "COMPONENT_COLORS",
-    why: "NS / EW / UD in the seismological red / green / blue convention",
+    why: "NS / EW / UD in the Okabe–Ito colour-blind-safe orange / bluish green / blue (no red)",
   },
 ]
 

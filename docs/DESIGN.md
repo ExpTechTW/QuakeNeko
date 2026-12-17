@@ -292,7 +292,11 @@ only: S used to be red (`#ff5b50`, nearly `--danger`) and theoretical P amber (t
   errors `--danger`, warnings `--warn`, info and below neutral.
 - Not tokens, allow-listed in `src/lib/hexColors.test.ts`: the analysis window's CWA intensity
   and JMA LPGM badge scales and intensity band tints (published scales), and its NS / EW / UD
-  component colours (red / green / blue convention).
+  component colours (`COMPONENT_COLORS`, `src/shell/AnalysisCharts.tsx`): the Okabe–Ito
+  colour-blind-safe orange / bluish green / blue, chosen so that no component is red, one set
+  per theme (dark `#e69f00` / `#009e73` / `#56b4e9`, light `#a36200` / `#00805c` / `#0072b2`),
+  each at least 4:1 on `--panel` and on the share image's plot. The share image
+  (`analysisShareImage.ts`) draws the same set.
 
 ## Layout
 

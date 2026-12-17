@@ -3,6 +3,8 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
+import { COMPONENT_COLORS } from "@/shell/AnalysisCharts.tsx"
+import { paletteFor } from "@/shell/analysisShareImage.ts"
 import { ARRIVAL_OPACITY } from "@/wave/marks.ts"
 import { hexRgba, parseThemeTokens, type ThemeName } from "./tokens.ts"
 
@@ -23,6 +25,15 @@ function rgb(theme: ThemeName, name: string): [number, number, number] {
   const parsed = value === undefined ? null : hexRgba(value)
   if (!parsed) {
     throw new Error(`${theme} ${name} is not a hex colour: ${value}`)
+  }
+  return [parsed[0], parsed[1], parsed[2]]
+}
+
+/** A `#rrggbb` that is not a token (a component colour, the share image). */
+function hexRgb(value: string): [number, number, number] {
+  const parsed = hexRgba(value)
+  if (!parsed) {
+    throw new Error(`not a hex colour: ${value}`)
   }
   return [parsed[0], parsed[1], parsed[2]]
 }
@@ -147,6 +158,22 @@ describe.each(THEMES)("%s theme", (theme) => {
   it("ok is the live green", () => {
     expect(TOKENS[theme]["--ok"]).toBe(TOKENS[theme]["--live"])
   })
+
+  // The analysis window's NS / EW / UD (Okabe–Ito orange, bluish green,
+  // blue) are marks on the charts' `--panel` and on the share image's plot,
+  // and none of them is red: red is `--danger` only.
+  it.each(["ns", "ew", "ud"] as const)(
+    "component %s reaches 3:1 on the charts' panel and the share image's plot, and is not red",
+    (component) => {
+      const color = hexRgb(COMPONENT_COLORS[theme][component])
+      expect(contrast(color, rgb(theme, "--panel"))).toBeGreaterThanOrEqual(3)
+      const share = paletteFor(theme)
+      expect(share[component]).toBe(COMPONENT_COLORS[theme][component])
+      expect(contrast(color, hexRgb(share.plotBg))).toBeGreaterThanOrEqual(3)
+      const h = hue(color)
+      expect(h > 15 && h < 345).toBe(true)
+    }
+  )
 
   // A theoretical arrival is drawn dashed at ARRIVAL_OPACITY
   // (src/wave/marks.ts): 60% in dark (3.3–3.9:1), 70% in light, where 60%

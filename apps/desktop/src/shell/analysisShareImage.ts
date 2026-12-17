@@ -6,6 +6,7 @@ import type {
 import { localClock, localStamp } from "@/event/format.ts"
 import type { Locale } from "@/i18n/index.ts"
 import { fill, translate } from "@/i18n/index.ts"
+import { COMPONENT_COLORS } from "./AnalysisCharts.tsx"
 
 export const ANALYSIS_SHARE_WIDTH = 2400
 export const ANALYSIS_SHARE_HEIGHT = 1760
@@ -31,7 +32,11 @@ interface Palette {
   bandAlpha: number
 }
 
-function paletteFor(theme: ReportTheme): Palette {
+/**
+ * The share image's colours per theme. NS / EW / UD are the analysis
+ * window's own (`COMPONENT_COLORS`), so the picture matches the window.
+ */
+export function paletteFor(theme: ReportTheme): Palette {
   if (theme === "light") {
     return {
       bg: "#f4f6f9",
@@ -44,9 +49,7 @@ function paletteFor(theme: ReportTheme): Palette {
       ink: "#0f172a",
       muted: "#475569",
       accent: "#d97706",
-      ns: "#d62728",
-      ew: "#2ca02c",
-      ud: "#1f77b4",
+      ...COMPONENT_COLORS.light,
       horizon: "#0f172a",
       traceMain: "#0f172a",
       traceFill: "rgba(15, 23, 42, 0.14)",
@@ -65,9 +68,7 @@ function paletteFor(theme: ReportTheme): Palette {
     ink: "#eef2f8",
     muted: "#94a3b8",
     accent: "#f59e0b",
-    ns: "#f87171",
-    ew: "#4ade80",
-    ud: "#60a5fa",
+    ...COMPONENT_COLORS.dark,
     horizon: "#f8fafc",
     traceMain: "#f1f5f9",
     traceFill: "rgba(241, 245, 249, 0.14)",
