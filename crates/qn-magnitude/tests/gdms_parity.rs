@@ -389,6 +389,8 @@ fn formulas_match_go() {
     }
 }
 
+/// FNV-1a of the snapshot text; only the Apple Silicon snapshot test below uses it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in s.bytes() {
