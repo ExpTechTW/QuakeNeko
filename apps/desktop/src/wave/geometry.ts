@@ -19,6 +19,8 @@ export interface BufferDevice {
 interface GrowBuffer {
   buffer: BufferHandle
   capacity: number
+  /** The array last written into it. */
+  data: Float32Array | null
 }
 
 /** Writes `data` into `slot`, reserving more room first only when it does not fit. */
@@ -34,6 +36,11 @@ function fill(
   if (data.length > 0) {
     device.upload(slot.buffer, data)
   }
+  slot.data = data
+}
+
+function growBuffer(device: BufferDevice): GrowBuffer {
+  return { buffer: device.createBuffer(), capacity: 0, data: null }
 }
 
 /**
@@ -41,6 +48,12 @@ function fill(
  * a new frame rewrites the start of it; the draws read `row.count` and
  * `coverageCount()` items, never the rest. The time offset is not stored
  * here: scrolling only changes a uniform.
+ *
+ * A kept helicorder line (`row.kept`) carries the previous frame's samples
+ * array (`fillKeptRows`). When this buffer was last written from that same
+ * array, it already holds the line and is not uploaded again. Any other
+ * array uploads: the frame that changed the line was never synced (a hidden
+ * page, two frames before one paint), or the buffer is new.
  */
 export class WaveResources {
   private rows: (GrowBuffer | null)[] = []
@@ -65,10 +78,12 @@ export class WaveResources {
       }
       let slot = existing
       if (!slot) {
-        slot = { buffer: device.createBuffer(), capacity: 0 }
+        slot = growBuffer(device)
         created += 1
       }
-      fill(device, slot, row.samples)
+      if (!(row.kept && slot.data === row.samples)) {
+        fill(device, slot, row.samples)
+      }
       next.push(slot)
     }
     for (let index = frame.rows.length; index < this.rows.length; index += 1) {
@@ -82,7 +97,7 @@ export class WaveResources {
     const coverage = coverageFloats(frame, this.coverageScratch)
     this.coverageCountValue = coverage.length / 4
     if (!this.coverage) {
-      this.coverage = { buffer: device.createBuffer(), capacity: 0 }
+      this.coverage = growBuffer(device)
       created += 1
     }
     fill(device, this.coverage, coverage)

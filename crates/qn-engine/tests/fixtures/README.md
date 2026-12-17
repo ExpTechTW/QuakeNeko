@@ -8,6 +8,12 @@ decoder will use the same file.
 Regenerate by writing `encode_frame` of `frame::tests::canonical` to this file
 after an intentional layout change. The test compares with `include_bytes!`.
 
+`frame_v1_kept.bin` is a two-line helicorder frame whose first line is kept
+(`kept: true`, `count` 0, no samples), from `frame::tests::heli` as
+`golden_kept_frame_matches_the_fixture` builds it. The TypeScript decoder
+test (`apps/desktop/src/engine/frame.test.ts`) reads the same bytes.
+Regenerate it the same way.
+
 ## Recorded Taiwan fixtures
 
 Moved here from the removed egui app (`crates/quakeneko/tests/fixtures`).

@@ -6,13 +6,13 @@ import { expect, it } from "vitest"
 
 import { coverageSeconds, decodeFrame } from "./frame.ts"
 
-const fixturePath = resolve(
+const fixtures = resolve(
   dirname(fileURLToPath(import.meta.url)),
-  "../../../../crates/qn-engine/tests/fixtures/frame_v1.bin"
+  "../../../../crates/qn-engine/tests/fixtures"
 )
 
-function alignedFixture(): ArrayBuffer {
-  const file = readFileSync(fixturePath)
+function alignedFixture(name = "frame_v1.bin"): ArrayBuffer {
+  const file = readFileSync(resolve(fixtures, name))
   const copy = new ArrayBuffer(file.byteLength)
   new Uint8Array(copy).set(file)
   return copy
@@ -44,6 +44,8 @@ it("decodes the golden frame field for field without copying samples", () => {
   expect(row.coverage).toEqual([{ state: "held", t0: 900, t1: 1000 }])
   expect(row.picks).toEqual([])
   expect(row.arrivals).toEqual([])
+  // A wave frame never keeps a row; the field is absent from the bytes.
+  expect(row.kept).toBe(false)
   expect(frame.helicorder).toBeUndefined()
   expect(Array.from(row.samples)).toEqual([1, 2.5, -3, 4])
   expect(row.samples.buffer).toBe(buffer)
@@ -190,6 +192,36 @@ it("decodes a helicorder block and leaves it off wave frames", () => {
   )
   expect(idle.helicorder?.nowLine).toBeNull()
   expect(idle.helicorder?.nowOffsetS).toBeNull()
+})
+
+// The Rust golden `frame::tests::golden_kept_frame_matches_the_fixture`
+// writes the same bytes: a helicorder frame whose first line is kept.
+it("decodes the kept golden frame: a kept line has no samples", () => {
+  const buffer = alignedFixture("frame_v1_kept.bin")
+  const frame = decodeFrame(buffer)
+  expect(frame.viewport).toBe("helicorder")
+  expect(frame.helicorder).toEqual({
+    lineS: 300,
+    lines: [600, 900],
+    nowLine: 1,
+    nowOffsetS: 100,
+    half: 2,
+  })
+  expect(frame.rows).toHaveLength(2)
+  const [kept, sent] = frame.rows
+  expect(kept?.label).toBe("08:00")
+  expect(kept?.kept).toBe(true)
+  expect(kept?.count).toBe(0)
+  expect(kept?.samples).toHaveLength(0)
+  // Everything but the samples still comes with a kept row.
+  expect(kept?.yMin).toBe(-2)
+  expect(kept?.yMax).toBe(2)
+  expect(kept?.coverage).toEqual([{ state: "held", t0: 0, t1: 300 }])
+  expect(sent?.label).toBe("09:00")
+  expect(sent?.kept).toBe(false)
+  expect(sent?.count).toBe(2)
+  expect(Array.from(sent?.samples ?? [])).toEqual([5, 6, -7, 8])
+  expect(sent?.samples.buffer).toBe(buffer)
 })
 
 it("decodes a spectrogram row beside a wave row, with and without a payload", () => {

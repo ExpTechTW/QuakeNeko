@@ -8,6 +8,9 @@ import type { MockEngine } from "../src/engine/client.ts"
 import {
   bandColours,
   bandInk,
+  canvasHash,
+  keepLines,
+  mapLine,
   openWave,
   PLOT,
   pushClock,
@@ -99,6 +102,51 @@ for (const theme of ["dark", "light"] as const) {
       median(await bandInk(page, "[data-heli] canvas", HELI_LINES))
     ).toBeLessThan(0.75)
     await shoot(page, `heli-${theme}`)
+  })
+
+  // R11: the engine sends a helicorder line the page already holds as kept,
+  // with no samples. The page draws it from the previous frame, pixel for
+  // pixel as a whole frame.
+  test(`kept helicorder lines draw what whole frames draw (${theme})`, async ({
+    page,
+  }) => {
+    const canvas = "[data-heli] canvas"
+    const newest = HELI_LINES - 1
+    const whole = fixture("heli-6h.bin")
+    const changed = mapLine(whole, newest, (value) => value * 0.25)
+    const allButNewest = (index: number) => index < newest
+    await openHeliWindow(page, theme)
+    await pushClock(page, header(whole).now)
+    await pushFrame(page, whole)
+    await expect
+      .poll(async () => (await bandInk(page, canvas, HELI_LINES)).length)
+      .toBe(HELI_LINES)
+    await expect
+      .poll(async () => {
+        const ink = await bandInk(page, canvas, HELI_LINES)
+        return Math.min(...ink.slice(0, newest))
+      })
+      .toBeGreaterThan(0.03)
+    const before = await canvasHash(page, canvas)
+    await pushFrame(page, changed)
+    await expect.poll(() => canvasHash(page, canvas)).not.toBe(before)
+    const after = await canvasHash(page, canvas)
+
+    // Only the newest line travels; every other line is drawn from the
+    // frame before, which held the same lines.
+    const back = keepLines(whole, allButNewest)
+    expect(back.length * 10).toBeLessThan(whole.length)
+    await pushFrame(page, back)
+    await expect.poll(() => canvasHash(page, canvas)).toBe(before)
+    await pushFrame(page, keepLines(changed, allButNewest))
+    await expect.poll(() => canvasHash(page, canvas)).toBe(after)
+    // Every line kept: nothing moves.
+    await pushFrame(
+      page,
+      keepLines(changed, () => true)
+    )
+    await page.waitForTimeout(300)
+    expect(await canvasHash(page, canvas)).toBe(after)
   })
 
   test(`a real spectrogram frame fills its row (${theme})`, async ({

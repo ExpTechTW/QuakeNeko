@@ -80,6 +80,13 @@ export interface Row {
   grid?: SpectroGrid
   /** Present on spectra and particle-motion rows. */
   xy?: XyAxes
+  /**
+   * A helicorder wave line the engine sent unchanged before: the frame holds
+   * no samples for it (`count` 0) and the previous frame's samples still
+   * apply. `FrameStore` puts them back (`fillKeptRows`) and leaves this set,
+   * so `WaveResources.sync` can keep the uploaded buffer.
+   */
+  kept?: boolean
   /** `count` pairs. A view of the frame buffer, not a copy. */
   samples: Float32Array
 }
@@ -118,6 +125,7 @@ interface RowJson {
   arrivals?: ArrivalMark[]
   grid?: GridJson | null
   xy?: XyJson | null
+  kept?: boolean
 }
 
 interface XyJson {
@@ -328,6 +336,7 @@ export function decodeFrame(input: FrameInput): Frame {
             missing: xy.missing ?? [],
           }
         : undefined,
+      kept: row.kept === true,
       samples: slice,
     } satisfies Row
   })

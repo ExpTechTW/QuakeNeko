@@ -48,7 +48,7 @@ pub use event::{
 pub use frame::{
     AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,
     HelicorderMeta, PickMark, RowMeta, SpanMeta, TickMeta, XyMeta, decode_frame, encode_frame,
-    frame_viewport_id,
+    fill_kept_rows, frame_viewport_id,
 };
 pub use helicorder::HelicorderSpec;
 pub use history::{

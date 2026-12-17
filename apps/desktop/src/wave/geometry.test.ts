@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url"
 
 import { expect, it } from "vitest"
 
-import { decodeFrame } from "@/engine/frame.ts"
+import { decodeFrame, type Frame } from "@/engine/frame.ts"
+import { fillKeptRows } from "@/state/frames.ts"
 import {
   DrawGate,
   WaveResources,
@@ -45,10 +46,14 @@ class FakeDevice implements BufferDevice {
     this.reserves.set(buffer.id, (this.reserves.get(buffer.id) ?? 0) + 1)
   }
 
+  /** What each buffer holds: the last data written into it. */
+  readonly contents = new Map<number, number[]>()
+
   upload(buffer: BufferHandle, data: Float32Array): void {
     this.uploads += 1
     // As bufferSubData: the data must fit what was reserved.
     expect(data.length).toBeLessThanOrEqual(this.room.get(buffer.id) ?? -1)
+    this.contents.set(buffer.id, Array.from(data))
   }
 }
 
@@ -396,4 +401,109 @@ it("fills the coverage quads straight into a Float32Array, as before", () => {
   expect(Array.from(coverageFloats(recorded))).toEqual(
     Array.from(coverageReference(recorded))
   )
+})
+
+/**
+ * A helicorder frame with one line per value, two columns a line. A kept
+ * line has no samples, as the engine sends it. Every sync uploads the one
+ * coverage quad.
+ */
+function heliFrame(values: number[], kept: boolean[] = []): Frame {
+  return {
+    viewport: "helicorder",
+    now: 1_000,
+    t0: 0,
+    t1: 300,
+    dt: 150,
+    k0: 0,
+    ticks: [],
+    rows: values.map((value, index) => ({
+      label: `line ${index}`,
+      rate: 20,
+      yMin: -1,
+      yMax: 1,
+      latencyS: null,
+      mode: "columns" as const,
+      count: kept[index] ? 0 : 2,
+      // The newest line is still loading its end: one coverage quad.
+      coverage:
+        index === values.length - 1
+          ? [{ state: "loading", t0: 200, t1: 300 }]
+          : [],
+      picks: [],
+      arrivals: [],
+      kept: kept[index] ?? false,
+      samples: kept[index]
+        ? new Float32Array(0)
+        : Float32Array.from([value, value + 1, value + 2, value + 3]),
+    })),
+    helicorder: {
+      lineS: 300,
+      lines: values.map((_, index) => index * 300),
+      nowLine: values.length - 1,
+      nowOffsetS: 100,
+      half: 1,
+    },
+  }
+}
+
+/** What each row's buffer holds. */
+function held(device: FakeDevice, resources: WaveResources, rows: number) {
+  return Array.from({ length: rows }, (_, index) =>
+    device.contents.get(resources.rowBuffer(index)?.id ?? -1)
+  )
+}
+
+it("a kept helicorder line keeps its buffer and data instead of uploading again", () => {
+  const device = new FakeDevice()
+  const resources = new WaveResources()
+  const line = (value: number) => [value, value + 1, value + 2, value + 3]
+  const first = heliFrame([10, 20, 30])
+  resources.sync(device, first)
+  expect(device.uploads).toBe(4)
+  const ids = [0, 1, 2].map((index) => resources.rowBuffer(index)?.id)
+
+  // Only the newest line changed: it and the coverage upload, nothing else.
+  const second = fillKeptRows(first, heliFrame([10, 20, 31], [true, true]))
+  expect(second.rows.map((row) => row.count)).toEqual([2, 2, 2])
+  resources.sync(device, second)
+  expect(device.uploads).toBe(6)
+  expect([0, 1, 2].map((index) => resources.rowBuffer(index)?.id)).toEqual(ids)
+  expect(held(device, resources, 3)).toEqual([line(10), line(20), line(31)])
+
+  // Every line kept: only the coverage uploads.
+  resources.sync(
+    device,
+    fillKeptRows(second, heliFrame([10, 20, 31], [true, true, true]))
+  )
+  expect(device.uploads).toBe(7)
+  expect(held(device, resources, 3)).toEqual([line(10), line(20), line(31)])
+  expect(device.created).toBe(4)
+})
+
+it("a kept line uploads when the frame that changed it was never synced", () => {
+  const device = new FakeDevice()
+  const resources = new WaveResources()
+  const line = (value: number) => [value, value + 1, value + 2, value + 3]
+  const first = heliFrame([10, 20, 30])
+  resources.sync(device, first)
+  // Two frames before one paint (or a hidden page): the newest line changed
+  // in the frame that is skipped and is kept in the one that is drawn.
+  const skipped = fillKeptRows(first, heliFrame([10, 20, 32], [true, true]))
+  const drawn = fillKeptRows(
+    skipped,
+    heliFrame([10, 20, 32], [true, true, true])
+  )
+  expect(drawn.rows.every((row) => row.kept)).toBe(true)
+  resources.sync(device, drawn)
+  // The newest line and the coverage; the other two lines stay.
+  expect(device.uploads).toBe(6)
+  expect(held(device, resources, 3)).toEqual([line(10), line(20), line(32)])
+
+  // New buffers (a lost context, another renderer) get every line whole.
+  const fresh = new FakeDevice()
+  const again = new WaveResources()
+  again.sync(fresh, drawn)
+  expect(fresh.uploads).toBe(4)
+  expect(held(fresh, again, 3)).toEqual([line(10), line(20), line(32)])
 })

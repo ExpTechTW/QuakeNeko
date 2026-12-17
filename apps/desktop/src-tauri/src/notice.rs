@@ -144,6 +144,14 @@ pub(crate) fn is_helicorder_window(label: &str) -> bool {
     label == HELICORDER_VIEWPORT || label.starts_with("helicorder-")
 }
 
+/// `bytes` as a frame that stands alone. A helicorder frame leaves out the
+/// lines its page already holds (`kept` rows); what is kept for a page that
+/// subscribes later, or for a recording, gets them back from `previous`, the
+/// frame kept before it for the same viewport.
+fn whole_frame(previous: Option<&Vec<u8>>, bytes: &[u8]) -> Vec<u8> {
+    qn_engine::fill_kept_rows(previous.map(Vec::as_slice), bytes).unwrap_or_else(|| bytes.to_vec())
+}
+
 pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
     let viewport = qn_engine::frame_viewport_id(&bytes);
     let is_heli = viewport.as_deref().is_some_and(is_helicorder_window);
@@ -151,7 +159,9 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
         if let Some(vp) = viewport.as_deref() {
             let internal = vp == ANALYZE_VIEWPORT;
             if shell.mode != Mode::Normal || cfg!(test) {
-                lock(&shell.frames_by_id).insert(vp.to_string(), bytes.clone());
+                let mut by_id = lock(&shell.frames_by_id);
+                let whole = whole_frame(by_id.get(vp), &bytes);
+                by_id.insert(vp.to_string(), whole);
             }
             if internal {
                 return;
@@ -159,10 +169,14 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
         }
         if is_heli {
             if let Some(vp) = viewport.as_deref() {
-                lock(&shell.last_heli_frames).insert(vp.to_string(), bytes.clone());
+                let mut helis = lock(&shell.last_heli_frames);
+                let whole = whole_frame(helis.get(vp), &bytes);
+                helis.insert(vp.to_string(), whole);
             }
         } else {
-            *lock(&shell.last_frame) = bytes.clone();
+            let mut last = lock(&shell.last_frame);
+            let whole = whole_frame(Some(&*last), &bytes);
+            *last = whole;
         }
         shell.received.fetch_add(1, Ordering::Relaxed);
     }
@@ -1258,6 +1272,80 @@ pub(crate) mod tests {
             lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT),
             Some(&hidden)
         );
+        shell.shutdown();
+    }
+
+    /// A two-line helicorder frame for `helicorder-1`; row `i` is left out
+    /// (`kept`) when `kept[i]`.
+    fn heli_frame(kept: [bool; 2], samples: [[f32; 2]; 2]) -> Vec<u8> {
+        let rows = (0..2)
+            .map(|i| qn_engine::RowMeta {
+                label: format!("line {i}"),
+                rate: 20.0,
+                y_min: -1.0,
+                y_max: 1.0,
+                latency_s: None,
+                mode: "columns".into(),
+                count: if kept[i] { 0 } else { 1 },
+                coverage: Vec::new(),
+                picks: Vec::new(),
+                arrivals: Vec::new(),
+                grid: None,
+                xy: None,
+                kept: kept[i],
+            })
+            .collect();
+        let meta = qn_engine::FrameMeta {
+            viewport: "helicorder-1".into(),
+            now: 700.0,
+            t0: 0.0,
+            t1: 300.0,
+            dt: 300.0,
+            k0: 0,
+            rows,
+            ticks: Vec::new(),
+            helicorder: Some(qn_engine::HelicorderMeta {
+                line_s: 300.0,
+                lines: vec![300.0, 600.0],
+                now_line: Some(1),
+                now_offset_s: Some(100.0),
+                half: 1.0,
+            }),
+        };
+        let payload: Vec<f32> = (0..2)
+            .filter(|i| !kept[*i])
+            .flat_map(|i| samples[i])
+            .collect();
+        qn_engine::encode_frame(&meta, &payload).expect("frame")
+    }
+
+    #[test]
+    fn a_page_gets_kept_helicorder_lines_but_a_later_page_gets_them_whole() {
+        // Not a smoke shell: its replay is the smoke frame.
+        let shell = shell_with(Mode::Normal, None);
+        let (tx, rx) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        let first = heli_frame([false, false], [[1.0, 2.0], [3.0, f32::NAN]]);
+        let next = heli_frame([true, false], [[1.0, 2.0], [3.0, 4.0]]);
+        publish_frame(&shell, first.clone(), true);
+        publish_frame(&shell, next.clone(), true);
+        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == first));
+        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == next));
+        let whole = heli_frame([false, false], [[1.0, 2.0], [3.0, 4.0]]);
+        assert_eq!(
+            lock(&shell.last_heli_frames).get("helicorder-1"),
+            Some(&whole)
+        );
+        assert_eq!(lock(&shell.frames_by_id).get("helicorder-1"), Some(&whole));
+        // The replay to a page that subscribes now is the whole frame.
+        shell.replay_frames();
+        let mut replayed = Vec::new();
+        while let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let OutputItem::Frame(bytes) = item {
+                replayed.push(bytes);
+            }
+        }
+        assert_eq!(replayed, vec![whole]);
         shell.shutdown();
     }
 

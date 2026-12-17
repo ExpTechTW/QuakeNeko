@@ -8,6 +8,11 @@
 //! With a display filter each line is filtered on its own, from a warm-up
 //! stretch before it, and its columns are cached until samples land in that
 //! line or its warm-up. New live samples only refilter the newest line.
+//!
+//! A wave line that comes out bit for bit as the previous frame sent it is
+//! sent `kept` (no samples; the page keeps its copy), so a live frame carries
+//! only the lines that changed, usually the newest. A spec change, a line
+//! roll and a new `half` send every line again, as does the first frame.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
@@ -102,6 +107,30 @@ struct HelicorderSlot {
     pending_ranges: Vec<(Epoch, Epoch)>,
     /// Spectra / particle-motion cache for XY helicorder views.
     xy: XyCache,
+    /// The wave lines as the last wave frame left them on the page.
+    wave_sent: Option<SentWave>,
+}
+
+/// Every wave line the page holds after the last wave frame, so a line that
+/// comes out the same goes out `kept`.
+struct SentWave {
+    l_first: i64,
+    cols: usize,
+    half: f64,
+    /// `lo, hi` pairs, `cols` per line, oldest line first.
+    samples: Vec<f32>,
+}
+
+impl SentWave {
+    /// True when line `i` of `samples` is bit for bit what the page holds.
+    fn holds(&self, i: usize, line: &[f32]) -> bool {
+        let at = i * self.cols * 2;
+        self.samples.get(at..at + line.len()).is_some_and(|sent| {
+            sent.iter()
+                .zip(line)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        })
+    }
 }
 
 impl HelicorderSlot {
@@ -204,6 +233,7 @@ impl Helicorders {
                 spectro_sent_lines: BTreeSet::new(),
                 pending_ranges: Vec::new(),
                 xy: XyCache::new(),
+                wave_sent: None,
             });
         }
         true
@@ -404,9 +434,11 @@ fn render(
 
     match slot.spec.kind {
         RowKind::Spectrogram => {
+            slot.wave_sent = None;
             return render_spectrogram(slot, store, now, layout, ranges, band, rate, axis);
         }
         RowKind::Spectra | RowKind::ParticleMotion => {
+            slot.wave_sent = None;
             return render_xy(slot, store, now, layout, ranges, band, rate);
         }
         RowKind::Wave => {}
@@ -464,12 +496,29 @@ fn render(
         clamp_line(pairs, half);
     }
 
-    let mut samples = Vec::with_capacity(n_lines * cols * 2);
-    let mut rows = Vec::with_capacity(n_lines);
-    for (i, pairs) in prepared.iter().enumerate() {
+    let mut lines = Vec::with_capacity(n_lines * cols * 2);
+    for pairs in &prepared {
         for (lo, hi) in pairs {
-            samples.push(*lo);
-            samples.push(*hi);
+            lines.push(*lo);
+            lines.push(*hi);
+        }
+    }
+    // What the page holds, unless this frame has to send every line again: a
+    // spec change (window, span, channel, filter, kind, width; also how a page
+    // that subscribes later gets them all), a line roll, a new `half`.
+    let sent = take(&mut slot.wave_sent).filter(|sent| {
+        !slot.spec_dirty
+            && sent.l_first == layout.l_first
+            && sent.cols == cols
+            && sent.half.to_bits() == half.to_bits()
+            && sent.samples.len() == lines.len()
+    });
+    let mut samples = Vec::new();
+    let mut rows = Vec::with_capacity(n_lines);
+    for (i, line) in lines.chunks_exact(cols * 2).enumerate() {
+        let kept = sent.as_ref().is_some_and(|sent| sent.holds(i, line));
+        if !kept {
+            samples.extend_from_slice(line);
         }
         let t_line = epochs[i];
         rows.push(RowMeta {
@@ -479,14 +528,21 @@ fn render(
             y_max: half,
             latency_s: None,
             mode: "columns".to_string(),
-            count: cols,
+            count: if kept { 0 } else { cols },
             coverage: line_coverage(store, &nslc, t_line, layout.line_s, now),
             picks: Vec::new(),
             arrivals: Vec::new(),
             grid: None,
             xy: None,
+            kept,
         });
     }
+    slot.wave_sent = Some(SentWave {
+        l_first: layout.l_first,
+        cols,
+        half,
+        samples: lines,
+    });
 
     let t_last = epochs.last().copied().unwrap_or(now);
     let follows = layout.follows_now;
@@ -648,6 +704,7 @@ fn render_spectrogram(
             arrivals: Vec::new(),
             grid: Some(grid_meta),
             xy: None,
+            kept: false,
         });
     }
 
@@ -720,6 +777,7 @@ fn render_xy(
         arrivals: Vec::new(),
         grid: None,
         xy: Some(prepared.meta),
+        kept: false,
     }];
     let meta = FrameMeta {
         viewport: id,
@@ -1061,7 +1119,7 @@ fn widest_label(step_s: i64, line_s: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::decode_frame;
+    use crate::frame::{decode_frame, fill_kept_rows};
     use qn_core::Trace;
 
     fn nslc() -> Nslc {
@@ -1153,6 +1211,203 @@ mod tests {
             .filter(|(_, pair)| pair[0].is_finite() && pair[1].is_finite())
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// ±`amp` at 20 Hz over `[t0, t1)`, so every column's midpoint is 0.
+    fn square(store: &mut ChannelStore, t0: f64, t1: f64, amp: f32) {
+        let n = ((t1 - t0) * 20.0).round() as usize;
+        let data: Vec<f32> = (0..n)
+            .map(|i| if i % 2 == 0 { amp } else { -amp })
+            .collect();
+        store.insert_live(Trace::new(nslc(), t0, 20.0, data), t1);
+    }
+
+    fn one_frame(h: &mut Helicorders, store: &ChannelStore, now: f64) -> Vec<u8> {
+        let mut frames = h.poll_frames(store, now);
+        assert_eq!(frames.len(), 1, "expected one frame at {now}");
+        frames.remove(0)
+    }
+
+    /// Polls both at `now`. `whole` first forgets what it sent, so it sends
+    /// every line, as every frame did before kept lines.
+    fn poll_both(
+        delta: &mut Helicorders,
+        whole: &mut Helicorders,
+        store: &ChannelStore,
+        now: f64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        whole.slots[0].wave_sent = None;
+        (one_frame(delta, store, now), one_frame(whole, store, now))
+    }
+
+    /// The same metadata and bit-identical samples, then the same bytes.
+    fn assert_same_frame(a: &[u8], b: &[u8], what: &str) {
+        let (meta_a, samples_a) = decode_frame(a).unwrap();
+        let (meta_b, samples_b) = decode_frame(b).unwrap();
+        assert_eq!(meta_a, meta_b, "{what}");
+        assert_eq!(samples_a.len(), samples_b.len(), "{what}");
+        assert!(
+            samples_a
+                .iter()
+                .zip(&samples_b)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{what}"
+        );
+        assert_eq!(a, b, "{what}");
+    }
+
+    fn kept_rows(frame: &[u8]) -> Vec<bool> {
+        let (meta, _) = decode_frame(frame).unwrap();
+        meta.rows.iter().map(|row| row.kept).collect()
+    }
+
+    /// Every row sent in full, `cols` pairs each.
+    fn sends_every_line(frame: &[u8], cols: usize) -> bool {
+        let (meta, samples) = decode_frame(frame).unwrap();
+        meta.rows.iter().all(|row| !row.kept && row.count == cols)
+            && samples.len() == meta.rows.len() * cols * 2
+    }
+
+    #[test]
+    fn a_live_frame_sends_only_the_lines_that_changed() {
+        let (line_s, cols) = (300.0, 64usize);
+        // Lines 5 to 10; line 10 starts at 3000 s and holds 100 s so far.
+        let mut store = ChannelStore::new();
+        square(&mut store, 1_500.0, 3_100.0, 3.0);
+        let mut delta = Helicorders::default();
+        let mut whole = Helicorders::default();
+        assert!(delta.set(spec(line_s, 6, 0, None, cols as f32)));
+        assert!(whole.set(spec(line_s, 6, 0, None, cols as f32)));
+        let mut now = 3_100.0;
+        let (first, reference) = poll_both(&mut delta, &mut whole, &store, now);
+        assert!(sends_every_line(&first, cols), "the first frame");
+        assert_same_frame(&first, &reference, "the first frame");
+
+        // What a page holds after applying every frame in order.
+        let mut page = first;
+        for step in 1..=8 {
+            // Five seconds is more than one 4.7 s column: the newest line changes.
+            let next = now + 5.0;
+            square(&mut store, now, next, 3.0);
+            delta.note_samples(&nslc(), now, next);
+            whole.note_samples(&nslc(), now, next);
+            now = next;
+            let (frame, reference) = poll_both(&mut delta, &mut whole, &store, now);
+            let (meta, samples) = decode_frame(&frame).unwrap();
+            let newest = meta.rows.len() - 1;
+            for (i, row) in meta.rows.iter().enumerate() {
+                if i == newest {
+                    assert!(!row.kept && row.count == cols, "step {step}: newest line");
+                } else {
+                    assert!(row.kept && row.count == 0, "step {step}: line {i} is kept");
+                }
+            }
+            assert_eq!(samples.len(), cols * 2, "step {step}: one line of samples");
+            page = fill_kept_rows(Some(&page), &frame).expect("the previous frame fills it");
+            assert_same_frame(&page, &reference, &format!("step {step}"));
+        }
+
+        // Coverage changed and no line did: every line is kept.
+        delta.note_coverage();
+        whole.note_coverage();
+        let (frame, reference) = poll_both(&mut delta, &mut whole, &store, now + 1.0);
+        assert_eq!(kept_rows(&frame), vec![true; 6]);
+        assert!(decode_frame(&frame).unwrap().1.is_empty());
+        page = fill_kept_rows(Some(&page), &frame).expect("the previous frame fills it");
+        assert_same_frame(&page, &reference, "coverage only");
+    }
+
+    #[test]
+    fn a_spec_change_a_new_half_or_a_line_roll_sends_every_line() {
+        let cols = 64usize;
+        // Line 9 whole and 100 s of line 10.
+        let mut store = ChannelStore::new();
+        square(&mut store, 2_700.0, 3_100.0, 3.0);
+        let mut h = Helicorders::default();
+        assert!(h.set(spec(300.0, 2, 0, None, 64.0)));
+        assert!(sends_every_line(&one_frame(&mut h, &store, 3_100.0), cols));
+        // No column starts between 3100 s and 3102 s, so no line changes.
+        h.note_coverage();
+        assert_eq!(kept_rows(&one_frame(&mut h, &store, 3_101.0)), [true, true]);
+
+        // The same spec again, as a page that subscribes later sends it.
+        assert!(h.set(spec(300.0, 2, 0, None, 64.0)));
+        assert!(
+            sends_every_line(&one_frame(&mut h, &store, 3_102.0), cols),
+            "a spec change"
+        );
+
+        // A loud newest line moves the median from 3 to 16.5: line 9 has the
+        // same samples but a new `half`.
+        square(&mut store, 3_100.0, 3_110.0, 30.0);
+        h.note_samples(&nslc(), 3_100.0, 3_110.0);
+        let louder = one_frame(&mut h, &store, 3_110.0);
+        assert_eq!(
+            decode_frame(&louder).unwrap().0.helicorder.unwrap().half,
+            33.0
+        );
+        assert!(sends_every_line(&louder, cols), "a new half");
+
+        // Line 11 begins: each row shows another line than before.
+        square(&mut store, 3_110.0, 3_305.0, 30.0);
+        h.note_samples(&nslc(), 3_110.0, 3_305.0);
+        let rolled = one_frame(&mut h, &store, 3_305.0);
+        assert_eq!(
+            decode_frame(&rolled).unwrap().0.helicorder.unwrap().lines[0],
+            3_000.0
+        );
+        assert!(sends_every_line(&rolled, cols), "a line roll");
+        h.note_coverage();
+        assert_eq!(kept_rows(&one_frame(&mut h, &store, 3_306.0)), [true, true]);
+
+        // Another kind, then waves again: every line once more.
+        let mut other = spec(300.0, 2, 0, None, 64.0);
+        other.kind = RowKind::Spectrogram;
+        assert!(h.set(other));
+        let _ = one_frame(&mut h, &store, 3_307.0);
+        assert!(h.slots[0].wave_sent.is_none());
+        assert!(h.set(spec(300.0, 2, 0, None, 64.0)));
+        assert!(sends_every_line(&one_frame(&mut h, &store, 3_308.0), cols));
+    }
+
+    /// The R11 measurement: one channel, 96 lines of 15 min (24 h), 2048
+    /// columns a line (a 1024 px plot at 2x), 1 s live packets.
+    #[test]
+    fn a_steady_live_frame_of_96_lines_carries_one_line() {
+        let (line_s, lines, cols) = (900.0, 96u32, 2048usize);
+        let start = 1_699_999_200.0;
+        let now0 = start + 95.0 * line_s + 400.0;
+        let mut store = ChannelStore::new();
+        square(&mut store, start, now0, 3.0);
+        let mut delta = Helicorders::default();
+        let mut whole = Helicorders::default();
+        assert!(delta.set(spec(line_s, lines, 0, None, cols as f32)));
+        assert!(whole.set(spec(line_s, lines, 0, None, cols as f32)));
+        let (first, _) = poll_both(&mut delta, &mut whole, &store, now0);
+        assert!(sends_every_line(&first, cols));
+        let mut now = now0;
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut page = first;
+        for _ in 0..10 {
+            square(&mut store, now, now + 1.0, 3.0);
+            delta.note_samples(&nslc(), now, now + 1.0);
+            whole.note_samples(&nslc(), now, now + 1.0);
+            now += 1.0;
+            let (frame, reference) = poll_both(&mut delta, &mut whole, &store, now);
+            before.push(reference.len());
+            after.push(frame.len());
+            page = fill_kept_rows(Some(&page), &frame).expect("the previous frame fills it");
+            assert_same_frame(&page, &reference, "steady state");
+        }
+        let mean = |sizes: &[usize]| sizes.iter().sum::<usize>() / sizes.len();
+        let (before, after) = (mean(&before), mean(&after));
+        println!(
+            "helicorder 96 lines x {cols} columns, steady live: \
+             {before} bytes a frame with every line, {after} with kept lines"
+        );
+        assert!(before > 96 * cols * 8, "every line: {before}");
+        // One line of samples plus the metadata of all 96 rows.
+        assert!(after < cols * 8 + 40_000, "kept lines: {after}");
     }
 
     #[test]

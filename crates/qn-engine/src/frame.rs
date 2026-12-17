@@ -55,6 +55,14 @@
 //! payload is `count` pairs of `(x, y)` as `f32`, the same layout as a
 //! polyline. `count` is 0 when the row has nothing to draw.
 //!
+//! A helicorder wave line the engine already sent unchanged is `kept`: the
+//! row has `kept: true` and `count` 0, adds no samples, and the page keeps
+//! drawing that row's previous payload. Every other field of the row is sent
+//! as usual. A frame keeps a row only when the frame sent just before it for
+//! the same viewport had the same line in the same row. [`fill_kept_rows`]
+//! puts the payload back, for a frame that has to stand alone (a replay to a
+//! page that subscribes later, a recording). `kept` is omitted when false.
+//!
 //! The TypeScript decoder will use the same `tests/fixtures/frame_v1.bin`.
 
 use serde::{Deserialize, Serialize};
@@ -125,6 +133,14 @@ pub struct RowMeta {
     /// Spectra or particle-motion axes. Omitted on wave and spectrogram rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xy: Option<XyMeta>,
+    /// A helicorder wave line unchanged since the viewport's previous frame:
+    /// `count` is 0 and the previous payload stays in use. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kept: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Axes for one spectra or particle-motion row.
@@ -270,16 +286,24 @@ pub fn encode_frame(meta: &FrameMeta, samples: &[f32]) -> Result<Vec<u8>, FrameE
     if samples.len() != payload_len(meta) {
         return Err(FrameError::Payload);
     }
+    let mut out = frame_header(meta, samples.len() * 4)?;
+    put_samples(&mut out, samples);
+    Ok(out)
+}
+
+/// Magic, version, the JSON metadata and its padding, with room for
+/// `payload_bytes` more.
+fn frame_header(meta: &FrameMeta, payload_bytes: usize) -> Result<Vec<u8>, FrameError> {
     let json = serde_json::to_vec(meta).map_err(|_| FrameError::Json)?;
+    let json_len = u32::try_from(json.len()).map_err(|_| FrameError::Json)?;
     let pad = (4 - (json.len() % 4)) % 4;
-    let mut out = Vec::with_capacity(12 + json.len() + pad + samples.len() * 4);
+    let mut out = Vec::with_capacity(12 + json.len() + pad + payload_bytes);
     out.extend_from_slice(FRAME_MAGIC);
     out.extend_from_slice(&FRAME_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json_len.to_le_bytes());
     out.extend_from_slice(&json);
     out.extend(std::iter::repeat_n(0, pad));
-    put_samples(&mut out, samples);
     Ok(out)
 }
 
@@ -331,6 +355,23 @@ pub fn frame_viewport_id(bytes: &[u8]) -> Option<String> {
 
 /// Decode a version-1 frame into metadata and the `f32` payload.
 pub fn decode_frame(bytes: &[u8]) -> Result<(FrameMeta, Vec<f32>), FrameError> {
+    let (meta, payload_at) = read_meta(bytes)?;
+    let rest = &bytes[payload_at..];
+    if !rest.len().is_multiple_of(4) {
+        return Err(FrameError::Payload);
+    }
+    let mut samples = Vec::with_capacity(rest.len() / 4);
+    for chunk in rest.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(*chunk));
+    }
+    if samples.len() != payload_len(&meta) {
+        return Err(FrameError::Payload);
+    }
+    Ok((meta, samples))
+}
+
+/// The metadata of a version-1 frame and the offset its payload starts at.
+fn read_meta(bytes: &[u8]) -> Result<(FrameMeta, usize), FrameError> {
     if bytes.len() < 12 {
         return Err(FrameError::Truncated);
     }
@@ -353,18 +394,73 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(FrameMeta, Vec<f32>), FrameError> {
     if bytes.len() < payload_at {
         return Err(FrameError::Truncated);
     }
-    let rest = &bytes[payload_at..];
-    if !rest.len().is_multiple_of(4) {
-        return Err(FrameError::Payload);
+    Ok((meta, payload_at))
+}
+
+/// True when the frame's metadata has a kept row: its JSON holds
+/// `"kept":true`, which serde writes only for a kept row (inside a string the
+/// quotes would be escaped). Cheaper than parsing every frame.
+fn keeps_rows(bytes: &[u8]) -> bool {
+    const KEPT: &[u8] = br#""kept":true"#;
+    if bytes.len() < 12 {
+        return false;
     }
-    let mut samples = Vec::with_capacity(rest.len() / 4);
-    for chunk in rest.as_chunks::<4>().0 {
-        samples.push(f32::from_le_bytes(*chunk));
+    let json_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let Some(json) = 12usize
+        .checked_add(json_len)
+        .and_then(|end| bytes.get(12..end))
+    else {
+        return false;
+    };
+    json.windows(KEPT.len()).any(|window| window == KEPT)
+}
+
+/// `next` with each kept row's payload taken from the same row of
+/// `previous`, the whole frame last sent for the same viewport, so the result
+/// stands alone: no row is kept and every decoder reads it as a full frame.
+///
+/// `None` when `next` keeps no rows (it already stands alone), and when
+/// `previous` cannot fill them: it is missing or not a frame, belongs to
+/// another viewport, has other helicorder lines or another row count, or has
+/// a kept row of its own or a row of another mode where `next` keeps one.
+pub fn fill_kept_rows(previous: Option<&[u8]>, next: &[u8]) -> Option<Vec<u8>> {
+    if !keeps_rows(next) {
+        return None;
     }
-    if samples.len() != payload_len(&meta) {
-        return Err(FrameError::Payload);
+    let previous = previous?;
+    let (mut meta, next_at) = read_meta(next).ok()?;
+    let (old, old_at) = read_meta(previous).ok()?;
+    let same_lines = match (&meta.helicorder, &old.helicorder) {
+        (Some(new), Some(old)) => new.lines == old.lines,
+        _ => false,
+    };
+    if old.viewport != meta.viewport || old.rows.len() != meta.rows.len() || !same_lines {
+        return None;
     }
-    Ok((meta, samples))
+    let mut payload = Vec::new();
+    let (mut at_new, mut at_old) = (next_at, old_at);
+    for (row, before) in meta.rows.iter_mut().zip(&old.rows) {
+        let new_len = row.count.checked_mul(8)?;
+        let old_len = before.count.checked_mul(8)?;
+        if row.kept {
+            if before.kept || before.mode != row.mode {
+                return None;
+            }
+            payload.extend_from_slice(previous.get(at_old..at_old.checked_add(old_len)?)?);
+            row.count = before.count;
+            row.kept = false;
+        } else {
+            payload.extend_from_slice(next.get(at_new..at_new.checked_add(new_len)?)?);
+        }
+        at_new += new_len;
+        at_old += old_len;
+    }
+    if at_new != next.len() || at_old != previous.len() {
+        return None;
+    }
+    let mut out = frame_header(&meta, payload.len()).ok()?;
+    out.extend_from_slice(&payload);
+    Some(out)
 }
 
 fn payload_len(meta: &FrameMeta) -> usize {
@@ -403,6 +499,7 @@ mod tests {
                 arrivals: Vec::new(),
                 grid: None,
                 xy: None,
+                kept: false,
             }],
             ticks: vec![TickMeta {
                 t: 960.0,
@@ -433,6 +530,118 @@ mod tests {
         let stored = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/frame_v1.bin"
+        ));
+        assert_eq!(bytes.as_slice(), stored.as_slice());
+    }
+
+    /// Two helicorder lines of two columns. Row `i` is left out when `kept[i]`.
+    fn heli(viewport: &str, lines: [f64; 2], kept: [bool; 2], samples: [[f32; 4]; 2]) -> Vec<u8> {
+        let rows = (0..2)
+            .map(|i| RowMeta {
+                label: format!("{:02}:00", 8 + i),
+                rate: 20.0,
+                y_min: -2.0,
+                y_max: 2.0,
+                latency_s: None,
+                mode: "columns".into(),
+                count: if kept[i] { 0 } else { 2 },
+                coverage: vec![SpanMeta {
+                    state: "held".into(),
+                    t0: 0.0,
+                    t1: 300.0,
+                }],
+                picks: Vec::new(),
+                arrivals: Vec::new(),
+                grid: None,
+                xy: None,
+                kept: kept[i],
+            })
+            .collect();
+        let meta = FrameMeta {
+            viewport: viewport.into(),
+            now: 1_000.0,
+            t0: 0.0,
+            t1: 300.0,
+            dt: 150.0,
+            k0: 0,
+            rows,
+            ticks: Vec::new(),
+            helicorder: Some(HelicorderMeta {
+                line_s: 300.0,
+                lines: lines.to_vec(),
+                now_line: Some(1),
+                now_offset_s: Some(100.0),
+                half: 2.0,
+            }),
+        };
+        let payload: Vec<f32> = (0..2)
+            .filter(|i| !kept[*i])
+            .flat_map(|i| samples[i])
+            .collect();
+        encode_frame(&meta, &payload).unwrap()
+    }
+
+    const LINES: [f64; 2] = [600.0, 900.0];
+    const BEFORE: [[f32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, f32::NAN, f32::NAN]];
+    const AFTER: [[f32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, -7.0, 8.0]];
+
+    #[test]
+    fn a_kept_row_has_no_samples_and_fills_from_the_previous_frame() {
+        let previous = heli("helicorder", LINES, [false, false], BEFORE);
+        let next = heli("helicorder", LINES, [true, false], AFTER);
+        let (meta, samples) = decode_frame(&next).unwrap();
+        assert!(meta.rows[0].kept && meta.rows[0].count == 0);
+        assert!(!meta.rows[1].kept && meta.rows[1].count == 2);
+        assert_eq!(samples, AFTER[1]);
+        let filled = fill_kept_rows(Some(&previous), &next).expect("filled");
+        assert_eq!(filled, heli("helicorder", LINES, [false, false], AFTER));
+        // A frame that keeps no row already stands alone.
+        assert_eq!(fill_kept_rows(Some(&previous), &previous), None);
+        assert_eq!(fill_kept_rows(None, &previous), None);
+    }
+
+    #[test]
+    fn only_the_same_viewport_on_the_same_lines_fills_a_kept_row() {
+        let next = heli("helicorder", LINES, [true, false], AFTER);
+        let whole =
+            |viewport: &str, lines: [f64; 2], kept: [bool; 2]| heli(viewport, lines, kept, BEFORE);
+        assert_eq!(fill_kept_rows(None, &next), None);
+        assert_eq!(fill_kept_rows(Some(b"nope"), &next), None);
+        let other = whole("helicorder-2", LINES, [false, false]);
+        assert_eq!(fill_kept_rows(Some(&other), &next), None);
+        let rolled = whole("helicorder", [900.0, 1_200.0], [false, false]);
+        assert_eq!(fill_kept_rows(Some(&rolled), &next), None);
+        let partial = whole("helicorder", LINES, [true, false]);
+        assert_eq!(fill_kept_rows(Some(&partial), &next), None);
+        let (mut meta, samples) = canonical();
+        meta.viewport = "helicorder".into();
+        let wave = encode_frame(&meta, &samples).unwrap();
+        assert_eq!(fill_kept_rows(Some(&wave), &next), None);
+    }
+
+    #[test]
+    fn a_wave_frame_has_no_kept_field_and_a_label_cannot_fake_one() {
+        let (mut meta, samples) = canonical();
+        let bytes = encode_frame(&meta, &samples).unwrap();
+        assert!(!keeps_rows(&bytes));
+        assert!(!String::from_utf8_lossy(&bytes).contains("kept"));
+        meta.rows[0].label = r#""kept":true"#.into();
+        let bytes = encode_frame(&meta, &samples).unwrap();
+        assert!(!keeps_rows(&bytes));
+        assert_eq!(decode_frame(&bytes).unwrap().0, meta);
+        meta.rows[0].kept = true;
+        meta.rows[0].count = 0;
+        let bytes = encode_frame(&meta, &[]).unwrap();
+        assert!(keeps_rows(&bytes));
+        assert_eq!(decode_frame(&bytes).unwrap().0, meta);
+    }
+
+    #[test]
+    fn golden_kept_frame_matches_the_fixture() {
+        let bytes = heli("helicorder", LINES, [true, false], AFTER);
+        let stored = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/frame_v1_kept.bin"
         ));
         assert_eq!(bytes.as_slice(), stored.as_slice());
     }

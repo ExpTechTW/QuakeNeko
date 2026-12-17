@@ -64,6 +64,46 @@ export function mergeCoalescedSpectroPayloads(prev: Frame, next: Frame): Frame {
   return changed ? { ...next, rows } : next
 }
 
+/**
+ * `next` with each kept helicorder line (`row.kept`, sent with no samples)
+ * given the samples and count it had in `prev`, so the WebGL buffers, the
+ * canvas 2D fallback and any other reader see every line whole. Such a row
+ * keeps `kept` and the very samples array of `prev`, which is what lets
+ * `WaveResources.sync` skip its upload. The engine keeps a line only when
+ * the frame before had the same line in the same row; a row `prev` cannot
+ * fill (no previous frame, another viewport or other lines) stays empty.
+ */
+export function fillKeptRows(prev: Frame | null, next: Frame): Frame {
+  const lines = next.helicorder?.lines
+  if (!lines || !next.rows.some((row) => row.kept)) {
+    return next
+  }
+  const prevLines = prev?.helicorder?.lines
+  if (
+    !prev ||
+    !prevLines ||
+    prev.viewport !== next.viewport ||
+    prev.rows.length !== next.rows.length
+  ) {
+    return next
+  }
+  let changed = false
+  const rows = next.rows.map((row, index) => {
+    const old = prev.rows[index]
+    if (
+      !row.kept ||
+      !old ||
+      old.mode !== row.mode ||
+      prevLines[index] !== lines[index]
+    ) {
+      return row
+    }
+    changed = true
+    return { ...row, count: old.count, samples: old.samples }
+  })
+  return changed ? { ...next, rows } : next
+}
+
 type FrameKind = "wave" | "heli"
 
 /**
@@ -112,7 +152,12 @@ export class FrameStore {
       this.wave = { frame: merged, arrivedAt: performance.now() }
       this.waveSynced = false
     } else {
-      this.heli = { frame, arrivedAt: performance.now() }
+      // Filled on arrival, hidden or not, so a frame that is never drawn
+      // still passes its lines on to the next one.
+      this.heli = {
+        frame: fillKeptRows(this.heli.frame, frame),
+        arrivedAt: performance.now(),
+      }
     }
     if (isDocumentVisible()) {
       this.notify(kind)

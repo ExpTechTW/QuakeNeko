@@ -1310,6 +1310,7 @@ fn encode_draw(
                 .collect(),
             grid,
             xy,
+            kept: false,
         });
     }
     let meta = crate::frame::FrameMeta {
@@ -4041,6 +4042,73 @@ mod tests {
         let (meta, samples) = crate::frame::decode_frame(&later[0]).unwrap();
         assert!(meta.rows[0].grid.as_ref().unwrap().has_payload);
         assert!(samples.iter().any(|sample| sample.is_finite()));
+    }
+
+    /// The R10 measurement: one live spectrogram row on the default 600 s
+    /// span, 1 s packets, polled every 0.1 s. A packet changes the grid, and
+    /// each payload then carries every cached column, not the new ones.
+    #[test]
+    fn a_live_spectrogram_payload_carries_the_whole_grid() {
+        let tone = |t0: f64, rate: f64, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let t = t0 + i as f64 / rate;
+                    (100.0 * (std::f64::consts::TAU * 3.0 * t).sin()) as f32
+                })
+                .collect()
+        };
+        let overlay = crate::event::FrameOverlay::default();
+        for (rate, bins) in [(20.0, 64u32), (40.0, 128), (100.0, 256)] {
+            let start = 10_000.0;
+            let now0 = start + 700.0;
+            let mut store = ChannelStore::new();
+            put(
+                &mut store,
+                start,
+                rate,
+                tone(start, rate, (700.0 * rate) as usize),
+            );
+            let mut ports = Viewports::default();
+            let mut spec = spectro_spec(TimeWindow::Live { span_s: 600.0 });
+            spec.px_width = 1600.0;
+            ports.set(spec);
+            assert_eq!(ports.poll_frames(&store, now0, &overlay).len(), 1);
+            let (mut frames, mut payloads, mut payload_bytes, mut other_bytes) = (0, 0, 0, 0);
+            for tick in 1..=600 {
+                let now = now0 + f64::from(tick) * 0.1;
+                if tick % 10 == 0 {
+                    let t0 = now - 1.0;
+                    put(&mut store, t0, rate, tone(t0, rate, rate as usize));
+                    ports.note_samples(&nslc("BHZ"), t0, now);
+                }
+                for frame in ports.poll_frames(&store, now, &overlay) {
+                    frames += 1;
+                    let (meta, _) = crate::frame::decode_frame(&frame).unwrap();
+                    let grid = meta.rows[0].grid.as_ref().unwrap();
+                    assert_eq!(grid.bins, bins);
+                    if grid.has_payload {
+                        assert_eq!(meta.rows[0].count * 2, (grid.cols * grid.bins) as usize);
+                        assert!(grid.cols >= 600, "{rate} Hz: {} columns", grid.cols);
+                        payloads += 1;
+                        payload_bytes += frame.len();
+                    } else {
+                        other_bytes += frame.len();
+                    }
+                }
+            }
+            println!(
+                "live spectrogram {rate} Hz, {bins} bins, 60 s: {frames} frames, {payloads} with \
+                 the grid at {} bytes each ({} bytes/s), {} bytes per frame without it",
+                payload_bytes / payloads.max(1),
+                payload_bytes / 60,
+                other_bytes / (frames - payloads).max(1),
+            );
+            // One payload per packet: the 0.5 s pacing never holds a 1 s packet back.
+            assert!(
+                (55..=61).contains(&payloads),
+                "{rate} Hz: {payloads} payloads"
+            );
+        }
     }
 
     fn put_cha(store: &mut ChannelStore, cha: &str, start: f64, rate: f64, data: Vec<f32>) {

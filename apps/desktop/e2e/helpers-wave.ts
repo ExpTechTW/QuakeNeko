@@ -701,6 +701,97 @@ export async function bandInk(
   )
 }
 
+/** Every pixel of a WebGL canvas, hashed (FNV-1a over RGBA), with its size. */
+export async function canvasHash(
+  page: Page,
+  selector: string
+): Promise<string> {
+  return page.evaluate((selector) => {
+    const canvas = document.querySelector(selector)
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      return "no canvas"
+    }
+    const gl = (
+      canvas as HTMLCanvasElement & { __qnGl?: WebGL2RenderingContext }
+    ).__qnGl
+    if (!gl || canvas.width < 2 || canvas.height < 2) {
+      return "no gl"
+    }
+    const { width, height } = canvas
+    const pixels = new Uint8Array(width * height * 4)
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+    let hash = 0x811c9dc5
+    for (const byte of pixels) {
+      hash = Math.imul(hash ^ byte, 0x01000193) >>> 0
+    }
+    return `${width}x${height}:${hash.toString(16)}`
+  }, selector)
+}
+
+interface FrameMetaRows {
+  rows: { count: number; kept?: boolean }[]
+}
+
+/** A frame's JSON metadata and each row's payload bytes. */
+function frameRows(frame: Buffer): { meta: FrameMetaRows; payloads: Buffer[] } {
+  const length = frame.readUInt32LE(8)
+  const meta = JSON.parse(
+    frame.subarray(12, 12 + length).toString("utf8")
+  ) as FrameMetaRows
+  let at = 12 + length + ((4 - (length % 4)) % 4)
+  const payloads = meta.rows.map((row) => {
+    const slice = frame.subarray(at, at + row.count * 8)
+    at += row.count * 8
+    return slice
+  })
+  return { meta, payloads }
+}
+
+function joinRows(meta: FrameMetaRows, payloads: Buffer[]): Buffer {
+  const json = Buffer.from(JSON.stringify(meta))
+  const header = Buffer.alloc(12)
+  header.write("QNFR", 0, "ascii")
+  header.writeUInt16LE(1, 4)
+  header.writeUInt32LE(json.length, 8)
+  const pad = Buffer.alloc((4 - (json.length % 4)) % 4)
+  return Buffer.concat([header, json, pad, ...payloads])
+}
+
+/**
+ * A whole helicorder frame as the engine sends it to a page that already
+ * holds some of its lines: each row `keep` picks is kept, with no samples.
+ */
+export function keepLines(
+  frame: Buffer,
+  keep: (index: number) => boolean
+): Buffer {
+  const { meta, payloads } = frameRows(frame)
+  const rows = meta.rows.map((row, index) =>
+    keep(index) ? { ...row, count: 0, kept: true } : row
+  )
+  return joinRows(
+    { ...meta, rows },
+    payloads.filter((_, index) => !keep(index))
+  )
+}
+
+/** `frame` with every sample of row `index` mapped through `map`. */
+export function mapLine(
+  frame: Buffer,
+  index: number,
+  map: (value: number) => number
+): Buffer {
+  const { meta, payloads } = frameRows(frame)
+  const line = Buffer.from(payloads[index] ?? Buffer.alloc(0))
+  for (let at = 0; at + 4 <= line.length; at += 4) {
+    line.writeFloatLE(map(line.readFloatLE(at)), at)
+  }
+  return joinRows(
+    meta,
+    payloads.map((payload, i) => (i === index ? line : payload))
+  )
+}
+
 /** Distinct colours in one band, quantised to 5 bits per channel. */
 export async function bandColours(
   page: Page,

@@ -21,6 +21,7 @@ import {
   SIZES,
 } from "./helpers-event.ts"
 import { seedStore, settingsSent, storeSettings } from "./helpers-prefs.ts"
+import { canvasHash, keepLines } from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
@@ -56,20 +57,22 @@ function lineLabel(index: number): string {
     : time
 }
 
-function helicorderFrame(): Buffer {
+/** The helicorder frame; `newest` shifts the phase of the newest line. */
+function helicorderFrame(newest = 0): Buffer {
   const lines = Array.from(
     { length: LINES },
     (_, index) => START + index * LINE_S
   )
   const samples: number[] = []
   for (let line = 0; line < LINES; line += 1) {
+    const shift = line === LINES - 1 ? newest : 0
     for (let col = 0; col < COLS; col += 1) {
       if (col >= 8 && col < 16) {
         samples.push(Number.NaN, Number.NaN)
         continue
       }
       const x = col / COLS
-      const mid = Math.sin(x * Math.PI * 5 + line * 0.7) * 0.28
+      const mid = Math.sin(x * Math.PI * 5 + line * 0.7 + shift) * 0.28
       const amp = 0.05 + 0.42 * Math.abs(Math.sin(x * Math.PI * 9 + line * 0.4))
       samples.push(mid - amp, mid + amp)
     }
@@ -716,6 +719,35 @@ test("the now line moves with the clock twice a second, stops while the window i
   expect(
     Math.abs((await nowLeft(page)) - (await nowExpected(page)))
   ).toBeLessThanOrEqual(halfSecond * 1.5)
+})
+
+// R11: lines the page already holds come as kept rows with no samples. A
+// frame that changes the newest line and is never drawn (the window is
+// hidden) still hands that line on to the next frame, which keeps it.
+test("kept lines draw what whole frames draw, even after a frame the hidden window never drew", async ({
+  page,
+}) => {
+  const canvas = "[data-heli] canvas"
+  await openHeli(page)
+  await expect.poll(() => traceInk(page)).toBe("ok")
+  const first = await canvasHash(page, canvas)
+  const moved = helicorderFrame(1.3)
+  await pushFrame(page, moved)
+  await expect.poll(() => canvasHash(page, canvas)).not.toBe(first)
+  const second = await canvasHash(page, canvas)
+  await pushFrame(page, HELI_FRAME)
+  await expect.poll(() => canvasHash(page, canvas)).toBe(first)
+
+  const older = (index: number) => index < LINES - 1
+  await setPageHidden(page, true)
+  await pushFrame(page, keepLines(moved, older))
+  await pushFrame(
+    page,
+    keepLines(moved, () => true)
+  )
+  await setPageHidden(page, false)
+  await expect.poll(() => canvasHash(page, canvas)).toBe(second)
+  expect(await traceInk(page)).toBe("ok")
 })
 
 test("without a channel the helicorder asks for one until stations arrive", async ({
