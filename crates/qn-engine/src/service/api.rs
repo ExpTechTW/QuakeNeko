@@ -479,6 +479,8 @@ pub struct ChannelBufferInfo {
     pub end: Option<f64>,
     pub duration_s: f64,
     pub segments: usize,
+    /// Seams where samples are missing ([`qn_core::TraceBuffer::gaps`]): a
+    /// clock tear splits segments but is not a gap.
     pub gaps: usize,
     pub samples: usize,
     pub inspect_t0: Option<f64>,

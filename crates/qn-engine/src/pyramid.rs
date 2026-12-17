@@ -20,10 +20,10 @@
 //! `hi` also include the immediately previous sample of the same segment when
 //! it is finite and the column is non-empty, so neighbouring columns meet.
 //! Across a real gap that sample is never taken from another segment; across
-//! a clock-tear seam ([`STITCH_TOLERANCE_SAMPLES`]) it is the previous
+//! a clock-tear seam ([`qn_core::STITCH_TOLERANCE_SAMPLES`]) it is the previous
 //! segment's last sample. Envelopes are exact — identical to a brute-force scan.
 
-use qn_core::{Epoch, Trace, TraceBuffer};
+use qn_core::{Epoch, Trace, TraceBuffer, seam_is_clock_tear};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -234,23 +234,8 @@ pub fn line_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<LineRun<'_>> {
     out
 }
 
-/// Adjacent segments whose seam is under this many sample intervals form one
-/// continuous run for processing (filters, FFT windows, column envelopes).
-///
-/// [`TraceBuffer`] starts a new segment when a packet's own start time is more
-/// than half a sample off the segment's count-based end. A digitiser whose
-/// clock is a few tens of ppm off steps its timestamps by about 1 ms every few
-/// tens of seconds, so a long stream splits every few minutes with seams of
-/// about half a sample: a clock tear, not missing data. Real-time processors
-/// treat such tears as continuous. SeisComP's `WaveformProcessor` keeps its
-/// filter running across gaps under its gap threshold (at least two sample
-/// intervals), and libmseed joins records within half a sample of the previous
-/// record's own end. One sample interval still tells a tear from a missing
-/// sample. Every piece keeps its own start time, so no timing error builds up.
-pub const STITCH_TOLERANCE_SAMPLES: f64 = 1.0;
-
 /// Consecutive [`LineRun`]s joined across clock-tear seams (see
-/// [`STITCH_TOLERANCE_SAMPLES`]). Processing treats the samples as one
+/// [`qn_core::STITCH_TOLERANCE_SAMPLES`]). Processing treats the samples as one
 /// continuous series, indexed `0..len()`; each sample keeps the time of its
 /// own piece.
 #[derive(Clone, Debug, PartialEq)]
@@ -282,7 +267,7 @@ impl<'a> StitchedRun<'a> {
     /// Whether `piece` continues this run: same rate, seam under the tolerance.
     fn continues_with(&self, piece: &LineRun<'_>) -> bool {
         same_rate(self.rate, piece.rate)
-            && ((piece.start - self.end_exclusive()) * self.rate).abs() < STITCH_TOLERANCE_SAMPLES
+            && seam_is_clock_tear((piece.start - self.end_exclusive()) * self.rate)
     }
 
     /// Total samples.
@@ -419,14 +404,6 @@ pub fn stitched_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<StitchedRun
         open = b == seg.len();
     }
     out
-}
-
-/// Whether `next` continues `prev` across a clock-tear seam: same rate, seam
-/// under [`STITCH_TOLERANCE_SAMPLES`].
-fn seam_joins(prev: &Trace, next: &Trace) -> bool {
-    !prev.is_empty()
-        && same_rate(prev.rate, next.rate)
-        && ((next.start - prev.end_exclusive()) * prev.rate).abs() < STITCH_TOLERANCE_SAMPLES
 }
 
 fn same_rate(a: f64, b: f64) -> bool {
@@ -1016,7 +993,7 @@ impl<'a> PyramidView<'a> {
             let seam_prev = si
                 .checked_sub(1)
                 .map(|p| &segs[p])
-                .filter(|p| seam_joins(p, seg))
+                .filter(|p| p.joins_across_tear(seg))
                 .and_then(|p| p.data.last().copied());
             let ka = grid.column_of(seg.start).saturating_sub(1).max(k0);
             let kb = grid.column_of(seg.end()).saturating_add(1).min(k_end - 1);
@@ -1394,7 +1371,7 @@ mod tests {
                 let seam_prev = si
                     .checked_sub(1)
                     .map(|p| &buf.segments()[p])
-                    .filter(|p| seam_joins(p, seg))
+                    .filter(|p| p.joins_across_tear(seg))
                     .and_then(|p| p.data.last().copied());
                 let prev = if a > 0 {
                     Some(seg.data[a - 1])

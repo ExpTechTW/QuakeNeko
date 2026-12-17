@@ -256,7 +256,7 @@ fn blank_spectra(
 
 /// The longest gap-free run in the window, display-filtered and cut to
 /// `[t0, t1)`. Runs are stitched across clock tears (see
-/// [`crate::pyramid::STITCH_TOLERANCE_SAMPLES`]).
+/// [`qn_core::STITCH_TOLERANCE_SAMPLES`]).
 fn longest_run(
     buf: &TraceBuffer,
     t0: Epoch,

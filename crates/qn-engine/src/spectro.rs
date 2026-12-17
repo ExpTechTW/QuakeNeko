@@ -16,7 +16,7 @@
 //! `scipy.signal.spectrogram(scaling="density")` and of ObsPy's spectrogram
 //! (matplotlib `specgram`). A window needs `nperseg` finite samples from one
 //! stitched run (clock-tear seams joined, see
-//! [`crate::pyramid::STITCH_TOLERANCE_SAMPLES`]); a column with fewer than
+//! [`qn_core::STITCH_TOLERANCE_SAMPLES`]); a column with fewer than
 //! half of its windows is a gap (`NaN`).
 
 use qn_core::{Epoch, TraceBuffer};

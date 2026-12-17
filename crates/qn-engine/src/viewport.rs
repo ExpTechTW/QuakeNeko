@@ -1906,7 +1906,7 @@ fn spectro_payload(
 }
 
 /// Polyline samples over `window`. A clock-tear seam stays joined (see
-/// [`crate::pyramid::STITCH_TOLERANCE_SAMPLES`]); a real gap or a non-finite
+/// [`qn_core::STITCH_TOLERANCE_SAMPLES`]); a real gap or a non-finite
 /// sample becomes one `NaN` value, where the shaders and the canvas fallback
 /// lift the pen instead of drawing a straight line across the gap.
 fn polyline_points(buf: &TraceBuffer, window: TimeView) -> Vec<(f64, f32)> {

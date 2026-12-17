@@ -97,7 +97,8 @@ impl Actor {
                     .filter(|r| r.is_finite() && *r > 0.0);
                 let start = buf.start().filter(|t| t.is_finite());
                 let end = buf.end().filter(|t| t.is_finite());
-                (start, end, n_seg, n_seg.saturating_sub(1), n_samples, rate)
+                // Clock tears split segments but are not gaps.
+                (start, end, n_seg, buf.gaps().len(), n_samples, rate)
             } else {
                 (None, None, 0, 0, 0, None)
             };
@@ -766,6 +767,32 @@ mod tests {
             response(&Nslc::new("QZ", "GONE", "", "BHZ")),
             MISSING_RESPONSE
         );
+    }
+
+    /// A clock tear (a seam under one sample) splits the buffer but is not a
+    /// gap; one missing sample is.
+    #[test]
+    fn channel_details_count_missing_samples_not_clock_tears() {
+        let (mut actor, _rx) = actor();
+        let hhz = snap("HHZ");
+        insert(&mut actor, &hhz, NOW - 100.0, 20.0, wave(20 * 40, 500.0));
+        // 0.55 sample late, then one sample missing (and a 1 ms tear).
+        insert(
+            &mut actor,
+            &hhz,
+            NOW - 60.0 + 0.0275,
+            20.0,
+            wave(20 * 20, 500.0),
+        );
+        insert(
+            &mut actor,
+            &hhz,
+            NOW - 40.0 + 0.0785,
+            20.0,
+            wave(20 * 20, 500.0),
+        );
+        let report = actor.inspect_channel_details(&hhz, None, None);
+        assert_eq!((report.buffer.segments, report.buffer.gaps), (3, 1));
     }
 
     /// The inspected window: the request when valid, else the buffer, each

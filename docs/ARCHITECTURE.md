@@ -31,7 +31,9 @@ it. `qn-engine` makes that impossible by construction:
   the same `TraceBuffer`. There is no second buffer.
 - **A coverage ledger per channel** records intervals the buffer does not hold:
   `Requested { id }`, `Empty { checked_at }`, `Failed { retry_at }`.
-  Held is derived from the buffer and never stored separately.
+  Held is derived from the buffer and never stored separately. It runs on across a clock
+  tear (a seam under one sample interval, `qn_core::STITCH_TOLERANCE_SAMPLES`): only
+  missing samples split it.
 - **One invariant, tested directly:** an interval reported as held is exactly what the
   envelope query draws.
 - **`Empty` expires.** The archive lags real time, so an empty answer for the last few

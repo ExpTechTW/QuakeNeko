@@ -21,6 +21,41 @@ fn same_rate(a: f64, b: f64) -> bool {
     (a - b).abs() <= RATE_TOL * a.abs().max(b.abs())
 }
 
+/// Adjacent segments whose seam is under this many sample intervals form one
+/// continuous series ([`seam_is_clock_tear`], [`Trace::joins_across_tear`]):
+/// for processing (filters, FFT windows, column envelopes, the picker's input)
+/// and for what counts as missing data ([`TraceBuffer::gaps`], the coverage
+/// the app shows).
+///
+/// [`TraceBuffer`] starts a new segment when a packet's own start time is more
+/// than half a sample off the segment's count-based end. A digitiser whose
+/// clock is a few tens of ppm off steps its timestamps by about 1 ms every few
+/// tens of seconds, so a long stream splits every few minutes with seams of
+/// about half a sample: a clock tear, not missing data. Real-time processors
+/// treat such tears as continuous. SeisComP's `WaveformProcessor` keeps its
+/// filter running across gaps under its gap threshold (at least two sample
+/// intervals), and libmseed joins records within half a sample of the previous
+/// record's own end. One sample interval still tells a tear from a missing
+/// sample. The buffer keeps every piece with its own start time, so no timing
+/// error builds up there.
+pub const STITCH_TOLERANCE_SAMPLES: f64 = 1.0;
+
+/// A seam within this many samples of [`STITCH_TOLERANCE_SAMPLES`] counts as
+/// reaching it. At present-day epochs a timestamp is only good to about
+/// 0.2 µs, and miniSEED 2 stamps records to 100 µs, so a record that follows
+/// exactly one missing sample can come out a few hundred-thousandths to a few
+/// thousandths of a sample short of one interval; it is still a gap.
+const SEAM_ROUNDING_SAMPLES: f64 = 0.01;
+
+/// Whether a seam of `seam_samples` sample intervals (the next piece's start
+/// minus the previous piece's exclusive end, times the rate; negative when
+/// early) is a clock tear, not missing data: under
+/// [`STITCH_TOLERANCE_SAMPLES`] either way. One sample interval or more is a
+/// gap, also when timestamp rounding leaves it a hair short.
+pub fn seam_is_clock_tear(seam_samples: f64) -> bool {
+    seam_samples.abs() < STITCH_TOLERANCE_SAMPLES - SEAM_ROUNDING_SAMPLES
+}
+
 impl Trace {
     pub fn new(nslc: Nslc, start: Epoch, rate: f64, data: Vec<f32>) -> Self {
         Self {
@@ -108,6 +143,17 @@ impl Trace {
             && (next.start - self.end_exclusive()).abs() <= 0.5 / self.rate
     }
 
+    /// Whether `next` continues this non-empty trace with no sample missing:
+    /// same rate, and `next` starts less than [`STITCH_TOLERANCE_SAMPLES`]
+    /// sample intervals from this trace's end, late or early
+    /// ([`seam_is_clock_tear`]). A seam of one sample interval or more is
+    /// missing data.
+    pub fn joins_across_tear(&self, next: &Trace) -> bool {
+        !self.is_empty()
+            && same_rate(self.rate, next.rate)
+            && seam_is_clock_tear((next.start - self.end_exclusive()) * self.rate)
+    }
+
     /// Minimum and maximum of the finite samples, or `None` if there are none.
     pub fn min_max(&self) -> Option<(f32, f32)> {
         let mut it = self.data.iter().copied().filter(|v| v.is_finite());
@@ -150,8 +196,8 @@ pub fn finite_runs(x: &[f32]) -> impl Iterator<Item = std::ops::Range<usize>> + 
     })
 }
 
-/// A gap between two segments of a [`TraceBuffer`]: data stops at `from`
-/// (exclusive end of the earlier segment) and resumes at `to`.
+/// Missing samples between two segments of a [`TraceBuffer`]: data stops at
+/// `from` (exclusive end of the earlier segment) and resumes at `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gap {
     pub from: Epoch,
@@ -363,10 +409,14 @@ impl TraceBuffer {
         self.segments.retain(|s| !s.is_empty());
     }
 
-    /// The gaps between consecutive segments.
+    /// The seams between consecutive segments where samples are missing: one
+    /// sample interval or more, or a change of sample rate. A clock tear
+    /// ([`Trace::joins_across_tear`]) is not a gap, although the segments stay
+    /// apart there so each keeps its own timestamps.
     pub fn gaps(&self) -> Vec<Gap> {
         self.segments
             .windows(2)
+            .filter(|w| !w[0].joins_across_tear(&w[1]))
             .map(|w| Gap {
                 from: w[0].end_exclusive(),
                 to: w[1].start,
@@ -383,8 +433,18 @@ impl TraceBuffer {
     }
 
     /// One trace over `[t0, t1]` on the sample grid of the first segment
-    /// that overlaps it, with `NaN` wherever there is no data. Segments at
+    /// that overlaps it, with `NaN` wherever samples are missing. Segments at
     /// another sample rate are left out. `None` if nothing overlaps.
+    ///
+    /// A part that continues the previous one across a clock tear
+    /// ([`Trace::joins_across_tear`]) goes right after that part's last
+    /// sample: no `NaN` at the seam, no sample lost or doubled. A part after a
+    /// gap goes at its own time rounded to the grid, with at least one `NaN`
+    /// before it. Each sample is therefore off its own timestamp by the tears
+    /// joined since the window start or the last gap: less than one sample
+    /// across one tear, adding up along a chain of tears (a clock 28 ppm slow
+    /// drifts 0.1 s an hour). The trace runs to `t1` on the last part's own
+    /// timeline and always holds every sample of that part.
     pub fn contiguous(&self, t0: Epoch, t1: Epoch) -> Option<Trace> {
         let parts = self.extract(t0, t1);
         let first = parts.first()?;
@@ -392,10 +452,25 @@ impl TraceBuffer {
         // Extend the grid back to t0 so leading gaps are NaN too.
         let back = ((first.start - t0) * rate).floor().max(0.0);
         let start = first.start - back / rate;
-        let n = ((t1 - start) * rate + 1e-6).floor() as usize + 1;
-        let mut data = vec![f32::NAN; n];
+        let grid_len = ((t1 - start) * rate + 1e-6).floor() as i64 + 1;
+        // Each part's first index. `shift`: how far the last part sits from
+        // its own time rounded to the grid (negative after late tears).
+        let mut placed: Vec<(i64, &Trace)> = Vec::with_capacity(parts.len());
+        let mut shift = 0;
         for p in parts.iter().filter(|p| same_rate(p.rate, rate)) {
-            let off = ((p.start - start) * rate).round() as i64;
+            let own = ((p.start - start) * rate).round() as i64;
+            let off = match placed.last() {
+                Some(&(o, prev)) if prev.joins_across_tear(p) => o + prev.len() as i64,
+                Some(&(o, prev)) => own.max(o + prev.len() as i64 + 1),
+                None => own,
+            };
+            shift = off - own;
+            placed.push((off, p));
+        }
+        let end = placed.last().map_or(0, |&(o, p)| o + p.len() as i64);
+        let n = (grid_len + shift).max(end).max(1) as usize;
+        let mut data = vec![f32::NAN; n];
+        for (off, p) in placed {
             for (k, &v) in p.data.iter().enumerate() {
                 let i = off + k as i64;
                 if i >= 0 && (i as usize) < n {
@@ -631,6 +706,147 @@ mod tests {
             .collect();
         assert_eq!(shown.join(","), "-,-,0,1,2,-,-,5,6,7,-,-");
         assert!(b.contiguous(20.0, 30.0).is_none());
+    }
+
+    #[test]
+    fn a_tear_joins_and_a_missing_sample_does_not() {
+        let a = ramp(0.0, 50.0, 100, 0.0); // ends (exclusive) at 2.0
+        let next = |start: f64| ramp(start, 50.0, 10, 100.0);
+        assert!(a.joins_across_tear(&next(2.0)), "contiguous");
+        assert!(a.joins_across_tear(&next(2.011)), "late tear, 0.55 sample");
+        assert!(a.joins_across_tear(&next(1.989)), "early tear, 0.55 sample");
+        assert!(!a.joins_across_tear(&next(2.02)), "one missing sample");
+        assert!(
+            !a.joins_across_tear(&next(2.0199)),
+            "one, stamped 0.1 ms early"
+        );
+        assert!(a.joins_across_tear(&next(2.0195)), "a 0.975-sample tear");
+        assert!(!a.joins_across_tear(&next(1.98)), "one sample of overlap");
+        assert!(
+            !a.joins_across_tear(&ramp(2.0, 100.0, 10, 0.0)),
+            "other rate"
+        );
+        assert!(!tr(2.0, 50.0, &[]).joins_across_tear(&next(2.0)), "empty");
+        assert!(!a.joins_across_tear(&next(f64::NAN)));
+        assert!(seam_is_clock_tear(0.0) && seam_is_clock_tear(-0.5));
+        assert!(!seam_is_clock_tear(1.0) && !seam_is_clock_tear(f64::NAN));
+    }
+
+    /// At present-day epochs one missing sample is a gap and a tear is not,
+    /// whichever way the timestamps round.
+    #[test]
+    fn the_one_sample_boundary_survives_epoch_rounding() {
+        for rate in [20.0, 50.0, 100.0, 200.0, 1000.0] {
+            for k in 0..2_000 {
+                let t0 = 1_765_000_000.0 + k as f64 * 0.137;
+                let a = ramp(t0, rate, 123, 0.0);
+                let at = |samples: f64| ramp(t0 + (123.0 + samples) / rate, rate, 5, 0.0);
+                assert!(!a.joins_across_tear(&at(1.0)), "{rate} Hz, {t0}");
+                assert!(a.joins_across_tear(&at(0.55)), "{rate} Hz, {t0}");
+                assert!(a.joins_across_tear(&at(-0.55)), "{rate} Hz, {t0}");
+            }
+        }
+    }
+
+    /// 50 Hz: 100 samples (0..100) from 0 s, then 100 more (100..200) whose
+    /// first sample is stamped `extra` seconds after the count-based end.
+    fn torn(extra: f64) -> TraceBuffer {
+        let mut b = TraceBuffer::new(None);
+        b.insert(ramp(0.0, 50.0, 100, 0.0));
+        b.insert(ramp(2.0 + extra, 50.0, 100, 100.0));
+        b
+    }
+
+    #[test]
+    fn a_late_tear_is_not_a_gap_and_leaves_no_nan() {
+        let b = torn(0.011); // +0.55 sample
+        assert_eq!(b.segments().len(), 2, "the buffer keeps the pieces apart");
+        assert!(b.gaps().is_empty());
+        let c = b.contiguous(0.0, 4.0).unwrap();
+        assert_abs_diff_eq!(c.start, 0.0);
+        assert_eq!(c.len(), 200, "no NaN at the seam, none at the end");
+        assert!(c.data.iter().enumerate().all(|(i, &v)| v == i as f32));
+        // The second piece sits 11 ms before its own timestamps.
+        assert_abs_diff_eq!(c.time_at(100), 2.0);
+        // Past the data, the grid runs on the second piece's own timeline.
+        let c = b.contiguous(0.0, 5.0).unwrap();
+        assert_eq!(c.len(), 250);
+        assert!(c.data[..200].iter().all(|v| v.is_finite()));
+        assert!(c.data[200..].iter().all(|v| v.is_nan()));
+        // Up to the last sample's own time: that sample is kept.
+        let last = b.segments()[1].end();
+        assert_eq!(b.contiguous(0.0, last).unwrap().data.last(), Some(&199.0));
+        // A window that starts inside the second piece is on its own grid.
+        let c = b.contiguous(3.0, 4.0).unwrap();
+        assert_abs_diff_eq!(c.start, 2.011 + 50.0 * 0.02, epsilon = 1e-9);
+        assert_eq!(c.data[0], 150.0);
+    }
+
+    #[test]
+    fn an_early_tear_loses_no_sample() {
+        // −9 ms (−0.45 sample) is within half a sample: the buffer joins it.
+        let b = torn(-0.009);
+        assert!(b.gaps().is_empty());
+        let c = b.contiguous(0.0, b.segments()[0].end()).unwrap();
+        assert_eq!(c.len(), 200);
+        assert!(c.data.iter().enumerate().all(|(i, &v)| v == i as f32));
+    }
+
+    #[test]
+    fn a_missing_sample_is_a_gap_and_one_nan() {
+        // Exactly one sample late, and one sample plus a 1 ms tear.
+        for extra in [0.02, 0.021] {
+            let b = torn(extra);
+            let g = b.gaps();
+            assert_eq!(g.len(), 1, "{extra}");
+            assert_abs_diff_eq!(g[0].from, 2.0);
+            assert_abs_diff_eq!(g[0].to, 2.0 + extra);
+            let c = b.contiguous(0.0, b.segments()[1].end()).unwrap();
+            assert_eq!(c.len(), 201, "{extra}");
+            assert!(c.data[100].is_nan(), "{extra}");
+            assert!(
+                c.data[..100]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &v)| v == i as f32)
+            );
+            assert!(c.data[101..].iter().zip(100..).all(|(&v, i)| v == i as f32));
+        }
+    }
+
+    /// One hour of ET.TNN1.00.SHZ as seedlink.exptech.dev serves it: 50 Hz
+    /// records of 10 to 20 samples, stamped 1 ms later every 36 s (the
+    /// digitiser's clock runs 28 ppm slow and the server corrects it).
+    #[test]
+    fn an_hour_of_clock_tears_has_no_gap_and_no_nan() {
+        let (t0, rate) = (1_765_000_000.0, 50.0);
+        let mut b = TraceBuffer::new(None);
+        let (mut i, mut k) = (0usize, 0usize);
+        while i < 3_600 * 50 {
+            let n = 10 + k % 11;
+            let late = 0.001 * (i / (36 * 50)) as f64;
+            b.insert(ramp(t0 + i as f64 / rate + late, rate, n, i as f32));
+            (i, k) = (i + n, k + 1);
+        }
+        let segs = b.segments();
+        assert!((8..=11).contains(&segs.len()), "{} segments", segs.len());
+        let seams: Vec<f64> = segs
+            .windows(2)
+            .map(|w| (w[1].start - w[0].end_exclusive()) * rate)
+            .collect();
+        assert!(seams.iter().all(|&s| s > 0.45 && s < 0.6), "{seams:?}");
+        assert!(b.gaps().is_empty());
+
+        // Half a sample past the last one: at this epoch a window that ends on
+        // a sample's own time may miss it by float rounding.
+        let last = segs[segs.len() - 1].end();
+        let c = b.contiguous(t0, last + 0.5 / rate).unwrap();
+        assert_eq!(c.len(), i);
+        assert!(c.data.iter().enumerate().all(|(j, &v)| v == j as f32));
+        // The last sample sits the summed tears (about 0.1 s) before its own time.
+        let drift: f64 = seams.iter().sum::<f64>() / rate;
+        assert_abs_diff_eq!(last - c.end(), drift, epsilon = 1e-6);
+        assert!((0.08..0.11).contains(&drift), "{drift}");
     }
 
     #[test]

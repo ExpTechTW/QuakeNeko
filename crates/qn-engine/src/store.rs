@@ -1,8 +1,9 @@
 //! One buffer and one coverage ledger per channel, plus the only fetch scheduler.
 //!
 //! Live packets and archive replies land in the same [`TraceBuffer`]. Held time is
-//! derived from that buffer. The ledger records only what the buffer does not hold:
-//! a request in flight, an empty archive answer, or a failure waiting to retry.
+//! derived from that buffer, joined across clock tears (seams under one sample).
+//! The ledger records only what the buffer does not hold: a request in flight,
+//! an empty archive answer, or a failure waiting to retry.
 //! `coverage` is the partition the frontend draws, so a sample cannot be stored
 //! and still look missing.
 
@@ -456,15 +457,19 @@ impl ChannelStore {
     }
 
     /// Partition of `[t0, min(t1, now)]`. Empty when that interval is empty.
+    /// Held time runs on across a clock tear ([`Trace::joins_across_tear`]):
+    /// only missing samples split it.
     pub fn coverage(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> Vec<CoverageSpan> {
         let Some(end) = query_end(t0, t1, now) else {
             return Vec::new();
         };
         let mut cuts = vec![t0, end];
+        let mut held = Vec::new();
         if let Some(ch) = self.channels.get(nslc) {
-            for seg in ch.buffer.segments() {
-                push_cut(&mut cuts, seg.start, t0, end);
-                push_cut(&mut cuts, seg.end_exclusive(), t0, end);
+            held = held_intervals(&ch.buffer);
+            for iv in &held {
+                push_cut(&mut cuts, iv.t0, t0, end);
+                push_cut(&mut cuts, iv.t1, t0, end);
             }
             for entry in &ch.ledger {
                 push_cut(&mut cuts, entry.t0, t0, end);
@@ -481,7 +486,7 @@ impl ChannelStore {
             if b - a <= EPS {
                 continue;
             }
-            let state = self.state_at(nslc, (a + b) * 0.5, end, now);
+            let state = self.state_at(nslc, &held, (a + b) * 0.5, end, now);
             if let Some(last) = spans.last_mut()
                 && last.state == state
                 && (last.t1 - a).abs() <= EPS
@@ -793,11 +798,12 @@ impl ChannelStore {
             .or_insert_with(Channel::new)
     }
 
-    fn state_at(&self, nslc: &Nslc, t: Epoch, end: Epoch, now: Epoch) -> Coverage {
+    /// The state at `t`; `held` is [`held_intervals`] of the channel's buffer.
+    fn state_at(&self, nslc: &Nslc, held: &[Iv], t: Epoch, end: Epoch, now: Epoch) -> Coverage {
         let Some(ch) = self.channels.get(nslc) else {
             return self.tail_or_unknown(nslc, t, end, now, false);
         };
-        if segment_covers(&ch.buffer, t) {
+        if held.iter().any(|iv| iv.contains(t)) {
             return Coverage::Held;
         }
         for entry in &ch.ledger {
@@ -1004,19 +1010,26 @@ fn dedup_cuts(cuts: &mut Vec<f64>) {
     *cuts = out;
 }
 
+/// The time `buffer` holds, in order: each segment's `[start, end_exclusive)`,
+/// joined with the next one across a clock tear ([`Trace::joins_across_tear`]).
+/// Only missing samples (a seam of one sample interval or more) split it, so
+/// the scheduler never asks for a tear and coverage never shows one as a gap.
 fn held_intervals(buffer: &TraceBuffer) -> Vec<Iv> {
-    buffer
-        .segments()
-        .iter()
-        .filter_map(|seg| Iv::new(seg.start, seg.end_exclusive()))
-        .collect()
-}
-
-fn segment_covers(buffer: &TraceBuffer, t: f64) -> bool {
-    buffer
-        .segments()
-        .iter()
-        .any(|seg| t >= seg.start && t < seg.end_exclusive())
+    let mut out: Vec<Iv> = Vec::new();
+    let mut prev: Option<&Trace> = None;
+    for seg in buffer.segments() {
+        let Some(iv) = Iv::new(seg.start, seg.end_exclusive()) else {
+            continue;
+        };
+        match out.last_mut() {
+            Some(last) if prev.is_some_and(|p| p.joins_across_tear(seg)) => {
+                last.t1 = last.t1.max(iv.t1);
+            }
+            _ => out.push(iv),
+        }
+        prev = Some(seg);
+    }
+    out
 }
 
 fn clip_trace(trace: &Trace, window: Iv) -> Option<Trace> {
@@ -1719,6 +1732,65 @@ mod tests {
                 .iter()
                 .any(|s| s.state == Coverage::Unknown && s.t1 - s.t0 < 2.0)
         );
+    }
+
+    /// 50 Hz: 1 000–1 010 s, then 10 s more stamped `extra` s after the
+    /// count-based end.
+    fn torn_store(z: &Nslc, extra: f64, now: f64) -> ChannelStore {
+        let mut store = ChannelStore::new();
+        store.insert_live(Trace::new(z.clone(), 1_000.0, 50.0, vec![1.0; 500]), now);
+        let late = Trace::new(z.clone(), 1_010.0 + extra, 50.0, vec![2.0; 500]);
+        store.insert_live(late, now);
+        assert_eq!(store.buffer(z).unwrap().segments().len(), 2);
+        store
+    }
+
+    #[test]
+    fn a_clock_tear_is_held_and_a_missing_sample_is_a_gap() {
+        let (z, now) = (ch("SHZ"), 2_000.0);
+        // 0.55 sample late (the ET.TNN1 tear): one held span.
+        let store = torn_store(&z, 0.011, now);
+        let spans = store.coverage(&z, 1_000.0, 1_019.0, now);
+        assert_eq!(
+            spans,
+            vec![CoverageSpan {
+                t0: 1_000.0,
+                t1: 1_019.0,
+                state: Coverage::Held
+            }]
+        );
+        assert_held_matches_buffer(&store, &z, 990.0, 1_030.0, now);
+
+        // One sample missing, alone or with a 1 ms tear: held, gap, held.
+        for extra in [0.02, 0.021] {
+            let store = torn_store(&z, extra, now);
+            let spans = store.coverage(&z, 1_000.0, 1_019.0, now);
+            let states: Vec<Coverage> = spans.iter().map(|s| s.state).collect();
+            assert_eq!(
+                states,
+                [Coverage::Held, Coverage::Unknown, Coverage::Held],
+                "{extra}"
+            );
+            assert!((spans[1].t0 - 1_010.0).abs() < 1e-9);
+            assert!((spans[1].t1 - (1_010.0 + extra)).abs() < 1e-9);
+            assert_held_matches_buffer(&store, &z, 990.0, 1_030.0, now);
+        }
+    }
+
+    #[test]
+    fn a_clock_tear_does_not_add_to_a_short_hole() {
+        // A 10 ms tear, 2 s of data, then a 1.995 s hole: together they would
+        // pass the 2 s minimum, but the tear is not missing data.
+        let mut store = ChannelStore::new();
+        let z = ch("SHZ");
+        let now = 3_000.0;
+        store.insert_live(Trace::new(z.clone(), 1_000.0, 50.0, vec![1.0; 500]), now);
+        store.insert_live(Trace::new(z.clone(), 1_010.011, 50.0, vec![1.0; 100]), now);
+        store.insert_live(Trace::new(z.clone(), 1_014.006, 50.0, vec![1.0; 300]), now);
+        assert_eq!(store.buffer(&z).unwrap().gaps().len(), 1);
+        store.set_visible(vec![window("wave", z.clone(), 1_000.0, 1_020.0)]);
+        assert!(store.next_requests(now, &FetchLimits::default()).is_empty());
+        assert!(!store.archive_pending(&z, 1_000.0, 1_020.0, now));
     }
 
     #[test]

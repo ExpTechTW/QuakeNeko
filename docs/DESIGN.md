@@ -306,7 +306,10 @@ shared its phase's hue and only the dash told it from a pick.
   `missing_channels` warn; `anomaly` danger; `no_data` neutral. The state is said in words on the
   label's second line (`wave.reason_*`: 無響應, 缺分量 …) with its level's icon; the tooltip lists
   every issue. The monitor wall's station health (`src/shell/stationHealth.ts`) folds stations
-  with the same mapping and tokens.
+  with the same mapping and tokens. `incomplete_data` (有缺口) means missing samples: a seam of
+  one sample interval or more. A clock tear (a timestamp step under one sample,
+  `qn_core::STITCH_TOLERANCE_SAMPLES`) is not a gap: coverage, the gap count and the picker's
+  input run across it.
 - The map (`src/map/style.ts`, `overlayInk`) reads the tokens per theme: a station dot is filled
   (`--foreground`) while the station has a wave row and hollow otherwise, its ring is its health
   (ok, warn, danger, neutral), the same in both windows; the active event's stations get an
