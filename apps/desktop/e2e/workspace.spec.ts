@@ -8,6 +8,7 @@ import type {
   EventCommand,
   EventView,
   MockEngine,
+  MonitorPickItem,
   SavedEvent,
 } from "../src/engine/client.ts"
 import {
@@ -561,6 +562,122 @@ test("other events' markers are faded on screen too, not only in the computed st
   // 45% of rgb(56, 189, 248) over the dark plot has a blue near 130.
   const faded = await inside(theirs.id)
   expect(faded[2]).toBeLessThan(170)
+})
+
+// docs/UI_REDESIGN.md section 2, decision 7: the monitor wall draws the live
+// monitor's picks by the review desk's rules. A pick of a monitor event is
+// solid in its phase colour, a pick of no event grey and dashed (`S?`); the
+// label is filled on the pick's own channel.
+test("the monitor wall draws its auto picks as the review desk draws picks: associated solid in the phase colour, unassociated grey dashed", async ({
+  page,
+}) => {
+  await openWorkspace(page, ROWS, false)
+  // Workspace picks to compare with: the current event's P on BHZ, an
+  // unassociated S on BHN.
+  const own = pick(Z, "P", 20)
+  const loose = pick(N, "S", 40, { event_id: null })
+  await pushEvent(
+    page,
+    eventView({
+      picks: [own],
+      other_picks: [loose],
+      events: [eventItem("e1", 1)],
+    })
+  )
+  await expect(page.locator("[data-pick]")).toHaveCount(6)
+  // The monitor's: a P of event qn-a on BHZ, an S of no event on BHN.
+  const linked: MonitorPickItem = {
+    id: "m-linked",
+    nslc: Z,
+    phase: "P",
+    time: 60,
+    probability: 0.9,
+    method: "phasenet",
+    auto_id: "qn-a",
+  }
+  const lone: MonitorPickItem = {
+    ...linked,
+    id: "m-lone",
+    nslc: N,
+    phase: "S",
+    time: 80,
+    probability: 0.4,
+    auto_id: null,
+  }
+  await pushNotice(page, { type: "monitor_picks", picks: [linked, lone] })
+  const auto = (id: string, nth = 0) =>
+    page.locator(`[data-auto-pick-id="${id}"]`).nth(nth)
+  // One marker per row of the station (BHZ, BHN, BHE); the workspace's
+  // selectors do not count them.
+  await expect(page.locator("[data-auto-pick-id='m-linked']")).toHaveCount(3)
+  await expect(page.locator("[data-auto-pick-id='m-lone']")).toHaveCount(3)
+  await expect(page.locator("[data-auto-pick]")).toHaveCount(6)
+  await expect(page.locator("[data-pick]")).toHaveCount(6)
+
+  // Associated: solid, the P colour, `P` filled on BHZ and outlined on BHN.
+  await expect(auto("m-linked")).toHaveAttribute("data-auto-pick", "P")
+  await expect(auto("m-linked")).toHaveAttribute("data-associated", "true")
+  await expect(auto("m-linked")).toHaveAttribute("data-owner", "current")
+  await expect(auto("m-linked")).toHaveAttribute("data-ink", "filled")
+  await expect(auto("m-linked", 1)).toHaveAttribute("data-ink", "outlined")
+  const linkedLine = auto("m-linked").locator("[data-pick-line]")
+  await expect(linkedLine).toHaveAttribute("data-pick-line", "solid")
+  await expect(linkedLine).toHaveCSS("background-color", P_INK)
+  await expect(linkedLine).toHaveCSS("opacity", "1")
+  const linkedLabel = auto("m-linked").locator("[data-pick-label]")
+  await expect(linkedLabel).toHaveText("P")
+  await expect(linkedLabel).toHaveCSS("background-color", P_INK)
+
+  // Unassociated: grey, dashed, `S?`, fully opaque, filled on BHN only.
+  const grey = await cssColor(page, "--muted-foreground")
+  await expect(auto("m-lone")).toHaveAttribute("data-auto-pick", "S")
+  await expect(auto("m-lone")).toHaveAttribute("data-associated", "false")
+  await expect(auto("m-lone")).toHaveAttribute("data-owner", "unassociated")
+  await expect(auto("m-lone")).toHaveAttribute("data-ink", "outlined")
+  await expect(auto("m-lone", 1)).toHaveAttribute("data-ink", "filled")
+  const loneLine = auto("m-lone").locator("[data-pick-line]")
+  await expect(loneLine).toHaveAttribute("data-pick-line", "dashed")
+  await expect(loneLine).toHaveCSS("border-left-style", "dashed")
+  await expect(loneLine).toHaveCSS("border-left-color", grey)
+  await expect(loneLine).toHaveCSS("opacity", "1")
+  await expect(auto("m-lone").locator("[data-pick-label]")).toHaveText("S?")
+
+  // Style for style the same as the review desk's markers of the same kind
+  // on the same row.
+  const looks = (selector: string) =>
+    page
+      .locator(selector)
+      .first()
+      .evaluate((node) => {
+        const pick = (part: string) => {
+          const found = node.querySelector(part)
+          return found ? getComputedStyle(found) : null
+        }
+        const line = pick("[data-pick-line]")
+        const label = pick("[data-pick-label]")
+        return {
+          ink: node.getAttribute("data-ink"),
+          owner: node.getAttribute("data-owner"),
+          lineKind: node
+            .querySelector("[data-pick-line]")
+            ?.getAttribute("data-pick-line"),
+          lineStyle: line?.borderLeftStyle,
+          lineBorder: line?.borderLeftColor,
+          lineFill: line?.backgroundColor,
+          lineWidth: line?.width,
+          lineOpacity: line?.opacity,
+          labelFill: label?.backgroundColor,
+          labelText: label?.color,
+          labelBorder: label?.borderTopColor,
+          labelOpacity: label?.opacity,
+        }
+      })
+  expect(await looks("[data-auto-pick-id='m-linked']")).toEqual(
+    await looks(`[data-pick-id="${own.id}"]`)
+  )
+  expect(await looks("[data-auto-pick-id='m-lone']")).toEqual(
+    await looks(`[data-pick-id="${loose.id}"]`)
+  )
 })
 
 test("a click selects the pick within 8 px, the current event's first, else the nearest; A, U, Delete and X act on it; Esc clears it", async ({

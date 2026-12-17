@@ -229,6 +229,17 @@ it("reads the overlay colours from the page tokens of each theme", () => {
   expect(OVERLAY_COLORS.light.phaseS).not.toBe(OVERLAY_COLORS.dark.phaseS)
 })
 
+// The arrival circles come from the picks (each used pick's observed time
+// sets its radius), so they take the picked phase colours, not the
+// theoretical arrivals' (docs/DESIGN.md, "Phase colours").
+it("draws the arrival circles in the picked phase colours, not the theoretical ones", () => {
+  for (const theme of THEMES) {
+    const ink = OVERLAY_COLORS[theme]
+    expect(ink.phaseP).not.toBe(token(theme, "--phase-p-pred"))
+    expect(ink.phaseS).not.toBe(token(theme, "--phase-s-pred"))
+  }
+})
+
 it("draws rows in the accent, the origin as the star image, the reference hollow", () => {
   for (const theme of THEMES) {
     const style = mapStyle("standard", theme)

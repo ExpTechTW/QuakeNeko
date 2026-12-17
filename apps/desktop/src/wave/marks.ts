@@ -1,4 +1,4 @@
-import type { EventView, PickItem } from "@/engine/client.ts"
+import type { EventView, MonitorPickItem, PickItem } from "@/engine/client.ts"
 import type { ThemeName } from "@/lib/tokens.ts"
 import type { PickDisplay } from "@/state/workspace.ts"
 import { stationOf } from "@/state/workspace.ts"
@@ -85,6 +85,35 @@ export function waveMarks(
     marks.push(markOf(pick, owner, numbers))
   }
   return marks
+}
+
+/**
+ * A live auto-monitor pick as a marker, drawn by the same rules as the
+ * workspace's (docs/DESIGN.md, "Phase colours"): a pick of a monitor event
+ * is the current event's (solid, phase colour), one of no event is
+ * unassociated (grey dashed, `P?`). The monitor gives no polarity, weight or
+ * event number.
+ */
+export function autoPickMark(
+  pick: Pick<
+    MonitorPickItem,
+    "id" | "nslc" | "phase" | "time" | "probability" | "method" | "auto_id"
+  >
+): WaveMark {
+  return {
+    id: pick.id,
+    nslc: pick.nslc,
+    station: stationOf(pick.nslc),
+    phase: pick.phase,
+    time: pick.time,
+    polarity: "",
+    weight: 0,
+    owner: pick.auto_id === null ? "unassociated" : "current",
+    eventId: pick.auto_id,
+    number: null,
+    method: pick.method,
+    probability: pick.probability,
+  }
 }
 
 /** Markers grouped by `NET.STA`, so each row finds its station's at once. */
@@ -196,6 +225,7 @@ export function findPick(
   )
 }
 
+/** A picked arrival's colour: `--phase-p` (blue) or `--phase-s` (purple). */
 export function phaseColor(phase: string): string {
   return phase === "P"
     ? "var(--phase-p)"
@@ -205,10 +235,12 @@ export function phaseColor(phase: string): string {
 }
 
 /**
- * A theoretical (predicted) arrival's colour: its phase's hue
- * (`--phase-p-pred` and `--phase-s-pred` alias `--phase-p` and `--phase-s`).
- * The line style says "theoretical", not the hue: dashed, at
- * `ARRIVAL_OPACITY` (docs/UI_REDESIGN.md section 4).
+ * A theoretical (predicted) arrival's colour: `--phase-p-pred` (teal) or
+ * `--phase-s-pred` (pink), hues of their own, apart from the picked
+ * `--phase-p` (blue) and `--phase-s` (purple). Drawn dashed at
+ * `ARRIVAL_OPACITY` with a `~P` / `~S` label, the same in the monitor wall
+ * and the review desk (docs/DESIGN.md, "Phase colours"; docs/UI_REDESIGN.md
+ * section 2, decision 7).
  */
 export function arrivalColor(phase: string): string {
   return phase === "P"

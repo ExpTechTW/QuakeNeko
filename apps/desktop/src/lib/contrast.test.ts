@@ -20,6 +20,17 @@ const TOKENS = parseThemeTokens(
 )
 const THEMES: ThemeName[] = ["dark", "light"]
 
+/**
+ * The four phase colours (docs/DESIGN.md, "Phase colours"): picked P and S,
+ * theoretical P and S. Each has its own hue in each theme.
+ */
+const PHASES = [
+  "--phase-p",
+  "--phase-s",
+  "--phase-p-pred",
+  "--phase-s-pred",
+] as const
+
 function rgb(theme: ThemeName, name: string): [number, number, number] {
   const value = TOKENS[theme][name]
   const parsed = value === undefined ? null : hexRgba(value)
@@ -91,9 +102,10 @@ const TEXT: { fg: string; on: string[] }[] = [
     "--live",
     "--warn",
     "--danger",
-    "--phase-p",
-    "--phase-s",
   ].map((fg) => ({ fg, on: ["--panel", "--background"] })),
+  // The four phase colours label picks, arrivals (`~P`), the pick tools and
+  // the wave legend, which also sits in the toolbar's ⋯ menu (`--raised`).
+  ...PHASES.map((fg) => ({ fg, on: ["--panel", "--background", "--raised"] })),
   // Menus, hovered and selected rows, a pressed button's accent text.
   { fg: "--foreground", on: ["--raised"] },
   { fg: "--muted-foreground", on: ["--raised"] },
@@ -112,13 +124,10 @@ const UI: { fg: string; on: string[] }[] = [
     fg,
     on: ["--panel", "--background"],
   })),
-  ...[
-    "--phase-p",
-    "--phase-s",
-    "--phase-p-pred",
-    "--phase-s-pred",
-    "--trace",
-  ].map((fg) => ({ fg, on: ["--background"] })),
+  // Pick and arrival lines on the plot; legend and map-legend swatches on
+  // the panels.
+  ...PHASES.map((fg) => ({ fg, on: ["--background", "--panel"] })),
+  { fg: "--trace", on: ["--background"] },
 ]
 
 describe.each(THEMES)("%s theme", (theme) => {
@@ -138,9 +147,16 @@ describe.each(THEMES)("%s theme", (theme) => {
     }
   )
 
-  it("theoretical arrivals are their phase's hue (the pred tokens are aliases)", () => {
-    expect(TOKENS[theme]["--phase-p-pred"]).toBe(TOKENS[theme]["--phase-p"])
-    expect(TOKENS[theme]["--phase-s-pred"]).toBe(TOKENS[theme]["--phase-s"])
+  it("picked P, picked S, theoretical P and theoretical S are four distinct colours", () => {
+    const values = PHASES.map((name) => TOKENS[theme][name])
+    expect(new Set(values).size).toBe(PHASES.length)
+    // Not only different strings: at least 20° apart in hue, pairwise.
+    for (const [i, a] of PHASES.entries()) {
+      for (const b of PHASES.slice(i + 1)) {
+        const d = Math.abs(hue(rgb(theme, a)) - hue(rgb(theme, b)))
+        expect(Math.min(d, 360 - d), `${a} ${b}`).toBeGreaterThanOrEqual(20)
+      }
+    }
   })
 
   it("S is purple and red is the danger token only", () => {
@@ -149,7 +165,14 @@ describe.each(THEMES)("%s theme", (theme) => {
     expect(s).toBeLessThan(300)
     const danger = hue(rgb(theme, "--danger"))
     expect(danger < 15 || danger > 345).toBe(true)
-    for (const name of ["--phase-p", "--accent", "--warn", "--ok"]) {
+    for (const name of [
+      "--phase-p",
+      "--phase-p-pred",
+      "--phase-s-pred",
+      "--accent",
+      "--warn",
+      "--ok",
+    ]) {
       const h = hue(rgb(theme, name))
       expect(h > 15 && h < 345, name).toBe(true)
     }
@@ -176,8 +199,9 @@ describe.each(THEMES)("%s theme", (theme) => {
   )
 
   // A theoretical arrival is drawn dashed at ARRIVAL_OPACITY
-  // (src/wave/marks.ts): 60% in dark (3.3–3.9:1), 70% in light, where 60%
-  // gave about 2.6:1. The quieter line is still a mark: 3:1 on the plot.
+  // (src/wave/marks.ts): 60% in dark (3.3–4.3:1), 70% in light (3.1–3.6:1),
+  // where 60% gave about 2.6:1. The quieter line is still a mark: 3:1 on the
+  // plot.
   it("a theoretical arrival at its theme's opacity reaches 3:1 on the plot", () => {
     const bg = rgb(theme, "--background")
     const alpha = ARRIVAL_OPACITY[theme]

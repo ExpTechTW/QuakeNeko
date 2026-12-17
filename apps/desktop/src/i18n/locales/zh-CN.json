@@ -1125,7 +1125,7 @@
   "cd.title": "通道详情",
   "cd.unknown": "未知",
   "wave.legend_pred_s": "理论 S",
-  "wave.legend_tip": "实线：拾取到时（P／S）· 虚线：定位模型理论到时（理论 P／理论 S）",
+  "wave.legend_tip": "实线：拾取到时（P／S）· 灰色虚线：未关联的拾取 · 彩色虚线：定位模型理论到时（理论 P／理论 S）",
   "xy.missing": "缺少分量：{channels}",
   "xy.no_samples": "样本不足",
   "a11y.clear_search": "清除搜索"

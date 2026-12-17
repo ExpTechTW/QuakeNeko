@@ -201,10 +201,10 @@ Redesign phase 9a (`docs/UI_REDESIGN.md` section 4) set the colours below. Contr
 | `--ok` | `var(--live)` | `var(--live)` | status ok, always with ✓ |
 | `--warn` | `#e3c64a` (11.1:1) | `#7a6000` (5.20:1) | status degraded, always with ⚠ |
 | `--danger` | `#f0564a` (5.49:1) | `#b42318` (5.70:1) | status failed, errors, unsaved-and-about-to-be-lost, always with ✕; `--destructive`. Red means this only |
-| `--phase-p` | `#38bdf8` (8.77:1) | `#0369a1` (5.15:1) | P picks and P arrival circles (blue) |
-| `--phase-s` | `#c084fc` (7.11:1) | `#7c3aed` (4.94:1) | S picks and S arrival circles (purple) |
-| `--phase-p-pred` | `var(--phase-p)` | `var(--phase-p)` | theoretical P: the P hue, dashed, 60% opacity (70% light) |
-| `--phase-s-pred` | `var(--phase-s)` | `var(--phase-s)` | theoretical S: the S hue, dashed, 60% opacity (70% light) |
+| `--phase-p` | `#38bdf8` (8.77:1) | `#0369a1` (5.15:1) | picked P: P picks, the P tool, P arrival circles on the map (blue) |
+| `--phase-s` | `#c084fc` (7.11:1) | `#7c3aed` (4.94:1) | picked S: S picks, the S tool, S arrival circles on the map (purple) |
+| `--phase-p-pred` | `#2dd4bf` (10.1:1) | `#0e716a` (5.08:1) | theoretical P: dashed, 60% opacity (70% light), `~P` (teal) |
+| `--phase-s-pred` | `#f472b6` (7.09:1) | `#be185d` (5.24:1) | theoretical S: dashed, 60% opacity (70% light), `~S` (pink) |
 | `--trace` | `#cfe2f3` | `#1b2a38` | waveform ink |
 
 Status has three levels plus neutral: `--ok` ✓, `--warn` ⚠, `--danger` ✕ and neutral –
@@ -266,12 +266,37 @@ of it.
 
 ### Phase colours
 
-`src/index.css`; `phaseColor`, `arrivalColor` and `markColor` in `src/wave/marks.ts`: **P blue**
-(`--phase-p`), **S purple** (`--phase-s`). A theoretical arrival is a dashed line in its phase's
-hue at 60% opacity in dark and 70% in light (`ARRIVAL_OPACITY`, 30% when stale): the line style, not the hue, says
-"theoretical". Unassociated picks are grey dashed (`--muted-foreground`). Red is `--danger`
-only: S used to be red (`#ff5b50`, nearly `--danger`) and theoretical P amber (the accent and
-`--warn`) until phase 9a.
+Four colours, one meaning each, drawn by the same rules in the monitor wall and the review
+desk (`docs/UI_REDESIGN.md` section 2, decision 9). Tokens in `src/index.css`; `phaseColor`,
+`arrivalColor`, `markColor` and `autoPickMark` in `src/wave/marks.ts`; `PickMark` and the
+arrival marks in `src/wave/RowOverlays.tsx`.
+
+| what | token | dark | light | line |
+|---|---|---|---|---|
+| picked P | `--phase-p` | `#38bdf8` blue | `#0369a1` | solid |
+| picked S | `--phase-s` | `#c084fc` purple | `#7c3aed` | solid |
+| theoretical P | `--phase-p-pred` | `#2dd4bf` teal | `#0e716a` | dashed, `~P` |
+| theoretical S | `--phase-s-pred` | `#f472b6` pink | `#be185d` | dashed, `~S` |
+
+- A pick of an event is a solid line in its phase colour, its label filled on the channel it
+  was made on and outlined on the station's other rows; the hovered pick is 3 px wide, the
+  selected one has a ring, and another event's pick is at 45% with its event number (`P·2`).
+- A pick of no event is a grey dashed line (`--muted-foreground`) labelled `P?` / `S?`,
+  whatever its phase.
+- A theoretical arrival is a dashed line in its theoretical colour at 60% opacity in dark and
+  70% in light (`ARRIVAL_OPACITY`, 30% when stale), labelled `~P` / `~S` unless the current
+  event's pick of that phase is within 1 s.
+- The monitor wall's live auto picks (`monitor_picks`) go through the same `PickMark`: a pick
+  of a monitor event (`auto_id` set) is drawn as the current event's, one of no event as
+  unassociated. They carry `data-auto-pick`, `data-auto-pick-id` and `data-associated`
+  instead of `data-pick` and `data-pick-id`.
+- `src/lib/contrast.test.ts` checks all four at 4.5:1 as text on `--background`, `--panel` and
+  `--raised`, at 3:1 as marks, the theoretical ones at their opacity at 3:1 on the plot, and
+  that they are four colours at least 20° apart in hue in each theme.
+
+Red is `--danger` only: S used to be red (`#ff5b50`, nearly `--danger`) and theoretical P amber
+(the accent and `--warn`) until phase 9a. From phase 9a until 2026-12-17 a theoretical arrival
+shared its phase's hue and only the dash told it from a pick.
 
 ### Colours outside the tokens
 
@@ -285,9 +310,11 @@ only: S used to be red (`#ff5b50`, nearly `--danger`) and theoretical P amber (t
 - The map (`src/map/style.ts`, `overlayInk`) reads the tokens per theme: a station dot is filled
   (`--foreground`) while the station has a wave row and hollow otherwise, its ring is its health
   (ok, warn, danger, neutral), the same in both windows; the active event's stations get an
-  accent ring (location) or an accent halo (magnitude); P and S arrival circles are the phase
-  colours; catalogue events are neutral (`--muted-foreground`). The basemap keeps its own
-  palette (TREM-Lite / DPIP).
+  accent ring (location) or an accent halo (magnitude); P and S arrival circles are the picked
+  phase colours (`--phase-p`, `--phase-s`), not the theoretical ones: each is drawn around a
+  station for one of its used picks, with the radius that pick's observed time gives
+  (`dist_km + residual / dtdd`); catalogue events are neutral (`--muted-foreground`). The
+  basemap keeps its own palette (TREM-Lite / DPIP).
 - The wave plot's coverage (WebGL `COVER_FS` and the Canvas 2D fallback, `plotInk` in
   `src/wave/renderer.ts`): a failed read `--danger`, a gap `--dim`, the loading hatch
   `--muted-foreground`.
@@ -545,7 +572,7 @@ windows:
 | pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step; starting it shows 地圖 and 4 定位 (see *Right column, manual window*) |
 | display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
-| legend | `P` `S` `理論 P` `理論 S` in their colours, when picks are shown |
+| legend | `P` `S` `未關聯` `理論 P` `理論 S` drawn as on the rows (see *Phase colours*), when picks are shown |
 | overflow | `⋯` (`data-toolbar-more`): the groups that do not fit, in the same order |
 
 What does not fit moves into `⋯` from the least essential end. The time group and `⋯` always
@@ -615,8 +642,9 @@ control becomes `回到即時`. Nothing else leaves live.
 **Picks on rows.** P/S lines with a label box at the top (`P▲`, `S`, a weight above 0 as a
 suffix, e.g. `P▲2`). Picks belong to a station: they show on every row of that station, the
 label filled on the channel the pick was made on and outlined on the others. Theoretical
-arrivals from the origin are dashed (current event only); when `origin_stale` they are drawn
-at 40% opacity. See *Workspace* for other events' and unassociated picks.
+arrivals from the origin are dashed in their own colours, teal P and pink S (current event
+only); when `origin_stale` they are drawn at 30% opacity. See *Phase colours*, and
+*Workspace* for other events' and unassociated picks.
 
 **Job bar.** 24 px: spinner, stage, count, Cancel, and a 2 px progress line that shows the
 engine's real fraction (a moving segment only when the total is unknown). The final message
@@ -855,7 +883,7 @@ earliest new event becomes current.
 **Display.**
 - *Wave rows*. Picks still belong to a station: they show on every row of that station,
   with the label filled on their own channel.
-  - The current event's picks in their phase colours (today P blue, S red; see *Tokens*).
+  - The current event's picks in their phase colours (P blue, S purple; see *Phase colours*).
   - Another event's picks keep their phase colour at 45% opacity, with the event number
     in the label (`P·2`).
   - An unassociated pick is a grey dashed line labelled `P?` / `S?`; its tooltip shows the

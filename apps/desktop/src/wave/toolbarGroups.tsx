@@ -1280,8 +1280,10 @@ export function ChannelsControl({
 // ------------------------------------------------------------------ legend
 
 /**
- * P S 理論 P 理論 S in their colours. In the menu it is a footer, not an
- * entry: there is nothing to choose.
+ * P S 未關聯 理論 P 理論 S as they are drawn (docs/DESIGN.md, "Phase
+ * colours"): picks solid in their phase colours, unassociated picks grey
+ * dashed, theoretical arrivals dashed in their own colours. In the menu it is
+ * a footer, not an entry: there is nothing to choose.
  */
 export function Legend({ menu = false }: { menu?: boolean }) {
   const { t } = useLocale()
@@ -1304,6 +1306,10 @@ export function Legend({ menu = false }: { menu?: boolean }) {
       <span className="inline-flex items-center gap-1">
         <span className="inline-block h-2.5 w-[2px] rounded-[1px] bg-phase-s" />
         <span className="font-semibold text-phase-s">S</span>
+      </span>
+      <span data-legend-unassociated className="inline-flex items-center gap-1">
+        <span className="inline-block h-2.5 border-l-2 border-dashed border-muted-foreground" />
+        <span className="font-sans">{t("pick.unassociated")}</span>
       </span>
       <span className="inline-flex items-center gap-1">
         <span className="inline-block h-2.5 border-l-2 border-dashed border-phase-p-pred" />

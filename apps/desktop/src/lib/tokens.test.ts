@@ -54,7 +54,7 @@ it("parses both themes and resolves aliases, leaving unknown and circular ones",
 
 it("reads the page's stylesheet: each theme's tokens, aliases resolved", () => {
   expect(token("dark", "--card")).toBe(token("dark", "--panel"))
-  expect(token("light", "--phase-s-pred")).toBe(token("light", "--phase-s"))
+  expect(token("light", "--chart-3")).toBe(token("light", "--phase-s"))
   expect(token("dark", "--accent")).not.toBe(token("light", "--accent"))
   expect(themeTokens("light")["--ok"]).toBe(token("light", "--live"))
   expect(() => token("dark", "--no-such-token")).toThrow()

@@ -8,6 +8,7 @@ import {
 } from "@/engine/client.ts"
 import {
   arrivalColor,
+  autoPickMark,
   findPick,
   hasPick,
   hitMark,
@@ -193,5 +194,44 @@ describe("mark colours", () => {
     expect(markColor({ phase: "P", owner: "unassociated" })).toBe(
       "var(--muted-foreground)"
     )
+  })
+})
+
+describe("autoPickMark", () => {
+  const monitorPick = {
+    id: "m1",
+    nslc: "TW.NACB..BHN",
+    phase: "S",
+    time: 42.5,
+    probability: 0.81,
+    method: "phasenet",
+  }
+
+  it("draws a monitor event's pick as the current event's, in its phase colour", () => {
+    const mark = autoPickMark({ ...monitorPick, auto_id: "qn-a" })
+    expect(mark).toEqual({
+      id: "m1",
+      nslc: "TW.NACB..BHN",
+      station: "TW.NACB",
+      phase: "S",
+      time: 42.5,
+      polarity: "",
+      weight: 0,
+      owner: "current",
+      eventId: "qn-a",
+      number: null,
+      method: "phasenet",
+      probability: 0.81,
+    })
+    expect(markColor(mark)).toBe("var(--phase-s)")
+    expect(markLabel(mark)).toBe("S")
+  })
+
+  it("draws a pick of no monitor event as unassociated: grey, `S?`", () => {
+    const mark = autoPickMark({ ...monitorPick, auto_id: null })
+    expect(mark.owner).toBe("unassociated")
+    expect(mark.eventId).toBeNull()
+    expect(markColor(mark)).toBe("var(--muted-foreground)")
+    expect(markLabel(mark)).toBe("S?")
   })
 })

@@ -128,8 +128,8 @@
     --danger: #f0564a;
     --phase-p: #38bdf8;
     --phase-s: #c084fc;
-    --phase-p-pred: var(--phase-p);
-    --phase-s-pred: var(--phase-s);
+    --phase-p-pred: #2dd4bf;
+    --phase-s-pred: #f472b6;
     --trace: #cfe2f3;
     --card: var(--panel);
     --card-foreground: var(--foreground);
@@ -176,8 +176,8 @@
     --danger: #b42318;
     --phase-p: #0369a1;
     --phase-s: #7c3aed;
-    --phase-p-pred: var(--phase-p);
-    --phase-s-pred: var(--phase-s);
+    --phase-p-pred: #0e716a;
+    --phase-s-pred: #be185d;
     --trace: #1b2a38;
     --card: var(--panel);
     --card-foreground: var(--foreground);

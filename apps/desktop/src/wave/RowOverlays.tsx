@@ -12,9 +12,9 @@ import {
   ARRIVAL_OPACITY,
   ARRIVAL_STALE_OPACITY,
   arrivalColor,
+  autoPickMark,
   markColor,
   markLabel,
-  phaseColor,
   type WaveMark,
 } from "./marks.ts"
 import { freqTickPlaces } from "./spectro.ts"
@@ -198,7 +198,7 @@ export function RowOverlay({
           ) {
             return []
           }
-          return [{ pick, leftPercent }]
+          return [{ mark: autoPickMark(pick), leftPercent }]
         })
       : []
   const band = { top, height: rowPx }
@@ -250,63 +250,19 @@ export function RowOverlay({
             </span>
           ))
         : null}
-      {visibleAutoPicks.map(({ pick, leftPercent }) => {
-        const color = phaseColor(pick.phase)
-        const associated = pick.auto_id !== null
-        const filled = associated && pick.nslc === row.label
-        const opacity = associated ? 1 : 0.85
-        return (
-          <div
-            key={pick.id}
-            data-auto-pick={pick.phase}
-            data-auto-pick-id={pick.id}
-            data-associated={associated ? "true" : "false"}
-            className="pointer-events-none absolute z-[2]"
-            style={{
-              ...band,
-              left: `${leftPercent}%`,
-            }}
-          >
-            <span
-              className="absolute inset-y-0"
-              style={
-                associated
-                  ? {
-                      left: 0,
-                      width: 1,
-                      backgroundColor: color,
-                      opacity,
-                    }
-                  : {
-                      left: 0,
-                      width: 0,
-                      borderLeft: `1px dashed ${color}`,
-                      opacity,
-                    }
-              }
-            />
-            <span
-              className="absolute top-[2px] left-[3px] rounded-[2px] px-[3px] font-mono text-micro leading-[13px] font-semibold whitespace-nowrap"
-              style={{
-                opacity,
-                ...(filled
-                  ? {
-                      backgroundColor: color,
-                      color: "var(--background)",
-                      border: `1px solid ${color}`,
-                    }
-                  : {
-                      backgroundColor: "var(--background)",
-                      color,
-                      border: `1px solid ${color}`,
-                    }),
-              }}
-            >
-              {pick.phase}
-            </span>
-          </div>
-        )
-      })}
+      {/* The live monitor's picks, drawn by the review desk's rules. */}
+      {visibleAutoPicks.map(({ mark, leftPercent }) => (
+        <PickMark
+          key={`auto-${mark.id}`}
+          mark={mark}
+          leftPercent={leftPercent}
+          band={band}
+          ink={mark.nslc === row.label ? "filled" : "outlined"}
+          highlighted={false}
+          selected={false}
+          monitor
+        />
+      ))}
       {laid.map((mark) =>
         mark.kind === "pick" ? (
           <PickMark
@@ -352,6 +308,10 @@ export function RowOverlay({
  * number (`P·2`), an unassociated one as a grey dashed line (`P?`). The label
  * is filled on the channel the pick was made on, outlined on the station's
  * other rows. The hovered pick is thicker; the selected one has a ring.
+ *
+ * The live monitor's picks (`monitor`) are drawn the same way; they carry
+ * `data-auto-pick`, `data-auto-pick-id` and `data-associated` instead of
+ * `data-pick` and `data-pick-id`, which stay the workspace's.
  */
 function PickMark({
   mark,
@@ -360,6 +320,7 @@ function PickMark({
   ink,
   highlighted,
   selected,
+  monitor = false,
 }: {
   mark: WaveMark
   leftPercent: number
@@ -367,6 +328,7 @@ function PickMark({
   ink: "filled" | "outlined"
   highlighted: boolean
   selected: boolean
+  monitor?: boolean
 }) {
   const color = markColor(mark)
   const filled = highlighted || ink === "filled"
@@ -377,8 +339,13 @@ function PickMark({
   const opacity = mark.owner === "other" ? 0.45 : 1
   return (
     <div
-      data-pick={mark.phase}
-      data-pick-id={mark.id}
+      data-pick={monitor ? undefined : mark.phase}
+      data-pick-id={monitor ? undefined : mark.id}
+      data-auto-pick={monitor ? mark.phase : undefined}
+      data-auto-pick-id={monitor ? mark.id : undefined}
+      data-associated={
+        monitor ? (mark.owner === "unassociated" ? "false" : "true") : undefined
+      }
       data-owner={mark.owner}
       data-event-number={mark.number ?? undefined}
       data-ink={ink}

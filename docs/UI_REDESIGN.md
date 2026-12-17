@@ -67,7 +67,8 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    editing in place (the live engine would need pick edits and a new scope and workspace
    design, and "watch on one screen, review on the other" would be lost).
 2. **Phase colours.** P stays blue, S becomes purple. Red means errors and danger only. A
-   theoretical arrival is a dashed line in the same hue as its phase.
+   theoretical arrival is a dashed line in the same hue as its phase (its colour superseded by
+   decision 9).
 3. **Density.** Three modes, compact, standard and spacious; compact (today's sizes) is the
    default, and the app never switches by itself.
 4. **No fake progress motion.** Progress drawn over data follows real engine state: real
@@ -98,6 +99,20 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    location. Two columns keep their places (摘要 over 規模 beside 挑選 over 定位) and now
    number in reading order; one column moves 規模 up under 摘要 (`REVIEW_SECTIONS`,
    `src/panes/reviewLayout.ts`). This supersedes the order in result 7c below.
+9. **Four phase colours, one set of rules for both windows (2026-12-17).** Theoretical P,
+   theoretical S, picked P and picked S each get their own colour: picked P blue
+   (`--phase-p`, unchanged), picked S purple (`--phase-s`, unchanged), theoretical P teal
+   (`--phase-p-pred`, dark `#2dd4bf`, light `#0e716a`) and theoretical S pink
+   (`--phase-s-pred`, dark `#f472b6`, light `#be185d`). Light theoretical P was proposed as
+   `#0f766e` and darkened one step in the same hue: at its 70% opacity it gave 2.95:1 on the
+   plot. The lines keep one meaning each, the same in the monitor wall and the review desk: a
+   pick of an event solid in its phase colour, a pick of no event grey dashed (`P?`), a
+   theoretical arrival dashed in its theoretical colour (`~P`). The monitor wall's live auto
+   picks used to be drawn apart, unassociated ones dashed in the phase colour at 85%; they now
+   go through the review desk's `PickMark` (`src/wave/RowOverlays.tsx`). The map's arrival
+   circles keep the picked colours: their radii come from the picks' observed times.
+   *Rejected:* keeping the dash as the only difference between theoretical and picked
+   (decision 2): the user asked for the four to differ in colour.
 
 ## 3. Information architecture
 
@@ -199,7 +214,8 @@ event from the live engine's QuakeML file (`<events>/auto`, then `auto/replay`;
 - `--accent` (amber): selection and the one primary action, nothing else.
 - **Phases:** P blue (`--phase-p`, unchanged), S purple. Theoretical arrivals are dashed, same
   hue, 60% opacity: the line style, not the hue, says "theoretical". `--phase-p-pred` and
-  `--phase-s-pred` become aliases of the phase tokens, or go away.
+  `--phase-s-pred` become aliases of the phase tokens, or go away. *(2026-12-17: superseded
+  by section 2, decision 9: theoretical P teal and theoretical S pink.)*
 - **Status:** three levels, `--ok`, `--warn`, `--danger`, plus neutral, each with an icon or
   shape (✓ ⚠ ✕), never colour alone.
 - **Channel health:** the 8 hard-coded colours of `CHANNEL_STATUS_META` (`src/wave/rows.ts`)

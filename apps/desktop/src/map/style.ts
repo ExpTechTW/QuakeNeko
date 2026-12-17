@@ -509,6 +509,12 @@ export interface OverlayInk {
  * (`src/index.css`) rather than copied: the accent is the selection and the
  * current event, P blue and S purple the arrival circles, and the status
  * levels a station's health ring.
+ *
+ * The arrival circles take the picked phase colours (`--phase-p`,
+ * `--phase-s`), not the theoretical ones (`--phase-*-pred`): each is drawn
+ * around a station for one of its used picks, with the radius its observed
+ * time gives (`dist_km + residual / dtdd`, `circle_radius` in
+ * `qn-pipeline/src/locate.rs`), not a predicted wavefront.
  */
 export function overlayInk(theme: MapTheme): OverlayInk {
   return {
