@@ -505,7 +505,7 @@ export function WorkspaceProvider({
 
   const eventActions = useMemo<EventActions>(() => {
     // The user starts an automatic pick in this review desk: the desk shows
-    // 地圖 and 3 定位 as the command goes (docs/UI_REDESIGN.md, decision 7).
+    // 地圖 and 4 定位 as the command goes (docs/UI_REDESIGN.md, decision 7).
     // Only here; the monitor picks inside the engine and sends nothing.
     const sending = (cmd: EventCommand) => {
       if (mode === "manual" && cmd.type === "auto_pick") {

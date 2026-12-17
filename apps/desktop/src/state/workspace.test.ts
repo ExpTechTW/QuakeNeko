@@ -489,7 +489,7 @@ describe("panels and transient state", () => {
     expect(reset.mapFocus).toEqual({ reset: true, seq: 2 })
   })
 
-  it("showAutoPickLayout shows 地圖 and 3 定位, keeping the other folds", () => {
+  it("showAutoPickLayout shows 地圖 and 4 定位, keeping the other folds", () => {
     const base = defaultWorkspace()
     const folded = a.setEventPanel(
       a.setLeft(base, { tab: "data", collapsed: true }),

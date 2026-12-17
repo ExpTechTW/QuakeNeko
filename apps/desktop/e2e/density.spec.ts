@@ -380,7 +380,7 @@ test("the review desk's wave toolbar is one line at every density", async ({
  * tall and holds its controls whole (收合事件面板 included); each section
  * header and the 挑選 toolbar are one control with 3 px above and below; the
  * toolbar's summary, method menu and undo/redo sit side by side inside it,
- * below 2 挑選's header; a pick row (`picks`: the event has some) is one
+ * below 3 挑選's header; a pick row (`picks`: the event has some) is one
  * list row.
  */
 async function expectInspectorFits(
@@ -459,7 +459,7 @@ async function expectInspectorFits(
   expect(fit?.undo).toBe(want.control)
   expect(fit?.sideBySide).toBe(true)
   expect(fit?.belowHeader).toBe(true)
-  // 1 摘要 … 4 規模 and the event lists.
+  // 1 摘要 … 4 定位 and the event lists.
   expect(fit?.toggles).toEqual(Array(5).fill(want.control + 6))
   expect(fit?.row).toBe(picks ? want.listRow : undefined)
   expect(fit?.clipped).toEqual([])
@@ -550,7 +550,7 @@ for (const density of DENSITIES) {
           "data-columns",
           size.width >= 1680 ? "2" : "1"
         )
-        // Every section open (two columns put 4 規模 under 1 摘要).
+        // Every section open (two columns put 2 規模 under 1 摘要).
         expect(
           await panel
             .locator("[data-review-section]")

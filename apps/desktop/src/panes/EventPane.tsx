@@ -95,15 +95,15 @@ const SECTION_TITLE: Record<ReviewSection, string> = {
  * The review inspector (docs/UI_REDESIGN.md 3.2), the manual window's right
  * column under its header (state chip, `‹ #n ›`, 退出事件, `⋯`, fold):
  *   1 摘要: magnitude, quality, depth, RMS, GAP, P/S counts (the origin card);
- *   2 挑選: the picks table with undo/redo and the auto-pick method;
- *   3 定位: the velocity model, 重新定位, the stale banner, details, arrivals;
- *   4 規模: 計算規模, the magnitudes, focal mechanism and waveform fit.
+ *   2 規模: 計算規模, the magnitudes, focal mechanism and waveform fit;
+ *   3 挑選: the picks table with undo/redo and the auto-pick method;
+ *   4 定位: the velocity model, 重新定位, the stale banner, details, arrivals.
  * Always in this order and all at once, scrolling together, in one column
- * or, with `columns` 2, 1 + 4 beside 2 + 3. Under them, at the bottom of the
+ * or, with `columns` 2, 1 + 2 beside 3 + 4. Under them, at the bottom of the
  * column with their own scrolling, the event lists (the workspace's events,
  * 本次偵測, 目錄, 已儲存). Each folds by its header; the folds are the
  * workspace's `eventPanel.open` and change only on the user's click, or
- * when the user starts an automatic pick (3 定位 opens and scrolls into
+ * when the user starts an automatic pick (4 定位 opens and scrolls into
  * view: `showAutoPickLayout`, `inspectorReveal`).
  */
 export function EventPane({ columns }: { columns: ReviewColumnCount }) {
@@ -122,7 +122,7 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
   const view = event ?? WAITING
   const scrollRef = useRef<HTMLDivElement>(null)
 
-  // A one-shot request to show a section (an auto-pick's 3 定位): once it is
+  // A one-shot request to show a section (an auto-pick's 4 定位): once it is
   // drawn open, scroll it into view, in whichever column it sits, and mark
   // the request done so a later remount does not scroll again.
   useLayoutEffect(() => {
@@ -483,7 +483,7 @@ function InspectorSection({
 }
 
 /**
- * 3 定位: the velocity model (with station terms and 3-D tables), 重新定位,
+ * 4 定位: the velocity model (with station terms and 3-D tables), 重新定位,
  * the stale banner after a pick edit (or, before the first location, its
  * countdown), then the details and arrivals of the location.
  */
@@ -546,7 +546,7 @@ function LocateBody({
   )
 }
 
-/** 4 規模: 計算規模, then the magnitudes, focal mechanism and waveform fit. */
+/** 2 規模: 計算規模, then the magnitudes, focal mechanism and waveform fit. */
 function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
   const events = useEventActions()
   const locked = event.pending !== null

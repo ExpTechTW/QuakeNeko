@@ -224,7 +224,7 @@ test("review inspector: no tabs; each section header is a button that folds its 
   const toggles = column.locator("[data-review-section] [data-review-toggle]")
   await expect(toggles).toHaveCount(4)
 
-  for (const id of ["summary", "picks", "locate", "magnitude"]) {
+  for (const id of ["summary", "magnitude", "picks", "locate"]) {
     const part = column.locator(`[data-review-section=${id}]`)
     const toggle = part.locator("[data-review-toggle]")
     // A heading holds the button, which names the part it controls.

@@ -42,7 +42,7 @@ is at `26d794d` (redesign phases 0–7 done); each later phase updates it.
    tab and its fold stay, and 地圖 shows the location when the user opens it (phase 7c).
    A review hand-off is the user's action: it opens both of the review desk's side panels,
    the left one on 資料 (phase 7b). So is starting 自動挑選 in the review desk: it shows
-   地圖 on the left and 3 定位 in the inspector (docs/UI_REDESIGN.md decision 7; see
+   地圖 on the left and 4 定位 in the inspector (docs/UI_REDESIGN.md decision 7; see
    *Right column, manual window*); the job's picks and the location that follows still
    switch nothing.
 6. **Dense and quiet.** 12 px text, monospaced numbers, 1 px lines, no shadows except
@@ -347,19 +347,19 @@ than 1680 px, so one inspector column):
 │ ‹ 03:42:50 · 5 分鐘 ›├────────────────────────────────────────────────────────────────────────────┤   ML 3.3 B (AB) ◎ ⧉ 分享   │
 │ [測站 · 12 站]       │ ▌KMNB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~P▲~~~~~~~~~~~~~~                  │   03:43:20.000 UTC+8       │
 │ [⤓ 撈取歷史]         │ ▌20 Hz ±5k│                                                                │   深度 12 km RMS 0.18 8P/7S│
-│ 歷史波形 · 24 頻道   │ ▌NACB BHZ │~~~~~~~~~~~~~~~P▼~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~                 │ ▾ 2 挑選 15                │
-│ · 1 站無資料         │ ▌20 Hz ±6k│               ¦ ¦                                              │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳ │
-│                      │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~               │   NACB P 03:43:26.31 ▼ 0   │
-│                      │  …        │                                                                │   …                        │
-│                      │           │ 03:42:55   03:43:25   03:43:55   03:44:25                      │   未關聯挑選 3 筆          │
-│                      │                                                                            │ ▾ 3 定位                   │
+│ 歷史波形 · 24 頻道   │ ▌NACB BHZ │~~~~~~~~~~~~~~~P▼~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~                 │ ▾ 2 規模                   │
+│ · 1 站無資料         │ ▌20 Hz ±6k│               ¦ ¦                                              │   [計算規模]               │
+│                      │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~               │   ML 3.30 ±0.20 · 6 站     │
+│                      │  …        │                                                                │ ▾ 3 挑選 15                │
+│                      │           │ 03:42:55   03:43:25   03:43:55   03:44:25                      │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳ │
+│                      │                                                                            │   NACB P 03:43:26.31 ▼ 0   │
+│                      │                                                                            │   …                        │
+│                      │                                                                            │   未關聯挑選 3 筆          │
+│                      │                                                                            │ ▾ 4 定位                   │
 │                      │                                                                            │   Taiwan H14 1-D ▾         │
 │                      │                                                                            │   [重新定位]               │
 │                      │                                                                            │ ▌挑選已變更，結果可能過時  │
 │                      │                                                                            │   5 秒後自動重新定位       │
-│                      │                                                                            │ ▾ 4 規模                   │
-│                      │                                                                            │   [計算規模]               │
-│                      │                                                                            │   ML 3.30 ±0.20 · 6 站     │
 │                      │                                                                            │ ────────────────────────── │
 │                      │                                                                            │ ▸ 事件清單 2               │
 ├──────────────────────┴────────────────────────────────────────────────────────────────────────────┴────────────────────────────┤
@@ -385,10 +385,10 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
 ┌───────────────────────────────────────────────────────────┐
 │ 未儲存 ●  ‹ #1/2 ›                       ✕ 退出事件  ⋯  › │
 ├─────────────────────────────┬─────────────────────────────┤
-│ ▾ 1 摘要                    │ ▾ 2 挑選 15                 │
+│ ▾ 1 摘要                    │ ▾ 3 挑選 15                 │
 │   ML 3.3 B (AB) ◎ ⧉ 分享    │  15 筆 · 8 站 AI 挑選▾ ⟲ ⟳  │
 │   深度 12 km RMS 0.18 8P/7S │  NACB P 03:43:26.31 ▼ 0     │
-│ ▾ 4 規模                    │ ▾ 3 定位                    │
+│ ▾ 2 規模                    │ ▾ 4 定位                    │
 │   [計算規模]                │   Taiwan H14 1-D ▾          │
 │   ML 3.30 ±0.20 · 6 站      │   [重新定位]                │
 ├─────────────────────────────┴─────────────────────────────┤
@@ -403,7 +403,7 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
   current event has unsaved edits. Widths, tabs and folds are the workspace's
   (`leftWidthPx`, `rightWidthPx`, `left`, `eventPanel`), persisted in the live window only;
   only the user changes them, a review hand-off (which unfolds the desk's two panels)
-  and 自動挑選 in the review desk (地圖 on the left, 3 定位 on the right) included. With two inspector columns the review desk draws its right column at least
+  and 自動挑選 in the review desk (地圖 on the left, 4 定位 on the right) included. With two inspector columns the review desk draws its right column at least
   600 px wide and keeps the stored width.
 - Keys go to the active pane (`activePane`); in these windows that is always the wave pane.
 
@@ -542,7 +542,7 @@ windows:
 | live / fit | live window: `● 即時` while following now, otherwise `回到即時` (`End`); manual window: `完整波形` (zoom to the loaded history or files) |
 | view | segmented `W` `S` `G` `O` = wave, spectra, spectrogram, particle motion for the selected rows, or all rows when none is selected; a scope button `全部` / `已選 n`; mixed = none pressed |
 | filter | menu: 不濾波, 高通 1 Hz, 高通 2 Hz, 帶通 1–10 Hz, 帶通 2–8 Hz, 帶通 0.5–5 Hz, 低通 5 Hz, 自訂… (corners, order, zero phase). The label shows the active filter; `F` toggles between none and the last filter. With spectrogram rows, the dB and palette control follows |
-| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step; starting it shows 地圖 and 3 定位 (see *Right column, manual window*) |
+| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step; starting it shows 地圖 and 4 定位 (see *Right column, manual window*) |
 | display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
 | legend | `P` `S` `理論 P` `理論 S` in their colours, when picks are shown |
@@ -698,9 +698,10 @@ unfolds it, and only the user folds it.
   header (a button in an `h3`, `aria-expanded`):
   - *1 摘要*: the origin card (magnitude, quality, time, lat/lon, depth, RMS, GAP, P/S
     counts and stations; map, copy, share; the catalogue reference), or `尚未定位`;
-  - *2 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo,
+  - *2 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit;
+  - *3 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo,
     redo and the auto-pick method, and `未關聯挑選 n 筆` under it;
-  - *3 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner
+  - *4 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner
     `挑選已變更，結果可能過時`, the location details and the arrivals. A pick edit still
     relocates by itself, but only after the locate inputs (picks, model, station terms) have
     stayed unchanged for 5 s: every edit starts the wait again (`LOCATE_SETTLE_MS`,
@@ -710,8 +711,7 @@ unfolds it, and only the user folds it.
     deadline (no spinner: nothing runs yet), then `定位中…` with a spinner only while the
     engine's locate job runs. Before the first location (first picks, auto-pick) the
     section shows the same, as `5 秒後自動定位`, where the location will be.
-    `重新定位` locates at once and ends the wait;
-  - *4 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit.
+    `重新定位` locates at once and ends the wait.
 - **Event lists** (`事件清單`, unnumbered, folding like a section, folded in a new manual
   window): at the foot of the column with their own scrolling (at most 40% of the window
   high), under the sections, which scroll together above. First the workspace's event list
@@ -723,13 +723,13 @@ unfolds it, and only the user folds it.
   until opened. A row click also points the map's camera at its event and leaves the left
   panel alone (phase 7e1).
 - **Columns** (`src/panes/reviewLayout.ts`): from a 1680 px window on, two columns, 1 摘要 +
-  4 規模 beside 2 挑選 + 3 定位, and the column at least 600 px wide (the stored
+  2 規模 beside 3 挑選 + 4 定位, and the column at least 600 px wide (the stored
   `rightWidthPx` is kept for one column); below, one column.
 - **Folds**: the workspace's `eventPanel.open` (`summary`, `picks`, `locate`, `magnitude`,
   and `events` for the lists), per window; no pick, location or job changes them.
 - **自動挑選 switches the desk** (docs/UI_REDESIGN.md decision 7): when this window sends
   `auto_pick` (the toolbar's button or its `⋯` entry, after the manual-pick confirmation
-  when there is one), the left panel unfolds on 地圖 and the column unfolds with 3 定位 open
+  when there is one), the left panel unfolds on 地圖 and the column unfolds with 4 定位 open
   and scrolled into view in the sections' scrolling, in the second column with two; the
   other sections and the event lists keep their folds (`showAutoPickLayout`,
   `src/state/workspace.ts`, applied as the command goes in `useEventActions`,
@@ -870,10 +870,10 @@ earliest new event becomes current.
   - clicking a row sends `select_event`;
   - row menu: 移除事件（挑選改為未關聯）, 移除事件與挑選;
   - header: `+` (`new_event`) and `⋯` ▸ 清空工作區;
-  - under 2 挑選, `未關聯挑選 18 筆` unfolds a table (station, phase, time, method,
+  - under 3 挑選, `未關聯挑選 18 筆` unfolds a table (station, phase, time, method,
     probability, and `加入目前事件` per row).
 
-  2 挑選 lists the current event's picks.
+  3 挑選 lists the current event's picks.
 - *Map*: every workspace event, the current one in accent and the others muted, plus the
   auto-monitor layer.
 
@@ -1159,7 +1159,7 @@ Every empty area says why and what to do, in one muted centred line:
   `在左側「資料」查詢歷史波形，或直接匯入／拖放本機 MiniSEED、SAC、SEG-Y、TXT、CSV 檔案。`; while
   fetching, the history progress instead (stage, a bar at the real fraction, `42% (5/12)`
   and the ETA).
-- event panel without picks: a hint in 2 挑選 (review desk). In the live window the summary
+- event panel without picks: a hint in 3 挑選 (review desk). In the live window the summary
   card's place reads `點一下列表中的事件即可查看摘要` until an event is open, and an empty 自動
   group reads `尚無自動事件` (with a hint and 開始 while the monitor is stopped).
 Failures use `--danger` with the engine's message and the Retry or Refresh control next

@@ -79,20 +79,25 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    relocates by itself after a pick edit (and after auto-pick, a model or a station-terms
    change), but only once the locate inputs have stayed unchanged for 5 s; every edit
    restarts the wait, so quick edits locate once, after the last (`LOCATE_SETTLE_MS`,
-   `src/event/autoLocate.ts`). The 3 定位 banner counts down to the real deadline
+   `src/event/autoLocate.ts`). The 4 定位 banner counts down to the real deadline
    (`5 秒後自動重新定位`) and shows a spinner only while the locate job runs (decision 4).
    The explicit `重新定位` locates at once and ends the wait. *Rejected:* locating on the
    first edit with a rate limit (the analyst often edits several picks in a row), and
    dropping automatic relocation.
-7. **自動挑選 switches the review desk to 地圖 and 3 定位 (2026-12-17).** When the user starts
+7. **自動挑選 switches the review desk to 地圖 and 4 定位 (2026-12-17).** When the user starts
    an automatic pick in the review desk (whenever that window sends `auto_pick`), the left
-   panel unfolds on 地圖 and the inspector unfolds with 3 定位 open and scrolled into view
+   panel unfolds on 地圖 and the inspector unfolds with 4 定位 open and scrolled into view
    (in the second column at ≥ 1680 px); the other sections keep their folds. The switch
    comes with the command, not with the result. It is the user's own action, so it is a
    decided exception to "nothing reorganises itself" (phase 5), like the review hand-off.
    A location result still switches nothing, a first pick unfolds nothing, and the live
    window and the monitor's automatic picking change no layout (`showAutoPickLayout`,
    `src/state/workspace.ts`; e2e `inspector.spec.ts`).
+8. **2 規模 right under 1 摘要 (2026-12-17).** The inspector's order is now 1 摘要,
+   2 規模, 3 挑選, 4 定位: the magnitude is read with the summary, before the work on picks and
+   location. Two columns keep their places (摘要 over 規模 beside 挑選 over 定位) and now
+   number in reading order; one column moves 規模 up under 摘要 (`REVIEW_SECTIONS`,
+   `src/panes/reviewLayout.ts`). This supersedes the order in result 7c below.
 
 ## 3. Information architecture
 
@@ -141,15 +146,15 @@ user changes them, and their widths persist (phase 5).
   03:42:50–03:45:50; click to change; shows fetch progress) │ `⌘G` │ `⟲ ⟳` │ `儲存 ⌘S`.
 - **Left `資料 │ 測站 │ 地圖`:** the history query (time and stations) and file import move from
   the top bar into 資料; 測站 is sorted by epicentral distance.
-- **Right: review inspector,** four numbered sections, 1 摘要, 2 挑選, 3 定位, 4 規模. At
-  ≥ 1680 px it becomes two columns (1 摘要 + 4 規模 beside 2 挑選 + 3 定位): no sub-tabs.
+- **Right: review inspector,** four numbered sections, 1 摘要, 2 規模, 3 挑選, 4 定位. At
+  ≥ 1680 px it becomes two columns (1 摘要 + 2 規模 beside 3 挑選 + 4 定位): no sub-tabs.
 
 ```
  alert banner [審閱 ⏎] ───┐
  event row ⏎ / [審閱] ────┼─► review desk (second screen; an open one is focused, not doubled)
  catalogue / saved row ⏎ ─┘    ├─ loads the event's scope (stations, t0 − 30 s … t0 + 150 s),
                                │  fetch progress on the data scope chip
-                               ├─ both side panels open; the right column shows 2 挑選
+                               ├─ both side panels open; the right column shows 3 挑選
                                └─ edit → stale banner → [重新定位] → [計算規模] → ⌘S (the saved
                                   list updates everywhere; the wall's event row shows 已審閱)
 ```
@@ -169,13 +174,13 @@ event from the live engine's QuakeML file (`<events>/auto`, then `auto/replay`;
 ├────────────────┬────────────────────────────────────────────────────────────────┬──────────────────────────┤
 │ 資料│測站│地圖 │ ◀ ▶ − 2 分 + │波形…│濾波▾│[P] [S]│自動挑選│⋯                   │ 1 摘要 ML 3.4 B(AB) 12 km│
 │ 依距離排序     ├────────────────────────────────────────────────────────────────┤   RMS 0.18 GAP 96° 8P/7S │
-│ ☑ NACB   9 km  │ NACB BHZ│~~~~~~~▼P~~~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~   │ 2 挑選 15 筆·8 站 ⟲ ⟳ AI▾│
-│ ☑ HWAB  14 km  │ SSLB BHZ│~~~~~~~~~P~~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ │   站   相 時間      極 權│
-│ ☑ YULB  51 km  │ TPUB BHZ│~~~~~~~~~~~P▲1~~~~~~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ │   NACB P 03:43:26.31 ▼ 0 │
-│ ☐ TATO 128 km  │ …       │                                                      │   …                      │
-│                │         │ 03:42:55     03:43:25     03:43:55     03:44:25      │ 3 定位 H14▾ [重新定位]   │
+│ ☑ NACB   9 km  │ NACB BHZ│~~~~~~~▼P~~~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~   │ 2 規模 ML 3.40 ±0.21 7站 │
+│ ☑ HWAB  14 km  │ SSLB BHZ│~~~~~~~~~P~~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ │ 3 挑選 15 筆·8 站 ⟲ ⟳ AI▾│
+│ ☑ YULB  51 km  │ TPUB BHZ│~~~~~~~~~~~P▲1~~~~~~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ │   站   相 時間      極 權│
+│ ☐ TATO 128 km  │ …       │                                                      │   NACB P 03:43:26.31 ▼ 0 │
+│                │         │ 03:42:55     03:43:25     03:43:55     03:44:25      │   …                      │
+│                │                                                                │ 4 定位 H14▾ [重新定位]   │
 │                │                                                                │   ⚠ 挑選已變更，可能過時 │
-│                │                                                                │ 4 規模 ML 3.40 ±0.21 7站 │
 ├────────────────┴────────────────────────────────────────────────────────────────┴──────────────────────────┤
 │ 游標讀數 │ 事件摘要 │ 工作：定位中 3/8 [取消]                                                   本地 UTC ● │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

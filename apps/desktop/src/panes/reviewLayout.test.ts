@@ -13,8 +13,8 @@ import {
   TWO_COLUMN_MIN_WINDOW_PX,
 } from "./reviewLayout.ts"
 
-it("the four sections are numbered 1 摘要, 2 挑選, 3 定位, 4 規模", () => {
-  expect(REVIEW_SECTIONS).toEqual(["summary", "picks", "locate", "magnitude"])
+it("the four sections are numbered 1 摘要, 2 規模, 3 挑選, 4 定位", () => {
+  expect(REVIEW_SECTIONS).toEqual(["summary", "magnitude", "picks", "locate"])
   expect(REVIEW_SECTIONS.map(sectionNumber)).toEqual([1, 2, 3, 4])
 })
 
@@ -27,9 +27,9 @@ it("two columns from 1680 px on, one below", () => {
   expect(reviewColumnCount(0)).toBe(1)
 })
 
-it("one column holds the sections in order; two put 1 + 4 beside 2 + 3", () => {
+it("one column holds the sections in order; two put 1 + 2 beside 3 + 4", () => {
   expect(reviewColumns(1)).toEqual([
-    ["summary", "picks", "locate", "magnitude"],
+    ["summary", "magnitude", "picks", "locate"],
   ])
   expect(reviewColumns(2)).toEqual([
     ["summary", "magnitude"],

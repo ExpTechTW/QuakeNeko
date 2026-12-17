@@ -50,7 +50,7 @@ import {
  * The manual window's review inspector (src/panes/EventPane.tsx), the
  * confirm-discard modal, and the engine contract as the page sees it: header
  * chip, ⋯ menu (new, save, export, open saved), the message banner above the
- * numbered sections (1 摘要 · 2 挑選 · 3 定位 · 4 規模, then the event lists),
+ * numbered sections (1 摘要 · 2 規模 · 3 挑選 · 4 定位, then the event lists),
  * the origin card with its reference line and stale banners, the locate
  * settings, running jobs, and the event load that replaces the wave rows.
  * e2e/inspector.spec.ts covers the sections' order, columns and folds.
@@ -188,9 +188,9 @@ function inspector(page: Page): Locator {
 
 type SectionId = "summary" | "picks" | "locate" | "magnitude"
 
-const SECTIONS: SectionId[] = ["summary", "picks", "locate", "magnitude"]
+const SECTIONS: SectionId[] = ["summary", "magnitude", "picks", "locate"]
 
-/** A numbered section of the inspector: 1 摘要, 2 挑選, 3 定位 or 4 規模. */
+/** A numbered section of the inspector: 1 摘要, 3 挑選, 4 定位 or 2 規模. */
 function section(page: Page, id: SectionId): Locator {
   return panel(page).locator(`[data-review-section=${id}]`)
 }
@@ -332,7 +332,7 @@ test("the header chip says 空白, 未儲存 ● or 已儲存 with the file name
   await openManual(page)
   const chip = panel(page).locator("[data-event-state]")
   // Before the engine's first event the panel still shows an empty event,
-  // its 2 挑選 with the getting-started hint.
+  // its 3 挑選 with the getting-started hint.
   await expect(chip).toHaveAttribute("data-event-state", "empty")
   await expect(chip).toHaveText("空白")
   await expect(section(page, "picks")).toHaveAttribute("data-open", "true")
@@ -653,7 +653,7 @@ test("the manual window's picks leave the folded column and sections alone, and 
   // A quiet moment, for steps that must change nothing.
   const settle = () => page.waitForTimeout(400)
 
-  // The user folds 2 挑選, then the column: the event's first pick unfolds
+  // The user folds 3 挑選, then the column: the event's first pick unfolds
   // neither (it used to unfold the column on 事件).
   await section(page, "picks").locator("[data-review-toggle]").click()
   await expect(section(page, "picks")).toHaveAttribute("data-open", "false")
@@ -672,7 +672,7 @@ test("the manual window's picks leave the folded column and sections alone, and 
   await pushEvent(page, event({ picks: PICKS }))
   await settle()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
-  // Unfolded by the user, the column shows 2 挑選 as the user left it.
+  // Unfolded by the user, the column shows 3 挑選 as the user left it.
   await page.locator("[data-event-panel] [data-event-toggle]").click()
   await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
   await expect(section(page, "picks")).toHaveAttribute("data-open", "false")
@@ -899,7 +899,7 @@ test("locating follows the model and station terms, shows terms for models that 
     model: "taiwan_h14_1d",
     station_terms: true,
   })
-  // The settings are in 3 定位.
+  // The settings are in 4 定位.
   await showSection(page, "locate")
   const model = page.locator("[data-choice=model]")
   const terms = page.locator("[data-station-terms]")
@@ -1056,7 +1056,7 @@ test("stale banners: 挑選已變更 counts down to the automatic relocation, a 
   await pauseClock(page)
   const stale = { ...located, origin_stale: true, magnitudes_stale: true }
   await pushEvent(page, stale)
-  // The banner sits in 3 定位, beside 重新定位, not on the origin card.
+  // The banner sits in 4 定位, beside 重新定位, not on the origin card.
   const banner = section(page, "locate").locator("[data-stale=origin]")
   await expect(banner).toContainText("挑選已變更，結果可能過時")
   await expect(
@@ -1118,7 +1118,7 @@ test("stale banners: 挑選已變更 counts down to the automatic relocation, a 
 // The automatic location waits until the picks have stayed unchanged for
 // 5 s (src/event/autoLocate.ts), so quick edits locate once, after the last;
 // 重新定位 locates at once and ends the wait (docs/UI_REDESIGN.md 2.6).
-test("the first location and a pick edit's relocation come 5 s after the last change, counting down in 3 定位; 重新定位 does not wait", async ({
+test("the first location and a pick edit's relocation come 5 s after the last change, counting down in 4 定位; 重新定位 does not wait", async ({
   page,
 }) => {
   await page.clock.install()
@@ -1134,7 +1134,7 @@ test("the first location and a pick edit's relocation come 5 s after the last ch
   const waiting = banner.locator("[data-auto-relocate=waiting]")
   await pauseClock(page)
 
-  // The first picks, no origin yet: 3 定位 counts down to the first location,
+  // The first picks, no origin yet: 4 定位 counts down to the first location,
   // without a spinner (nothing runs yet).
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
   await expect(pickRow(page, "TW.NACB", "P")).toBeVisible()
@@ -1166,7 +1166,7 @@ test("the first location and a pick edit's relocation come 5 s after the last ch
   expect(await locates()).toEqual([LOCATE])
   const edits = async () => (await commandsOf(page, "set_weight")).length
 
-  // The user changes a pick's weight in 2 挑選: nothing locates yet.
+  // The user changes a pick's weight in 3 挑選: nothing locates yet.
   await pickRow(page, "TW.NACB", "P").locator("[data-weight]").click()
   await expect.poll(edits).toBe(1)
   await expect(waiting).toHaveText("5 秒後自動重新定位")
@@ -1554,8 +1554,8 @@ for (const item of SIZES) {
         },
       })
     )
-    // Every section at once: the origin card, both banners (3 定位 and
-    // 4 規模), magnitudes and details. The magnitude table lists the scales
+    // Every section at once: the origin card, both banners (4 定位 and
+    // 2 規模), magnitudes and details. The magnitude table lists the scales
     // it could not compute too.
     await expect(page.locator(BANNERS)).toHaveCount(2)
     await expect(
@@ -1563,7 +1563,7 @@ for (const item of SIZES) {
     ).toHaveCount(2)
     await page.screenshot({ path: `${shots}/${item.width}-${item.theme}.png` })
     await assertLayout(page)
-    // 到時: the arrivals table in 3 定位, scrolled into view.
+    // 到時: the arrivals table in 4 定位, scrolled into view.
     await section(page, "locate")
       .locator("[data-arrivals]")
       .scrollIntoViewIfNeeded()

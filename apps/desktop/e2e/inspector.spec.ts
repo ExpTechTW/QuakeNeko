@@ -23,17 +23,17 @@ import { assertShellLayout } from "./helpers-shell.ts"
 /**
  * The review inspector (src/panes/EventPane.tsx, docs/UI_REDESIGN.md 3.2):
  * the manual window's right column, four numbered sections in a fixed order
- * (1 摘要, 2 挑選, 3 定位, 4 規模) and the event lists under them, with no
+ * (1 摘要, 2 規模, 3 挑選, 4 定位) and the event lists under them, with no
  * tabs; two columns from a 1680 px window on (src/panes/reviewLayout.ts).
  * The folds are the user's (`eventPanel.open`): no pick, location or job
  * result changes them, and neither unfolds the column. The one switch is
- * the user's own: starting 自動挑選 shows 地圖 on the left and 3 定位 in the
+ * the user's own: starting 自動挑選 shows 地圖 on the left and 4 定位 in the
  * inspector (docs/UI_REDESIGN.md, decision 7).
  */
 
 const shots = shotsDir("shots-inspector")
 
-const SECTIONS = ["summary", "picks", "locate", "magnitude"] as const
+const SECTIONS = ["summary", "magnitude", "picks", "locate"] as const
 type SectionId = (typeof SECTIONS)[number]
 
 const PICKS = [
@@ -166,20 +166,20 @@ test("the manual right column is the review inspector: four numbered sections in
   expect(await order(page)).toEqual([...SECTIONS])
   await expect(
     panel(page).locator("[data-review-section] [data-review-toggle]")
-  ).toHaveText(["1摘要", "2挑選0", "3定位", "4規模"])
+  ).toHaveText(["1摘要", "2規模", "3挑選0", "4定位"])
   expect(await folds(page)).toEqual({
     summary: "true",
     picks: "true",
     locate: "true",
     magnitude: "true",
   })
-  // The event lists follow 4 規模, unnumbered, at the bottom of the column;
+  // The event lists follow 4 定位, unnumbered, at the bottom of the column;
   // they start folded.
   const lists = panel(page).locator("[data-review-events]")
   await expect(lists.locator("[data-review-toggle]")).toHaveText("事件清單")
   await expect(lists).toHaveAttribute("data-open", "false")
   expect(
-    await section(page, "magnitude").evaluate((node) => {
+    await section(page, "locate").evaluate((node) => {
       const after = document.querySelector("[data-review-events]")
       return after !== null
         ? Boolean(
@@ -222,7 +222,7 @@ test("the manual right column is the review inspector: four numbered sections in
   await expect(compute).toHaveAttribute("title", "請先定位")
 
   // Located: 1 摘要 has the magnitude, quality, depth, RMS, GAP and P/S
-  // counts; 2 挑選 the table; 3 定位 the details; 4 規模 the magnitudes.
+  // counts; 2 規模 the magnitudes; 3 挑選 the table; 4 定位 the details.
   await pushEvent(page, LOCATED)
   const summary = section(page, "summary").locator("[data-origin-hero]")
   await expect(summary).toContainText("ML4.5")
@@ -233,7 +233,7 @@ test("the manual right column is the review inspector: four numbered sections in
   await expect(summary).toContainText("7P / 5S")
   await expect(
     section(page, "picks").locator("[data-review-toggle]")
-  ).toHaveText("2挑選4")
+  ).toHaveText("3挑選4")
   await expect(section(page, "picks").locator("[data-pick-row]")).toHaveCount(4)
   await expect(
     section(page, "picks").locator("[data-action=undo]")
@@ -268,14 +268,14 @@ test("the manual right column is the review inspector: four numbered sections in
     .toEqual([{ type: "compute_magnitudes" }])
 })
 
-test("two columns at 1680 px (1 摘要 + 4 規模 beside 2 挑選 + 3 定位), one at 1280, following the window", async ({
+test("two columns at 1680 px (1 摘要 + 2 規模 beside 3 挑選 + 4 定位), one at 1280, following the window", async ({
   page,
 }) => {
   await openManual(page, { size: { width: 1680, height: 1050 } })
   await pushEvent(page, LOCATED)
   await expect(inspector(page)).toHaveAttribute("data-columns", "2")
   let box = await boxes(page)
-  // Left column: 1 摘要 over 4 規模; right column: 2 挑選 over 3 定位.
+  // Left column: 1 摘要 over 2 規模; right column: 3 挑選 over 4 定位.
   expect(box.summary.x).toBe(box.magnitude.x)
   expect(box.picks.x).toBe(box.locate.x)
   expect(box.summary.x).toBeLessThan(box.picks.x)
@@ -297,9 +297,9 @@ test("two columns at 1680 px (1 摘要 + 4 規模 beside 2 挑選 + 3 定位), o
   for (const id of SECTIONS) {
     expect(box[id].x).toBe(box.summary.x)
   }
-  expect(box.summary.y).toBeLessThan(box.picks.y)
+  expect(box.summary.y).toBeLessThan(box.magnitude.y)
+  expect(box.magnitude.y).toBeLessThan(box.picks.y)
   expect(box.picks.y).toBeLessThan(box.locate.y)
-  expect(box.locate.y).toBeLessThan(box.magnitude.y)
   expect(await width()).toBe(340)
   expect(await order(page)).toEqual([...SECTIONS])
   await assertShellLayout(page)
@@ -472,9 +472,9 @@ function aiEvent(extra: Parameters<typeof event>[0] = {}) {
 }
 
 /**
- * The review desk on 資料 with a tall inspector: 1 摘要 and 2 挑選 open with
- * thirty picks, 3 定位 and 4 規模 folded, the event lists open at the foot,
- * so 3 定位 sits below the sections' scrolling area.
+ * The review desk on 資料 with a tall inspector: 1 摘要 and 3 挑選 open with
+ * thirty picks, 2 規模 and 4 定位 folded, the event lists open at the foot,
+ * so 4 定位 sits below the sections' scrolling area.
  */
 async function tallInspector(
   page: Page,
@@ -500,7 +500,7 @@ for (const size of [
   { width: 1280, height: 800, columns: "1" },
   { width: 1920, height: 1080, columns: "2" },
 ]) {
-  test(`自動挑選 at ${size.width} px shows 地圖 on the left and 3 定位 in the inspector as it is sent`, async ({
+  test(`自動挑選 at ${size.width} px shows 地圖 on the left and 4 定位 in the inspector as it is sent`, async ({
     page,
   }) => {
     await tallInspector(page, size)
@@ -518,7 +518,7 @@ for (const size of [
       .toEqual({ collapsed: "false", tab: "map" })
     await expect(page.locator("[data-left-panel] [data-map]")).toBeVisible()
     await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-    // 3 定位 opens and shows, in the second column with two; the other
+    // 4 定位 opens and shows, in the second column with two; the other
     // sections and the event lists stay as the user left them.
     expect(await folds(page)).toEqual({
       summary: "true",
@@ -537,7 +537,7 @@ for (const size of [
     }
     await assertShellLayout(page)
 
-    // The user goes back to 資料 and folds 3 定位; the job's picks land and
+    // The user goes back to 資料 and folds 4 定位; the job's picks land and
     // the location runs: neither switches anything.
     await page.locator("[data-left-panel] [data-tab=data]").click()
     await toggle(page, "locate", false)
@@ -607,7 +607,7 @@ test("自動挑選 unfolds a folded left panel and inspector, also through the m
   await expect.poll(() => inScrollView(page, "locate")).toBe(true)
 })
 
-test("a pick edit after the location shows ⚠ 挑選已變更 in 3 定位, beside 重新定位", async ({
+test("a pick edit after the location shows ⚠ 挑選已變更 in 4 定位, beside 重新定位", async ({
   page,
 }) => {
   await openManual(page)
@@ -619,7 +619,7 @@ test("a pick edit after the location shows ⚠ 挑選已變更 in 3 定位, besi
   ).toHaveAttribute("data-stale", "false")
   await expect(banner).toHaveCount(0)
 
-  // The user changes a pick's weight in 2 挑選.
+  // The user changes a pick's weight in 3 挑選.
   const row = panel(page).locator(
     "[data-pick-row][data-station='TW.NACB'][data-phase=P]"
   )

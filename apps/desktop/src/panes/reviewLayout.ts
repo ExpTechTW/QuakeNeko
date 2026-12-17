@@ -13,14 +13,14 @@ import {
  */
 export const REVIEW_SECTIONS = [
   "summary",
+  "magnitude",
   "picks",
   "locate",
-  "magnitude",
 ] as const satisfies readonly EventSection[]
 
 export type ReviewSection = (typeof REVIEW_SECTIONS)[number]
 
-/** A section's number in its header: 1 摘要, 2 挑選, 3 定位, 4 規模. */
+/** A section's number in its header: 1 摘要, 2 規模, 3 挑選, 4 定位. */
 export function sectionNumber(section: ReviewSection): number {
   return REVIEW_SECTIONS.indexOf(section) + 1
 }
@@ -43,7 +43,7 @@ export function reviewColumnCount(windowWidth: number): ReviewColumnCount {
 
 /**
  * The sections of each column, top to bottom: one column holds all four in
- * order; two put 1 摘要 + 4 規模 beside 2 挑選 + 3 定位.
+ * order; two put 1 摘要 + 2 規模 beside 3 挑選 + 4 定位.
  */
 export function reviewColumns(count: ReviewColumnCount): ReviewSection[][] {
   return count === 2

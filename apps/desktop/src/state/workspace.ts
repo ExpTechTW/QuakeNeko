@@ -1088,7 +1088,7 @@ function clearReveal(state: WorkspaceState, seq: number): WorkspaceState {
 /**
  * The review desk's layout once the user starts an automatic pick
  * (docs/UI_REDESIGN.md, decision 7): the left panel unfolded on 地圖, the
- * inspector unfolded with 3 定位 open and scrolled into view; the other
+ * inspector unfolded with 4 定位 open and scrolled into view; the other
  * sections keep their folds. The user's own action, so a decided exception
  * to "nothing reorganises itself" (docs/DESIGN.md, principle 5).
  */

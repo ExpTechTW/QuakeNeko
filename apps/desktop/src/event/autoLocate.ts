@@ -142,7 +142,7 @@ export function createAutoLocateStore(): AutoLocateStore {
 
 /**
  * This window's automatic locate. The hook fills it and the stale banner
- * (in 3 定位, which mounts again when it unfolds) reads it, so the countdown
+ * (in 4 定位, which mounts again when it unfolds) reads it, so the countdown
  * outlives a remount; 重新定位 cancels it.
  */
 export const autoLocateStore: AutoLocateStore = createAutoLocateStore()

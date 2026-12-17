@@ -57,7 +57,7 @@ const CHIP_TEXT: Record<EventChip, string> = {
 /**
  * The workspace's event list (清單) in the review inspector's event lists,
  * shown when multiple events or unassociated picks exist. The unassociated
- * picks fold out under 2 挑選 (`PicksTabView`), which is always on screen
+ * picks fold out under 3 挑選 (`PicksTabView`), which is always on screen
  * beside it.
  */
 export function EventsTabView({
@@ -245,7 +245,7 @@ export function UnassociatedTray({
   const events = useEventActions()
   // The fold held for the current event. `defaultOpen` is taken once, when
   // the tray first appears for that event, not when it mounts: the review
-  // inspector's 2 挑選 is there, empty, before any pick arrives. Then only
+  // inspector's 3 挑選 is there, empty, before any pick arrives. Then only
   // the user's toggle moves it; a later `defaultOpen` (a pick landing in the
   // table, or the table emptying) does not, since nothing reorganises itself
   // while the user works (docs/UI_REDESIGN.md, phase 5). Another current

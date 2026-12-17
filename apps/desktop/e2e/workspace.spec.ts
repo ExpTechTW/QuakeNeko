@@ -242,7 +242,7 @@ async function showEventList(page: Page) {
   ).toBeVisible()
 }
 
-/** 2 挑選: the picks table with the unassociated picks under it. */
+/** 3 挑選: the picks table with the unassociated picks under it. */
 async function showPicks(page: Page) {
   const part = page.locator("[data-event-panel] [data-review-section=picks]")
   await expect(part).toBeVisible()

@@ -138,7 +138,7 @@ export function OriginStaleBanner({
 
 /**
  * The first location of an event that has none yet (after the first picks
- * or an auto-pick), where 3 定位 would show it: `5 秒後自動定位` counting
+ * or an auto-pick), where 4 定位 would show it: `5 秒後自動定位` counting
  * down while the picks settle, `定位中…` with a spinner while the locate job
  * runs. Nothing otherwise, and nothing once the event has an origin.
  */
@@ -174,7 +174,7 @@ export function UnlocatedStatus({
  * quality pill, quick map/copy/share buttons, time & epicenter, and 3
  * scannable KPI tiles (Depth, RMS/GAP, Phases). `showStale` adds the stale
  * banner (default: unless `readOnly`); the review inspector shows it in its
- * 3 定位 section instead.
+ * 4 定位 section instead.
  */
 export function OriginHeroCard({
   event,
@@ -649,7 +649,7 @@ function TablesLine({
   )
 }
 
-/** The arrivals table (the review inspector's 3 定位, the live card's 到時). */
+/** The arrivals table (the review inspector's 4 定位, the live card's 到時). */
 export function ArrivalTableView({
   event,
   t,

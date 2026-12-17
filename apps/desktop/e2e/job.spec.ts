@@ -107,7 +107,7 @@ async function fraction(page: Page): Promise<number> {
 }
 
 /**
- * Unfolds a part of the review inspector: 2 挑選 (`picks`) or the event
+ * Unfolds a part of the review inspector: 3 挑選 (`picks`) or the event
  * lists with 清單 (`events`). Both start open and fold only on a click.
  */
 async function showPart(page: Page, part: "picks" | "events") {
@@ -226,8 +226,8 @@ test("a running job locks pick edits and leaves time navigation alone", async ({
   )
   await allDimmed(page)
   // Every event action waits, except a new event: it cancels the job. The
-  // actions sit in the review inspector: undo/redo in 2 挑選, 重新定位 in
-  // 3 定位, 計算規模 in 4 規模, the event steps and New in 清單 under them,
+  // actions sit in the review inspector: undo/redo in 3 挑選, 重新定位 in
+  // 4 定位, 計算規模 in 2 規模, the event steps and New in 清單 under them,
   // the rest in the event menu.
   const actions = page.locator(
     "[data-event-panel] [data-action]:not([data-action=new-event])"

@@ -112,13 +112,13 @@ async function openManual(page: Page, options: ManualOptions = {}) {
   })
 }
 
-/** The review inspector's 2 挑選 section. */
+/** The review inspector's 3 挑選 section. */
 function picksSection(page: Page) {
   return page.locator("[data-event-panel] [data-review-section=picks]")
 }
 
 /**
- * Shows 2 挑選 of the review inspector. It is open unless the user folded
+ * Shows 3 挑選 of the review inspector. It is open unless the user folded
  * it, and nothing folds it by itself.
  */
 async function showPicks(page: Page) {
@@ -131,7 +131,7 @@ async function showPicks(page: Page) {
 }
 
 /**
- * 2 挑選's bar (the first line under the section header): the summary, then
+ * 3 挑選's bar (the first line under the section header): the summary, then
  * the method select, undo and redo.
  */
 function picksBar(page: Page) {
@@ -243,7 +243,7 @@ test("the table lists 站 震相 時間 極性 權重 殘差 in the display zone
   ])
   await expect(summary(page)).toHaveText("4 筆 · 3 站")
   await expect(picksSection(page).locator("[data-review-toggle]")).toHaveText(
-    "2挑選4"
+    "3挑選4"
   )
   await expect(row(page, NACB_P)).toHaveAttribute("title", "TW.NACB..BHZ")
   // Automatic picks say how they were made and how sure the model was.
@@ -392,6 +392,12 @@ test("polarity and weight cells cycle, ✕ deletes, and undo / redo sit in the h
   expect((await mainView(page))?.window).toEqual(FIXED)
 
   const remove = row(page, YULB_P).locator("[data-pick-delete]")
+  // 2 規模 sits above 3 挑選 in one column; folded, the rows are in view
+  // without scrolling the inspector (WebKit's overlay scrollbar, shown for a
+  // while after a scroll, would take the click at the row's right end).
+  await page
+    .locator("[data-review-section=magnitude] [data-review-toggle]")
+    .click()
   await picksSection(page).locator("[data-review-toggle]").hover()
   await expect(remove).toBeHidden()
   await row(page, YULB_P).hover()
@@ -532,9 +538,14 @@ test("thirty picks scroll inside the table and the bar, the next section header 
   expect(
     await table.evaluate((node) => node.scrollHeight > node.clientHeight + 1)
   ).toBe(true)
+  // 2 規模 sits above 3 挑選 in one column: the user scrolls the inspector to
+  // 3 挑選 first.
+  await picksSection(page).evaluate((node) => {
+    node.scrollIntoView({ block: "start" })
+  })
   await expect(rows.first()).toBeInViewport()
   await expect(rows.last()).not.toBeInViewport()
-  // The table scrolls by itself: its bar, the next section's header (3 定位)
+  // The table scrolls by itself: its bar, the next section's header (4 定位)
   // and the toolbar's auto-pick stay where they are.
   for (const target of [
     picksBar(page).locator("[data-action=undo]"),
