@@ -362,8 +362,8 @@ Live window (the monitor wall), with an alert waiting and the catalogue fetch fa
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Review desk after a hand-off, with the scope loaded and the event located (window narrower
-than 1680 px, so one inspector column):
+Review desk after a hand-off, with the scope loaded and the event located (one inspector
+column that scrolls, at every window width):
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -394,7 +394,7 @@ than 1680 px, so one inspector column):
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Its 測站 tab once the current event has an origin, and the inspector from a 1680 px window on:
+Its 測站 tab once the current event has an origin:
 
 ```
 ┌────────────────────────┐
@@ -408,21 +408,6 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
 └────────────────────────┘
 ```
 
-```
-┌───────────────────────────────────────────────────────────┐
-│ 未儲存 ●  ‹ #1/2 ›                       ✕ 退出事件  ⋯  › │
-├─────────────────────────────┬─────────────────────────────┤
-│ ▾ 1 摘要                    │ ▾ 3 挑選 15                 │
-│   ML 3.3 B (AB) ◎ ⧉ 分享    │  15 筆 · 8 站 ⟲ ⟳           │
-│   深度 12 km RMS 0.18 8P/7S │  NACB P 03:43:26.31 ▼ 0     │
-│ ▾ 2 規模                    │ ▾ 4 定位                    │
-│   [計算規模]                │   Taiwan H14 1-D ▾          │
-│   ML 3.30 ±0.20 · 6 站      │   [重新定位]                │
-├─────────────────────────────┴─────────────────────────────┤
-│ ▸ 事件清單 2                                              │
-└───────────────────────────────────────────────────────────┘
-```
-
 - The **left panel** (default 320 px, 240–680) and the **right column** (default 340 px,
   280–720) resize by dragging their inner edge (a double-click resets) and fold to a 28 px
   icon rail with their chevron: the left rail shows each tab's icon; the live right rail
@@ -430,8 +415,8 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
   current event has unsaved edits. Widths, tabs and folds are the workspace's
   (`leftWidthPx`, `rightWidthPx`, `left`, `eventPanel`), persisted in the live window only;
   only the user changes them, a review hand-off (which unfolds the desk's two panels)
-  and 自動挑選 in the review desk (地圖 on the left, 4 定位 on the right) included. With two inspector columns the review desk draws its right column at least
-  600 px wide and keeps the stored width.
+  and 自動挑選 in the review desk (地圖 on the left, 4 定位 on the right) included. The review
+  desk's right column is the stored width at every window width, like the live one.
 - Keys go to the active pane (`activePane`); in these windows that is always the wave pane.
 
 ### Top bar
@@ -750,22 +735,21 @@ unfolds it, and only the user folds it.
   *已儲存* (event folder path, open folder, refresh; a click opens the event), both folded
   until opened. A row click also points the map's camera at its event and leaves the left
   panel alone (phase 7e1).
-- **Columns** (`src/panes/reviewLayout.ts`): from a 1680 px window on, two columns, 1 摘要 +
-  2 規模 beside 3 挑選 + 4 定位, and the column at least 600 px wide (the stored
-  `rightWidthPx` is kept for one column); below, one column.
+- **One column** (`src/panes/reviewLayout.ts`, docs/UI_REDESIGN.md decision 10): at every
+  window width the four sections stand one under another in one column that scrolls, in
+  the order above, at the stored `rightWidthPx`; there are no side-by-side columns.
 - **Folds**: the workspace's `eventPanel.open` (`summary`, `picks`, `locate`, `magnitude`,
   and `events` for the lists), per window; no pick, location or job changes them.
 - **自動挑選 switches the desk** (docs/UI_REDESIGN.md decision 7): when this window sends
   `auto_pick` (the toolbar's button or its `⋯` entry, after the manual-pick confirmation
   when there is one), the left panel unfolds on 地圖 and the column unfolds with 4 定位 open
-  and scrolled into view in the sections' scrolling, in the second column with two; the
-  other sections and the event lists keep their folds (`showAutoPickLayout`,
-  `src/state/workspace.ts`, applied as the command goes in `useEventActions`,
-  `src/state/provider.tsx`). The inspector scrolls on its one-shot `inspectorReveal`
-  request and clears it, so a later fold and unfold does not scroll again. It happens when
-  the command is sent, not when the job ends: the picks, the location and the magnitudes
-  that follow switch nothing, nor does a cancelled confirmation. The live window and the
-  monitor never send `auto_pick`.
+  and scrolled into view in the sections' scrolling; the other sections and the event lists
+  keep their folds (`showAutoPickLayout`, `src/state/workspace.ts`, applied as the command
+  goes in `useEventActions`, `src/state/provider.tsx`). The inspector scrolls on its
+  one-shot `inspectorReveal` request and clears it, so a later fold and unfold does not
+  scroll again. It happens when the command is sent, not when the job ends: the picks, the
+  location and the magnitudes that follow switch nothing, nor does a cancelled
+  confirmation. The live window and the monitor never send `auto_pick`.
 
 ### Status bar
 

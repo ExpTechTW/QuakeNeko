@@ -24,7 +24,8 @@ import { assertShellLayout } from "./helpers-shell.ts"
  * The review inspector (src/panes/EventPane.tsx, docs/UI_REDESIGN.md 3.2):
  * the manual window's right column, four numbered sections in a fixed order
  * (1 摘要, 2 規模, 3 挑選, 4 定位) and the event lists under them, with no
- * tabs; two columns from a 1680 px window on (src/panes/reviewLayout.ts).
+ * tabs; one column that scrolls, at every window width
+ * (src/panes/reviewLayout.ts).
  * The folds are the user's (`eventPanel.open`): no pick, location or job
  * result changes them, and neither unfolds the column. The one switch is
  * the user's own: starting 自動挑選 shows 地圖 on the left and 4 定位 in the
@@ -268,45 +269,44 @@ test("the manual right column is the review inspector: four numbered sections in
     .toEqual([{ type: "compute_magnitudes" }])
 })
 
-test("two columns at 1680 px (1 摘要 + 2 規模 beside 3 挑選 + 4 定位), one at 1280, following the window", async ({
-  page,
-}) => {
-  await openManual(page, { size: { width: 1680, height: 1050 } })
-  await pushEvent(page, LOCATED)
-  await expect(inspector(page)).toHaveAttribute("data-columns", "2")
-  let box = await boxes(page)
-  // Left column: 1 摘要 over 2 規模; right column: 3 挑選 over 4 定位.
-  expect(box.summary.x).toBe(box.magnitude.x)
-  expect(box.picks.x).toBe(box.locate.x)
-  expect(box.summary.x).toBeLessThan(box.picks.x)
-  expect(box.summary.y).toBeLessThan(box.magnitude.y)
-  expect(box.picks.y).toBeLessThan(box.locate.y)
-  expect(Math.abs(box.summary.y - box.picks.y)).toBeLessThan(1)
-  // Wide enough for both: at least 600 px, where the stored width is 340.
-  const width = async () =>
-    (await page.locator("[data-right-column]").boundingBox())?.width ?? 0
-  expect(await width()).toBeGreaterThanOrEqual(600)
-  expect(box.summary.width).toBeGreaterThan(250)
-  expect(box.picks.width).toBeGreaterThan(250)
-  await assertShellLayout(page)
-
-  // The window narrows: one column, the four in order, the stored width.
-  await page.setViewportSize({ width: 1280, height: 800 })
-  await expect(inspector(page)).toHaveAttribute("data-columns", "1")
-  box = await boxes(page)
+/**
+ * The inspector is one column: the four sections at one x and one width,
+ * stacked in order, and the right column at the stored width.
+ */
+async function assertOneColumn(page: Page, storedWidth: number) {
+  const box = await boxes(page)
   for (const id of SECTIONS) {
     expect(box[id].x).toBe(box.summary.x)
+    expect(box[id].width).toBe(box.summary.width)
   }
   expect(box.summary.y).toBeLessThan(box.magnitude.y)
   expect(box.magnitude.y).toBeLessThan(box.picks.y)
   expect(box.picks.y).toBeLessThan(box.locate.y)
-  expect(await width()).toBe(340)
   expect(await order(page)).toEqual([...SECTIONS])
+  expect(
+    (await page.locator("[data-right-column]").boundingBox())?.width ?? 0
+  ).toBe(storedWidth)
+}
+
+test("one column at 1920 px and at 1280 (1 摘要, 2 規模, 3 挑選, 4 定位 stacked), at the stored width, following the window", async ({
+  page,
+}) => {
+  await openManual(page, { size: { width: 1920, height: 1080 } })
+  await pushEvent(page, LOCATED)
+  // The stored width (the default 340) at every window width: no wider
+  // minimum on a wide window.
+  await assertOneColumn(page, 340)
+  await assertShellLayout(page)
+
+  // The window narrows: still one column at the stored width.
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await assertOneColumn(page, 340)
   await assertShellLayout(page)
 
   // And back.
-  await page.setViewportSize({ width: 1680, height: 1050 })
-  await expect(inspector(page)).toHaveAttribute("data-columns", "2")
+  await page.setViewportSize({ width: 1920, height: 1080 })
+  await assertOneColumn(page, 340)
+  await assertShellLayout(page)
 })
 
 test("a first pick unfolds neither a folded section nor the folded column", async ({
@@ -360,7 +360,6 @@ test("finishing a location switches nothing in the inspector or the left column"
   const shape = async () => ({
     folds: await folds(page),
     order: await order(page),
-    columns: await inspector(page).getAttribute("data-columns"),
     collapsed: await panel(page).getAttribute("data-panel-collapsed"),
     tabs: await panel(page).locator("[role=tab]").count(),
     // The left column stays open on 資料, the review desk's first tab: no
@@ -381,7 +380,6 @@ test("finishing a location switches nothing in the inspector or the left column"
       magnitude: "false",
     },
     order: [...SECTIONS],
-    columns: "1",
     collapsed: "false",
     tabs: 0,
     left: "false",
@@ -497,14 +495,13 @@ async function tallInspector(
 const AUTO_PICK = "[data-wave-toolbar] [data-action=autopick]"
 
 for (const size of [
-  { width: 1280, height: 800, columns: "1" },
-  { width: 1920, height: 1080, columns: "2" },
+  { width: 1280, height: 800 },
+  { width: 1920, height: 1080 },
 ]) {
   test(`自動挑選 at ${size.width} px shows 地圖 on the left and 4 定位 in the inspector as it is sent`, async ({
     page,
   }) => {
     await tallInspector(page, size)
-    await expect(inspector(page)).toHaveAttribute("data-columns", size.columns)
     expect(await commandsOf(page, "auto_pick")).toEqual([])
 
     await page.locator(AUTO_PICK).click()
@@ -518,7 +515,7 @@ for (const size of [
       .toEqual({ collapsed: "false", tab: "map" })
     await expect(page.locator("[data-left-panel] [data-map]")).toBeVisible()
     await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
-    // 4 定位 opens and shows, in the second column with two; the other
+    // 4 定位 opens and scrolls into view in the one column; the other
     // sections and the event lists stay as the user left them.
     expect(await folds(page)).toEqual({
       summary: "true",
@@ -528,13 +525,7 @@ for (const size of [
     })
     expect(await listsOpen(page)).toBe("true")
     await expect.poll(() => inScrollView(page, "locate")).toBe(true)
-    if (size.columns === "2") {
-      await expect(
-        panel(page).locator(
-          "[data-review-column='1'] [data-review-section=locate]"
-        )
-      ).toHaveCount(1)
-    }
+    await assertOneColumn(page, 340)
     await assertShellLayout(page)
 
     // The user goes back to 資料 and folds 4 定位; the job's picks land and
@@ -665,10 +656,8 @@ for (const width of [1280, 1680, 1920]) {
           },
         })
       )
-      await expect(inspector(page)).toHaveAttribute(
-        "data-columns",
-        width >= 1680 ? "2" : "1"
-      )
+      // One column at every width.
+      await assertOneColumn(page, 340)
       await expect(
         section(page, "locate").locator("[data-stale=origin]")
       ).toBeVisible()

@@ -88,7 +88,7 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
 7. **自動挑選 switches the review desk to 地圖 and 4 定位 (2026-12-17).** When the user starts
    an automatic pick in the review desk (whenever that window sends `auto_pick`), the left
    panel unfolds on 地圖 and the inspector unfolds with 4 定位 open and scrolled into view
-   (in the second column at ≥ 1680 px); the other sections keep their folds. The switch
+   (in its one column, decision 10); the other sections keep their folds. The switch
    comes with the command, not with the result. It is the user's own action, so it is a
    decided exception to "nothing reorganises itself" (phase 5), like the review hand-off.
    A location result still switches nothing, a first pick unfolds nothing, and the live
@@ -96,9 +96,10 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    `src/state/workspace.ts`; e2e `inspector.spec.ts`).
 8. **2 規模 right under 1 摘要 (2026-12-17).** The inspector's order is now 1 摘要,
    2 規模, 3 挑選, 4 定位: the magnitude is read with the summary, before the work on picks and
-   location. Two columns keep their places (摘要 over 規模 beside 挑選 over 定位) and now
-   number in reading order; one column moves 規模 up under 摘要 (`REVIEW_SECTIONS`,
-   `src/panes/reviewLayout.ts`). This supersedes the order in result 7c below.
+   location. Two columns kept their places (摘要 over 規模 beside 挑選 over 定位) and numbered
+   in reading order (the two columns superseded by decision 10); one column moves 規模 up
+   under 摘要 (`REVIEW_SECTIONS`, `src/panes/reviewLayout.ts`). This supersedes the order in
+   result 7c below.
 9. **Four phase colours, one set of rules for both windows (2026-12-17).** Theoretical P,
    theoretical S, picked P and picked S each get their own colour: picked P blue
    (`--phase-p`, unchanged), picked S purple (`--phase-s`, unchanged), theoretical P teal
@@ -113,6 +114,16 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    circles keep the picked colours: their radii come from the picks' observed times.
    *Rejected:* keeping the dash as the only difference between theoretical and picked
    (decision 2): the user asked for the four to differ in colour.
+10. **The review inspector is always one column (2026-12-17).** At every window width the
+    inspector's four sections stand one under another in one column that scrolls, 1 摘要,
+    2 規模, 3 挑選, 4 定位 (`REVIEW_SECTIONS`), with the event lists at its foot, and the
+    right column keeps the user's stored width (`rightWidthPx`, 280–720 px). The two columns
+    from a 1680 px window on (1 摘要 + 2 規模 beside 3 挑選 + 4 定位, the column at least
+    600 px wide) are gone with their code (`reviewColumnCount`, `reviewColumns`,
+    `TWO_COLUMN_*`, `data-columns`). 自動挑選 still opens 4 定位 and scrolls it into view
+    (decision 7). This supersedes the two columns of result 7c and decision 8's two-column
+    sentence. *Rejected:* keeping two columns on wide windows: the user asked for one
+    column that scrolls, the right column's sections under the left one's.
 
 ## 3. Information architecture
 
@@ -161,8 +172,9 @@ user changes them, and their widths persist (phase 5).
   03:42:50–03:45:50; click to change; shows fetch progress) │ `⌘G` │ `⟲ ⟳` │ `儲存 ⌘S`.
 - **Left `資料 │ 測站 │ 地圖`:** the history query (time and stations) and file import move from
   the top bar into 資料; 測站 is sorted by epicentral distance.
-- **Right: review inspector,** four numbered sections, 1 摘要, 2 規模, 3 挑選, 4 定位. At
-  ≥ 1680 px it becomes two columns (1 摘要 + 2 規模 beside 3 挑選 + 4 定位): no sub-tabs.
+- **Right: review inspector,** four numbered sections, 1 摘要, 2 規模, 3 挑選, 4 定位, one
+  under another in one column that scrolls, at every window width (decision 10): no
+  sub-tabs.
 
 ```
  alert banner [審閱 ⏎] ───┐
@@ -443,11 +455,11 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   `src/state/review.ts`. Channels sort by epicentral distance once an origin exists. E2e:
   a11y, history, review, shell.
 - **Result (7c):** the review desk's right column is the inspector: 1 摘要, 2 挑選, 3 定位,
-  4 規模 in a fixed order, no sub-tabs, two columns at ≥ 1680 px (`src/panes/reviewLayout.ts`),
-  the event lists folded at its foot. Folds are the window's `eventPanel.open`. EventPane no
-  longer picks a sub-tab, a first pick no longer unfolds the column, and a new location moves
-  the map camera (`focusMap`) instead of switching the left panel to 地圖. E2e: inspector
-  (new), event, picks, job, catalog, workspace, shell, a11y.
+  4 規模 in a fixed order, no sub-tabs, two columns at ≥ 1680 px (`src/panes/reviewLayout.ts`;
+  one column since decision 10), the event lists folded at its foot. Folds are the window's
+  `eventPanel.open`. EventPane no longer picks a sub-tab, a first pick no longer unfolds the
+  column, and a new location moves the map camera (`focusMap`) instead of switching the left
+  panel to 地圖. E2e: inspector (new), event, picks, job, catalog, workspace, shell, a11y.
 - **Result (7e1):** an event row click (live 自動, 目錄, 已存; the review desk's 本次偵測, 目錄,
   已儲存) points the map's camera (`focusMap`) and leaves the left tab and its fold; only
   explicit map actions (the banner's 地圖, menus) still switch (`showOnMap`). A saved event
@@ -485,10 +497,10 @@ Order: 1 → 3 and 2 → 4 (3 ∥ 4) → 5 → 6 ∥ 7 → 8 ∥ 9; phase 0 coul
   merges `TimePickerField` and `HistoryTimePicker`, 24 h ISO, `-10m` and `now` through
   `src/state/timeparse.ts`, no native date or time inputs, ⌘G in the live window too)*; a 儀器響應
   Settings tab on `src/shell/ResponsesSettings.tsx`, which `src/shell/AnalysisWindow.tsx` links
-  to; `src/panes/EventPane.tsx` (numbered sections, two columns at ≥ 1680 px, both panels
-  expanded when opened from a review action). The automatic sub-tab choice in `EventPane` and
-  the unfold-on-first-pick in `EventEffects` (`src/App.tsx`) go away. New locale keys only
-  under `review.*`.
+  to; `src/panes/EventPane.tsx` (numbered sections, two columns at ≥ 1680 px, one since
+  decision 10; both panels expanded when opened from a review action). The automatic sub-tab
+  choice in `EventPane` and the unfold-on-first-pick in `EventEffects` (`src/App.tsx`) go
+  away. New locale keys only under `review.*`.
 - **Acceptance:** a history query within 3 actions of opening the manual window; `TimeField`
   accepts every format in DESIGN.md (vitest); one response-import implementation.
 - **E2e to update:** history, settings (responses tab), shell (time field), workspace (manual

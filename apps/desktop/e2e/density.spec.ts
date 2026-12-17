@@ -545,12 +545,8 @@ for (const density of DENSITIES) {
         )
         await pushEventView(page, INSPECTOR_EVENT)
         const panel = page.locator("[data-event-panel]")
-        const inspector = panel.locator("[data-review-inspector]")
-        await expect(inspector).toHaveAttribute(
-          "data-columns",
-          size.width >= 1680 ? "2" : "1"
-        )
-        // Every section open (two columns put 2 規模 under 1 摘要).
+        await expect(panel.locator("[data-review-inspector]")).toBeVisible()
+        // Every section open.
         expect(
           await panel
             .locator("[data-review-section]")
@@ -582,6 +578,16 @@ for (const density of DENSITIES) {
             "[data-review-section=magnitude] [data-magnitudes] [data-magnitude]"
           )
         ).toHaveCount(1)
+        // One column at every size: the four sections share one left edge.
+        expect(
+          new Set(
+            await panel
+              .locator("[data-review-section]")
+              .evaluateAll((nodes) =>
+                nodes.map((node) => node.getBoundingClientRect().left)
+              )
+          ).size
+        ).toBe(1)
         await expectInspectorFits(page, want)
         const name = `inspector-${density}-${size.width}-${theme}`
         await page.screenshot({ path: `${shots}/${name}.png` })

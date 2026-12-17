@@ -62,9 +62,8 @@ import type { EventSection } from "@/state/workspace.ts"
 import { cn } from "cn"
 import {
   revealScrollTop,
-  reviewColumns,
+  REVIEW_SECTIONS,
   sectionNumber,
-  type ReviewColumnCount,
   type ReviewSection,
 } from "./reviewLayout.ts"
 
@@ -98,15 +97,15 @@ const SECTION_TITLE: Record<ReviewSection, string> = {
  *   2 規模: 計算規模, the magnitudes, focal mechanism and waveform fit;
  *   3 挑選: the picks table with undo/redo and the auto-pick method;
  *   4 定位: the velocity model, 重新定位, the stale banner, details, arrivals.
- * Always in this order and all at once, scrolling together, in one column
- * or, with `columns` 2, 1 + 2 beside 3 + 4. Under them, at the bottom of the
+ * Always in this order and all at once, one under another in one column
+ * that scrolls, at every window width. Under them, at the bottom of the
  * column with their own scrolling, the event lists (the workspace's events,
  * 本次偵測, 目錄, 已儲存). Each folds by its header; the folds are the
  * workspace's `eventPanel.open` and change only on the user's click, or
  * when the user starts an automatic pick (4 定位 opens and scrolls into
  * view: `showAutoPickLayout`, `inspectorReveal`).
  */
-export function EventPane({ columns }: { columns: ReviewColumnCount }) {
+export function EventPane() {
   const { t } = useLocale()
   const actions = useActions()
   const events = useEventActions()
@@ -123,8 +122,8 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
   const scrollRef = useRef<HTMLDivElement>(null)
 
   // A one-shot request to show a section (an auto-pick's 4 定位): once it is
-  // drawn open, scroll it into view, in whichever column it sits, and mark
-  // the request done so a later remount does not scroll again.
+  // drawn open, scroll it into view and mark the request done so a later
+  // remount does not scroll again.
   useLayoutEffect(() => {
     if (reveal === null) {
       return
@@ -248,7 +247,6 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
     <div
       data-panel="event"
       data-review-inspector
-      data-columns={columns}
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-panel"
     >
       {/* Header: save state, event switcher, exit, menu, fold */}
@@ -363,16 +361,8 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
         data-scroll
         className="min-h-0 flex-1 overflow-y-auto"
       >
-        <div className={cn(columns === 2 && "grid grid-cols-2")}>
-          {reviewColumns(columns).map((ids, index) => (
-            <div
-              key={ids.join(" ")}
-              data-review-column={index}
-              className={cn("flex min-w-0 flex-col", index > 0 && "border-l")}
-            >
-              {ids.map(section)}
-            </div>
-          ))}
+        <div className="flex min-w-0 flex-col">
+          {REVIEW_SECTIONS.map(section)}
         </div>
       </div>
 

@@ -22,11 +22,6 @@ import { cn } from "cn"
 import { EventPane } from "./EventPane.tsx"
 import { EventSummarySlot } from "./EventSummaryCard.tsx"
 import type { EventGroup } from "./eventSummary.ts"
-import {
-  reviewColumnWidth,
-  reviewWidthLimits,
-  useReviewColumnCount,
-} from "./reviewLayout.ts"
 
 const WIDTH = { ...RIGHT_WIDTH, edge: "left" } as const
 
@@ -173,9 +168,9 @@ function LiveRightColumn() {
 
 /**
  * The review desk's column (docs/UI_REDESIGN.md 3.2): the review inspector
- * (`EventPane`), four numbered sections and the event lists, no tabs. From a
- * 1680 px window on it has two columns and is at least `TWO_COLUMN_MIN_PX`
- * wide; the stored width stays the user's. Folded, a 28 px rail.
+ * (`EventPane`), four numbered sections in one scrolling column and the
+ * event lists, no tabs, at the stored width at every window width. Folded,
+ * a 28 px rail.
  */
 function ManualRightColumn() {
   const { t } = useLocale()
@@ -183,11 +178,9 @@ function ManualRightColumn() {
   const collapsed = useWorkspace((state) => state.eventPanel.collapsed)
   // A primitive: the event view is a new object on every event notice.
   const dirty = useSessionSelector((state) => state.event?.dirty ?? false)
-  const stored = useWorkspace((state) => state.rightWidthPx)
-  const columns = useReviewColumnCount()
-  const width = reviewColumnWidth(columns, stored)
+  const width = useWorkspace((state) => state.rightWidthPx)
   const { panelRef, dragging, handle } = useSideWidth(
-    { ...reviewWidthLimits(columns), edge: "left" },
+    WIDTH,
     width,
     actions.setRightWidth
   )
@@ -250,7 +243,7 @@ function ManualRightColumn() {
         )}
         {...handle}
       />
-      <EventPane columns={columns} />
+      <EventPane />
     </aside>
   )
 }

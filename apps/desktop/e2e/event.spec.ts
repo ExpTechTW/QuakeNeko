@@ -53,7 +53,7 @@ import {
  * numbered sections (1 摘要 · 2 規模 · 3 挑選 · 4 定位, then the event lists),
  * the origin card with its reference line and stale banners, the locate
  * settings, running jobs, and the event load that replaces the wave rows.
- * e2e/inspector.spec.ts covers the sections' order, columns and folds.
+ * e2e/inspector.spec.ts covers the sections' order, the one column and the folds.
  *
  * Picks are edited, events listed and locating runs by itself in the manual
  * window only (79ac7c9, 1853d34); the live window has no tabs: its 事件
