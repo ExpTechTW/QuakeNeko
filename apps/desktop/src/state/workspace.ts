@@ -210,6 +210,12 @@ export interface WorkspaceState {
     | { lat: number; lon: number; seq: number }
     | { reset: true; seq: number }
     | null
+  /**
+   * A one-shot request for the review inspector to scroll a section into
+   * view (`revealSection`); `seq` makes repeats distinct. The inspector
+   * clears it once it has scrolled (`clearReveal`). Not persisted.
+   */
+  inspectorReveal: { section: EventSection; seq: number } | null
 }
 
 export const HISTORY_MAX = 50
@@ -280,6 +286,7 @@ export function defaultWorkspace(): WorkspaceState {
     autoSeen: {},
     modal: null,
     mapFocus: null,
+    inspectorReveal: null,
   }
 }
 
@@ -1052,6 +1059,46 @@ function openLog(state: WorkspaceState): WorkspaceState {
   return setLeft(state, { tab: "log", collapsed: false })
 }
 
+/**
+ * Unfolds the event column and `section`, and asks the review inspector to
+ * scroll the section into view once it is drawn. The other sections keep
+ * their folds.
+ */
+function revealSection(
+  state: WorkspaceState,
+  section: EventSection
+): WorkspaceState {
+  const shown = setEventPanel(state, {
+    collapsed: false,
+    open: { [section]: true },
+  })
+  return {
+    ...shown,
+    inspectorReveal: { section, seq: (state.inspectorReveal?.seq ?? 0) + 1 },
+  }
+}
+
+/** The inspector has scrolled for request `seq`: the request is done. */
+function clearReveal(state: WorkspaceState, seq: number): WorkspaceState {
+  return state.inspectorReveal?.seq === seq
+    ? { ...state, inspectorReveal: null }
+    : state
+}
+
+/**
+ * The review desk's layout once the user starts an automatic pick
+ * (docs/UI_REDESIGN.md, decision 7): the left panel unfolded on 地圖, the
+ * inspector unfolded with 3 定位 open and scrolled into view; the other
+ * sections keep their folds. The user's own action, so a decided exception
+ * to "nothing reorganises itself" (docs/DESIGN.md, principle 5).
+ */
+function showAutoPickLayout(state: WorkspaceState): WorkspaceState {
+  return revealSection(
+    setLeft(state, { tab: "map", collapsed: false }),
+    "locate"
+  )
+}
+
 export const actions = {
   addRows,
   removeRows,
@@ -1094,6 +1141,9 @@ export const actions = {
   resetMapFocus,
   showOnMap,
   openLog,
+  revealSection,
+  clearReveal,
+  showAutoPickLayout,
 }
 
 type Actions = typeof actions

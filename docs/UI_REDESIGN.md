@@ -84,6 +84,15 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    The explicit `重新定位` locates at once and ends the wait. *Rejected:* locating on the
    first edit with a rate limit (the analyst often edits several picks in a row), and
    dropping automatic relocation.
+7. **自動挑選 switches the review desk to 地圖 and 3 定位 (2026-12-17).** When the user starts
+   an automatic pick in the review desk (whenever that window sends `auto_pick`), the left
+   panel unfolds on 地圖 and the inspector unfolds with 3 定位 open and scrolled into view
+   (in the second column at ≥ 1680 px); the other sections keep their folds. The switch
+   comes with the command, not with the result. It is the user's own action, so it is a
+   decided exception to "nothing reorganises itself" (phase 5), like the review hand-off.
+   A location result still switches nothing, a first pick unfolds nothing, and the live
+   window and the monitor's automatic picking change no layout (`showAutoPickLayout`,
+   `src/state/workspace.ts`; e2e `inspector.spec.ts`).
 
 ## 3. Information architecture
 

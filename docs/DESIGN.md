@@ -41,7 +41,10 @@ is at `26d794d` (redesign phases 0–7 done); each later phase updates it.
    a finished location in a manual window only points the map's camera at it: the left
    tab and its fold stay, and 地圖 shows the location when the user opens it (phase 7c).
    A review hand-off is the user's action: it opens both of the review desk's side panels,
-   the left one on 資料 (phase 7b).
+   the left one on 資料 (phase 7b). So is starting 自動挑選 in the review desk: it shows
+   地圖 on the left and 3 定位 in the inspector (docs/UI_REDESIGN.md decision 7; see
+   *Right column, manual window*); the job's picks and the location that follows still
+   switch nothing.
 6. **Dense and quiet.** 12 px text, monospaced numbers, 1 px lines, no shadows except
    modals and menus, colour carries meaning only.
 7. **State is always visible, and only true state.** A long task shows its stage and
@@ -400,7 +403,7 @@ Its 測站 tab once the current event has an origin, and the inspector from a 16
   current event has unsaved edits. Widths, tabs and folds are the workspace's
   (`leftWidthPx`, `rightWidthPx`, `left`, `eventPanel`), persisted in the live window only;
   only the user changes them, a review hand-off (which unfolds the desk's two panels)
-  included. With two inspector columns the review desk draws its right column at least
+  and 自動挑選 in the review desk (地圖 on the left, 3 定位 on the right) included. With two inspector columns the review desk draws its right column at least
   600 px wide and keeps the stored width.
 - Keys go to the active pane (`activePane`); in these windows that is always the wave pane.
 
@@ -539,7 +542,7 @@ windows:
 | live / fit | live window: `● 即時` while following now, otherwise `回到即時` (`End`); manual window: `完整波形` (zoom to the loaded history or files) |
 | view | segmented `W` `S` `G` `O` = wave, spectra, spectrogram, particle motion for the selected rows, or all rows when none is selected; a scope button `全部` / `已選 n`; mixed = none pressed |
 | filter | menu: 不濾波, 高通 1 Hz, 高通 2 Hz, 帶通 1–10 Hz, 帶通 2–8 Hz, 帶通 0.5–5 Hz, 低通 5 Hz, 自訂… (corners, order, zero phase). The label shows the active filter; `F` toggles between none and the last filter. With spectrogram rows, the dB and palette control follows |
-| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step |
+| pick (manual) | `P` `S` arm a **one-shot** placement (crosshair, `Esc` disarms); `自動挑選`, auto-pick over the current rows and window, solid accent when it is the suggested next step; starting it shows 地圖 and 3 定位 (see *Right column, manual window*) |
 | display | `挑選 ▾` (show the current event's picks or all), `排序 ▾` (測站代碼, 震央距離 (needs an origin), P 到時) |
 | rows | row height `−` `自動` or `n px` `+` (48–360 px, step 16, presets; `display.row_height_px`), channel preset menu `通道 (n) ▾` |
 | legend | `P` `S` `理論 P` `理論 S` in their colours, when picks are shown |
@@ -679,8 +682,8 @@ bottom:
 ### Right column, manual window: the review inspector
 
 No tabs (`ManualRightColumn` in `src/panes/RightColumn.tsx`, `src/panes/EventPane.tsx`,
-docs/UI_REDESIGN.md 3.2). It starts folded; the user or a review hand-off unfolds it, and
-only the user folds it.
+docs/UI_REDESIGN.md 3.2). It starts folded; the user, a review hand-off or 自動挑選 (below)
+unfolds it, and only the user folds it.
 
 - **Header** (30 px): state chip (`空白`; `未儲存`, muted, for an event never saved and not
   changed; `未儲存 ●` once changed; `已儲存` with the file name), a `‹ #n/m ›` switcher when
@@ -724,6 +727,17 @@ only the user folds it.
   `rightWidthPx` is kept for one column); below, one column.
 - **Folds**: the workspace's `eventPanel.open` (`summary`, `picks`, `locate`, `magnitude`,
   and `events` for the lists), per window; no pick, location or job changes them.
+- **自動挑選 switches the desk** (docs/UI_REDESIGN.md decision 7): when this window sends
+  `auto_pick` (the toolbar's button or its `⋯` entry, after the manual-pick confirmation
+  when there is one), the left panel unfolds on 地圖 and the column unfolds with 3 定位 open
+  and scrolled into view in the sections' scrolling, in the second column with two; the
+  other sections and the event lists keep their folds (`showAutoPickLayout`,
+  `src/state/workspace.ts`, applied as the command goes in `useEventActions`,
+  `src/state/provider.tsx`). The inspector scrolls on its one-shot `inspectorReveal`
+  request and clears it, so a later fold and unfold does not scroll again. It happens when
+  the command is sent, not when the job ends: the picks, the location and the magnitudes
+  that follow switch nothing, nor does a cancelled confirmation. The live window and the
+  monitor never send `auto_pick`.
 
 ### Status bar
 
@@ -1085,6 +1099,7 @@ logSeen: number                                     // per window: problemCount 
 modal: null | settings | shortcuts | confirm | confirm_autopick | delete_auto | share_report
      | channel_details
 mapFocus: { lat; lon; seq } | { reset: true; seq } | null
+inspectorReveal: { section; seq } | null            // one-shot: the inspector scrolls a section into view, then clears it
 ```
 
 Panes read the store and the session through hooks (`useWorkspace`, `useSession`,

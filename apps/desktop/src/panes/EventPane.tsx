@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react"
+import { useId, useLayoutEffect, useRef, type ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
 import {
   ChevronDownIcon,
@@ -61,6 +61,7 @@ import {
 import type { EventSection } from "@/state/workspace.ts"
 import { cn } from "cn"
 import {
+  revealScrollTop,
   reviewColumns,
   sectionNumber,
   type ReviewColumnCount,
@@ -101,7 +102,9 @@ const SECTION_TITLE: Record<ReviewSection, string> = {
  * or, with `columns` 2, 1 + 4 beside 2 + 3. Under them, at the bottom of the
  * column with their own scrolling, the event lists (the workspace's events,
  * 本次偵測, 目錄, 已儲存). Each folds by its header; the folds are the
- * workspace's `eventPanel.open` and change only on the user's click.
+ * workspace's `eventPanel.open` and change only on the user's click, or
+ * when the user starts an automatic pick (3 定位 opens and scrolls into
+ * view: `showAutoPickLayout`, `inspectorReveal`).
  */
 export function EventPane({ columns }: { columns: ReviewColumnCount }) {
   const { t } = useLocale()
@@ -112,10 +115,38 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
   const open = useWorkspace((state) => state.eventPanel.open)
+  const reveal = useWorkspace((state) => state.inspectorReveal)
   const hasSavedEvent = useWorkspace(
     (state) => state.savedRows !== null || state.savedWindow !== null
   )
   const view = event ?? WAITING
+  const scrollRef = useRef<HTMLDivElement>(null)
+
+  // A one-shot request to show a section (an auto-pick's 3 定位): once it is
+  // drawn open, scroll it into view, in whichever column it sits, and mark
+  // the request done so a later remount does not scroll again.
+  useLayoutEffect(() => {
+    if (reveal === null) {
+      return
+    }
+    const scroller = scrollRef.current
+    const target = scroller?.querySelector(
+      `[data-review-section="${reveal.section}"]`
+    )
+    if (scroller && target) {
+      const top = scroller.getBoundingClientRect().top + scroller.clientTop
+      const box = target.getBoundingClientRect()
+      scroller.scrollTop = revealScrollTop(
+        {
+          scrollTop: scroller.scrollTop,
+          height: scroller.clientHeight,
+          scrollHeight: scroller.scrollHeight,
+        },
+        { top: box.top - top + scroller.scrollTop, height: box.height }
+      )
+    }
+    actions.clearReveal(reveal.seq)
+  }, [actions, reveal])
 
   const hasOrigin = view.origin !== null
   const eventRows = eventListRows(view)
@@ -327,7 +358,11 @@ export function EventPane({ columns }: { columns: ReviewColumnCount }) {
         </div>
       ) : null}
 
-      <div data-scroll className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        ref={scrollRef}
+        data-scroll
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
         <div className={cn(columns === 2 && "grid grid-cols-2")}>
           {reviewColumns(columns).map((ids, index) => (
             <div

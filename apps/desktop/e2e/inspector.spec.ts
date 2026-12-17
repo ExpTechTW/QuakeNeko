@@ -26,7 +26,9 @@ import { assertShellLayout } from "./helpers-shell.ts"
  * (1 摘要, 2 挑選, 3 定位, 4 規模) and the event lists under them, with no
  * tabs; two columns from a 1680 px window on (src/panes/reviewLayout.ts).
  * The folds are the user's (`eventPanel.open`): no pick, location or job
- * result changes them, and neither unfolds the column.
+ * result changes them, and neither unfolds the column. The one switch is
+ * the user's own: starting 自動挑選 shows 地圖 on the left and 3 定位 in the
+ * inspector (docs/UI_REDESIGN.md, decision 7).
  */
 
 const shots = shotsDir("shots-inspector")
@@ -401,6 +403,208 @@ test("finishing a location switches nothing in the inspector or the left column"
   await settle(page)
   expect(await shape()).toEqual(expected)
   await expect(section(page, "summary")).toContainText("ML4.5")
+})
+
+/** The left panel's fold and selected tab. */
+async function leftPanel(page: Page) {
+  const left = page.locator("[data-left-panel]")
+  return {
+    collapsed: await left.getAttribute("data-panel-collapsed"),
+    tab: await left
+      .locator("[data-tab][aria-selected=true]")
+      .getAttribute("data-tab", { timeout: 1000 })
+      .catch(() => null),
+  }
+}
+
+/** The event lists' fold, at the foot of the inspector. */
+function listsOpen(page: Page): Promise<string | null> {
+  return panel(page).locator("[data-review-events]").getAttribute("data-open")
+}
+
+/**
+ * Whether the section shows inside the inspector's scrolling area: its
+ * header wholly, and of the section as much as the area can hold.
+ */
+function inScrollView(page: Page, id: SectionId): Promise<boolean> {
+  return section(page, id).evaluate((node) => {
+    const scroller = node.closest("[data-scroll]")
+    const header = node.querySelector("h3")
+    if (!scroller || !header) {
+      return false
+    }
+    const view = scroller.getBoundingClientRect()
+    const box = node.getBoundingClientRect()
+    const head = header.getBoundingClientRect()
+    const shown =
+      Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top)
+    return (
+      head.top >= view.top - 1 &&
+      head.bottom <= view.bottom + 1 &&
+      shown >= Math.min(box.height, view.height) - 1
+    )
+  })
+}
+
+/** Thirty AI picks over thirty stations: no manual pick, so no confirmation. */
+const AI_PICKS = Array.from({ length: 30 }, (_, index) =>
+  pick(
+    `TW.S${String(index).padStart(2, "0")}..BHZ`,
+    index % 2 === 0 ? "P" : "S",
+    LIVE_T0 + index,
+    { source: "phasenet", method: "phasenet" }
+  )
+)
+
+/** Ten more workspace events: the event lists fill their 40% of the column. */
+const MORE_EVENTS = Array.from({ length: 10 }, (_, index) =>
+  eventItem(`e${index + 2}`, index + 2, { n_picks: 2, n_stations: 1 })
+)
+
+/** The current event with the AI picks and the workspace's other events. */
+function aiEvent(extra: Parameters<typeof event>[0] = {}) {
+  return event({
+    picks: AI_PICKS,
+    prerequisites: READY,
+    events: MORE_EVENTS,
+    ...extra,
+  })
+}
+
+/**
+ * The review desk on 資料 with a tall inspector: 1 摘要 and 2 挑選 open with
+ * thirty picks, 3 定位 and 4 規模 folded, the event lists open at the foot,
+ * so 3 定位 sits below the sections' scrolling area.
+ */
+async function tallInspector(
+  page: Page,
+  size: { width: number; height: number }
+) {
+  await openManual(page, { size })
+  await pushEvent(page, aiEvent({ origin: origin(), magnitudes: MAGNITUDES }))
+  await expect(section(page, "picks").locator("[data-pick-row]")).toHaveCount(
+    30
+  )
+  await toggle(page, "locate", false)
+  await toggle(page, "magnitude", false)
+  const lists = panel(page).locator("[data-review-events]")
+  await lists.locator("[data-review-toggle]").click()
+  await expect(lists).toHaveAttribute("data-open", "true")
+  expect(await leftPanel(page)).toEqual({ collapsed: "false", tab: "data" })
+  expect(await inScrollView(page, "locate")).toBe(false)
+}
+
+const AUTO_PICK = "[data-wave-toolbar] [data-action=autopick]"
+
+for (const size of [
+  { width: 1280, height: 800, columns: "1" },
+  { width: 1920, height: 1080, columns: "2" },
+]) {
+  test(`自動挑選 at ${size.width} px shows 地圖 on the left and 3 定位 in the inspector as it is sent`, async ({
+    page,
+  }) => {
+    await tallInspector(page, size)
+    await expect(inspector(page)).toHaveAttribute("data-columns", size.columns)
+    expect(await commandsOf(page, "auto_pick")).toEqual([])
+
+    await page.locator(AUTO_PICK).click()
+    await expect
+      .poll(async () => (await commandsOf(page, "auto_pick")).length)
+      .toBe(1)
+    // The engine has not answered (the mock only records the job): the
+    // switch came with the command.
+    await expect
+      .poll(() => leftPanel(page))
+      .toEqual({ collapsed: "false", tab: "map" })
+    await expect(page.locator("[data-left-panel] [data-map]")).toBeVisible()
+    await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
+    // 3 定位 opens and shows, in the second column with two; the other
+    // sections and the event lists stay as the user left them.
+    expect(await folds(page)).toEqual({
+      summary: "true",
+      picks: "true",
+      locate: "true",
+      magnitude: "false",
+    })
+    expect(await listsOpen(page)).toBe("true")
+    await expect.poll(() => inScrollView(page, "locate")).toBe(true)
+    if (size.columns === "2") {
+      await expect(
+        panel(page).locator(
+          "[data-review-column='1'] [data-review-section=locate]"
+        )
+      ).toHaveCount(1)
+    }
+    await assertShellLayout(page)
+
+    // The user goes back to 資料 and folds 3 定位; the job's picks land and
+    // the location runs: neither switches anything.
+    await page.locator("[data-left-panel] [data-tab=data]").click()
+    await toggle(page, "locate", false)
+    await pushEvent(page, aiEvent({ pending: "locating" }))
+    await pushEvent(page, aiEvent({ origin: origin(), magnitudes: MAGNITUDES }))
+    await settle(page)
+    expect(await leftPanel(page)).toEqual({ collapsed: "false", tab: "data" })
+    expect(await folds(page)).toEqual({
+      summary: "true",
+      picks: "true",
+      locate: "false",
+      magnitude: "false",
+    })
+  })
+}
+
+test("自動挑選 unfolds a folded left panel and inspector, also through the manual-pick confirmation", async ({
+  page,
+}) => {
+  await tallInspector(page, { width: 1920, height: 1080 })
+  // A manual pick: 自動挑選 asks first.
+  await pushEvent(
+    page,
+    aiEvent({
+      picks: [...AI_PICKS, pick("TW.NACB..BHZ", "P", LIVE_T0 + 12.345)],
+      origin: origin(),
+    })
+  )
+  await page.locator("[data-left-panel] [data-panel-toggle]").click()
+  await panel(page).locator("[data-event-toggle]").click()
+  await expect(page.locator("[data-left-panel]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "true"
+  )
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+
+  await page.locator(AUTO_PICK).click()
+  const dialog = page.getByRole("dialog", { name: "清除手動挑選並自動挑選" })
+  await expect(dialog).toBeVisible()
+  // Cancelled: nothing sent, nothing switched.
+  await dialog.locator("[data-confirm=cancel]").click()
+  await settle(page)
+  expect(await commandsOf(page, "auto_pick")).toEqual([])
+  await expect(page.locator("[data-left-panel]")).toHaveAttribute(
+    "data-panel-collapsed",
+    "true"
+  )
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "true")
+
+  // Confirmed: the auto-pick goes, and the desk switches.
+  await page.locator(AUTO_PICK).click()
+  await page.locator("[data-confirm=autopick]").click()
+  await expect
+    .poll(async () => (await commandsOf(page, "auto_pick")).length)
+    .toBe(1)
+  await expect
+    .poll(() => leftPanel(page))
+    .toEqual({ collapsed: "false", tab: "map" })
+  await expect(panel(page)).toHaveAttribute("data-panel-collapsed", "false")
+  expect(await folds(page)).toEqual({
+    summary: "true",
+    picks: "true",
+    locate: "true",
+    magnitude: "false",
+  })
+  expect(await listsOpen(page)).toBe("true")
+  await expect.poll(() => inScrollView(page, "locate")).toBe(true)
 })
 
 test("a pick edit after the location shows ⚠ 挑選已變更 in 3 定位, beside 重新定位", async ({

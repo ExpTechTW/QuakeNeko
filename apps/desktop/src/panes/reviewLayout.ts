@@ -76,6 +76,35 @@ export function reviewColumnWidth(
   return clampSideWidth(widthPx, reviewWidthLimits(count))
 }
 
+/** The inspector's scrolling area: offset, visible height, content height (CSS px). */
+export interface ScrollView {
+  scrollTop: number
+  height: number
+  scrollHeight: number
+}
+
+/**
+ * The scroll offset that brings a section (`top` within the scrolled
+ * content, and `height`) into the inspector's view: the same offset when
+ * the section is wholly in view already; otherwise the section's top at
+ * the top of the view, as far as the content scrolls.
+ */
+export function revealScrollTop(
+  view: ScrollView,
+  section: { top: number; height: number }
+): number {
+  // Box edges are fractional; half a pixel is still in view.
+  const slack = 0.5
+  const inView =
+    section.top >= view.scrollTop - slack &&
+    section.top + section.height <= view.scrollTop + view.height + slack
+  if (inView) {
+    return view.scrollTop
+  }
+  const max = Math.max(0, view.scrollHeight - view.height)
+  return Math.min(max, Math.max(0, section.top))
+}
+
 function readCount(): ReviewColumnCount {
   return typeof window === "undefined"
     ? 1

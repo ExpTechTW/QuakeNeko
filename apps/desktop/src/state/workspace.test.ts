@@ -489,6 +489,63 @@ describe("panels and transient state", () => {
     expect(reset.mapFocus).toEqual({ reset: true, seq: 2 })
   })
 
+  it("showAutoPickLayout shows 地圖 and 3 定位, keeping the other folds", () => {
+    const base = defaultWorkspace()
+    const folded = a.setEventPanel(
+      a.setLeft(base, { tab: "data", collapsed: true }),
+      {
+        collapsed: true,
+        open: { summary: false, picks: true, locate: false, events: true },
+      }
+    )
+    const shown = a.showAutoPickLayout(folded)
+    expect(shown.left).toEqual({ tab: "map", collapsed: false })
+    expect(shown.eventPanel).toEqual({
+      ...folded.eventPanel,
+      collapsed: false,
+      open: {
+        summary: false,
+        picks: true,
+        locate: true,
+        magnitude: true,
+        events: true,
+      },
+    })
+    expect(shown.inspectorReveal).toEqual({ section: "locate", seq: 1 })
+    // Nothing else moves: rows, window, map camera, widths.
+    expect(shown.rows).toBe(folded.rows)
+    expect(shown.window).toBe(folded.window)
+    expect(shown.mapFocus).toBeNull()
+    expect(shown.rightWidthPx).toBe(folded.rightWidthPx)
+    // Again: a new request; the layout is already there.
+    const again = a.showAutoPickLayout(shown)
+    expect(again.left).toBe(shown.left)
+    expect(again.eventPanel).toBe(shown.eventPanel)
+    expect(again.inspectorReveal).toEqual({ section: "locate", seq: 2 })
+  })
+
+  it("revealSection asks once; clearReveal ends only the request it names", () => {
+    expect(defaultWorkspace().inspectorReveal).toBeNull()
+    const base = a.setEventPanel(defaultWorkspace(), {
+      collapsed: true,
+      open: { magnitude: false, picks: false },
+    })
+    const asked = a.revealSection(base, "magnitude")
+    expect(asked.eventPanel.collapsed).toBe(false)
+    expect(asked.eventPanel.open).toEqual({
+      ...base.eventPanel.open,
+      magnitude: true,
+    })
+    expect(asked.left).toBe(base.left)
+    expect(asked.inspectorReveal).toEqual({ section: "magnitude", seq: 1 })
+    const next = a.revealSection(asked, "locate")
+    expect(next.inspectorReveal).toEqual({ section: "locate", seq: 2 })
+    // A stale clear leaves the newer request.
+    expect(a.clearReveal(next, 1)).toBe(next)
+    expect(a.clearReveal(next, 2).inspectorReveal).toBeNull()
+    expect(a.clearReveal(base, 1)).toBe(base)
+  })
+
   it("saves user channels on event open, keeps them across event hops, and restores on exit", () => {
     const base = defaultWorkspace()
     const customRows = [

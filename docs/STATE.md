@@ -1219,7 +1219,7 @@ must carry them (the user's requirement), and D28.
 | State | Where | Why it stays local |
 |---|---|---|
 | `qn.boot.v1` | LS | A first-paint cache (3.6), never an owner |
-| `selection`, `anchor`, `window`, `history` (zoom stack), `armed`, `activePane`, `cursor`, `selectedPick`, `modal`, `mapFocus`, `savedRows` / `savedWindow` | memory | Interaction state, per window, short-lived |
+| `selection`, `anchor`, `window`, `history` (zoom stack), `armed`, `activePane`, `cursor`, `selectedPick`, `modal`, `mapFocus`, `inspectorReveal`, `savedRows` / `savedWindow` | memory | Interaction state, per window, short-lived |
 | `rows` and `heli` of manual and helicorder windows | memory | Each window's own view. A new helicorder window seeds from `workspace.heli`; the seed is not a shared fact |
 | Drafts and query results: SourcesSettings `editing` / `isNew` / `testResult` / `verifiedKey` / `originalKey` / `draggingId`; ServerStationsModal `draftSelected` / `initialSelected` / `query` / `filterMode` / `mode` / `openNets` / `stations`; ChannelsTab `query` / `expanded` / `closedSources` / `closedNets` / `serverStreams`; ChannelPresetMenu `open` / `scope` / `spec`; HistoryQueryBar `search` / `pickerOpen` / `startEpoch` / `spanS` / `availableCatalogs`; HistoryStationMap probe and box state; AnalysisWindow `calibration` / `useViewportSpan` / tabs; the backup preview | memory | Uncommitted input, or results for the current view and time window. They can be recomputed, and no other window needs them. A draft becomes a fact only when a command commits it |
 | `ConfigMirror`, `SessionStore`, `FrameStore` | memory | Mirrors of engine state |

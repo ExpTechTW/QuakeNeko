@@ -504,7 +504,16 @@ export function WorkspaceProvider({
   }, [frames, sessions])
 
   const eventActions = useMemo<EventActions>(() => {
+    // The user starts an automatic pick in this review desk: the desk shows
+    // 地圖 and 3 定位 as the command goes (docs/UI_REDESIGN.md, decision 7).
+    // Only here; the monitor picks inside the engine and sends nothing.
+    const sending = (cmd: EventCommand) => {
+      if (mode === "manual" && cmd.type === "auto_pick") {
+        store.actions.showAutoPickLayout()
+      }
+    }
     const command = (cmd: EventCommand) => {
+      sending(cmd)
       void engine.event(cmd).catch(() => undefined)
     }
     const send = (action: ConfirmAction) => {
@@ -577,11 +586,12 @@ export function WorkspaceProvider({
       },
       sequence: async (cmds) => {
         for (const cmd of cmds) {
+          sending(cmd)
           await engine.event(cmd).catch(() => undefined)
         }
       },
     }
-  }, [engine, sessions, store])
+  }, [engine, mode, sessions, store])
 
   const monitor = useMemo<MonitorState>(
     () => ({
