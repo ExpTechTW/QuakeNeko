@@ -239,6 +239,9 @@ fn empty_expired(t1: Epoch, checked_at: Epoch, now: Epoch, limits: &FetchLimits)
 struct Channel {
     buffer: TraceBuffer,
     ledger: Vec<LedgerEntry>,
+    /// End of the latest time the archive answered with nothing. Kept apart
+    /// from the ledger, which a recheck repaints as requested.
+    last_empty_end: Epoch,
 }
 
 impl Channel {
@@ -246,7 +249,33 @@ impl Channel {
         Self {
             buffer: TraceBuffer::new(None),
             ledger: Vec::new(),
+            last_empty_end: f64::NEG_INFINITY,
         }
+    }
+
+    /// Records an empty answer. A piece that touches an empty still inside its
+    /// recheck TTL takes that empty's check time, so a run of empties expires
+    /// and is asked again as one range instead of one sliver a second.
+    fn paint_empty(&mut self, hole: Iv, now: Epoch, limits: &FetchLimits) {
+        let mut checked_at = now;
+        for entry in &self.ledger {
+            if let Kind::Empty { checked_at: c } = entry.kind
+                && now - c < limits.empty_ttl_secs
+                && ((entry.t1 - hole.t0).abs() <= EPS || (entry.t0 - hole.t1).abs() <= EPS)
+            {
+                checked_at = checked_at.min(c);
+            }
+        }
+        self.last_empty_end = self.last_empty_end.max(hole.t1);
+        self.paint(hole, Kind::Empty { checked_at });
+    }
+
+    /// The archive said this channel had nothing in the last
+    /// `empty_near_secs`, and nothing has arrived there since: the station is
+    /// silent, not late.
+    fn is_quiet(&self, held: &[Iv], now: Epoch, limits: &FetchLimits) -> bool {
+        let near = now - limits.empty_near_secs;
+        self.last_empty_end >= near && !held.iter().any(|iv| iv.t1 >= near)
     }
 
     fn clear_overlap(&mut self, cut: Iv) {
@@ -465,8 +494,13 @@ impl ChannelStore {
         };
         let mut cuts = vec![t0, end];
         let mut held = Vec::new();
+        let mut quiet = false;
         if let Some(ch) = self.channels.get(nslc) {
             held = held_intervals(&ch.buffer);
+            quiet = ch.is_quiet(&held, now, &self.policy);
+            if quiet {
+                push_cut(&mut cuts, now - self.policy.empty_near_secs, t0, end);
+            }
             for iv in &held {
                 push_cut(&mut cuts, iv.t0, t0, end);
                 push_cut(&mut cuts, iv.t1, t0, end);
@@ -486,7 +520,7 @@ impl ChannelStore {
             if b - a <= EPS {
                 continue;
             }
-            let state = self.state_at(nslc, &held, (a + b) * 0.5, end, now);
+            let state = self.state_at(nslc, &held, quiet, (a + b) * 0.5, end, now);
             if let Some(last) = spans.last_mut()
                 && last.state == state
                 && (last.t1 - a).abs() <= EPS
@@ -655,6 +689,7 @@ impl ChannelStore {
             }
             self.ingest(trace);
         }
+        let limits = self.policy.clone();
         for nslc in &req.nslcs {
             let got = delivered.get(nslc).cloned().unwrap_or_default();
             let mut uncovered = subtract_all(vec![asked], &got);
@@ -668,7 +703,7 @@ impl ChannelStore {
                 ch.clear_overlap(iv);
             }
             for hole in uncovered {
-                ch.paint(hole, Kind::Empty { checked_at: now });
+                ch.paint_empty(hole, now, &limits);
             }
             self.attempts
                 .remove(&(nslc.clone(), quantize(req.t0), quantize(req.t1)));
@@ -798,14 +833,28 @@ impl ChannelStore {
             .or_insert_with(Channel::new)
     }
 
-    /// The state at `t`; `held` is [`held_intervals`] of the channel's buffer.
-    fn state_at(&self, nslc: &Nslc, held: &[Iv], t: Epoch, end: Epoch, now: Epoch) -> Coverage {
+    /// The state at `t`; `held` is [`held_intervals`] of the channel's buffer,
+    /// `quiet` is [`Channel::is_quiet`].
+    fn state_at(
+        &self,
+        nslc: &Nslc,
+        held: &[Iv],
+        quiet: bool,
+        t: Epoch,
+        end: Epoch,
+        now: Epoch,
+    ) -> Coverage {
         let Some(ch) = self.channels.get(nslc) else {
             return self.tail_or_unknown(nslc, t, end, now, false);
         };
         if held.iter().any(|iv| iv.contains(t)) {
             return Coverage::Held;
         }
+        // A silent station's recent minutes are no data, whatever is in
+        // flight: a recheck, the next slice of the edge, or the live grace
+        // period. Drawing those as loading made the row blink each poll.
+        // A failed read still shows.
+        let quiet_here = quiet && t >= now - self.policy.empty_near_secs;
         for entry in &ch.ledger {
             let Some(iv) = entry.iv() else {
                 continue;
@@ -814,6 +863,7 @@ impl ChannelStore {
                 continue;
             }
             match entry.kind {
+                Kind::Requested { .. } if quiet_here => return Coverage::Empty,
                 Kind::Requested { .. } => return Coverage::Loading,
                 Kind::Failed { .. } => return Coverage::Failed,
                 Kind::Empty { .. } => {
@@ -836,6 +886,9 @@ impl ChannelStore {
             .segments()
             .iter()
             .any(|seg| seg.start < end - EPS && seg.end_exclusive() > t + EPS);
+        if quiet_here {
+            return Coverage::Empty;
+        }
         self.tail_or_unknown(nslc, t, end, now, held_between)
     }
 
@@ -876,8 +929,11 @@ impl ChannelStore {
         };
         let mut blocked = Vec::new();
         let mut non_held_blocked = Vec::new();
+        let mut quiet = false;
         if let Some(ch) = self.channels.get(nslc) {
-            blocked.extend(held_intervals(&ch.buffer));
+            let held = held_intervals(&ch.buffer);
+            quiet = ch.is_quiet(&held, now, limits);
+            blocked.extend(held);
             for entry in &ch.ledger {
                 if entry.blocks(now, limits)
                     && let Some(iv) = entry.iv()
@@ -896,7 +952,8 @@ impl ChannelStore {
             }
         }
         let mut holes = subtract_all(vec![span], &blocked);
-        if self.live.contains(nslc) && t1 >= now - 1e-3 {
+        let live_tail = self.live.contains(nslc) && t1 >= now - 1e-3;
+        if live_tail {
             let grace = Iv {
                 t0: now - limits.live_grace_secs,
                 t1: now,
@@ -913,7 +970,19 @@ impl ChannelStore {
                 })
                 .collect();
         }
-        coalesce_hole_clusters(holes, &non_held_blocked, limits.min_hole_secs)
+        let mut holes = coalesce_hole_clusters(holes, &non_held_blocked, limits.min_hole_secs);
+        if quiet {
+            // A silent station's edge grows a second at a time. Ask for it
+            // with the next recheck of the run behind it (one TTL), not in
+            // two-second slices.
+            let edge = if live_tail {
+                now - limits.live_grace_secs
+            } else {
+                end
+            };
+            holes.retain(|h| h.t1 < edge - 1e-3 || h.len() + EPS >= limits.empty_ttl_secs);
+        }
+        holes
     }
 
     fn protected_intervals(&self, nslc: &Nslc, now: Epoch) -> Vec<Iv> {
@@ -1569,6 +1638,122 @@ mod tests {
                 .coverage(&n, none.t0, none.t1, later)
                 .iter()
                 .all(|s| s.state == Coverage::Empty)
+        );
+    }
+
+    /// Runs a live wall window over a channel that never sends: every poll
+    /// re-requests what the scheduler wants and the archive answers "nothing"
+    /// one second later. Returns the coverage of each second and how many
+    /// requests went out.
+    fn run_silent_wall(
+        store: &mut ChannelStore,
+        z: &Nslc,
+        start: f64,
+        secs: u32,
+    ) -> (Vec<Vec<CoverageSpan>>, usize) {
+        let limits = FetchLimits::default();
+        let mut pending: Vec<(f64, u64)> = Vec::new();
+        let mut frames = Vec::new();
+        let mut asked = 0;
+        for tick in 0..secs {
+            let now = start + f64::from(tick);
+            store.set_visible(vec![window("wall", z.clone(), now - 600.0, now)]);
+            let (due, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(at, _)| *at <= now);
+            pending = rest;
+            for (_, id) in due {
+                store.apply_fetch_reply(id, Vec::new(), now);
+            }
+            for req in store.next_requests(now, &limits) {
+                asked += 1;
+                pending.push((now + 1.0, req.id));
+            }
+            frames.push(store.coverage(z, now - 600.0, now, now));
+        }
+        (frames, asked)
+    }
+
+    #[test]
+    fn a_silent_live_station_is_one_steady_empty_span() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        store.set_live([z.clone()]);
+        let start = 1_000_137.0;
+        let (frames, asked) = run_silent_wall(&mut store, &z, start, 400);
+        // Before the first answer the window is honestly loading.
+        assert!(frames[0].iter().any(|s| s.state == Coverage::Loading));
+        // From the first empty answer on, the whole window, live grace
+        // period included, is one empty span every second: no loading
+        // sliver at the edge, no recheck flashing, no awaiting-live tail.
+        for (tick, spans) in frames.iter().enumerate().skip(1) {
+            let now = start + tick as f64;
+            assert_eq!(spans.len(), 1, "t+{tick}: {spans:?}");
+            assert_eq!(spans[0].state, Coverage::Empty, "t+{tick}: {spans:?}");
+            assert!((spans[0].t0 - (now - 600.0)).abs() < 1e-6 && (spans[0].t1 - now).abs() < 1e-6);
+        }
+        // The empties are rechecked as one run per TTL, and the edge joins
+        // them: a few requests a minute, not one a second.
+        assert!(asked <= 20, "{asked} requests in 400 s");
+        assert!(asked >= 12, "{asked}: the window must still be rechecked");
+    }
+
+    #[test]
+    fn a_failed_recheck_of_a_silent_station_still_shows() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        let limits = FetchLimits::default();
+        let now = 50_000.0;
+        store.set_visible(vec![window("wall", z.clone(), now - 600.0, now)]);
+        for req in store.next_requests(now, &limits) {
+            store.apply_fetch_reply(req.id, Vec::new(), now);
+        }
+        let later = now + limits.empty_ttl_secs;
+        store.set_visible(vec![window("wall", z.clone(), later - 600.0, later)]);
+        let reqs = store.next_requests(later, &limits);
+        assert!(!reqs.is_empty(), "the near-now empty is rechecked");
+        assert!(
+            store
+                .coverage(&z, later - 600.0, later, later)
+                .iter()
+                .all(|s| s.state == Coverage::Empty),
+            "a recheck in flight keeps the silent station's answer on screen"
+        );
+        for req in reqs {
+            store.fetch_finished(req.id, Err(FetchError), later);
+        }
+        assert!(
+            store
+                .coverage(&z, later - 600.0, later, later)
+                .iter()
+                .any(|s| s.state == Coverage::Failed)
+        );
+    }
+
+    #[test]
+    fn a_silent_station_that_sends_again_is_live_again() {
+        let mut store = ChannelStore::new();
+        let z = ch("BHZ");
+        store.set_live([z.clone()]);
+        let start = 2_000_000.0;
+        run_silent_wall(&mut store, &z, start, 120);
+        let now = start + 120.0;
+        store.insert_live(ones(z.clone(), now - 10.0, now - 2.0), now);
+        let spans = store.coverage(&z, now - 600.0, now, now);
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.state == Coverage::Held && (s.t1 - (now - 2.0)).abs() < 1e-6),
+            "{spans:?}"
+        );
+        // Alive again: the empties just behind the new samples may be the
+        // archive lag, and the newest seconds wait for live packets.
+        assert!(
+            spans.iter().any(|s| s.state == Coverage::Loading),
+            "{spans:?}"
+        );
+        assert_eq!(
+            spans.last().map(|s| s.state),
+            Some(Coverage::AwaitingLive),
+            "{spans:?}"
         );
     }
 
