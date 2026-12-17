@@ -858,13 +858,10 @@ test("row menu: settings, view, pick here, move, analysis, helicorder, map, remo
 })
 
 // The row ✕ is gone (e895d88 moved removing to the row menu, tested above),
-// and the helicorder is a window of its own (1853d34), not a top pane.
-// FIXME: a real bug. 524a0ee guards the label's double-click against
-// controls with `closest('button, …, [data-ui="control"]')`, but the label
-// row is itself `data-ui="control"`, so the double-click never opens the
-// helicorder although the row's title still says it does
-// (src/wave/WaveStage.tsx, the row's onDoubleClick).
-test.fixme("a label double-click opens that channel's helicorder window", async ({
+// and the helicorder is a window of its own (1853d34), not a top pane. The
+// label is itself `data-ui="control"` (one Tab stop): only a control inside
+// it keeps the double-click from opening the helicorder.
+test("a label double-click opens that channel's helicorder window", async ({
   page,
 }) => {
   await openWave(page)

@@ -228,12 +228,15 @@ export const RowLabel = memo(function RowLabel({
         ) {
           return
         }
-        if (
-          ev.target instanceof Element &&
-          ev.target.closest(
-            'button, input, select, textarea, [data-ui="control"]'
-          )
-        ) {
+        // A control inside the label keeps its own double-click. The label
+        // is itself `data-ui="control"` (one Tab stop), so it does not count.
+        const control =
+          ev.target instanceof Element
+            ? ev.target.closest(
+                'button, input, select, textarea, [data-ui="control"]'
+              )
+            : null
+        if (control !== null && control !== ev.currentTarget) {
           return
         }
         void engine.openHelicorderWindow(nslc).catch(() => undefined)

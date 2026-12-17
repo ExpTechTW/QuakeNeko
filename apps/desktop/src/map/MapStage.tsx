@@ -6,6 +6,7 @@ import {
   Marker,
   setWorkerUrl,
   type MapMouseEvent,
+  type PaddingOptions,
   type PointLike,
 } from "maplibre-gl"
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url"
@@ -20,7 +21,7 @@ import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import type { Station } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { STATUS_LEVEL_STYLE } from "@/lib/status.ts"
-import { uiFontVar } from "@/lib/uiFont.ts"
+import { canvasFont, uiFontPx, uiFontVar } from "@/lib/uiFont.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
 import { StationMenuItems } from "@/shell/StationMenu.tsx"
 import { HEALTH_LEVELS, healthByStation } from "@/shell/stationHealth.ts"
@@ -88,6 +89,13 @@ const FIT_PADDING = 28
 const STATIONS_FIT_MAX_ZOOM = 6.8
 /** Cap event-mode map auto-fit zoom at 6.8 around the epicentre. */
 const EVENT_FIT_MAX_ZOOM = 6.8
+
+/**
+ * What a fit frames: every station (全部測站, and the fallback when there is
+ * no event to show), or an event's epicentre (the current event's, or the
+ * latest automatic one's).
+ */
+type FitKind = "stations" | "event"
 
 declare global {
   interface Window {
@@ -182,18 +190,82 @@ interface CodeLabel {
 
 /** The code's left edge sits this far right of its dot, centred on it. */
 const CODE_OFFSET_PX = 8
+/** The codes' font family; their size is the `micro` type size. */
+const CODE_FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, monospace'
+/**
+ * A monospace cell's advance in em, for measuring a code where the page has
+ * no canvas to measure it with: SF Mono (`ui-monospace` on macOS) draws
+ * about 0.62 em, Menlo 0.6 em; the wider one keeps the codes on the map.
+ */
+const MONO_ADVANCE_EM = 0.62
+
+/** The text drawn for a station code: the station part of `NET.STA`. */
+function codeText(code: string): string {
+  return code.split(".").at(-1) ?? code
+}
+
+/** The codes of the magnitude stations and the excluded ones are bold. */
+function codeWeight(status: CodeFeature["properties"]["status"]): number {
+  return status === "mag" || status === "anomaly" ? 600 : 400
+}
+
+let measureContext: CanvasRenderingContext2D | null | undefined
+
+/**
+ * The widest of these station codes as the code labels draw it, in CSS px:
+ * measured in the labels' own font (family, the `micro` size now, weight).
+ */
+function widestCodePx(features: readonly CodeFeature[]): number {
+  if (measureContext === undefined) {
+    measureContext = document.createElement("canvas").getContext("2d")
+  }
+  const context = measureContext
+  let widest = 0
+  for (const feature of features) {
+    const text = codeText(feature.properties.code)
+    let width: number
+    if (context) {
+      context.font = canvasFont(
+        "micro",
+        CODE_FONT_FAMILY,
+        codeWeight(feature.properties.status)
+      )
+      width = context.measureText(text).width
+    } else {
+      width = text.length * MONO_ADVANCE_EM * uiFontPx("micro")
+    }
+    widest = Math.max(widest, width)
+  }
+  return widest
+}
+
+/**
+ * The padding of a fit to every station while the codes are drawn: each code
+ * hangs CODE_OFFSET_PX right of its dot, so the right side also leaves room
+ * for that offset and the widest code, and the easternmost codes stay wholly
+ * on the map. A code is centred on its dot's height and starts right of it,
+ * so the top, bottom and left keep the flat padding.
+ */
+function codesFitPadding(features: readonly CodeFeature[]): PaddingOptions {
+  return {
+    top: FIT_PADDING,
+    bottom: FIT_PADDING,
+    left: FIT_PADDING,
+    right: FIT_PADDING + CODE_OFFSET_PX + Math.ceil(widestCodePx(features)),
+  }
+}
 
 function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
   const code = feature.properties.code
   const el = document.createElement("span")
   el.dataset.stationCode = code
   el.dataset.ui = "label"
-  el.textContent = code.split(".").at(-1) ?? code
+  el.textContent = codeText(code)
   el.style.position = "absolute"
   el.style.left = "0"
   el.style.top = "0"
   el.style.pointerEvents = "none"
-  el.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace'
+  el.style.fontFamily = CODE_FONT_FAMILY
   el.style.fontSize = uiFontVar("micro")
   el.style.lineHeight = "1"
   el.style.whiteSpace = "nowrap"
@@ -207,8 +279,9 @@ function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
       : status === "mag" || status === "used"
         ? ink.accent
         : ink.muted
-  if (status === "mag" || status === "anomaly") {
-    el.style.fontWeight = "600"
+  const weight = codeWeight(status)
+  if (weight !== 400) {
+    el.style.fontWeight = String(weight)
   }
   el.style.textShadow = `0 0 2px ${ink.background}, 0 0 2px ${ink.background}, 0 1px 1px ${ink.background}`
   const [lng, lat] = feature.geometry.coordinates
@@ -827,16 +900,27 @@ export function MapStage({
     return () => cancelAnimationFrame(id)
   }, [visible, mapInstance])
 
-  function fit(bounds: Bounds | null, maxZoom = STATIONS_FIT_MAX_ZOOM) {
+  /**
+   * Fits the map to `bounds`. A fit to every station leaves room for the
+   * station codes it draws (codesFitPadding); an event's fit keeps the flat
+   * padding. A hidden map jumps there without resizing.
+   */
+  function fit(bounds: Bounds | null, kind: FitKind, hidden = false) {
     const map = mapRef.current
     if (!map || !bounds) {
       return
     }
-    map.resize()
+    const codes =
+      kind === "stations" && labelsRef.current
+        ? overlaysRef.current.stations.features
+        : []
+    if (!hidden) {
+      map.resize()
+    }
     map.fitBounds(bounds, {
-      padding: FIT_PADDING,
-      maxZoom,
-      duration: reducedMotion() ? 0 : 400,
+      padding: codes.length > 0 ? codesFitPadding(codes) : FIT_PADDING,
+      maxZoom: kind === "stations" ? STATIONS_FIT_MAX_ZOOM : EVENT_FIT_MAX_ZOOM,
+      duration: hidden || reducedMotion() ? 0 : 400,
     })
   }
 
@@ -898,15 +982,12 @@ export function MapStage({
     }
     if (pendingFit.current === "event" && eventBounds) {
       pendingFit.current = "none"
-      fitRef.current(eventBounds, EVENT_FIT_MAX_ZOOM)
+      fitRef.current(eventBounds, "event")
     } else if (pendingFit.current === "latest") {
       const targetBounds = latestAutoBounds ?? allStations
       if (targetBounds) {
         pendingFit.current = "none"
-        fitRef.current(
-          targetBounds,
-          latestAutoBounds ? EVENT_FIT_MAX_ZOOM : STATIONS_FIT_MAX_ZOOM
-        )
+        fitRef.current(targetBounds, latestAutoBounds ? "event" : "stations")
       }
     }
   }, [
@@ -927,15 +1008,15 @@ export function MapStage({
   focusRef.current = focus
   const visibleRef = useRef(visible)
   visibleRef.current = visible
-  const defaultFocusRef = useRef<{ bounds: Bounds | null; maxZoom: number }>({
+  const defaultFocusRef = useRef<{ bounds: Bounds | null; kind: FitKind }>({
     bounds: null,
-    maxZoom: STATIONS_FIT_MAX_ZOOM,
+    kind: "stations",
   })
   defaultFocusRef.current = eventBounds
-    ? { bounds: eventBounds, maxZoom: EVENT_FIT_MAX_ZOOM }
+    ? { bounds: eventBounds, kind: "event" }
     : latestAutoBounds
-      ? { bounds: latestAutoBounds, maxZoom: EVENT_FIT_MAX_ZOOM }
-      : { bounds: allStations, maxZoom: STATIONS_FIT_MAX_ZOOM }
+      ? { bounds: latestAutoBounds, kind: "event" }
+      : { bounds: allStations, kind: "stations" }
   useEffect(() => {
     const map = mapRef.current
     const wanted = focusRef.current
@@ -944,18 +1025,7 @@ export function MapStage({
     }
     if ("reset" in wanted) {
       const target = defaultFocusRef.current
-      if (!target.bounds) {
-        return
-      }
-      if (visibleRef.current) {
-        fitRef.current(target.bounds, target.maxZoom)
-      } else {
-        map.fitBounds(target.bounds, {
-          padding: FIT_PADDING,
-          maxZoom: target.maxZoom,
-          duration: 0,
-        })
-      }
+      fitRef.current(target.bounds, target.kind, !visibleRef.current)
       return
     }
     map.flyTo({
@@ -997,7 +1067,7 @@ export function MapStage({
             size="xs"
             variant="ghost"
             disabled={!allStations}
-            onClick={() => fit(allStations)}
+            onClick={() => fit(allStations, "stations")}
           >
             {t("map.fit_stations")}
           </Button>
@@ -1009,7 +1079,7 @@ export function MapStage({
             size="xs"
             variant="ghost"
             disabled={!target}
-            onClick={() => fit(eventBounds, EVENT_FIT_MAX_ZOOM)}
+            onClick={() => fit(eventBounds, "event")}
           >
             {t("map.fit_event")}
           </Button>

@@ -243,21 +243,28 @@ export function UnassociatedTray({
   defaultOpen?: boolean
 }) {
   const events = useEventActions()
-  // `defaultOpen` applies when the tray first appears, not when it mounts:
-  // the review inspector's 2 挑選 is there before any pick. Then only the
-  // user folds it.
-  const [folded, setFolded] = useState<boolean | null>(null)
+  // The fold held for the current event. `defaultOpen` is taken once, when
+  // the tray first appears for that event, not when it mounts: the review
+  // inspector's 2 挑選 is there, empty, before any pick arrives. Then only
+  // the user's toggle moves it; a later `defaultOpen` (a pick landing in the
+  // table, or the table emptying) does not, since nothing reorganises itself
+  // while the user works (docs/UI_REDESIGN.md, phase 5). Another current
+  // event drops it and takes the default again.
+  const [held, setHeld] = useState<{ id: string; open: boolean } | null>(null)
+  const current = held?.id === event.current_id ? held : null
   const locked = event.pending !== null
   const loose = unassociatedRows(event)
   const count = Math.max(event.unassociated, loose.length)
 
+  if (current === null && count > 0) {
+    setHeld({ id: event.current_id, open: defaultOpen })
+  } else if (current === null && held !== null) {
+    setHeld(null)
+  }
   if (count === 0) {
     return null
   }
-  if (folded === null) {
-    setFolded(!defaultOpen)
-  }
-  const unfolded = folded === null ? defaultOpen : !folded
+  const unfolded = current?.open ?? defaultOpen
 
   return (
     <div className="flex shrink-0 flex-col border-t bg-panel">
@@ -269,7 +276,7 @@ export function UnassociatedTray({
           data-unassociated-toggle
           aria-expanded={unfolded}
           className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-ui-sm text-muted-foreground hover:bg-raised hover:text-foreground"
-          onClick={() => setFolded(unfolded)}
+          onClick={() => setHeld({ id: event.current_id, open: !unfolded })}
         >
           {unfolded ? (
             <ChevronDownIcon className="size-3 shrink-0" />

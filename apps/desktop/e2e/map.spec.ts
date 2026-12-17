@@ -1365,14 +1365,13 @@ for (const item of SIZES) {
     expect((await leaveOffMapCodes(page)).length).toBeGreaterThan(0)
     await assertLayout(page)
 
-    // Fitted to every station, every station dot is on the map. (Codes that
-    // hang past the map's edge are dropped here: see the fixme below.)
+    // Fitted to every station, every station dot and code is on the map.
     await page.locator("[data-map-fit=stations]").click()
     await idle(page)
     await page.waitForTimeout(300)
     await restoreCodes(page)
     expect(await stationsOffMap(page)).toEqual([])
-    await leaveOffMapCodes(page)
+    expect(await leaveOffMapCodes(page)).toEqual([])
     await page.screenshot({
       path: `${shots}/${item.width}-${item.theme}-stations.png`,
     })
@@ -1380,14 +1379,11 @@ for (const item of SIZES) {
   })
 }
 
-// FIXME: 全部測站 fits the station dots with a flat 28 px padding
-// (src/map/MapStage.tsx:85 FIT_PADDING, used by fit() at :698), but every
-// code is drawn 8 px right of its dot (src/map/MapStage.tsx:229) and is about
-// 24 px wide. Since the map moved into the 320 px left panel the fit is bound
-// by the width, so the easternmost codes (HWAB, NACB, LYUB) stick 1-5 px out
-// of the map's right edge and are clipped. In the wide top pane every code
-// stayed on the map after this fit.
-test.fixme("全部測站 leaves every station code wholly on the map", async ({
+// Every code is drawn 8 px right of its dot and is about 25 px wide. In the
+// 320 px left panel the fit is bound by the width, so with a flat padding the
+// easternmost codes (HWAB, NACB, LYUB) stuck 1-5 px out of the map's right
+// edge. 全部測站 pads its right side for the offset and the widest code.
+test("全部測站 leaves every station code wholly on the map", async ({
   page,
 }) => {
   await openMap(page)

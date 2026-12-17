@@ -1338,28 +1338,71 @@ test("未關聯挑選: the count, unfolding the table, a row selects and centres
   await expect(page.locator(`[data-pick-row="${u1.id}"]`)).toBeVisible()
 })
 
-// FIXME: a real bug. PicksTabView gives UnassociatedTray
-// `defaultOpen={rows.length === 0}` (unfold only when 挑選 is empty), but the
-// tray keeps that in `useState` from its first render, and it first renders
-// (as nothing) with the empty view before any pick arrives. So under 挑選 the
-// unassociated picks always start unfolded, even under a table of picks
-// (src/event/PicksSection.tsx, `defaultOpen`; src/event/EventsSection.tsx,
-// UnassociatedTray's `useState(defaultOpen)`).
-test.fixme("under 挑選 the unassociated picks start folded when the table has picks", async ({
+// PicksTabView unfolds the unassociated picks when the tray first appears
+// over an empty 挑選. The tray first renders (as nothing) with the empty view
+// before any pick arrives, so it takes that default when it first shows for
+// the current event. Then only the user moves it: picks landing in 挑選 or
+// leaving it do not (nothing reorganises itself). Another event starts over.
+test("under 挑選 the unassociated picks start folded when the table has picks", async ({
   page,
 }) => {
   await openWorkspace(page)
+  const own = pick(Z, "P", 30)
+  const loose = pick(KMNB, "P", 20, { event_id: null })
+  await pushEvent(page, eventView({ picks: [own], other_picks: [loose] }))
+  await showPicks(page)
+  const toggle = page.locator("[data-event-panel] [data-unassociated-toggle]")
+  const rows = page.locator("[data-event-panel] [data-pick-row]")
+  await expect(toggle).toHaveText("未關聯挑選 1 筆")
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+
+  // The user's unfold holds while the event changes.
+  await toggle.click()
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
   await pushEvent(
     page,
     eventView({
-      picks: [pick(Z, "P", 30)],
-      other_picks: [pick(KMNB, "P", 20, { event_id: null })],
+      revision: 2,
+      picks: [own, pick(Z, "S", 40)],
+      other_picks: [loose],
     })
   )
-  await showPicks(page)
-  const toggle = page.locator("[data-event-panel] [data-unassociated-toggle]")
-  await expect(toggle).toHaveText("未關聯挑選 1 筆")
+  await expect(rows).toHaveCount(2)
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+
+  // Another current event starts from the default again: folded under its
+  // picks. (`own` stays e1's.)
+  const theirs = pick(SSLB, "P", 45, { event_id: "e2" })
+  const view = (revision: number, current: string, picks: EventView["picks"]) =>
+    eventView({
+      revision,
+      current_id: current,
+      picks,
+      other_picks: [own, theirs, loose].filter(
+        (item) => item.event_id !== current
+      ),
+      events: [
+        eventItem("e1", 1, { n_picks: 1 }),
+        eventItem("e2", 2, { n_picks: 1 }),
+      ].filter((item) => item.id !== current),
+    })
+  await pushEvent(page, view(3, "e2", [theirs]))
+  await expect(rows).toHaveCount(1)
   await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  // It keeps its fold when 挑選 empties.
+  await pushEvent(page, view(4, "e2", []))
+  await expect(rows).toHaveCount(0)
+  await expect(page.locator("[data-picks-empty]")).toBeVisible()
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+
+  // An event whose 挑選 is empty when the tray appears starts unfolded, and
+  // keeps that when its first pick lands.
+  await pushEvent(page, view(5, "e3", []))
+  await expect(rows).toHaveCount(0)
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+  await pushEvent(page, view(6, "e3", [pick(SSLB, "S", 50)]))
+  await expect(rows).toHaveCount(1)
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
 })
 
 test("opening from 已儲存, +, and ⌘N send at once while the current event is dirty: nothing is discarded; a 目錄 row asks for its time window", async ({
