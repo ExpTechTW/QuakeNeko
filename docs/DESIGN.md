@@ -88,7 +88,7 @@ scope. It mirrors the live shell's `catalog`, `sources` and `status`; settings r
 they reach every window. It starts with no rows, the left panel open on 資料 and the right
 column folded; each hand-off, the opening one included, unfolds both and shows 資料
 (`ReviewDeskEffects` in `src/shell/ReviewDesk.tsx`, mounted by `AppShell` while the window is
-open). Picks, auto-pick, location (re-run by itself after an edit,
+open). Picks, auto-pick, location (re-run by itself 5 s after the last edit,
 `src/event/useAutoLocate.ts`), magnitudes, save and export happen here. Its layout is not
 persisted. Closing it closes its helicorder windows and drops its engine.
 
@@ -116,7 +116,7 @@ review desk: left panel on 資料 › 歷史, right column unfolded
   ├─ fetches origin − 30 s … + 150 s on the picks' stations (scope chip: 撈取中 42%)
   ├─ the fetch settles (ready or failed) → open_auto_event / open_event (catalogue: data only)
   ├─ 資料's query shows the scope (range, stations): 撈取 fetches it again until the user changes it
-  └─ edit picks → the location re-runs (or 重新定位) → 計算規模 → 儲存 ⌘S
+  └─ edit picks → the location re-runs 5 s after the last edit (or 重新定位 at once) → 計算規模 → 儲存 ⌘S
      (the saved list updates in every window)
 ```
 
@@ -353,7 +353,7 @@ than 1680 px, so one inspector column):
 │                      │                                                                            │   Taiwan H14 1-D ▾         │
 │                      │                                                                            │   [重新定位]               │
 │                      │                                                                            │ ▌挑選已變更，結果可能過時  │
-│                      │                                                                            │   將自動重新定位…          │
+│                      │                                                                            │   5 秒後自動重新定位       │
 │                      │                                                                            │ ▾ 4 規模                   │
 │                      │                                                                            │   [計算規模]               │
 │                      │                                                                            │   ML 3.30 ±0.20 · 6 站     │
@@ -698,8 +698,16 @@ only the user folds it.
   - *2 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo,
     redo and the auto-pick method, and `未關聯挑選 n 筆` under it;
   - *3 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner
-    `挑選已變更，結果可能過時` (with `將自動重新定位…` while the picks allow a location: a pick
-    edit still relocates by itself), the location details and the arrivals;
+    `挑選已變更，結果可能過時`, the location details and the arrivals. A pick edit still
+    relocates by itself, but only after the locate inputs (picks, model, station terms) have
+    stayed unchanged for 5 s: every edit starts the wait again (`LOCATE_SETTLE_MS`,
+    `src/event/autoLocate.ts`), never while a job runs, and never twice for the same inputs
+    (not even after a failed locate). The banner says what really happens: while the
+    picks allow a location, `5 秒後自動重新定位` counting down whole seconds to the real
+    deadline (no spinner: nothing runs yet), then `定位中…` with a spinner only while the
+    engine's locate job runs. Before the first location (first picks, auto-pick) the
+    section shows the same, as `5 秒後自動定位`, where the location will be.
+    `重新定位` locates at once and ends the wait;
   - *4 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit.
 - **Event lists** (`事件清單`, unnumbered, folding like a section, folded in a new manual
   window): at the foot of the column with their own scrolling (at most 40% of the window

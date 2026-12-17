@@ -1,8 +1,13 @@
 import { mkdirSync } from "node:fs"
+import { isDeepStrictEqual } from "node:util"
 
 import { expect, test, type Locator, type Page } from "@playwright/test"
 
-import type { EventView, MockEngine } from "../src/engine/client.ts"
+import type {
+  EventCommand,
+  EventView,
+  MockEngine,
+} from "../src/engine/client.ts"
 import {
   BUSY,
   clock,
@@ -249,6 +254,38 @@ async function solidActions(page: Page): Promise<string[]> {
 /** The last `locate` the page sent. */
 async function lastLocate(page: Page) {
   return (await commandsOf(page, "locate")).at(-1)
+}
+
+/**
+ * How long the review desk waits after the last change of the locate inputs
+ * before it locates by itself (`LOCATE_SETTLE_MS`, src/event/autoLocate.ts).
+ */
+const SETTLE_MS = 5_000
+
+/**
+ * Jumps the page clock (installed with `page.clock.install()` before the
+ * page opens) over the automatic locate's settle until `expected` is the
+ * last `locate` sent: no real 5 s waits.
+ */
+async function settledLocate(page: Page, expected: EventCommand) {
+  await expect
+    .poll(async () => {
+      const last = await lastLocate(page)
+      if (!isDeepStrictEqual(last, expected)) {
+        await page.clock.fastForward(SETTLE_MS)
+      }
+      return last
+    })
+    .toEqual(expected)
+}
+
+/**
+ * Stops the page clock where it is: timers, the automatic locate's and its
+ * countdown's included, run only with `page.clock.runFor`.
+ */
+async function pauseClock(page: Page) {
+  const now = await page.evaluate(() => Date.now())
+  await page.clock.pauseAt(now + 1)
 }
 
 async function menuItem(page: Page, id: string): Promise<Locator> {
@@ -852,13 +889,16 @@ test("at most one action is solid accent: 自動挑選 in the toolbar while ther
 test("locating follows the model and station terms, shows terms for models that have them, and builds 3-D tables inline", async ({
   page,
 }) => {
+  await page.clock.install()
   await openManual(page)
   // Locating runs by itself when the picks allow it and whenever the model
-  // or station terms change, at most once every 5 s (1853d34).
+  // or station terms change, 5 s after the last change (src/event/autoLocate.ts).
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
-  await expect
-    .poll(() => lastLocate(page))
-    .toEqual({ type: "locate", model: "taiwan_h14_1d", station_terms: true })
+  await settledLocate(page, {
+    type: "locate",
+    model: "taiwan_h14_1d",
+    station_terms: true,
+  })
   // The settings are in 3 定位.
   await showSection(page, "locate")
   const model = page.locator("[data-choice=model]")
@@ -869,11 +909,12 @@ test("locating follows the model and station terms, shows terms for models that 
     await page.locator(`[data-choice-item=${value}]`).click()
     await expect(model).toHaveAttribute("data-value", value)
   }
-  const relocated = async (value: string, stationTerms: boolean) => {
-    await expect
-      .poll(() => lastLocate(page), { timeout: 10_000 })
-      .toEqual({ type: "locate", model: value, station_terms: stationTerms })
-  }
+  const relocated = (value: string, stationTerms: boolean) =>
+    settledLocate(page, {
+      type: "locate",
+      model: value,
+      station_terms: stationTerms,
+    })
   await expect(model).toHaveText("台灣 H14 1-D")
   await expect(terms).toBeChecked()
   await expect(tables).toHaveCount(0)
@@ -943,6 +984,7 @@ test("the manual window remembers the velocity model and station terms", async (
       },
     ],
   })
+  await page.clock.install()
   await openManual(page)
   await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
   await showSection(page, "locate")
@@ -950,9 +992,11 @@ test("the manual window remembers the velocity model and station terms", async (
   const terms = page.locator("[data-station-terms]")
   await expect(model).toHaveAttribute("data-value", "taiwan_h14_1d")
   await expect(terms).not.toBeChecked()
-  await expect
-    .poll(() => lastLocate(page))
-    .toEqual({ type: "locate", model: "taiwan_h14_1d", station_terms: false })
+  await settledLocate(page, {
+    type: "locate",
+    model: "taiwan_h14_1d",
+    station_terms: false,
+  })
 
   // A change is a command; the store holds it.
   await model.click()
@@ -978,14 +1022,17 @@ test("the manual window remembers the velocity model and station terms", async (
   await showSection(page, "locate")
   await expect(model).toHaveAttribute("data-value", "tw_ps_h14")
   await expect(terms).toBeChecked()
-  await expect
-    .poll(() => lastLocate(page))
-    .toEqual({ type: "locate", model: "tw_ps_h14", station_terms: true })
+  await settledLocate(page, {
+    type: "locate",
+    model: "tw_ps_h14",
+    station_terms: true,
+  })
 })
 
-test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes are flagged", async ({
+test("stale banners: 挑選已變更 counts down to the automatic relocation, a spinner only while it runs, and stale magnitudes are flagged", async ({
   page,
 }) => {
+  await page.clock.install()
   await openManual(page)
   const located = event({
     picks: PICKS,
@@ -1005,18 +1052,22 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
   )
   expect(await commandsOf(page, "locate")).toEqual([])
 
-  await pushEvent(page, {
-    ...located,
-    origin_stale: true,
-    magnitudes_stale: true,
-  })
+  // Time moves only when the test says, so the countdown reads exactly.
+  await pauseClock(page)
+  const stale = { ...located, origin_stale: true, magnitudes_stale: true }
+  await pushEvent(page, stale)
   // The banner sits in 3 定位, beside 重新定位, not on the origin card.
   const banner = section(page, "locate").locator("[data-stale=origin]")
   await expect(banner).toContainText("挑選已變更，結果可能過時")
   await expect(
     page.locator("[data-origin-hero] [data-stale=origin]")
   ).toHaveCount(0)
-  await expect(banner).toContainText("將自動重新定位…")
+  // The relocation waits for the picks to settle: a countdown from its real
+  // deadline, and no spinner, since nothing runs yet.
+  const waiting = banner.locator("[data-auto-relocate=waiting]")
+  const running = banner.locator("[data-auto-relocate=running]")
+  await expect(waiting).toHaveText("5 秒後自動重新定位")
+  await expect(banner.locator("[data-spinner]")).toHaveCount(0)
   await expect(page.locator("[data-origin]")).toHaveAttribute(
     "data-stale",
     "true"
@@ -1028,9 +1079,18 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
   await expect(page.locator("[data-stale=magnitudes]")).toHaveText(
     "震源或挑選已變更，規模可能過時"
   )
+  expect(await commandsOf(page, "locate")).toEqual([])
+  await page.clock.runFor(SETTLE_MS)
   await expect
     .poll(() => commandsOf(page, "locate"))
     .toEqual([{ type: "locate", model: "taiwan_h14_1d", station_terms: true }])
+  await expect(waiting).toHaveCount(0)
+
+  // While the engine's locate job runs: a spinner and 定位中….
+  await pushEvent(page, { ...stale, pending: "locating" })
+  await expect(running).toHaveText("定位中…")
+  await expect(running.locator("[data-spinner]")).toBeVisible()
+  await expect(waiting).toHaveCount(0)
 
   // When the picks no longer allow a location, it does not promise one.
   await pushEvent(page, {
@@ -1042,7 +1102,10 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
     },
   })
   await expect(banner).toContainText("挑選已變更，結果可能過時")
-  await expect(banner).not.toContainText("將自動重新定位")
+  await expect(banner).not.toContainText("自動重新定位")
+  await expect(running).toHaveCount(0)
+  await page.clock.runFor(SETTLE_MS * 2)
+  expect(await commandsOf(page, "locate")).toHaveLength(1)
 
   // A flag without a result shows no banner.
   await pushEvent(
@@ -1050,6 +1113,91 @@ test("stale banners: 挑選已變更 relocates by itself, and stale magnitudes a
     event({ picks: PICKS, origin_stale: true, magnitudes_stale: true })
   )
   await expect(page.locator(BANNERS)).toHaveCount(0)
+})
+
+// The automatic location waits until the picks have stayed unchanged for
+// 5 s (src/event/autoLocate.ts), so quick edits locate once, after the last;
+// 重新定位 locates at once and ends the wait (docs/UI_REDESIGN.md 2.6).
+test("the first location and a pick edit's relocation come 5 s after the last change, counting down in 3 定位; 重新定位 does not wait", async ({
+  page,
+}) => {
+  await page.clock.install()
+  await openManual(page)
+  const LOCATE = {
+    type: "locate",
+    model: "taiwan_h14_1d",
+    station_terms: true,
+  } as const
+  const locates = () => commandsOf(page, "locate")
+  const unlocated = section(page, "locate").locator("[data-locate-unlocated]")
+  const banner = section(page, "locate").locator("[data-stale=origin]")
+  const waiting = banner.locator("[data-auto-relocate=waiting]")
+  await pauseClock(page)
+
+  // The first picks, no origin yet: 3 定位 counts down to the first location,
+  // without a spinner (nothing runs yet).
+  await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
+  await expect(pickRow(page, "TW.NACB", "P")).toBeVisible()
+  const first = unlocated.locator("[data-auto-relocate=waiting]")
+  await expect(first).toHaveText("5 秒後自動定位")
+  await expect(unlocated.locator("[data-spinner]")).toHaveCount(0)
+  await page.clock.runFor(4_000)
+  await expect(first).toHaveText("1 秒後自動定位")
+  expect(await locates()).toEqual([])
+  await page.clock.runFor(1_000)
+  await expect.poll(locates).toEqual([LOCATE])
+  await expect(unlocated).toHaveCount(0)
+  // While the engine's locate job runs: a spinner and 定位中….
+  await pushEvent(
+    page,
+    event({ picks: PICKS, prerequisites: READY, pending: "locating" })
+  )
+  const running = unlocated.locator("[data-auto-relocate=running]")
+  await expect(running).toHaveText("定位中…")
+  await expect(running.locator("[data-spinner]")).toBeVisible()
+  // The location lands: nothing waits or runs any more.
+  await pushEvent(
+    page,
+    event({ picks: PICKS, prerequisites: READY, origin: origin() })
+  )
+  await expect(unlocated).toHaveCount(0)
+  await expect(banner).toHaveCount(0)
+  await page.clock.runFor(SETTLE_MS * 2)
+  expect(await locates()).toEqual([LOCATE])
+  const edits = async () => (await commandsOf(page, "set_weight")).length
+
+  // The user changes a pick's weight in 2 挑選: nothing locates yet.
+  await pickRow(page, "TW.NACB", "P").locator("[data-weight]").click()
+  await expect.poll(edits).toBe(1)
+  await expect(waiting).toHaveText("5 秒後自動重新定位")
+  await expect(unlocated).toHaveCount(0)
+  await page.clock.runFor(2_000)
+  await expect(waiting).toHaveText("3 秒後自動重新定位")
+
+  // Another edit 2 s later starts the wait again.
+  await pickRow(page, "TW.YULB", "P").locator("[data-weight]").click()
+  await expect.poll(edits).toBe(2)
+  await expect(waiting).toHaveText("5 秒後自動重新定位")
+  await page.clock.runFor(4_000)
+  await expect(waiting).toHaveText("1 秒後自動重新定位")
+  expect(await locates()).toEqual([LOCATE])
+
+  // 5 s after the last edit: exactly one more locate, and the countdown ends.
+  await page.clock.runFor(1_000)
+  await expect.poll(locates).toEqual([LOCATE, LOCATE])
+  await expect(waiting).toHaveCount(0)
+  await page.clock.runFor(SETTLE_MS * 2)
+  expect(await locates()).toHaveLength(2)
+
+  // 重新定位 locates at once and stops the countdown of a newer edit.
+  await pickRow(page, "TW.NACB", "P").locator("[data-weight]").click()
+  await expect.poll(edits).toBe(3)
+  await expect(waiting).toHaveText("5 秒後自動重新定位")
+  await section(page, "locate").locator("[data-action=relocate]").click()
+  await expect.poll(async () => (await locates()).length).toBe(3)
+  await expect(waiting).toHaveCount(0)
+  await page.clock.runFor(SETTLE_MS * 2)
+  expect(await locates()).toHaveLength(3)
 })
 
 test("an unreliable location is flagged in the danger colour", async ({

@@ -75,6 +75,15 @@ detection; per-section backup with a diff; the analysis intensity cards; the log
    removed in `6a0b6e2`). An indeterminate segment only while the total is unknown.
 5. **No backward compatibility.** Settings start from store defaults; a new setting (such as
    `display.density`) gets a default and no migration code.
+6. **Automatic relocation waits for the edits to settle (2026-12-17).** The review desk still
+   relocates by itself after a pick edit (and after auto-pick, a model or a station-terms
+   change), but only once the locate inputs have stayed unchanged for 5 s; every edit
+   restarts the wait, so quick edits locate once, after the last (`LOCATE_SETTLE_MS`,
+   `src/event/autoLocate.ts`). The 3 定位 banner counts down to the real deadline
+   (`5 秒後自動重新定位`) and shows a spinner only while the locate job runs (decision 4).
+   The explicit `重新定位` locates at once and ends the wait. *Rejected:* locating on the
+   first edit with a rate limit (the analyst often edits several picks in a row), and
+   dropping automatic relocation.
 
 ## 3. Information architecture
 

@@ -1,9 +1,29 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { emptyEventView, type PickItem } from "@/engine/client.ts"
-import { locateInputKey, shouldAutoLocate } from "./useAutoLocate.ts"
+import {
+  emptyEventView,
+  type EventCommand,
+  type EventView,
+  type PickItem,
+} from "@/engine/client.ts"
+import {
+  createAutoLocateStore,
+  driveAutoLocate,
+  LOCATE_SETTLE_MS,
+  locateInputKey,
+  locateNow,
+  nextTickMs,
+  secondsLeft,
+  shouldAutoLocate,
+  type AutoLocateStore,
+} from "./autoLocate.ts"
 
-function pick(id: string, sta: string, phase: "P" | "S", time: number): PickItem {
+function pick(
+  id: string,
+  sta: string,
+  phase: "P" | "S",
+  time: number
+): PickItem {
   return {
     id,
     event_id: "e1",
@@ -19,7 +39,7 @@ function pick(id: string, sta: string, phase: "P" | "S", time: number): PickItem
   }
 }
 
-describe("useAutoLocate helpers", () => {
+describe("auto-locate decision", () => {
   it("runs when unlocated event meets prerequisites", () => {
     const ev = emptyEventView({
       current_id: "e1",
@@ -120,5 +140,244 @@ describe("useAutoLocate helpers", () => {
         null
       ).run
     ).toBe(false)
+  })
+})
+
+const MODEL = "taiwan_h14_1d"
+const READY = { locate: null, autopick: null, magnitudes: null }
+
+/** A located event after a pick edit: its origin is stale. */
+function staleEvent(sTime = 110): EventView {
+  return emptyEventView({
+    current_id: "e1",
+    picks: [
+      pick("p1", "KMNB", "P", 100),
+      pick("p2", "NACB", "P", 102),
+      pick("p3", "SSLB", "P", 104),
+      pick("p4", "KMNB", "S", sTime),
+    ],
+    origin: {
+      time: 95,
+      lat: 24,
+      lon: 121,
+      depth_km: 10,
+      rms: 0.1,
+      erh_km: 1,
+      erz_km: 2,
+      gap_deg: 90,
+      dmin_km: 10,
+      quality: "A",
+      quality_fit: "A",
+      quality_geometry: "A",
+      n_stations: 3,
+      n_p: 3,
+      n_s: 1,
+      velocity_model: MODEL,
+      unreliable: false,
+      arrivals: [],
+    },
+    origin_stale: true,
+    prerequisites: READY,
+  })
+}
+
+const LOCATE: EventCommand = {
+  type: "locate",
+  model: MODEL,
+  station_terms: true,
+}
+
+describe("auto-locate settle", () => {
+  let store: AutoLocateStore
+  let sent: EventCommand[]
+  const send = (cmd: EventCommand) => {
+    sent.push(cmd)
+  }
+  const drive = (event: EventView | null, active = true) =>
+    driveAutoLocate(
+      store,
+      { active, event, model: MODEL, stationTerms: true },
+      send
+    )
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    store = createAutoLocateStore()
+    sent = []
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("never locates at once: once, 5 s after the change", () => {
+    const seen: (number | null)[] = []
+    store.subscribe(() => seen.push(store.deadline()))
+    const start = performance.now()
+    drive(staleEvent())
+    expect(sent).toEqual([])
+    expect(store.deadline()).toBe(start + LOCATE_SETTLE_MS)
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS - 1)
+    expect(sent).toEqual([])
+    vi.advanceTimersByTime(1)
+    expect(sent).toEqual([LOCATE])
+    expect(store.deadline()).toBeNull()
+    expect(store.lastAttemptKey()).toBe(
+      locateInputKey(staleEvent(), MODEL, true)
+    )
+    // Listeners hear the deadline come and go.
+    expect(seen).toEqual([start + LOCATE_SETTLE_MS, null])
+  })
+
+  it("a change at 3 s moves the locate to 8 s; the same inputs keep the deadline", () => {
+    const start = performance.now()
+    drive(staleEvent())
+    vi.advanceTimersByTime(1_000)
+    // Another view of the same inputs (a message, a magnitude) waits on.
+    drive({ ...staleEvent(), dirty: true })
+    expect(store.deadline()).toBe(start + LOCATE_SETTLE_MS)
+    vi.advanceTimersByTime(2_000)
+    // t = 3 s: the user moves the S pick.
+    const moved = staleEvent(110.5)
+    drive(moved)
+    expect(store.deadline()).toBe(start + 8_000)
+    vi.advanceTimersByTime(2_000)
+    expect(sent).toEqual([])
+    vi.advanceTimersByTime(2_999)
+    expect(sent).toEqual([])
+    vi.advanceTimersByTime(1)
+    expect(sent).toEqual([LOCATE])
+    expect(performance.now() - start).toBe(8_000)
+    expect(store.lastAttemptKey()).toBe(locateInputKey(moved, MODEL, true))
+  })
+
+  it("waits for nothing while a job runs, and settles again after it when the inputs changed", () => {
+    drive(staleEvent())
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    expect(sent).toEqual([LOCATE])
+
+    // The locate runs; the picks change meanwhile.
+    const moved = staleEvent(111)
+    drive({ ...staleEvent(), pending: "locating" })
+    drive({ ...moved, pending: "locating" })
+    expect(store.deadline()).toBeNull()
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
+    expect(sent).toEqual([LOCATE])
+
+    // The job ends: the changed inputs settle first.
+    const end = performance.now()
+    drive(moved)
+    expect(store.deadline()).toBe(end + LOCATE_SETTLE_MS)
+    expect(sent).toEqual([LOCATE])
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    expect(sent).toEqual([LOCATE, LOCATE])
+
+    // A job that starts while the inputs settle stops the wait.
+    drive(staleEvent(112))
+    vi.advanceTimersByTime(2_000)
+    drive({ ...staleEvent(112), pending: "picking" })
+    expect(store.deadline()).toBeNull()
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
+    expect(sent).toEqual([LOCATE, LOCATE])
+  })
+
+  it("does not locate unchanged inputs again after a failure", () => {
+    drive(staleEvent())
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    expect(sent).toEqual([LOCATE])
+    drive({ ...staleEvent(), pending: "locating" })
+    // The locate failed: the origin is still stale, the inputs the same.
+    drive({
+      ...staleEvent(),
+      message: { key: "event.locate_failed", args: {} },
+    })
+    expect(store.deadline()).toBeNull()
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
+    expect(sent).toEqual([LOCATE])
+  })
+
+  it("重新定位 locates now, cancels the wait, and its inputs are not located again", () => {
+    drive(staleEvent())
+    vi.advanceTimersByTime(2_000)
+    locateNow(store, staleEvent(), MODEL, true, send)
+    expect(sent).toEqual([LOCATE])
+    expect(store.deadline()).toBeNull()
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
+    expect(sent).toEqual([LOCATE])
+    // The views after it (still stale when the locate failed) wait for nothing.
+    drive(staleEvent())
+    expect(store.deadline()).toBeNull()
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
+    expect(sent).toEqual([LOCATE])
+    // A later edit settles as usual.
+    drive(staleEvent(113))
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    expect(sent).toEqual([LOCATE, LOCATE])
+  })
+
+  it("waits for nothing outside manual mode, before the config is ready, or without a reason to locate", () => {
+    drive(staleEvent())
+    drive(staleEvent(), false)
+    expect(store.deadline()).toBeNull()
+    drive(null)
+    drive({ ...staleEvent(), origin_stale: false })
+    expect(store.deadline()).toBeNull()
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
+    expect(sent).toEqual([])
+  })
+
+  it("the first location after auto-pick and a model change settle too", () => {
+    const picked = { ...staleEvent(), origin: null, origin_stale: false }
+    drive(picked)
+    expect(sent).toEqual([])
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    expect(sent).toEqual([LOCATE])
+
+    // The located event; then the user picks another model.
+    const located = { ...staleEvent(), origin_stale: false }
+    drive(located)
+    expect(store.deadline()).toBeNull()
+    driveAutoLocate(
+      store,
+      { active: true, event: located, model: "taiwan_1d", stationTerms: true },
+      send
+    )
+    expect(sent).toHaveLength(1)
+    vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    expect(sent.at(-1)).toEqual({
+      type: "locate",
+      model: "taiwan_1d",
+      station_terms: false,
+    })
+  })
+})
+
+describe("auto-locate countdown", () => {
+  it("shows whole seconds rounded up, at least 1 while it waits", () => {
+    const deadline = 10_000
+    expect(secondsLeft(deadline, 5_000)).toBe(5)
+    expect(secondsLeft(deadline, 5_001)).toBe(5)
+    expect(secondsLeft(deadline, 5_999)).toBe(5)
+    expect(secondsLeft(deadline, 6_000)).toBe(4)
+    expect(secondsLeft(deadline, 9_999)).toBe(1)
+    expect(secondsLeft(deadline, 10_000)).toBe(1)
+    expect(secondsLeft(deadline, 12_000)).toBe(1)
+  })
+
+  it("redraws once per second, when the shown second changes", () => {
+    const deadline = 10_000
+    expect(nextTickMs(deadline, 5_000)).toBe(1_000)
+    expect(nextTickMs(deadline, 5_300)).toBe(700)
+    expect(nextTickMs(deadline, 9_999)).toBe(1)
+    expect(nextTickMs(deadline, 10_000)).toBe(1_000)
+    expect(nextTickMs(deadline, 10_500)).toBe(1_000)
+    // Each tick lands where `secondsLeft` steps down.
+    let now = 5_300
+    const shown: number[] = [secondsLeft(deadline, now)]
+    while (now < deadline) {
+      now += nextTickMs(deadline, now)
+      shown.push(secondsLeft(deadline, now))
+    }
+    expect(shown).toEqual([5, 4, 3, 2, 1, 1])
   })
 })

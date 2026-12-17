@@ -28,12 +28,14 @@ import {
   hasStationTerms,
   modelChoices,
   modelLabel,
+  runningSection,
   staleBanners,
   TABLE_MODEL,
   type Section,
   type Translate,
 } from "./panel.ts"
 import { useFocusPick } from "./PicksSection.tsx"
+import { useAutoLocateCountdown } from "./useAutoLocate.ts"
 
 function latText(value: number | null): string {
   if (value === null || !Number.isFinite(value)) {
@@ -67,8 +69,49 @@ function qualityBadgeClass(quality: string | null): string {
 }
 
 /**
- * `挑選已變更，結果可能過時` after a pick edit, with `將自動重新定位…` while the
- * picks still allow a location. Nothing when the origin is not stale.
+ * What the automatic locate really does (src/event/autoLocate.ts): `text`
+ * (`5 秒後自動重新定位`) counting down to its deadline while the inputs
+ * settle, `定位中…` with a spinner while the engine's locate job runs, else
+ * nothing.
+ */
+function AutoLocateStatus({
+  running,
+  seconds,
+  text,
+  t,
+}: {
+  running: boolean
+  seconds: number | null
+  text: string
+  t: Translate
+}) {
+  if (running) {
+    return (
+      <span
+        data-auto-relocate="running"
+        className="inline-flex shrink-0 items-center gap-1 text-micro text-accent"
+      >
+        <Spinner className="size-2.5 shrink-0" />
+        <span>{t("event.auto_locating")}</span>
+      </span>
+    )
+  }
+  if (seconds === null) {
+    return null
+  }
+  return (
+    <span
+      data-auto-relocate="waiting"
+      className="shrink-0 text-micro text-accent tabular-nums"
+    >
+      {fill(text, { seconds: String(seconds) })}
+    </span>
+  )
+}
+
+/**
+ * `挑選已變更，結果可能過時` after a pick edit, with what the automatic locate
+ * really does (`AutoLocateStatus`). Nothing when the origin is not stale.
  */
 export function OriginStaleBanner({
   event,
@@ -77,18 +120,52 @@ export function OriginStaleBanner({
   event: EventView
   t: Translate
 }) {
+  const seconds = useAutoLocateCountdown()
   if (!staleBanners(event).origin) {
     return null
   }
   return (
     <StaleBanner data="origin" text={t("event.origin_stale")}>
-      {event.prerequisites.locate === null ? (
-        <span className="inline-flex shrink-0 items-center gap-1 text-micro text-accent">
-          <Spinner className="size-2.5 shrink-0" />
-          <span>{t("event.auto_relocate_pending")}</span>
-        </span>
-      ) : null}
+      <AutoLocateStatus
+        running={runningSection(event.pending) === "locate"}
+        seconds={seconds}
+        text={t("event.auto_relocate_in")}
+        t={t}
+      />
     </StaleBanner>
+  )
+}
+
+/**
+ * The first location of an event that has none yet (after the first picks
+ * or an auto-pick), where 3 定位 would show it: `5 秒後自動定位` counting
+ * down while the picks settle, `定位中…` with a spinner while the locate job
+ * runs. Nothing otherwise, and nothing once the event has an origin.
+ */
+export function UnlocatedStatus({
+  event,
+  t,
+}: {
+  event: EventView
+  t: Translate
+}) {
+  const seconds = useAutoLocateCountdown()
+  const running = runningSection(event.pending) === "locate"
+  if (event.origin !== null || (!running && seconds === null)) {
+    return null
+  }
+  return (
+    <div
+      data-locate-unlocated
+      className="flex min-w-0 items-center gap-2 rounded-[3px] border-l-2 border-accent bg-raised py-1 pr-1 pl-2"
+    >
+      <AutoLocateStatus
+        running={running}
+        seconds={seconds}
+        text={t("event.auto_locate_in")}
+        t={t}
+      />
+    </div>
   )
 }
 

@@ -110,8 +110,8 @@ async function openManual(page: Page, locale = "zh-TW") {
 
 /**
  * The types of the event commands sent after the first `from`, without the
- * manual window's automatic `locate` (useAutoLocate runs it, rate-limited,
- * whenever the picks change).
+ * manual window's automatic `locate` (useAutoLocate runs it 5 s after the
+ * picks last changed).
  */
 async function sentSince(page: Page, from: number): Promise<string[]> {
   return (await commandTypes(page))

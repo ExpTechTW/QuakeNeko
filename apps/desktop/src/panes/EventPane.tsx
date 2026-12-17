@@ -18,6 +18,7 @@ import {
   type EventCommand,
   type EventView,
 } from "@/engine/client.ts"
+import { autoLocateStore, locateNow } from "@/event/autoLocate.ts"
 import { MessageLine } from "@/event/controls.tsx"
 import { EventsTabView } from "@/event/EventsSection.tsx"
 import {
@@ -30,6 +31,7 @@ import {
   LocateDetailsCard,
   OriginHeroCard,
   OriginStaleBanner,
+  UnlocatedStatus,
 } from "@/event/LocateSection.tsx"
 import {
   FocalMechanismCard,
@@ -38,7 +40,6 @@ import {
 } from "@/event/MagnitudeSection.tsx"
 import {
   disabledReason,
-  hasStationTerms,
   headerChip,
   runningSection,
   type Section,
@@ -448,8 +449,8 @@ function InspectorSection({
 
 /**
  * 3 定位: the velocity model (with station terms and 3-D tables), 重新定位,
- * the stale banner after a pick edit, then the details and arrivals of the
- * location.
+ * the stale banner after a pick edit (or, before the first location, its
+ * countdown), then the details and arrivals of the location.
  */
 function LocateBody({
   event,
@@ -466,12 +467,12 @@ function LocateBody({
   const locked = event.pending !== null
   const blocked = event.prerequisites.locate
   const reason = disabledReason("locate", event.pending, blocked, t)
+  // Now, not after the automatic locate's settle, which it cancels: the
+  // inputs it sends count as attempted (src/event/autoLocate.ts).
   const relocate = () =>
-    events.command({
-      type: "locate",
-      model,
-      station_terms: hasStationTerms(model) && stationTerms,
-    })
+    locateNow(autoLocateStore, event, model, stationTerms, (cmd) =>
+      events.command(cmd)
+    )
   return (
     <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
       <LocateDetailsCard
@@ -496,6 +497,7 @@ function LocateBody({
         </Button>
       </div>
       <OriginStaleBanner event={event} t={t} />
+      <UnlocatedStatus event={event} t={t} />
       <LocateDetailsCard event={event} t={t} showSolver={false} send={send} />
       {event.origin !== null ? (
         <section className="flex max-h-[40vh] min-w-0 flex-col rounded-[5px] border bg-panel">
