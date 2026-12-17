@@ -4,145 +4,82 @@ use qn_core::{Nslc, Phase, Polarity};
 use qn_engine::{EngineCommand, ExportFormat, MonitorSettings, PickMethod, validate_replay};
 use serde::Deserialize;
 
-/// Event commands the page can send. Pick methods are the two the engine runs.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum EventCommand {
+/// Declares [`EventCommand`], the whitelist of event commands the page can
+/// send, and [`to_engine`]. Every variant listed here maps to the
+/// [`EngineCommand`] variant of the same name with the same fields;
+/// `AutoPick`, whose method is checked, is written out below.
+macro_rules! event_commands {
+    ($($variant:ident $({ $($field:ident: $ty:ty),* $(,)? })?),* $(,)?) => {
+        /// Event commands the page can send. Pick methods are the two the engine runs.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub(crate) enum EventCommand {
+            $($variant $({ $($field: $ty),* })?,)*
+            AutoPick {
+                method: String,
+                channels: Vec<Nslc>,
+                t0: f64,
+                t1: f64,
+            },
+        }
+
+        pub(crate) fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
+            Ok(match cmd {
+                $(EventCommand::$variant $({ $($field),* })? => {
+                    EngineCommand::$variant $({ $($field),* })?
+                })*
+                EventCommand::AutoPick {
+                    method,
+                    channels,
+                    t0,
+                    t1,
+                } => EngineCommand::AutoPick {
+                    method: pick_method(&method)?,
+                    channels,
+                    t0,
+                    t1,
+                },
+            })
+        }
+    };
+}
+
+event_commands! {
     NewEvent,
-    LoadCatalogEvent {
-        id: String,
-    },
-    PlacePick {
-        nslc: Nslc,
-        phase: Phase,
-        time: f64,
-    },
-    MovePick {
-        id: String,
-        time: f64,
-    },
-    SetPhase {
-        id: String,
-        phase: Phase,
-    },
-    SetUncertainty {
-        id: String,
-        uncertainty: f64,
-    },
-    SetPolarity {
-        id: String,
-        polarity: Polarity,
-    },
-    SetWeight {
-        id: String,
-        weight: u8,
-    },
-    DeletePick {
-        id: String,
-    },
-    AssociatePick {
-        id: String,
-    },
-    UnassociatePick {
-        id: String,
-    },
-    SelectEvent {
-        id: String,
-    },
-    RemoveEvent {
-        id: String,
-        keep_picks: bool,
-    },
+    LoadCatalogEvent { id: String },
+    PlacePick { nslc: Nslc, phase: Phase, time: f64 },
+    MovePick { id: String, time: f64 },
+    SetPhase { id: String, phase: Phase },
+    SetUncertainty { id: String, uncertainty: f64 },
+    SetPolarity { id: String, polarity: Polarity },
+    SetWeight { id: String, weight: u8 },
+    DeletePick { id: String },
+    AssociatePick { id: String },
+    UnassociatePick { id: String },
+    SelectEvent { id: String },
+    RemoveEvent { id: String, keep_picks: bool },
     ClearWorkspace,
     Undo,
     Redo,
-    AutoPick {
-        method: String,
-        channels: Vec<Nslc>,
-        t0: f64,
-        t1: f64,
-    },
-    Locate {
-        model: String,
-        station_terms: bool,
-    },
+    Locate { model: String, station_terms: bool },
     ComputeMagnitudes,
     CancelJob,
     BuildTables3d,
     RefreshCatalog,
     SaveEvent,
-    OpenEvent {
-        path: String,
-    },
-    ExportEvent {
-        format: ExportFormat,
-    },
+    OpenEvent { path: String },
+    ExportEvent { format: ExportFormat },
     ListSavedEvents,
-    OpenAutoEvent {
-        id: String,
-    },
+    OpenAutoEvent { id: String },
 }
 
-pub(crate) fn to_engine(cmd: EventCommand) -> Result<EngineCommand, String> {
-    let command = match cmd {
-        EventCommand::NewEvent => EngineCommand::NewEvent,
-        EventCommand::LoadCatalogEvent { id } => EngineCommand::LoadCatalogEvent { id },
-        EventCommand::PlacePick { nslc, phase, time } => {
-            EngineCommand::PlacePick { nslc, phase, time }
-        }
-        EventCommand::MovePick { id, time } => EngineCommand::MovePick { id, time },
-        EventCommand::SetPhase { id, phase } => EngineCommand::SetPhase { id, phase },
-        EventCommand::SetUncertainty { id, uncertainty } => {
-            EngineCommand::SetUncertainty { id, uncertainty }
-        }
-        EventCommand::SetPolarity { id, polarity } => EngineCommand::SetPolarity { id, polarity },
-        EventCommand::SetWeight { id, weight } => EngineCommand::SetWeight { id, weight },
-        EventCommand::DeletePick { id } => EngineCommand::DeletePick { id },
-        EventCommand::AssociatePick { id } => EngineCommand::AssociatePick { id },
-        EventCommand::UnassociatePick { id } => EngineCommand::UnassociatePick { id },
-        EventCommand::SelectEvent { id } => EngineCommand::SelectEvent { id },
-        EventCommand::RemoveEvent { id, keep_picks } => {
-            EngineCommand::RemoveEvent { id, keep_picks }
-        }
-        EventCommand::ClearWorkspace => EngineCommand::ClearWorkspace,
-        EventCommand::Undo => EngineCommand::Undo,
-        EventCommand::Redo => EngineCommand::Redo,
-        EventCommand::AutoPick {
-            method,
-            channels,
-            t0,
-            t1,
-        } => {
-            let method = match method.as_str() {
-                "phasenet" => PickMethod::PhaseNet,
-                "sta_lta" => PickMethod::StaLta,
-                _ => return Err(format!("unknown pick method {method}")),
-            };
-            EngineCommand::AutoPick {
-                method,
-                channels,
-                t0,
-                t1,
-            }
-        }
-        EventCommand::Locate {
-            model,
-            station_terms,
-        } => EngineCommand::Locate {
-            model,
-            station_terms,
-        },
-        EventCommand::ComputeMagnitudes => EngineCommand::ComputeMagnitudes,
-        EventCommand::CancelJob => EngineCommand::CancelJob,
-        EventCommand::BuildTables3d => EngineCommand::BuildTables3d,
-        EventCommand::RefreshCatalog => EngineCommand::RefreshCatalog,
-        EventCommand::SaveEvent => EngineCommand::SaveEvent,
-        EventCommand::OpenEvent { path } => EngineCommand::OpenEvent { path },
-        EventCommand::ExportEvent { format } => EngineCommand::ExportEvent { format },
-        EventCommand::ListSavedEvents => EngineCommand::ListSavedEvents,
-        EventCommand::OpenAutoEvent { id } => EngineCommand::OpenAutoEvent { id },
-    };
-    Ok(command)
+/// The pick methods the engine runs, by the name the page sends.
+fn pick_method(name: &str) -> Result<PickMethod, String> {
+    match name {
+        "phasenet" => Ok(PickMethod::PhaseNet),
+        "sta_lta" => Ok(PickMethod::StaLta),
+        _ => Err(format!("unknown pick method {name}")),
+    }
 }
 
 /// Auto monitor commands (`MonitorCommand` in `src/engine/client.ts`).

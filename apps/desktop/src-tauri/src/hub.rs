@@ -176,7 +176,7 @@ impl ShellHub {
     pub(crate) fn subscribe_events(
         &self,
         label: &str,
-        channel: tauri::ipc::Channel<serde_json::Value>,
+        channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
     ) -> Result<(), String> {
         self.notice_shell_for(label)?
             .subscribe_events(label, channel)
@@ -293,7 +293,7 @@ impl ShellHub {
         files
             .into_iter()
             .map(|(label, shell)| {
-                let dirty = workspace_dirty(lock(&shell.event_notice).as_ref());
+                let dirty = workspace_dirty(shell.retained_notice("event").as_deref());
                 (label, dirty)
             })
             .collect()
@@ -307,13 +307,25 @@ impl ShellHub {
         }
     }
 
-    pub(crate) fn import_mseed_paths(
+    /// Waveform files picked in window `label`, loaded in its engine.
+    pub(crate) fn load_mseed(
         &self,
         label: &str,
         paths: Vec<PathBuf>,
         append: bool,
     ) -> Result<usize, String> {
         self.shell_for(label)?.load_mseed(paths, append)
+    }
+
+    /// `import_mseed_paths` from window `label` (see
+    /// [`Shell::import_mseed_paths`]).
+    pub(crate) fn import_mseed_paths(
+        &self,
+        label: &str,
+        paths: Vec<String>,
+        append: bool,
+    ) -> Result<usize, String> {
+        self.shell_for(label)?.import_mseed_paths(paths, append)
     }
 
     /// A history fetch in window `label`'s engine, of archives named by
@@ -404,10 +416,13 @@ mod tests {
             vec![(label1.clone(), false), (label2.clone(), false)]
         );
 
-        *lock(&file1.event_notice) = Some(json!({"type": "event", "event": {
-            "dirty": false,
-            "events": [{"id": "e1", "dirty": true}],
-        }}));
+        lock(&file1.retained).keep(
+            "event",
+            Arc::new(json!({"type": "event", "event": {
+                "dirty": false,
+                "events": [{"id": "e1", "dirty": true}],
+            }})),
+        );
         let mut desks = hub.manual_desks();
         desks.sort();
         assert_eq!(desks, vec![(label1.clone(), true), (label2.clone(), false)]);
@@ -497,7 +512,8 @@ mod tests {
     }
 
     fn monitor_field(shell: &Shell, field: &str) -> Value {
-        lock(&shell.monitor_notice)
+        shell
+            .retained_notice("monitor")
             .as_ref()
             .map_or(Value::Null, |notice| notice["monitor"][field].clone())
     }
@@ -557,7 +573,7 @@ mod tests {
         assert_eq!(untouched.source, "");
         assert!(untouched.subscribed.is_empty());
         assert!(
-            lock(&manual.monitor_notice).is_none(),
+            manual.retained_notice("monitor").is_none(),
             "a monitor command reached the manual engine"
         );
 
@@ -697,7 +713,7 @@ mod tests {
         assert_eq!(hub.shared.config.view().expect("view").revision, before);
 
         assert!(
-            lock(&manual.monitor_notice).is_none(),
+            manual.retained_notice("monitor").is_none(),
             "a monitor command reached the manual engine"
         );
         hub.shutdown_all();
@@ -842,7 +858,8 @@ mod tests {
     }
 
     fn retained_revision(shell: &Shell) -> Option<u64> {
-        lock(&shell.config_notice)
+        shell
+            .retained_notice("config")
             .as_ref()
             .and_then(|notice| notice["config"]["revision"].as_u64())
     }
@@ -942,8 +959,11 @@ mod tests {
         let (page, rx) = page_channel();
         file.subscribe_events(&label, page)
             .expect("manual subscribes");
-        let notice = rx.recv_timeout(Duration::from_secs(2)).expect("replay");
-        assert_eq!(notice["type"], json!("config"));
+        // Its new engine's first notices (`saved_events`) may reach the page
+        // between the subscription and the replay.
+        let notice = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(2)).ok())
+            .find(|notice| notice["type"] == "config")
+            .expect("replay");
         assert_eq!(notice["config"]["map"]["base"], json!("terrain"));
 
         // An older view, published late, never replaces the retained one.
@@ -1142,13 +1162,17 @@ mod tests {
             )
             .expect_err("the source is gone");
         assert!(err.ends_with("local"), "{err}");
-        assert!(lock(&file.history_notice).is_none(), "nothing was fetched");
+        assert!(
+            file.retained_notice("history").is_none(),
+            "nothing was fetched"
+        );
         hub.shutdown_all();
     }
 
     /// The source status rows of the live shell's last `sources` notice.
     fn source_phases(shell: &Shell) -> Vec<(String, String)> {
-        lock(&shell.sources_notice)
+        shell
+            .retained_notice("sources")
             .as_ref()
             .and_then(|notice| notice["sources"].as_array().cloned())
             .unwrap_or_default()
@@ -1386,9 +1410,11 @@ mod tests {
             ),
         )
         .expect("write the file");
-        hub.import_mseed_paths(&label, vec![path], false)
+        hub.load_mseed(&label, vec![path], false)
             .expect("import the file");
-        wait_for("the file to load", || lock(&file.mseed_notice).is_some());
+        wait_for("the file to load", || {
+            file.retained_notice("mseed_loaded").is_some()
+        });
 
         let report = hub
             .shell_for(&label)
@@ -1422,7 +1448,8 @@ mod tests {
         let hub = smoke_hub();
         spawn_forwarder(&hub.live);
         let state = |shell: &Shell| {
-            lock(&shell.catalog_notice)
+            shell
+                .retained_notice("catalog")
                 .as_ref()
                 .map(|notice| notice["catalog"]["state"].clone())
         };
@@ -1433,8 +1460,8 @@ mod tests {
 
         let (label, file) = hub.create_manual_shell().expect("manual starts");
         assert_eq!(
-            *lock(&file.catalog_notice),
-            *lock(&hub.live.catalog_notice),
+            file.retained_notice("catalog"),
+            hub.live.retained_notice("catalog"),
             "a new manual window starts with the live catalogue"
         );
 
@@ -1503,7 +1530,8 @@ mod tests {
             .subscribe_events("main", main_page)
             .expect("main subscribes");
         let listed = |shell: &Shell| {
-            lock(&shell.saved_notice)
+            shell
+                .retained_notice("saved_events")
                 .as_ref()
                 .and_then(|n| n["items"].as_array().map(Vec::len))
         };
@@ -1557,17 +1585,17 @@ mod tests {
         // Two empty status slots compare equal: wait for the live status
         // first, so the mirror check below cannot pass before it exists.
         wait_for("the live status", || {
-            lock(&hub.live.status_notice)
+            hub.live
+                .retained_notice("status")
                 .as_ref()
                 .is_some_and(|status| status["source"] == json!("P1 local"))
         });
-        let same = |a: &Mutex<Option<Value>>, b: &Mutex<Option<Value>>| *lock(a) == *lock(b);
+        let same = |kind: &str| early.retained_notice(kind) == hub.live.retained_notice(kind);
         wait_for("the early window to mirror sources and status", || {
-            same(&early.sources_notice, &hub.live.sources_notice)
-                && same(&early.status_notice, &hub.live.status_notice)
+            same("sources") && same("status")
         });
         assert!(has_p1(&early));
-        let status = lock(&early.status_notice).clone().expect("status");
+        let status = early.retained_notice("status").expect("status");
         assert_eq!(status["source"], json!("P1 local"), "{status}");
         // Its page got them too.
         let mut kinds = Vec::new();
@@ -1580,7 +1608,7 @@ mod tests {
         // A window opened later starts with them.
         let (_late_label, late) = hub.create_manual_shell().expect("manual starts");
         assert!(has_p1(&late), "a new manual window starts with the sources");
-        assert!(lock(&late.status_notice).is_some());
+        assert!(late.retained_notice("status").is_some());
 
         // A change reaches both.
         hub.live
@@ -1615,7 +1643,7 @@ mod tests {
 
     /// The `lat` of station `id` in `shell`'s last stations notice.
     fn notice_lat(shell: &Shell, id: &str) -> Option<Value> {
-        let notice = lock(&shell.stations_notice).clone()?;
+        let notice = shell.retained_notice("stations")?;
         notice["stations"]
             .as_array()?
             .iter()
@@ -1631,7 +1659,7 @@ mod tests {
         let hub = smoke_hub();
         let (label, file) = hub.create_manual_shell().expect("manual starts");
         let (dir, path) = ascii_file("qzg1", "XQ_QZG1_00_HHZ");
-        hub.import_mseed_paths(&label, vec![path], false)
+        hub.load_mseed(&label, vec![path], false)
             .expect("import the file");
         wait_for("the loaded station", || {
             notice_lat(&file, "QZG1") == Some(Value::Null)
@@ -1676,7 +1704,7 @@ mod tests {
     }
 
     fn retained_responses(shell: &Shell) -> Option<(u64, u64)> {
-        lock(&shell.responses_notice).as_ref().map(|notice| {
+        shell.retained_notice("responses").as_ref().map(|notice| {
             (
                 notice["revision"].as_u64().expect("revision"),
                 notice["summary"]["epoch_count"].as_u64().expect("count"),

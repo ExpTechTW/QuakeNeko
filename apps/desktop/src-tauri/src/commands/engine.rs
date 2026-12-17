@@ -8,9 +8,9 @@ use std::time::Duration;
 use qn_engine::{
     DataSourceConfig, HelicorderSpec, SourceTestResult, ViewportSpec, test_source_connection,
 };
-use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+use super::blocking;
 use crate::audio;
 use crate::hub::ShellHub;
 use crate::intents::EventCommand;
@@ -86,9 +86,7 @@ pub(crate) async fn list_available_stations(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<Vec<qn_engine::AvailableServerStation>, String> {
     let shell = hub.shell_for(window.label())?;
-    tauri::async_runtime::spawn_blocking(move || shell.list_available_stations())
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || shell.list_available_stations()).await?
 }
 
 #[tauri::command]
@@ -111,11 +109,7 @@ pub(crate) fn unsubscribe_channels(
 
 #[tauri::command]
 pub(crate) async fn test_source(source: DataSourceConfig) -> Result<SourceTestResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        test_source_connection(&source, Duration::from_secs(12))
-    })
-    .await
-    .map_err(|err| err.to_string())
+    blocking(move || test_source_connection(&source, Duration::from_secs(12))).await
 }
 
 #[tauri::command]
@@ -132,7 +126,7 @@ pub(crate) fn subscribe_frames(
 pub(crate) fn subscribe_events(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
-    channel: Channel<Value>,
+    channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     hub.subscribe_events(window.label(), channel)
 }

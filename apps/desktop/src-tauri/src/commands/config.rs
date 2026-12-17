@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use qn_engine::{ConfigCommand, ConfigView, EngineCommand};
 
+use super::blocking;
 use crate::hub::ShellHub;
 use crate::shell::Shell;
 
@@ -69,7 +70,5 @@ pub(crate) async fn config_command(
 ) -> Result<ConfigView, String> {
     let live = hub.live();
     let caller = window.label().to_owned();
-    tauri::async_runtime::spawn_blocking(move || run(&live, &caller, cmd))
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || run(&live, &caller, cmd)).await?
 }

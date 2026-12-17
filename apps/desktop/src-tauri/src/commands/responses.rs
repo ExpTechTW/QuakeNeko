@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::blocking;
 use crate::hub::ShellHub;
 
 #[tauri::command]
@@ -19,9 +20,7 @@ pub(crate) async fn analyze_channel(
         "gdms" => qn_engine::CalibrationMode::Gdms,
         _ => qn_engine::CalibrationMode::Auto,
     };
-    tauri::async_runtime::spawn_blocking(move || shell.analyze_channel(nslc, t0, t1, mode))
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || shell.analyze_channel(nslc, t0, t1, mode)).await?
 }
 
 #[tauri::command]
@@ -33,9 +32,7 @@ pub(crate) async fn inspect_channel(
     t1: Option<f64>,
 ) -> Result<qn_engine::ChannelDetailsReport, String> {
     let shell = hub.shell_for(window.label())?;
-    tauri::async_runtime::spawn_blocking(move || shell.inspect_channel(nslc, t0, t1))
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || shell.inspect_channel(nslc, t0, t1)).await?
 }
 
 // The response epochs live in the settings store (P15). Every write marks
@@ -57,9 +54,7 @@ pub(crate) async fn import_response_files(
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
     let responses = hub.shared.responses.clone();
     let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    tauri::async_runtime::spawn_blocking(move || responses.import_paths(&srcs))
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || responses.import_paths(&srcs)).await?
 }
 
 /// Picks files (or folders) and imports them; `None` when nothing was picked.
@@ -68,7 +63,7 @@ async fn pick_and_import(
     folders: bool,
 ) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
     let responses = hub.shared.responses.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking(move || {
         let dialog = rfd::FileDialog::new();
         let picked = if folders {
             dialog
@@ -84,8 +79,7 @@ async fn pick_and_import(
             _ => Ok(None),
         }
     })
-    .await
-    .map_err(|err| err.to_string())?
+    .await?
 }
 
 #[tauri::command]
@@ -111,9 +105,7 @@ pub(crate) async fn query_responses(
     let responses = hub.shared.responses.clone();
     let q = filter.unwrap_or_default();
     let cap = limit.unwrap_or(100);
-    tauri::async_runtime::spawn_blocking(move || responses.query(&q, cap))
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || responses.query(&q, cap)).await?
 }
 
 #[tauri::command]
@@ -126,11 +118,7 @@ pub(crate) async fn delete_response_epoch(
     start_ms: i64,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
     let responses = hub.shared.responses.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        responses.delete_epoch(&net, &sta, &loc, &cha, start_ms)
-    })
-    .await
-    .map_err(|err| err.to_string())?
+    blocking(move || responses.delete_epoch(&net, &sta, &loc, &cha, start_ms)).await?
 }
 
 #[tauri::command]
@@ -138,7 +126,5 @@ pub(crate) async fn clear_responses(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
     let responses = hub.shared.responses.clone();
-    tauri::async_runtime::spawn_blocking(move || responses.clear())
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || responses.clear()).await?
 }

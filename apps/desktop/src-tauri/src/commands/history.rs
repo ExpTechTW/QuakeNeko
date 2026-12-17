@@ -12,6 +12,7 @@ use qn_engine::{
 };
 use serde::Deserialize;
 
+use super::blocking;
 use crate::hub::ShellHub;
 
 /// One `targets` entry of `fetch_history`: an archive by source id and the
@@ -61,7 +62,7 @@ pub(crate) async fn probe_history_region(
         .map_err(|err| err.to_string())?
         .sources;
     let queries = history_queries(&sources, &source_ids);
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking(move || {
         engine_probe_history_region(
             &queries,
             min_lat,
@@ -74,7 +75,6 @@ pub(crate) async fn probe_history_region(
         )
     })
     .await
-    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -83,9 +83,7 @@ pub(crate) async fn search_global_stations(
     limit: Option<usize>,
 ) -> Result<Vec<qn_net::GlobalStationEntry>, String> {
     let cap = limit.unwrap_or(60).clamp(1, 200);
-    tauri::async_runtime::spawn_blocking(move || qn_net::search_global_stations(&query, cap))
-        .await
-        .map_err(|err| err.to_string())
+    blocking(move || qn_net::search_global_stations(&query, cap)).await
 }
 
 #[tauri::command]

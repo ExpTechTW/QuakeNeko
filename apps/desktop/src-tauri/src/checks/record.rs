@@ -13,7 +13,7 @@ use qn_engine::{
 };
 use tauri::Manager;
 
-use super::coverage_seconds;
+use super::{coverage_seconds, park_offscreen};
 use crate::hub::ShellHub;
 use crate::{EXIT_CODE, lock};
 
@@ -229,10 +229,7 @@ fn write_record(path: &Path, bytes: &[u8]) -> bool {
 /// A fixture is written only when that file is absent, so a later run can add
 /// `xy-30m.bin` without replacing the frames already saved.
 pub(crate) fn arm_record(app: &tauri::App) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_size(tauri::LogicalSize::new(1280.0, 800.0));
-        let _ = window.set_position(tauri::LogicalPosition::new(-16_000.0, -16_000.0));
-    }
+    let _ignored = park_offscreen(app);
     let handle = app.handle().clone();
     thread::spawn(move || {
         let Some(hub) = handle.try_state::<Arc<ShellHub>>() else {

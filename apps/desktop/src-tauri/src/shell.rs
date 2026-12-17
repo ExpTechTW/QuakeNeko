@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
-use std::thread::JoinHandle;
 
 use qn_engine::{Engine, EngineCommand, EngineConfig, EngineHandle, SharedState, decode_frame};
 use serde_json::Value;
@@ -14,7 +13,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use crate::hub::ShellHub;
 use crate::lock;
 use crate::modes::{Mode, SMOKE_DONE, SMOKE_FRAME, bridge_override, smoke_ok};
-use crate::notice::{is_helicorder_window, publish_frame, retained_notices};
+use crate::notice::{Retained, is_helicorder_window, publish_frame, retained_notices, send_notice};
 
 pub(crate) struct Shell {
     pub(crate) engine: EngineHandle,
@@ -22,51 +21,25 @@ pub(crate) struct Shell {
     /// (docs/STATE.md 3.2). Manual windows read the same clock as `main`.
     pub(crate) shared: Arc<SharedState>,
     pub(crate) frames: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
-    pub(crate) notices: Mutex<HashMap<String, Channel<Value>>>,
+    /// Each page's notice channel. A notice reaches it as JSON text
+    /// ([`crate::notice::send_notice`]).
+    pub(crate) notices: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
     /// Frames and notices for one bridge client. `None` in the windowed app.
     pub(crate) output: Mutex<Option<OutputSink>>,
     pub(crate) last_frame: Mutex<Vec<u8>>,
     pub(crate) last_heli_frames: Mutex<HashMap<String, Vec<u8>>>,
     pub(crate) frames_by_id: Mutex<HashMap<String, Vec<u8>>>,
-    pub(crate) last_notice: Mutex<Option<Value>>,
-    /// Latest `type: event` notice. Other notices overwrite [`Self::last_notice`].
-    pub(crate) event_notice: Mutex<Option<Value>>,
-    /// Latest station list. Auto-pick fails while this is still empty.
-    pub(crate) stations_notice: Mutex<Option<Value>>,
-    /// Latest problem notice, including a failed station-metadata fetch.
-    pub(crate) problem_notice: Mutex<Option<Value>>,
-    /// Latest status notice. Stats replace [`Self::last_notice`].
-    #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
-    pub(crate) status_notice: Mutex<Option<Value>>,
-    /// Latest per-source status list across all configured sources.
-    pub(crate) sources_notice: Mutex<Option<Value>>,
-    /// Latest catalogue. The first one usually arrives before the page subscribes.
-    pub(crate) catalog_notice: Mutex<Option<Value>>,
-    /// Latest settings view, published into every shell by the `qn-shared`
-    /// thread. Never replaced by an older revision.
-    pub(crate) config_notice: Mutex<Option<Value>>,
-    /// Latest summary of the response epochs in the store, published into
-    /// every shell by the `qn-shared` thread (P15). Never replaced by an
-    /// older revision.
-    pub(crate) responses_notice: Mutex<Option<Value>>,
-    /// Latest event-folder listing, sent once at startup and after each save.
-    pub(crate) saved_notice: Mutex<Option<Value>>,
-    /// Latest auto monitor state. The first one is sent before the page subscribes.
-    pub(crate) monitor_notice: Mutex<Option<Value>>,
-    /// Latest automatic event list, sent at startup and on every change.
-    pub(crate) auto_events_notice: Mutex<Option<Value>>,
-    pub(crate) monitor_picks_notice: Mutex<Option<Value>>,
-    pub(crate) monitor_circles_notice: Mutex<Option<Value>>,
-    pub(crate) mseed_notice: Mutex<Option<Value>>,
-    pub(crate) history_notice: Mutex<Option<Value>>,
-    pub(crate) qc_notice: Mutex<Option<Value>>,
+    /// The latest notice of any kind but an alert. A page that subscribes
+    /// gets it after the retained ones.
+    pub(crate) last_notice: Mutex<Option<Arc<Value>>>,
+    /// The latest notice of each retained kind ([`crate::notice::RETAINED`]).
+    pub(crate) retained: Mutex<Retained>,
     /// A notice for one window that had no page subscribed when it was
     /// handed over ([`Self::hand_off`]), by window label: sent once when
     /// that page subscribes.
     pub(crate) handoffs: Mutex<HashMap<String, Value>>,
     pub(crate) received: AtomicU64,
     pub(crate) drawn: AtomicU64,
-    pub(crate) forwarder: Mutex<Option<JoinHandle<()>>>,
     /// Shells that also get this shell's app-wide notices (`catalog`,
     /// `sources`, `status`): the manual windows' shells, on the live one
     /// (docs/STATE.md 3.2, D21).
@@ -77,7 +50,7 @@ pub(crate) struct Shell {
     pub(crate) hub: Mutex<Weak<ShellHub>>,
     pub(crate) events_dir: Option<PathBuf>,
     pub(crate) mode: Mode,
-    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) stop: AtomicBool,
 }
 
 /// One frame or notice for a bridge client.
@@ -85,7 +58,7 @@ pub(crate) struct Shell {
 #[derive(Debug)]
 pub(crate) enum OutputItem {
     Frame(Vec<u8>),
-    Notice(Value),
+    Notice(Arc<Value>),
 }
 
 /// Extra destination beside the two Tauri channels. Absent in the windowed app.
@@ -151,7 +124,17 @@ impl Shell {
                 ]))
                 .map_err(|err| err.to_string())?;
         }
-        let shell = Self {
+        Ok(Self::new(engine, shared, events_dir, mode))
+    }
+
+    /// A shell around `engine`, with no page, frame or notice yet.
+    pub(crate) fn new(
+        engine: EngineHandle,
+        shared: Arc<SharedState>,
+        events_dir: Option<PathBuf>,
+        mode: Mode,
+    ) -> Self {
+        Self {
             engine,
             shared,
             frames: Mutex::new(HashMap::new()),
@@ -161,33 +144,21 @@ impl Shell {
             last_heli_frames: Mutex::new(HashMap::new()),
             frames_by_id: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
-            event_notice: Mutex::new(None),
-            stations_notice: Mutex::new(None),
-            problem_notice: Mutex::new(None),
-            status_notice: Mutex::new(None),
-            sources_notice: Mutex::new(None),
-            catalog_notice: Mutex::new(None),
-            config_notice: Mutex::new(None),
-            responses_notice: Mutex::new(None),
-            saved_notice: Mutex::new(None),
-            monitor_notice: Mutex::new(None),
-            auto_events_notice: Mutex::new(None),
-            monitor_picks_notice: Mutex::new(None),
-            monitor_circles_notice: Mutex::new(None),
-            mseed_notice: Mutex::new(None),
-            history_notice: Mutex::new(None),
-            qc_notice: Mutex::new(None),
+            retained: Mutex::new(Retained::default()),
             handoffs: Mutex::new(HashMap::new()),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
-            forwarder: Mutex::new(None),
             mirrors: Mutex::new(Vec::new()),
             hub: Mutex::new(Weak::new()),
             events_dir,
             mode,
-            stop: Arc::new(AtomicBool::new(false)),
-        };
-        Ok(shell)
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// The latest notice of `kind`, if it is a retained kind and one came.
+    pub(crate) fn retained_notice(&self, kind: &str) -> Option<Arc<Value>> {
+        lock(&self.retained).get(kind).cloned()
     }
 
     pub(crate) fn frame_drawn(&self, app: Option<&tauri::AppHandle>) {
@@ -248,18 +219,18 @@ impl Shell {
     pub(crate) fn subscribe_events(
         &self,
         label: &str,
-        channel: Channel<Value>,
+        channel: Channel<InvokeResponseBody>,
     ) -> Result<(), String> {
         lock(&self.notices).insert(label.to_string(), channel.clone());
         for notice in retained_notices(self) {
-            let _sent = channel.send(notice);
+            let _sent = send_notice(&channel, &notice);
         }
         if let Some(last) = lock(&self.last_notice).clone() {
-            let _sent = channel.send(last);
+            let _sent = send_notice(&channel, &last);
         }
         let handoff = lock(&self.handoffs).remove(label);
         if let Some(notice) = handoff {
-            let _sent = channel.send(notice);
+            let _sent = send_notice(&channel, &notice);
         }
         Ok(())
     }
@@ -281,7 +252,7 @@ impl Shell {
                 }
             }
         };
-        if channel.send(notice.clone()).is_err() {
+        if send_notice(&channel, &notice).is_err() {
             lock(&self.handoffs).insert(label.to_string(), notice);
         }
     }
@@ -303,9 +274,6 @@ impl Shell {
     pub(crate) fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         self.engine.shutdown();
-        // Detach the forwarder. Joining it here can deadlock: a channel send
-        // waits for the webview, and this function runs on the webview thread.
-        drop(lock(&self.forwarder).take());
     }
 }
 

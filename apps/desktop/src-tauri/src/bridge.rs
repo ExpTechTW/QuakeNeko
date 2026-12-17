@@ -15,8 +15,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use qn_engine::backup::BackupTokens;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
@@ -419,8 +419,7 @@ fn dispatch(
         "import_mseed_paths" => {
             let paths: Vec<String> = argument(args, "paths")?;
             let append: bool = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-            let n = shell.load_mseed(paths.into_iter().map(PathBuf::from).collect(), append)?;
-            Ok(json!(n))
+            Ok(json!(shell.import_mseed_paths(paths, append)?))
         }
         "frame_drawn" => {
             shell.frame_drawn(None);
@@ -483,12 +482,20 @@ fn send_item(socket: &mut WebSocket<TcpStream>, item: OutputItem) -> Result<(), 
         OutputItem::Frame(bytes) => socket
             .send(Message::binary(bytes))
             .map_err(|err| err.to_string()),
-        OutputItem::Notice(notice) => {
-            let text = serde_json::to_string(&json!({ "notice": notice }))
-                .map_err(|err| err.to_string())?;
-            send_text(socket, &text)
-        }
+        OutputItem::Notice(notice) => send_text(socket, &notice_text(&notice)?),
     }
+}
+
+/// A notice message, `{ "notice" }` around the notice.
+#[derive(Serialize)]
+struct NoticeMessage<'a> {
+    notice: &'a Value,
+}
+
+/// The text of a notice message: the notice serialised as it is, without a
+/// copy.
+fn notice_text(notice: &Value) -> Result<String, String> {
+    serde_json::to_string(&NoticeMessage { notice }).map_err(|err| err.to_string())
 }
 
 fn send_text(socket: &mut WebSocket<TcpStream>, text: &str) -> Result<(), String> {
@@ -600,6 +607,45 @@ mod tests {
         assert!(cmd(configure(0.0)).is_err());
         assert_eq!(shell.shared.config.view().expect("view").monitor, stored);
         shell.shutdown();
+    }
+
+    /// The bridge trims the paths and drops the empty ones, as the app does.
+    #[test]
+    fn import_mseed_paths_drops_blank_paths_like_the_app() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let backups = BackupTokens::new();
+        let import = |args: Value| dispatch(&shell, &backups, "import_mseed_paths", &args);
+        assert_eq!(import(json!({"paths": ["", "  "]})), Ok(json!(0)));
+        assert_eq!(import(json!({"paths": [], "append": true})), Ok(json!(0)));
+        let missing = std::env::temp_dir().join("quakeneko-no-such-file.mseed");
+        assert_eq!(
+            import(json!({"paths": [format!(" {} ", missing.display()), "\t"]})),
+            Ok(json!(1))
+        );
+        assert!(import(json!({})).is_err());
+        shell.shutdown();
+    }
+
+    /// A notice message is `{ "notice" }` around the notice's own JSON
+    /// text, key order included.
+    #[test]
+    fn a_notice_message_wraps_the_notice_text() {
+        let notice = json!({
+            "type": "monitor",
+            "monitor": {"zeta": 1, "alpha": [1.5, null, "é\"\n"], "mid": {"b": true, "a": {}}},
+        });
+        let text = notice_text(&notice).expect("text");
+        assert_eq!(
+            text,
+            serde_json::to_string(&json!({ "notice": notice })).expect("json")
+        );
+        assert_eq!(
+            text,
+            format!(
+                "{{\"notice\":{}}}",
+                serde_json::to_string(&notice).expect("json")
+            )
+        );
     }
 
     #[test]

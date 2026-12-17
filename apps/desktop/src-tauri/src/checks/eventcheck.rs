@@ -12,7 +12,7 @@ use qn_engine::{EngineCommand, PickMethod, decode_frame, taiwan_bhz};
 use serde_json::Value;
 use tauri::Manager;
 
-use super::coverage_seconds;
+use super::{coverage_seconds, park_offscreen};
 use crate::hub::ShellHub;
 use crate::notice::ANALYZE_VIEWPORT;
 use crate::shell::Shell;
@@ -100,8 +100,8 @@ fn engine_message(event: &Value) -> String {
 }
 
 fn current_event(shell: &Shell) -> Option<Value> {
-    lock(&shell.event_notice)
-        .as_ref()
+    shell
+        .retained_notice("event")
         .and_then(|notice| notice.get("event").cloned())
 }
 
@@ -138,9 +138,9 @@ fn analyze_data_loaded(shell: &Shell) -> bool {
 /// the archive window can already be `Ready`, and auto-pick then reports
 /// `event.no_station_coordinates` instead of waiting.
 fn stations_ready(shell: &Shell) -> bool {
-    let notice = lock(&shell.stations_notice);
+    let notice = shell.retained_notice("stations");
     let Some(list) = notice
-        .as_ref()
+        .as_deref()
         .and_then(|notice| notice.get("stations"))
         .and_then(Value::as_array)
     else {
@@ -171,8 +171,8 @@ fn stations_ready(shell: &Shell) -> bool {
 }
 
 fn station_metadata_error(shell: &Shell) -> Option<String> {
-    let notice = lock(&shell.problem_notice);
-    let message = notice.as_ref()?.get("message")?.as_str()?;
+    let notice = shell.retained_notice("problem")?;
+    let message = notice.get("message")?.as_str()?;
     message
         .starts_with("station metadata")
         .then(|| message.to_string())
@@ -324,10 +324,7 @@ fn send_event(shell: &Shell, step: &str, command: EngineCommand) -> Result<(), i
 /// The window stays ordered in, off-screen. The shell was started like the
 /// real app, including the cache directory that holds the extracted models.
 pub(crate) fn arm_eventcheck(app: &tauri::App) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_size(tauri::LogicalSize::new(1280.0, 800.0));
-        let _ = window.set_position(tauri::LogicalPosition::new(-16_000.0, -16_000.0));
-    }
+    let _ignored = park_offscreen(app);
     let handle = app.handle().clone();
     thread::spawn(move || {
         let Some(hub) = handle.try_state::<Arc<ShellHub>>() else {

@@ -1,7 +1,7 @@
 //! Engine events to page notices and frames: forwarding, retention and replay.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use qn_engine::{
@@ -9,7 +9,7 @@ use qn_engine::{
     SharedState, StoreChange,
 };
 use serde_json::{Value, json};
-use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::ipc::{Channel, InvokeResponseBody, IpcResponse};
 
 use crate::lock;
 use crate::modes::Mode;
@@ -221,98 +221,142 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
     }
 }
 
-/// Where the latest notice of a kind is kept for a page that subscribes later.
-fn retained_slot<'a>(shell: &'a Shell, kind: &str) -> Option<&'a Mutex<Option<Value>>> {
-    Some(match kind {
-        "event" => &shell.event_notice,
-        "stations" => &shell.stations_notice,
-        "problem" => &shell.problem_notice,
-        "status" => &shell.status_notice,
-        "sources" => &shell.sources_notice,
-        "catalog" => &shell.catalog_notice,
-        "config" => &shell.config_notice,
-        "responses" => &shell.responses_notice,
-        "saved_events" => &shell.saved_notice,
-        "monitor" => &shell.monitor_notice,
-        "auto_events" => &shell.auto_events_notice,
-        "monitor_picks" => &shell.monitor_picks_notice,
-        "monitor_circles" => &shell.monitor_circles_notice,
-        "mseed_loaded" => &shell.mseed_notice,
-        "history" => &shell.history_notice,
-        "station_qc" => &shell.qc_notice,
-        _ => return None,
-    })
-}
+/// The notice kinds kept for a page that subscribes later, the latest of
+/// each, in the order that page gets them again. `config` and `responses`
+/// never go back to an older revision ([`Retained::is_older`]).
+pub(crate) const RETAINED: [&str; 16] = [
+    // The settings view, published into every shell by the `qn-shared` thread.
+    "config",
+    // The summary of the response epochs in the store (P15), likewise.
+    "responses",
+    // Stats replace it as the last notice.
+    "status",
+    // The status of every configured source.
+    "sources",
+    // Auto-pick fails while the station list is still empty.
+    "stations",
+    // The first one usually arrives before the page subscribes.
+    "catalog",
+    // The event-folder listing, sent at startup and after each save.
+    "saved_events",
+    // The auto monitor's state, the first one sent before the page subscribes.
+    "monitor",
+    // The automatic event list, sent at startup and on every change.
+    "auto_events",
+    "monitor_picks",
+    "monitor_circles",
+    "mseed_loaded",
+    "history",
+    "station_qc",
+    // Including a failed station-metadata fetch.
+    "problem",
+    // Other notices replace it as the last notice.
+    "event",
+];
 
-/// Hands one notice to a counted number of destinations: a copy to each but
-/// the last, which takes the notice itself.
-struct FanOut {
-    notice: Option<Value>,
-    left: usize,
-}
+/// The latest notice of each [`RETAINED`] kind, by its place there.
+#[derive(Default)]
+pub(crate) struct Retained([Option<Arc<Value>>; RETAINED.len()]);
 
-impl FanOut {
-    fn new(notice: Value, destinations: usize) -> Self {
-        Self {
-            notice: Some(notice),
-            left: destinations,
+impl Retained {
+    fn slot(kind: &str) -> Option<usize> {
+        RETAINED.iter().position(|retained| *retained == kind)
+    }
+
+    /// The latest notice of `kind`; `None` for a kind that is not retained.
+    pub(crate) fn get(&self, kind: &str) -> Option<&Arc<Value>> {
+        self.0[Self::slot(kind)?].as_ref()
+    }
+
+    /// Keeps `notice` as the latest of `kind`, if `kind` is retained.
+    pub(crate) fn keep(&mut self, kind: &str, notice: Arc<Value>) {
+        if let Some(slot) = Self::slot(kind) {
+            self.0[slot] = Some(notice);
         }
     }
 
-    fn next(&mut self) -> Value {
-        self.left = self.left.saturating_sub(1);
-        let value = if self.left == 0 {
-            self.notice.take()
-        } else {
-            self.notice.clone()
+    /// Every notice kept, in [`RETAINED`] order.
+    fn in_order(&self) -> Vec<Arc<Value>> {
+        self.0.iter().flatten().cloned().collect()
+    }
+
+    /// Two threads may publish settings views into one shell at once (the
+    /// `qn-shared` thread and a new window's first view), and likewise
+    /// responses summaries. The retained one only moves forward: a notice
+    /// of an older revision than the one kept is dropped, and so is one
+    /// without a revision once one with a revision is kept. The same one is
+    /// sent again, so a replay reaches a client that attached late.
+    fn is_older(&self, kind: &str, notice: &Value) -> bool {
+        let revision: fn(&Value) -> Option<u64> = match kind {
+            "config" => config_revision,
+            "responses" => responses_revision,
+            _ => return false,
         };
-        value.expect("a notice handed to more destinations than counted")
+        let held = self.get(kind).and_then(|held| revision(held));
+        match (held, revision(notice)) {
+            (Some(held), Some(new)) => new < held,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
     }
 }
 
-pub(crate) fn publish_notice(shell: &Shell, notice: Value) {
+/// Sends `notice` to one page: the JSON text `Channel<Value>` made of it.
+pub(crate) fn send_notice(
+    channel: &Channel<InvokeResponseBody>,
+    notice: &Value,
+) -> tauri::Result<()> {
+    channel.send(IpcResponse::body(notice)?)
+}
+
+/// Stores `notice` for later pages and sends it to every page and the
+/// bridge client. Its JSON text is made once, for every page: never from
+/// the typed views, whose key order differs without `preserve_order`.
+pub(crate) fn publish_notice(shell: &Shell, notice: impl Into<Arc<Value>>) {
+    let notice: Arc<Value> = notice.into();
     let kind = notice.get("type").and_then(Value::as_str);
-    let retained = kind.and_then(|kind| retained_slot(shell, kind));
     // An alert is said once: a page that subscribes later must not raise it again.
-    let last = (kind != Some("monitor_alert")).then_some(&shell.last_notice);
-    let stores: Vec<&Mutex<Option<Value>>> = retained.into_iter().chain(last).collect();
+    let keep_last = kind != Some("monitor_alert");
     let output = lock(&shell.output).clone();
-    let (mut fan, targets) = {
+    let targets: Vec<(String, Channel<InvokeResponseBody>)> = {
         // Stored before the pages are read, under their lock, so a page that
         // subscribes meanwhile gets the notice either sent or replayed.
         let channels = lock(&shell.notices);
-        if kind == Some("config") && is_older_config(shell, &notice) {
-            return;
+        if let Some(kind) = kind {
+            let mut retained = lock(&shell.retained);
+            if retained.is_older(kind, &notice) {
+                return;
+            }
+            retained.keep(kind, Arc::clone(&notice));
         }
-        if kind == Some("responses") && is_older_responses(shell, &notice) {
-            return;
+        if keep_last {
+            *lock(&shell.last_notice) = Some(Arc::clone(&notice));
         }
-        let count = stores.len() + channels.len() + usize::from(output.is_some());
-        let mut fan = FanOut::new(notice, count);
-        for store in stores {
-            let value = fan.next();
-            *lock(store) = Some(value);
-        }
-        let targets: Vec<(String, Channel<Value>)> = channels
+        channels
             .iter()
             .map(|(label, ch)| (label.clone(), ch.clone()))
-            .collect();
-        (fan, targets)
+            .collect()
     };
-    let mut dead = Vec::new();
-    for (label, channel) in targets {
-        if channel.send(fan.next()).is_err() {
-            dead.push(label);
+    if !targets.is_empty() {
+        let mut body = IpcResponse::body(&*notice).ok();
+        let last = targets.len() - 1;
+        let mut dead = Vec::new();
+        for (n, (label, channel)) in targets.into_iter().enumerate() {
+            // The last page takes the text, the others a copy.
+            let page_body = if n == last { body.take() } else { body.clone() };
+            if !page_body.is_some_and(|page_body| channel.send(page_body).is_ok()) {
+                dead.push(label);
+            }
         }
-    }
-    if !dead.is_empty() {
-        let mut map = lock(&shell.notices);
-        for label in dead {
-            map.remove(&label);
+        if !dead.is_empty() {
+            let mut map = lock(&shell.notices);
+            for label in dead {
+                map.remove(&label);
+            }
         }
     }
     if let Some(output) = output {
-        let _sent = output.tx.send(OutputItem::Notice(fan.next()));
+        let _sent = output.tx.send(OutputItem::Notice(notice));
     }
 }
 
@@ -321,30 +365,9 @@ fn config_revision(notice: &Value) -> Option<u64> {
     notice.get("config")?.get("revision")?.as_u64()
 }
 
-/// Two threads may publish settings views into one shell at once (the
-/// `qn-shared` thread and a new window's first view). The retained one only
-/// moves forward: an older revision is dropped. The same one is sent again,
-/// so a replay reaches a client that attached late.
-fn is_older_config(shell: &Shell, notice: &Value) -> bool {
-    let held = lock(&shell.config_notice)
-        .as_ref()
-        .and_then(config_revision);
-    match (held, config_revision(notice)) {
-        (Some(held), Some(new)) => new < held,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-/// Like [`is_older_config`], for the `responses` notice's `revision`.
-fn is_older_responses(shell: &Shell, notice: &Value) -> bool {
-    let revision = |n: &Value| n.get("revision").and_then(Value::as_u64);
-    let held = lock(&shell.responses_notice).as_ref().and_then(revision);
-    match (held, revision(notice)) {
-        (Some(held), Some(new)) => new < held,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
+/// A `responses` notice's `revision`.
+fn responses_revision(notice: &Value) -> Option<u64> {
+    notice.get("revision")?.as_u64()
 }
 
 /// The `responses` notice: the summary of the response epochs in the store
@@ -366,9 +389,9 @@ pub(crate) fn publish_responses(shells: &[Arc<Shell>]) {
         return;
     };
     let (summary, revision) = first.shared.responses.summary_with_revision();
-    let notice = responses_notice(&summary, revision);
+    let notice = Arc::new(responses_notice(&summary, revision));
     for shell in shells {
-        publish_notice(shell, notice.clone());
+        publish_notice(shell, Arc::clone(&notice));
     }
 }
 
@@ -408,9 +431,9 @@ pub(crate) fn publish_config(shells: &[Arc<Shell>]) {
     };
     match first.shared.config.view() {
         Ok(view) => {
-            let notice = config_notice(&view);
+            let notice = Arc::new(config_notice(&view));
             for shell in shells {
-                publish_notice(shell, notice.clone());
+                publish_notice(shell, Arc::clone(&notice));
             }
         }
         Err(err) => log::warn!("settings: cannot read the settings view: {err}"),
@@ -475,10 +498,13 @@ where
         .expect("spawn shared-state forwarder");
 }
 
+/// The `qn-frames` thread: frames and notices from `shell`'s engine to its
+/// pages. Never joined: a channel send waits for the webview, and
+/// [`Shell::shutdown`] runs on the webview thread.
 pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
     let events = shell.engine.events();
     let shared = Arc::clone(shell);
-    let thread = thread::Builder::new()
+    thread::Builder::new()
         .name("qn-frames".into())
         .spawn(move || {
             // Held here, beside the notices that start and stop the monitor.
@@ -495,10 +521,11 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
                     EngineEvent::Frame(bytes) => publish_frame(&shared, bytes, true),
                     other => {
                         if let Some(notice) = notice_json(&shared, &other) {
+                            let notice = Arc::new(notice);
                             if is_hub_wide(&notice) {
-                                publish_hub_wide(&shared, notice);
+                                publish_hub_wide(&shared, &notice);
                             } else if is_mirrored(&notice) {
-                                publish_notice(&shared, notice.clone());
+                                publish_notice(&shared, Arc::clone(&notice));
                                 publish_mirrored(&shared, &notice);
                             } else {
                                 publish_notice(&shared, notice);
@@ -509,7 +536,6 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
             }
         })
         .expect("spawn frame forwarder");
-    *lock(&shell.forwarder) = Some(thread);
 }
 
 /// Notice types the live engine owns for the whole app: its shell passes
@@ -533,15 +559,15 @@ fn is_hub_wide(notice: &Value) -> bool {
 
 /// Publish `notice` into every shell of `source`'s hub, retained; into
 /// `source` alone before it is listed in one.
-fn publish_hub_wide(source: &Shell, notice: Value) {
+fn publish_hub_wide(source: &Shell, notice: &Arc<Value>) {
     let hub = lock(&source.hub).upgrade();
     match hub {
         Some(hub) => {
             for shell in hub.shells() {
-                publish_notice(&shell, notice.clone());
+                publish_notice(&shell, Arc::clone(notice));
             }
         }
-        None => publish_notice(source, notice),
+        None => publish_notice(source, Arc::clone(notice)),
     }
 }
 
@@ -555,11 +581,11 @@ fn is_mirrored(notice: &Value) -> bool {
 /// Publish `notice` into every shell `source` mirrors to, retained. The
 /// list stays locked while it publishes, so a shell being added gets either
 /// this notice or the retained one, never the older one last.
-fn publish_mirrored(source: &Shell, notice: &Value) {
+fn publish_mirrored(source: &Shell, notice: &Arc<Value>) {
     let mut mirrors = lock(&source.mirrors);
     mirrors.retain(|shell| shell.strong_count() > 0);
     for shell in mirrors.iter().filter_map(std::sync::Weak::upgrade) {
-        publish_notice(&shell, notice.clone());
+        publish_notice(&shell, Arc::clone(notice));
     }
 }
 
@@ -571,7 +597,7 @@ pub(crate) fn add_mirror(source: &Shell, target: &Arc<Shell>) {
     mirrors.retain(|shell| shell.strong_count() > 0);
     mirrors.push(Arc::downgrade(target));
     for kind in MIRRORED {
-        let retained = retained_slot(source, kind).and_then(|slot| lock(slot).clone());
+        let retained = source.retained_notice(kind);
         if let Some(notice) = retained {
             publish_notice(target, notice);
         }
@@ -584,28 +610,9 @@ pub(crate) fn remove_mirror(source: &Shell, target: &Shell) {
         .retain(|shell| shell.strong_count() > 0 && !std::ptr::eq(shell.as_ptr(), target));
 }
 
-pub(crate) fn retained_notices(shell: &Shell) -> Vec<Value> {
-    [
-        lock(&shell.config_notice).clone(),
-        lock(&shell.responses_notice).clone(),
-        lock(&shell.status_notice).clone(),
-        lock(&shell.sources_notice).clone(),
-        lock(&shell.stations_notice).clone(),
-        lock(&shell.catalog_notice).clone(),
-        lock(&shell.saved_notice).clone(),
-        lock(&shell.monitor_notice).clone(),
-        lock(&shell.auto_events_notice).clone(),
-        lock(&shell.monitor_picks_notice).clone(),
-        lock(&shell.monitor_circles_notice).clone(),
-        lock(&shell.mseed_notice).clone(),
-        lock(&shell.history_notice).clone(),
-        lock(&shell.qc_notice).clone(),
-        lock(&shell.problem_notice).clone(),
-        lock(&shell.event_notice).clone(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+/// The retained notices, in [`RETAINED`] order.
+pub(crate) fn retained_notices(shell: &Shell) -> Vec<Arc<Value>> {
+    lock(&shell.retained).in_order()
 }
 
 /// Sends the latest notice again for a page that just subscribed. The lock must be
@@ -632,12 +639,11 @@ pub(crate) fn replay_retained(shell: &Shell) {
 /// The windowed page subscribes first, so this is not part of that replay.
 #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
 pub(crate) fn replay_status(shell: &Shell) {
-    let status = lock(&shell.status_notice).clone();
-    let Some(status) = status else {
+    let Some(status) = shell.retained_notice("status") else {
         return;
     };
     let last = lock(&shell.last_notice).clone();
-    if last.as_ref() == Some(&status) {
+    if last.as_deref() == Some(&*status) {
         return;
     }
     publish_notice(shell, status);
@@ -655,9 +661,7 @@ pub(crate) mod tests {
     use std::net::UdpSocket;
     use std::sync::mpsc;
 
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::AtomicBool;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -755,49 +759,14 @@ pub(crate) mod tests {
             },
             shared.clock(),
         );
-        Shell {
-            engine,
-            shared,
-            frames: Mutex::new(HashMap::new()),
-            notices: Mutex::new(HashMap::new()),
-            output: Mutex::new(None),
-            last_frame: Mutex::new(Vec::new()),
-            last_heli_frames: Mutex::new(HashMap::new()),
-            frames_by_id: Mutex::new(HashMap::new()),
-            last_notice: Mutex::new(None),
-            event_notice: Mutex::new(None),
-            stations_notice: Mutex::new(None),
-            problem_notice: Mutex::new(None),
-            status_notice: Mutex::new(None),
-            sources_notice: Mutex::new(None),
-            catalog_notice: Mutex::new(None),
-            config_notice: Mutex::new(None),
-            responses_notice: Mutex::new(None),
-            saved_notice: Mutex::new(None),
-            monitor_notice: Mutex::new(None),
-            auto_events_notice: Mutex::new(None),
-            monitor_picks_notice: Mutex::new(None),
-            monitor_circles_notice: Mutex::new(None),
-            mseed_notice: Mutex::new(None),
-            history_notice: Mutex::new(None),
-            qc_notice: Mutex::new(None),
-            handoffs: Mutex::new(HashMap::new()),
-            received: AtomicU64::new(0),
-            drawn: AtomicU64::new(0),
-            forwarder: Mutex::new(None),
-            mirrors: Mutex::new(Vec::new()),
-            hub: Mutex::new(std::sync::Weak::new()),
-            events_dir: None,
-            mode,
-            stop: Arc::new(AtomicBool::new(false)),
-        }
+        Shell::new(engine, shared, None, mode)
     }
 
     #[test]
     fn replaying_the_last_notice_does_not_deadlock() {
         let shell =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
-        *lock(&shell.last_notice) = Some(serde_json::json!({ "type": "status" }));
+        *lock(&shell.last_notice) = Some(Arc::new(serde_json::json!({ "type": "status" })));
         let (done, finished) = mpsc::channel();
         let worker = Arc::clone(&shell);
         thread::spawn(move || {
@@ -873,7 +842,7 @@ pub(crate) mod tests {
         assert_eq!(m["replay"], json!({"t0": 1.0, "t1": 2.0, "now": 1.5}));
         assert_eq!(m.as_object().unwrap().len(), 11);
         publish_notice(&shell, notice.clone());
-        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&notice));
+        assert_eq!(shell.retained_notice("monitor").as_deref(), Some(&notice));
 
         let list = notice_json(&shell, &EngineEvent::AutoEvents(vec![auto_item()]))
             .expect("auto events notice");
@@ -893,7 +862,7 @@ pub(crate) mod tests {
         assert_eq!(item.as_object().unwrap().len(), 11);
         assert!(!list.to_string().contains("NaN"));
         publish_notice(&shell, list.clone());
-        assert_eq!(lock(&shell.auto_events_notice).as_ref(), Some(&list));
+        assert_eq!(shell.retained_notice("auto_events").as_deref(), Some(&list));
 
         // An alert goes out once and is never replayed to a late subscriber.
         let alert =
@@ -901,7 +870,7 @@ pub(crate) mod tests {
         assert_eq!(alert["type"], "monitor_alert");
         assert_eq!(alert["event"], list["items"][0]);
         publish_notice(&shell, alert);
-        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&list));
+        assert_eq!(lock(&shell.last_notice).as_deref(), Some(&list));
 
         // Live scan read-heads serialize cleanly and are transient (not retained).
         let scan = notice_json(
@@ -944,7 +913,10 @@ pub(crate) mod tests {
         assert_eq!(picks["picks"][0]["phase"], "P");
         assert_eq!(picks["picks"][0]["auto_id"], "20261213055907");
         publish_notice(&shell, picks.clone());
-        assert_eq!(lock(&shell.monitor_picks_notice).as_ref(), Some(&picks));
+        assert_eq!(
+            shell.retained_notice("monitor_picks").as_deref(),
+            Some(&picks)
+        );
 
         // gdms-eq arrival location circles serialize cleanly and are retained.
         let circles = notice_json(
@@ -976,7 +948,10 @@ pub(crate) mod tests {
         );
         assert_eq!(circles["circles"]["circles"][0]["radius_km"], 64.7);
         publish_notice(&shell, circles.clone());
-        assert_eq!(lock(&shell.monitor_circles_notice).as_ref(), Some(&circles));
+        assert_eq!(
+            shell.retained_notice("monitor_circles").as_deref(),
+            Some(&circles)
+        );
         shell.shutdown();
     }
 
@@ -1015,7 +990,10 @@ pub(crate) mod tests {
             json!({"kind": "auto", "id": "20261108135000.00"})
         );
         publish_notice(&shell, notice.clone());
-        assert_eq!(lock(&shell.saved_notice).as_ref(), Some(&notice));
+        assert_eq!(
+            shell.retained_notice("saved_events").as_deref(),
+            Some(&notice)
+        );
         shell.shutdown();
     }
 
@@ -1225,18 +1203,18 @@ pub(crate) mod tests {
         let stats = json!({"type": "stats", "packets_per_s": 1.0});
         publish_notice(&shell, status.clone());
         publish_notice(&shell, stats.clone());
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stats));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == status));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == stats));
 
         shell.replay_frames();
         replay_last_notice(&shell);
         replay_status(&shell);
         assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == SMOKE_FRAME));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stats));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == stats));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == status));
 
         replay_last_notice(&shell);
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == status));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == status));
         replay_status(&shell);
         assert!(rx.try_recv().is_err(), "status was already the last notice");
         shell.shutdown();
@@ -1350,7 +1328,7 @@ pub(crate) mod tests {
     }
 
     /// A page channel that hands what it is sent to the test.
-    pub(crate) fn page_channel() -> (Channel<Value>, mpsc::Receiver<Value>) {
+    pub(crate) fn page_channel() -> (Channel<InvokeResponseBody>, mpsc::Receiver<Value>) {
         let (tx, rx) = mpsc::channel();
         let channel = Channel::new(move |body| {
             let InvokeResponseBody::Json(text) = body else {
@@ -1376,17 +1354,17 @@ pub(crate) mod tests {
         publish_notice(&shell, monitor.clone());
         assert_eq!(main_rx.try_recv().ok(), Some(monitor.clone()));
         assert_eq!(heli_rx.try_recv().ok(), Some(monitor.clone()));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == monitor));
-        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&monitor));
-        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&monitor));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == monitor));
+        assert_eq!(shell.retained_notice("monitor").as_deref(), Some(&monitor));
+        assert_eq!(lock(&shell.last_notice).as_deref(), Some(&monitor));
 
         let alert = json!({"type": "monitor_alert", "event": {"id": "a"}});
         publish_notice(&shell, alert.clone());
         assert_eq!(main_rx.try_recv().ok(), Some(alert.clone()));
         assert_eq!(heli_rx.try_recv().ok(), Some(alert.clone()));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == alert));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == alert));
         assert_eq!(
-            lock(&shell.last_notice).as_ref(),
+            lock(&shell.last_notice).as_deref(),
             Some(&monitor),
             "an alert is not replayed"
         );
@@ -1395,8 +1373,8 @@ pub(crate) mod tests {
         lock(&shell.notices).clear();
         let stats = json!({"type": "stats", "packets_per_s": 2.0});
         publish_notice(&shell, stats.clone());
-        assert_eq!(lock(&shell.last_notice).as_ref(), Some(&stats));
-        assert_eq!(lock(&shell.monitor_notice).as_ref(), Some(&monitor));
+        assert_eq!(lock(&shell.last_notice).as_deref(), Some(&stats));
+        assert_eq!(shell.retained_notice("monitor").as_deref(), Some(&monitor));
         shell.shutdown();
     }
 
@@ -1413,8 +1391,142 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         shell.set_output(Some(OutputSink::new(tx)));
         replay_retained(&shell);
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == stations));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if value == catalog));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == stations));
+        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == catalog));
+        shell.shutdown();
+    }
+
+    /// The order a page that subscribes gets the retained notices in, one
+    /// of each of the 16 kinds, whatever order they were published in.
+    const REPLAY_ORDER: [&str; 16] = [
+        "config",
+        "responses",
+        "status",
+        "sources",
+        "stations",
+        "catalog",
+        "saved_events",
+        "monitor",
+        "auto_events",
+        "monitor_picks",
+        "monitor_circles",
+        "mseed_loaded",
+        "history",
+        "station_qc",
+        "problem",
+        "event",
+    ];
+
+    /// A channel that hands the test the JSON text of each message.
+    fn text_channel<T>() -> (Channel<T>, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            let InvokeResponseBody::Json(text) = body else {
+                panic!("notices are sent as JSON");
+            };
+            let _sent = tx.send(text);
+            Ok(())
+        });
+        (channel, rx)
+    }
+
+    fn notice_of(item: OutputItem) -> Value {
+        match item {
+            OutputItem::Notice(value) => Value::clone(&value),
+            OutputItem::Frame(_) => panic!("a frame, not a notice"),
+        }
+    }
+
+    fn kind_of(notice: &Value) -> String {
+        notice["type"].as_str().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn every_retained_kind_is_replayed_once_in_a_fixed_order() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        // Published newest-first, with kinds that are not retained between.
+        for (n, kind) in REPLAY_ORDER.iter().rev().enumerate() {
+            publish_notice(&shell, json!({"type": kind, "n": n}));
+            publish_notice(&shell, json!({"type": "data_changed", "n": n}));
+        }
+        // A second of each kind replaces the first.
+        for (n, kind) in REPLAY_ORDER.iter().enumerate() {
+            publish_notice(&shell, json!({"type": kind, "n": 100 + n}));
+        }
+        publish_notice(&shell, json!({"type": "coverage_changed"}));
+        publish_notice(&shell, json!({"type": "monitor_alert", "event": {}}));
+        let stats = json!({"type": "stats", "packets_per_s": 1.0});
+        publish_notice(&shell, stats.clone());
+
+        let replayed: Vec<Value> = retained_notices(&shell)
+            .iter()
+            .map(|notice| Value::clone(notice))
+            .collect();
+        let kinds: Vec<String> = replayed.iter().map(kind_of).collect();
+        assert_eq!(kinds, REPLAY_ORDER);
+        for (n, notice) in replayed.iter().enumerate() {
+            assert_eq!(notice["n"], 100 + n, "{notice}");
+        }
+
+        // A page that subscribes gets them in that order, then the last notice.
+        let (page, rx) = page_channel();
+        shell.subscribe_events("main", page).expect("subscribe");
+        let got: Vec<Value> = rx.try_iter().collect();
+        let mut want = replayed.clone();
+        want.push(stats);
+        assert_eq!(got, want);
+
+        // So does a bridge client.
+        let (tx, out) = mpsc::channel();
+        shell.set_output(Some(OutputSink::new(tx)));
+        replay_retained(&shell);
+        for notice in &replayed {
+            assert_eq!(notice_of(next_item(&out)), *notice);
+        }
+        assert!(out.try_recv().is_err());
+        shell.shutdown();
+    }
+
+    /// Every page gets the JSON text `Channel<Value>` makes of the notice,
+    /// key order included: the published one, the subscribe replay and a
+    /// hand-off.
+    #[test]
+    fn every_page_gets_the_json_text_of_the_notice_value() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let (main, main_rx) = text_channel();
+        let (heli, heli_rx) = text_channel();
+        lock(&shell.notices).insert("main".into(), main);
+        lock(&shell.notices).insert("helicorder".into(), heli);
+        let notice = json!({
+            "type": "monitor",
+            "monitor": {
+                "zeta": 1,
+                "alpha": [1.5, null, "x", -0.0, 1e300, u64::MAX],
+                "mid": {"b": true, "a": {"y": [], "x": {}}},
+            },
+            "extra": "é\"\n\u{1F30F}",
+        });
+        let tauri::ipc::InvokeResponseBody::Json(expected) =
+            tauri::ipc::IpcResponse::body(notice.clone()).expect("body")
+        else {
+            panic!("a value is sent as JSON");
+        };
+        assert_eq!(expected, serde_json::to_string(&notice).expect("text"));
+        publish_notice(&shell, notice.clone());
+        assert_eq!(main_rx.try_recv().ok().as_deref(), Some(expected.as_str()));
+        assert_eq!(heli_rx.try_recv().ok().as_deref(), Some(expected.as_str()));
+
+        let (late, late_rx) = text_channel();
+        shell.subscribe_events("manual-9", late).expect("subscribe");
+        let got: Vec<String> = late_rx.try_iter().collect();
+        assert_eq!(
+            got,
+            [expected.clone(), expected.clone()],
+            "retained, then last"
+        );
+
+        shell.hand_off("main", notice.clone());
+        assert_eq!(main_rx.try_recv().ok().as_deref(), Some(expected.as_str()));
         shell.shutdown();
     }
 }

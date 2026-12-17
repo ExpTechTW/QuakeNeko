@@ -14,6 +14,7 @@ use std::sync::{Arc, mpsc};
 use qn_engine::SharedState;
 use qn_engine::backup::{self, BackupCommand, BackupReply, BackupTokens};
 
+use super::blocking;
 use crate::hub::ShellHub;
 
 /// The file dialogs `path: null` opens. Tests pass their own; nothing else
@@ -110,9 +111,7 @@ pub(crate) async fn backup_command(
 ) -> Result<BackupReply, String> {
     let hub = Arc::clone(&hub);
     let caller = window.label().to_owned();
-    tauri::async_runtime::spawn_blocking(move || hub.backup(&caller, cmd, &NativeDialogs { app }))
-        .await
-        .map_err(|err| err.to_string())?
+    blocking(move || hub.backup(&caller, cmd, &NativeDialogs { app })).await?
 }
 
 #[cfg(test)]

@@ -2,12 +2,50 @@
 
 use std::sync::Arc;
 
-use serde_json::json;
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use serde_json::{Value, json};
+use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::hub::{LOG_WINDOW, ShellHub};
 use crate::review::{DeskChoice, EventRef, choose_desk};
 use crate::version;
+
+/// The title of a child window: the app, its version and `what`.
+fn window_title(what: &str) -> String {
+    format!(
+        "QuakeNeko • {} — {what}",
+        version::label(env!("CARGO_PKG_VERSION"))
+    )
+}
+
+/// The script that hands a child window's page its parameters.
+fn params_script(params: &Value) -> String {
+    format!("window.__QN_WINDOW_PARAMS__ = {params};")
+}
+
+/// Opens a resizable child window `label` on the page, titled `what`
+/// ([`window_title`]), whose page reads `params` as its window parameters.
+/// `size` and `min_size` are logical width and height.
+fn child_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    what: &str,
+    params: &Value,
+    size: (f64, f64),
+    min_size: (f64, f64),
+) -> Result<WebviewWindow, String> {
+    // Use plain `index.html` without a query string so Windows WebView2 / embedded
+    // asset resolution never treats `?mode=...` as part of the filename.
+    let url = WebviewUrl::App("index.html".into());
+    WebviewWindowBuilder::new(app, label, url)
+        .title(window_title(what))
+        .inner_size(size.0, size.1)
+        .min_inner_size(min_size.0, min_size.1)
+        .resizable(true)
+        .background_color(tauri::window::Color(10, 12, 14, 255))
+        .initialization_script(params_script(params))
+        .build()
+        .map_err(|err| err.to_string())
+}
 
 #[tauri::command]
 pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String> {
@@ -17,24 +55,14 @@ pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String>
         let _ = existing.set_focus();
         return Ok(());
     }
-    let url = WebviewUrl::App("index.html".into());
-    let init_script = format!(
-        "window.__QN_WINDOW_PARAMS__ = {};",
-        json!({ "mode": "log" })
-    );
-    let title = format!(
-        "QuakeNeko • {} — Log",
-        version::label(env!("CARGO_PKG_VERSION"))
-    );
-    let win = WebviewWindowBuilder::new(&app, LOG_WINDOW, url)
-        .title(&title)
-        .inner_size(940.0, 560.0)
-        .min_inner_size(480.0, 320.0)
-        .resizable(true)
-        .background_color(tauri::window::Color(10, 12, 14, 255))
-        .initialization_script(&init_script)
-        .build()
-        .map_err(|err| err.to_string())?;
+    let win = child_window(
+        &app,
+        LOG_WINDOW,
+        "Log",
+        &json!({ "mode": "log" }),
+        (940.0, 560.0),
+        (480.0, 320.0),
+    )?;
     // Its page follows the live shell's notices (`subscribe_events`).
     let hub = Arc::clone(app.state::<Arc<ShellHub>>().inner());
     win.on_window_event(move |event| {
@@ -94,26 +122,15 @@ pub(crate) async fn open_manual_window(
         "t1": valid_range.map(|(_, b)| b),
         "event": event,
     });
-    let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
-    // Use plain `index.html` without a query string so Windows WebView2 / embedded
-    // asset resolution never treats `?mode=...` as part of the filename.
-    let url = WebviewUrl::App("index.html".into());
-    let title = format!(
-        "QuakeNeko • {} — Manual",
-        version::label(env!("CARGO_PKG_VERSION"))
-    );
-    let win = WebviewWindowBuilder::new(&app, &label, url)
-        .title(&title)
-        .inner_size(1200.0, 780.0)
-        .min_inner_size(320.0, 220.0)
-        .resizable(true)
-        .background_color(tauri::window::Color(10, 12, 14, 255))
-        .initialization_script(&init_script)
-        .build()
-        .map_err(|err| {
-            hub.remove_file_shell(&label);
-            err.to_string()
-        })?;
+    let win = child_window(
+        &app,
+        &label,
+        "Manual",
+        &init_payload,
+        (1200.0, 780.0),
+        (320.0, 220.0),
+    )
+    .inspect_err(|_| hub.remove_file_shell(&label))?;
     let hub_ref = Arc::clone(hub.inner());
     let close_label = label.clone();
     let app_for_close = app.clone();
@@ -146,24 +163,15 @@ pub(crate) async fn open_helicorder_window(
         "source": source_kind,
         "viewportId": heli_label,
     });
-    let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
-    let url = WebviewUrl::App("index.html".into());
-    let title = format!(
-        "QuakeNeko • {} — Helicorder",
-        version::label(env!("CARGO_PKG_VERSION"))
-    );
-    let win = WebviewWindowBuilder::new(&app, &heli_label, url)
-        .title(&title)
-        .inner_size(1120.0, 680.0)
-        .min_inner_size(600.0, 380.0)
-        .resizable(true)
-        .background_color(tauri::window::Color(10, 12, 14, 255))
-        .initialization_script(&init_script)
-        .build()
-        .map_err(|err| {
-            hub.unregister_helicorder(&heli_label);
-            err.to_string()
-        })?;
+    let win = child_window(
+        &app,
+        &heli_label,
+        "Helicorder",
+        &init_payload,
+        (1120.0, 680.0),
+        (600.0, 380.0),
+    )
+    .inspect_err(|_| hub.unregister_helicorder(&heli_label))?;
     let hub_ref = Arc::clone(hub.inner());
     let close_label = heli_label.clone();
     win.on_window_event(move |event| {
@@ -200,25 +208,15 @@ pub(crate) async fn open_analysis_window(
         "t1": t1,
         "source": source_kind,
     });
-    let init_script = format!("window.__QN_WINDOW_PARAMS__ = {init_payload};");
-    let url = WebviewUrl::App("index.html".into());
-    let title = format!(
-        "QuakeNeko • {} — {} Analysis",
-        version::label(env!("CARGO_PKG_VERSION")),
-        nslc_clean
-    );
-    let win = WebviewWindowBuilder::new(&app, &label, url)
-        .title(&title)
-        .inner_size(1280.0, 860.0)
-        .min_inner_size(760.0, 520.0)
-        .resizable(true)
-        .background_color(tauri::window::Color(10, 12, 14, 255))
-        .initialization_script(&init_script)
-        .build()
-        .map_err(|err| {
-            hub.unregister_helicorder(&label);
-            err.to_string()
-        })?;
+    let win = child_window(
+        &app,
+        &label,
+        &format!("{nslc_clean} Analysis"),
+        &init_payload,
+        (1280.0, 860.0),
+        (760.0, 520.0),
+    )
+    .inspect_err(|_| hub.unregister_helicorder(&label))?;
     let hub_ref = Arc::clone(hub.inner());
     let close_label = label.clone();
     win.on_window_event(move |event| {
@@ -227,4 +225,22 @@ pub(crate) async fn open_analysis_window(
         }
     });
     Ok(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_window_gets_its_title_and_params_script() {
+        let version = version::label(env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            window_title("TW.NACB..BHZ Analysis"),
+            format!("QuakeNeko • {version} — TW.NACB..BHZ Analysis")
+        );
+        assert_eq!(
+            params_script(&json!({"mode": "log"})),
+            "window.__QN_WINDOW_PARAMS__ = {\"mode\":\"log\"};"
+        );
+    }
 }
