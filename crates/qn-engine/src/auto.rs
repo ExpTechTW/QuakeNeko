@@ -50,12 +50,12 @@ use crate::workspace::{Workspace, WsEvent};
 
 /// An event whose origin is up to this long before the window can still
 /// have arrivals inside it.
-pub const ABSORB_LEAD_S: f64 = 300.0;
+const ABSORB_LEAD_S: f64 = 300.0;
 /// A new pick this close to a pick that stays (same station and phase) is
 /// the same arrival: the auto monitor's pool rule.
-pub const DUPLICATE_PICK_S: f64 = 0.5;
+const DUPLICATE_PICK_S: f64 = 0.5;
 /// The depth a catalogue reference without one is predicted from, km.
-pub const REFERENCE_DEPTH_KM: f64 = 10.0;
+const REFERENCE_DEPTH_KM: f64 = 10.0;
 
 /// What was picked: the window and the scope channels.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,7 +74,7 @@ pub struct AutoContext<'a> {
     /// The scope's waveforms, for magnitudes.
     pub traces: &'a [Trace],
     /// Association, location, rescan and gate (the grid box is widened by
-    /// [`grid_config`]).
+    /// `grid_config`).
     pub locate: &'a AutoLocateConfig,
     /// `None`: no magnitudes.
     pub magnitude: Option<&'a MagnitudeConfig>,
@@ -96,7 +96,7 @@ pub const GRID_STATION_REACH_KM: f64 = 300.0;
 /// around the picked stations within [`GRID_STATION_REACH_KM`] of it, or,
 /// when no picked station lies that near (a network elsewhere), the box of
 /// all the picked stations plus 1°.
-pub fn grid_config(
+fn grid_config(
     picks: &[Pick],
     stations: &StationIndex,
     base: &AutoLocateConfig,
@@ -174,7 +174,7 @@ struct Absorbed {
 /// still empty and blank (what `new_event` adds), the earliest new event
 /// becomes current and the blank one is dropped. An empty catalogue event
 /// that took nothing stays current.
-pub fn integrate(
+pub(crate) fn integrate(
     ws: &mut Workspace,
     picks: Vec<Pick>,
     window: &AutoWindow,
@@ -646,7 +646,7 @@ fn pick_key(pick: &Pick) -> (String, Phase, u64) {
 }
 
 /// The arrivals the model predicts at every station, for the wave rows.
-pub fn arrival_marks(
+fn arrival_marks(
     model: &ResolvedModel,
     hypo: &Hypocenter,
     stations: &StationIndex,

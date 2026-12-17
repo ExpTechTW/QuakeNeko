@@ -89,8 +89,10 @@ impl Actor {
         self.catalog.phase = CatalogPhase::Loading;
         self.catalog.message = None;
         self.emit_catalog();
-        let client = FdsnClient::new(self.cfg.catalog_url.as_deref().unwrap_or(USGS_FDSN))
-            .with_timeout(self.cfg.fdsn_timeout);
+        let client = FdsnClient::new_with_timeout(
+            self.cfg.catalog_url.as_deref().unwrap_or(USGS_FDSN),
+            self.cfg.fdsn_timeout,
+        );
         if self
             .jobs
             .send(Job::Catalog {

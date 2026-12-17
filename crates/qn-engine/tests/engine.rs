@@ -1363,7 +1363,7 @@ fn live_earthscope_last_three_hours() {
     }
     let mut with_archive = 0usize;
     let client =
-        qn_net::FdsnClient::new(qn_net::EARTHSCOPE_FDSN).with_timeout(Duration::from_secs(90));
+        qn_net::FdsnClient::new_with_timeout(qn_net::EARTHSCOPE_FDSN, Duration::from_secs(90));
     for n in &channels {
         let spans = eng.coverage(n, window_t0, now).unwrap_or_default();
         let held = seconds(&spans, Coverage::Held);

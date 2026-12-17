@@ -56,8 +56,7 @@ impl Actor {
 
     pub(super) fn build_tables(&mut self) {
         if let Err(err) = self.ensure_tables_registry() {
-            self.session.set_message(error_text(err));
-            self.emit_event();
+            self.say(error_text(err));
             return;
         }
         let picked = self.pick_stations();
@@ -67,9 +66,7 @@ impl Actor {
             picked
         };
         if stations.is_empty() {
-            self.session
-                .set_message(MessageView::new("event.no_stations_for_tables"));
-            self.emit_event();
+            self.say(MessageView::new("event.no_stations_for_tables"));
             return;
         }
         let Some(registry) = self.tables.as_ref() else {
@@ -79,9 +76,7 @@ impl Actor {
         let queued = registry.retry_tables(&stations);
         let progress = table_view(registry.table_progress());
         self.session.set_tables(progress);
-        self.session
-            .set_message(MessageView::new("event.building_tables").arg("queued", queued));
-        self.emit_event();
+        self.say(MessageView::new("event.building_tables").arg("queued", queued));
     }
 
     pub(super) fn refresh_tables(&mut self) {

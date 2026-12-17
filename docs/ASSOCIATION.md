@@ -48,7 +48,7 @@ The methods we follow decide with a likelihood instead:
   co-located stations vote once per phase and count once toward `min_p` and
   `min_sta`. Candidate generation is otherwise unchanged: `assoc_parity` runs its
   own fixed configuration (sites off) and stays bit-identical.
-- **Workbench grid:** the workbench (`qn_engine::grid_config`) takes Taiwan's box
+- **Workbench grid:** the workbench (`qn_engine::auto::grid_config`) takes Taiwan's box
   widened to 1° around the picked stations within `GRID_STATION_REACH_KM` = 300 km
   of the box's nearest edge; farther stations do not widen it. With no picked station
   that near (a network elsewhere) the grid is the picked stations' box + 1°. The
@@ -306,7 +306,7 @@ Data: EarthScope TW (7 stations) + IU.TATO + JP (YOJ, JOW, JMZ), with StationXML
 sensitivities; 18 USGS M3.9–5.5 events within 90 km (20 min each), a night
 (2026-12-14 18–24 UTC) and a day (2026-12-14 02–08 UTC). The real `Monitor` with the
 app's settings (30 s cycles, 300 s window, 600 s pool) and the workbench path
-(`auto_pick` + `qn_engine::integrate`) over the same files. A USGS event counts as
+(`auto_pick` + `qn_engine::auto::integrate`) over the same files. A USGS event counts as
 detected when an event within 10 s and 50 km is finalized (workbench: created).
 "Created/finalized" counts unique events; the night and day events are not in the
 USGS catalogue (completeness about M4.5 there).

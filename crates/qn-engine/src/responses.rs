@@ -388,7 +388,7 @@ fn empty_stage(sequence: u32) -> RespStage {
 }
 
 /// Parses a SEED RESP text file containing one or more channel epochs.
-pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, String> {
+fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, String> {
     let mut epochs: Vec<RespEpoch> = Vec::new();
     let mut current: Option<RespEpoch> = None;
     let mut stage_map: BTreeMap<u32, RespStage> = BTreeMap::new();
@@ -649,7 +649,7 @@ fn local_name(bytes: &[u8]) -> &str {
 }
 
 /// Parses a SeisComP3 inventory XML (`<seiscomp><Inventory>`) into `RespEpoch`s.
-pub fn parse_seiscomp_xml(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, String> {
+fn parse_seiscomp_xml(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, String> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
 

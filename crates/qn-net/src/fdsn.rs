@@ -418,21 +418,12 @@ impl FdsnClient {
         Self::new_with_timeout(base_url, Duration::from_secs(60))
     }
 
-    /// A client for `base_url` with an overall per-request timeout. Builds
-    /// one HTTP agent, where `new(..).with_timeout(..)` builds two.
+    /// A client for `base_url` with an overall per-request timeout.
     pub fn new_with_timeout(base_url: &str, timeout: Duration) -> Self {
         Self {
             base: base_url.trim().trim_end_matches('/').to_string(),
             agent: make_agent(timeout),
             etags: Arc::new(Mutex::new(EtagCache::default())),
-        }
-    }
-
-    /// The same client with another overall per-request timeout.
-    pub fn with_timeout(self, timeout: Duration) -> Self {
-        Self {
-            agent: make_agent(timeout),
-            ..self
         }
     }
 
@@ -822,7 +813,7 @@ mod tests {
         assert_eq!(Level::Response.as_str(), "response");
         assert_eq!(OrderBy::TimeAsc.as_str(), "time-asc");
         assert_eq!(OrderBy::MagnitudeAsc.as_str(), "magnitude-asc");
-        let c = FdsnClient::new("https://example.org/ ").with_timeout(Duration::from_secs(5));
+        let c = FdsnClient::new("https://example.org/ ");
         assert_eq!(c.base_url(), "https://example.org");
         let c = FdsnClient::new_with_timeout(" https://example.org//", Duration::from_secs(5));
         assert_eq!(c.base_url(), "https://example.org");

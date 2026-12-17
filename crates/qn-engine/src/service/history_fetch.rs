@@ -156,7 +156,7 @@ fn fetch_history_waveforms(
             if let Err(err) = validate_http_base_url(endpoint) {
                 return (Err(err), Vec::new());
             }
-            let client = FdsnClient::new(endpoint).with_timeout(timeout);
+            let client = FdsnClient::new_with_timeout(endpoint, timeout);
             let mut stations = Vec::new();
             let list = if !target.channels.is_empty() {
                 let mut concrete = Vec::new();
@@ -509,7 +509,7 @@ pub fn fetch_fdsn_responses_for_channels(
         if remaining.is_empty() {
             break;
         }
-        let client = FdsnClient::new(ep).with_timeout(Duration::from_secs(15));
+        let client = FdsnClient::new_with_timeout(ep, Duration::from_secs(15));
         let _ = cache_fdsn_responses(0, &client, ep, &remaining, t0, t1, None);
     }
     crate::responses::responses_summary()

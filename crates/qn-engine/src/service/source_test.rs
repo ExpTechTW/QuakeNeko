@@ -31,7 +31,7 @@ fn probe_paired_fdsn(
     timeout: Duration,
 ) -> Result<usize, String> {
     validate_http_base_url(url)?;
-    let client = FdsnClient::new(url).with_timeout(timeout);
+    let client = FdsnClient::new_with_timeout(url, timeout);
     let query = station_query_for(&sample_streams[..sample_streams.len().min(12)])
         .unwrap_or_else(tw_broadband_query);
     client
@@ -134,7 +134,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
             if let Err(err) = validate_http_base_url(url) {
                 return SourceTestResult::fail(protocol, url, err);
             }
-            let client = FdsnClient::new(url).with_timeout(timeout);
+            let client = FdsnClient::new_with_timeout(url, timeout);
             let queries = if filter.is_empty() {
                 vec![tw_broadband_query()]
             } else {

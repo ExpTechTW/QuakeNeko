@@ -281,7 +281,7 @@ fn probe_one_history_source(
             if let Err(err) = validate_http_base_url(endpoint) {
                 return HistorySourceCatalog::failed(&src.id, err);
             }
-            let client = FdsnClient::new(endpoint).with_timeout(timeout);
+            let client = FdsnClient::new_with_timeout(endpoint, timeout);
             let rects: Vec<(f64, f64)> = if full_world {
                 vec![(-180.0, 180.0)]
             } else if min_lon <= max_lon {

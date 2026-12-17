@@ -372,7 +372,7 @@ pub(super) fn discover_source_streams(
             let Some(url) = config.effective_fdsn() else {
                 return (Vec::new(), Vec::new(), None, Some("empty FDSN URL".into()));
             };
-            let client = FdsnClient::new(url).with_timeout(timeout);
+            let client = FdsnClient::new_with_timeout(url, timeout);
             let queries = if filter.is_empty() {
                 vec![tw_broadband_query()]
             } else {

@@ -116,12 +116,6 @@ pub struct DataSourceConfig {
 }
 
 impl DataSourceConfig {
-    /// EarthScope ring server and FDSN, with Taiwan discovery. The same as
-    /// [`earthscope_source`]; kept for existing callers.
-    pub fn taiwan() -> Self {
-        earthscope_source()
-    }
-
     /// Configured FDSN base URL ignoring the `use_fdsn` toggle (for probing/editing).
     pub fn configured_fdsn(&self) -> Option<&str> {
         let raw = match self.protocol {
@@ -856,7 +850,6 @@ mod tests {
                 Some(s)
             );
         }
-        assert_eq!(DataSourceConfig::taiwan(), earthscope);
     }
 
     // sources.test.ts: "adopts existing ExpTech Studio without duplicating and

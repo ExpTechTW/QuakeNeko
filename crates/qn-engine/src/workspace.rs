@@ -25,7 +25,7 @@ use crate::frame::ArrivalMark;
 
 /// An opened pick this close in time (same channel and phase) to an
 /// unassociated pick is that pick, not a new one.
-pub const SAME_PICK_S: f64 = 1e-3;
+const SAME_PICK_S: f64 = 1e-3;
 
 /// One pick of the workspace.
 #[derive(Clone, Debug, PartialEq)]
@@ -522,7 +522,7 @@ impl Workspace {
 
     /// Adds `template` as a new event with `picks`, in their order, at the
     /// end of the list. A pick identical to an unassociated one (same
-    /// channel and phase, within [`SAME_PICK_S`]) reuses that pick and its
+    /// channel and phase, within `SAME_PICK_S`) reuses that pick and its
     /// id. A second pick of a phase at a station is added unassociated.
     /// Returns the new event's id; it is not made current.
     pub fn add_with_picks(&mut self, template: WsEvent, picks: Vec<Pick>) -> String {

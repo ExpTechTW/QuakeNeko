@@ -123,7 +123,7 @@ fn event_urls() {
 }
 
 fn client(base: &str) -> FdsnClient {
-    FdsnClient::new(base).with_timeout(Duration::from_secs(5))
+    FdsnClient::new_with_timeout(base, Duration::from_secs(5))
 }
 
 #[test]
@@ -354,28 +354,17 @@ fn transport_errors_and_timeouts() {
         Err(FdsnError::Transport(_))
     ));
 
-    let makers: [fn(&str) -> FdsnClient; 2] = [
-        |b| FdsnClient::new(b).with_timeout(Duration::from_millis(300)),
-        |b| FdsnClient::new_with_timeout(b, Duration::from_millis(300)),
-    ];
-    let servers: Vec<_> = makers
-        .iter()
-        .map(|_| http_server(vec![Reply::Hang(Duration::from_secs(2))]))
-        .collect();
-    for (make, (base, _)) in makers.iter().zip(&servers) {
-        let c = make(base);
-        let t = Instant::now();
-        let r = c.events(&EventQuery::default());
-        assert!(matches!(r, Err(FdsnError::Transport(_))), "{r:?}");
-        assert!(
-            t.elapsed() < Duration::from_millis(1500),
-            "{:?}",
-            t.elapsed()
-        );
-    }
-    for (_, server) in servers {
-        server.join().unwrap();
-    }
+    let (base, server) = http_server(vec![Reply::Hang(Duration::from_secs(2))]);
+    let c = FdsnClient::new_with_timeout(&base, Duration::from_millis(300));
+    let t = Instant::now();
+    let r = c.events(&EventQuery::default());
+    assert!(matches!(r, Err(FdsnError::Transport(_))), "{r:?}");
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+    server.join().unwrap();
 }
 
 #[test]

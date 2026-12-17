@@ -53,9 +53,9 @@ use crate::history::{dataselect_split, matches_request};
 pub const MONITOR_MIN_STATIONS: usize = 4;
 /// Minimum interval between consecutive live auto-locate cycles when woken
 /// early by the streaming STA/LTA detector, s.
-pub const MONITOR_MIN_INTERVAL_S: f64 = 5.0;
+const MONITOR_MIN_INTERVAL_S: f64 = 5.0;
 /// Automatic events read back and listed: the last 7 days.
-pub const AUTO_EVENTS_KEEP_S: f64 = 7.0 * 86_400.0;
+const AUTO_EVENTS_KEEP_S: f64 = 7.0 * 86_400.0;
 /// `picks_10m` counts pool picks this recent, s.
 const PICKS_RECENT_S: f64 = 600.0;
 /// Each cycle gets `window_s + PICK_LEAD_S + DATA_MARGIN_S` of data.
@@ -84,7 +84,7 @@ const fn default_true() -> bool {
 pub struct MonitorSettings {
     /// Seconds between periodic cycles (and how far completion defers the
     /// next periodic cycle). STA/LTA triggers may wake a cycle earlier, down
-    /// to [`MONITOR_MIN_INTERVAL_S`] (5 s). Default 30.
+    /// to `MONITOR_MIN_INTERVAL_S` (5 s). Default 30.
     pub step_s: f64,
     /// Association and revision window, s; every cycle re-evaluates all data
     /// within `[now − window_s, now]` so open events can be revised until
@@ -162,7 +162,7 @@ pub fn validate_replay(t0: Epoch, t1: Epoch, speed: f64) -> Result<(), String> {
 /// The pipeline settings for `settings`: the design's defaults, the event
 /// panel's magnitudes (ML first), no picker curves kept, and a pick pool at
 /// least as long as the window.
-pub fn monitor_config(settings: &MonitorSettings) -> MonitorConfig {
+fn monitor_config(settings: &MonitorSettings) -> MonitorConfig {
     let base = MonitorConfig::default();
     MonitorConfig {
         step_s: settings.step_s,
@@ -411,13 +411,6 @@ fn pick_method_name(source: &PickSource) -> String {
     }
 }
 
-/// Every P/S pick known to `monitor` inside `[now − window_s, now]`: first
-/// picks belonging to active (non-withdrawn) automatic events, then any
-/// remaining unassociated picks from the pick pool.
-pub fn monitor_picks(monitor: &Monitor, now: Epoch, window_s: f64) -> Vec<MonitorPickItem> {
-    collect_monitor_picks(monitor.events(), Some(monitor), now, window_s)
-}
-
 /// Every P/S pick from all retained non-withdrawn automatic events (including
 /// restored/finalized events from the last 7 days) plus any remaining
 /// unassociated picks in `monitor`'s rolling pick pool.
@@ -505,7 +498,7 @@ pub struct AutoEventItem {
 
 /// ML when finite, else the first finite magnitude (the pipeline lists ML,
 /// Mw, Mpd, Md in that order).
-pub fn alert_magnitude(event: &Event) -> Option<(f64, MagType)> {
+fn alert_magnitude(event: &Event) -> Option<(f64, MagType)> {
     event
         .magnitudes
         .iter()
@@ -516,7 +509,7 @@ pub fn alert_magnitude(event: &Event) -> Option<(f64, MagType)> {
 
 /// The list entry for `e`, or `None` without an origin (a monitor event
 /// always has one).
-pub fn auto_event_item(e: &AutoEvent, path: Option<&Path>) -> Option<AutoEventItem> {
+fn auto_event_item(e: &AutoEvent, path: Option<&Path>) -> Option<AutoEventItem> {
     let o = e.event.origin.as_ref()?;
     let mut stations: Vec<(&str, &str)> = e
         .event
@@ -643,7 +636,7 @@ pub enum AutoEventFileError {
 /// The automatic event `id` as the live engine stored it, with its file,
 /// from the first of `dirs` that has a file named for it (`*_<id>.xml`, see
 /// [`auto_file_name`]). Among that folder's files holding `id`, the highest
-/// revision wins, as at startup ([`read_auto_events`]). When none of them
+/// revision wins, as at startup (`read_auto_events`). When none of them
 /// holds it because one could not be read or parsed, that is the error; a
 /// missing folder has no files.
 pub fn find_auto_event(
@@ -731,7 +724,7 @@ pub fn write_auto_event(dir: &Path, name: &str, e: &AutoEvent) -> Result<PathBuf
 /// from. When several files hold the same event id, the highest revision
 /// wins. A missing folder is empty; files that do not parse are named in the
 /// second list.
-pub fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>, Vec<String>) {
+fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>, Vec<String>) {
     let mut by_id: HashMap<String, (AutoEvent, PathBuf)> = HashMap::new();
     let mut problems = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {

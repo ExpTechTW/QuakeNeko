@@ -330,7 +330,7 @@ impl Actor {
     fn build_fdsn_client(&mut self, cfg: &DataSourceConfig) -> Option<FdsnClient> {
         match cfg.effective_fdsn() {
             Some(url) => match validate_http_base_url(url) {
-                Ok(()) => Some(FdsnClient::new(url).with_timeout(self.cfg.fdsn_timeout)),
+                Ok(()) => Some(FdsnClient::new_with_timeout(url, self.cfg.fdsn_timeout)),
                 Err(err) => {
                     self.problem(format!("{}: {err}", cfg.name));
                     None

@@ -29,10 +29,7 @@ pub mod waveform_io;
 mod workspace;
 mod xy;
 
-pub use auto::{
-    ABSORB_LEAD_S, AutoContext, AutoWindow, DUPLICATE_PICK_S, REFERENCE_DEPTH_KM, arrival_marks,
-    grid_config, integrate,
-};
+pub use auto::{AutoContext, AutoWindow};
 pub use channel_analysis::{
     CalibrationMode, ChannelAnalysisReport, ComponentCalibrationInfo, GDMS_COUNTS_PER_GAL,
     analyze_channel_from_store,
@@ -55,12 +52,10 @@ pub use history::{
     HistoryAttempt, HistoryFallbackSource, HistoryOutcome, HistoryReport, HistoryStationReport,
 };
 pub use monitor::{
-    AUTO_EVENTS_KEEP_S, ArrivalCircleItem, AutoEventFileError, AutoEventItem, AutoMagnitude,
-    AutoOrigin, MONITOR_MIN_INTERVAL_S, MONITOR_MIN_STATIONS, MonitorCirclesView,
-    MonitorInstrument, MonitorPickItem, MonitorScanView, MonitorSettings, MonitorState,
-    MonitorView, ReplayView, alert_magnitude, auto_event_item, auto_file_name, find_auto_event,
-    local_midnight, monitor_config, monitor_instruments, monitor_picks, read_auto_events,
-    validate_replay, write_auto_event,
+    ArrivalCircleItem, AutoEventFileError, AutoEventItem, AutoMagnitude, AutoOrigin,
+    MONITOR_MIN_STATIONS, MonitorCirclesView, MonitorInstrument, MonitorPickItem, MonitorScanView,
+    MonitorSettings, MonitorState, MonitorView, ReplayView, auto_file_name, find_auto_event,
+    local_midnight, monitor_instruments, validate_replay, write_auto_event,
 };
 /// An automatic event's status, as [`AutoEventItem::status`] carries it.
 pub use qn_pipeline::realtime::EventStatus;
@@ -72,8 +67,8 @@ pub use responses::{
     ResponseEpochSpan, ResponseImportStats, ResponseInventorySummary, ResponseLookup,
     ResponseOrigin, ResponseStore, ResponsesCodec, clear_responses, delete_response_epoch,
     has_response_at, import_response_paths, import_stationxml_str, install_responses,
-    installed_responses, lookup_response, parse_seed_resp, parse_seiscomp_xml,
-    parse_stationxml_responses, query_responses, responses_summary,
+    installed_responses, lookup_response, parse_stationxml_responses, query_responses,
+    responses_summary,
 };
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
 pub use spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
@@ -81,7 +76,7 @@ pub use viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WAVE_FILTER_ORDER,
     WaveFilter, clamp_to_now, pan_window, resolve_window, zoom_window,
 };
-pub use workspace::{SAME_PICK_S, Workspace, WsEvent, WsPick};
+pub use workspace::{Workspace, WsEvent, WsPick};
 
 pub use service::{
     AvailableServerStation, CatalogItem, CatalogView, ChannelBufferInfo, ChannelDetailsReport,
