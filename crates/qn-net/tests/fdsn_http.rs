@@ -354,17 +354,28 @@ fn transport_errors_and_timeouts() {
         Err(FdsnError::Transport(_))
     ));
 
-    let (base, server) = http_server(vec![Reply::Hang(Duration::from_secs(2))]);
-    let c = FdsnClient::new(&base).with_timeout(Duration::from_millis(300));
-    let t = Instant::now();
-    let r = c.events(&EventQuery::default());
-    assert!(matches!(r, Err(FdsnError::Transport(_))), "{r:?}");
-    assert!(
-        t.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        t.elapsed()
-    );
-    server.join().unwrap();
+    let makers: [fn(&str) -> FdsnClient; 2] = [
+        |b| FdsnClient::new(b).with_timeout(Duration::from_millis(300)),
+        |b| FdsnClient::new_with_timeout(b, Duration::from_millis(300)),
+    ];
+    let servers: Vec<_> = makers
+        .iter()
+        .map(|_| http_server(vec![Reply::Hang(Duration::from_secs(2))]))
+        .collect();
+    for (make, (base, _)) in makers.iter().zip(&servers) {
+        let c = make(base);
+        let t = Instant::now();
+        let r = c.events(&EventQuery::default());
+        assert!(matches!(r, Err(FdsnError::Transport(_))), "{r:?}");
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+    for (_, server) in servers {
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -479,6 +490,104 @@ fn sends_gzip_and_revalidates_etag_with_304() {
         "missing If-None-Match in second request:\n{}",
         heads[1]
     );
+}
+
+#[test]
+fn dataselect_revalidates_with_rotating_etags_until_cleared() {
+    let mseed = fixture("fdsn/anmo_bhz_4rec.mseed");
+    let (base, server) = http_server(vec![
+        Reply::etag(200, Some("\"v1\""), mseed.clone()),
+        // 304 with a new tag: the cached body is served and re-tagged.
+        Reply::etag(304, Some("\"v2\""), Vec::new()),
+        // 304 without a tag: the cached body and tag stay.
+        Reply::etag(304, None, Vec::new()),
+        // An error leaves the cache alone.
+        Reply::etag(500, Some("\"err\""), "boom"),
+        Reply::etag(304, None, Vec::new()),
+        // An empty 200 with a tag replaces the cached body.
+        Reply::etag(200, Some("\"v3\""), Vec::new()),
+        Reply::etag(304, None, Vec::new()),
+        // After clear_etag_cache: no If-None-Match, and a stray 304 is "no body".
+        Reply::etag(304, None, Vec::new()),
+    ]);
+    let c = client(&base);
+    let t0 = from_ymdhms(2024, 4, 2, 23, 58, 0.0);
+    let reqs = [DataRequest::from_nslc(
+        &Nslc::new("IU", "ANMO", "00", "BHZ"),
+        t0,
+        t0 + 10.0,
+    )];
+    let want = qn_mseed::read_traces(&mseed).unwrap();
+    for i in 0..3 {
+        let got = c.dataselect_reply(&reqs).unwrap();
+        assert_eq!(got.status, 200, "reply {i}");
+        assert_eq!(got.traces, want, "reply {i}");
+    }
+    assert_eq!(
+        c.dataselect_reply(&reqs),
+        Err(FdsnError::Http {
+            status: 500,
+            message: "boom".into()
+        })
+    );
+    assert_eq!(c.dataselect_raw(&reqs).unwrap(), mseed);
+    let empty = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!((empty.status, empty.traces.len()), (200, 0));
+    let cached_empty = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!((cached_empty.status, cached_empty.traces.len()), (200, 0));
+    c.clear_etag_cache();
+    let stray = c.dataselect_reply(&reqs).unwrap();
+    assert_eq!((stray.status, stray.traces.len()), (304, 0));
+
+    let seen = server.join().unwrap();
+    let tags: Vec<Option<&str>> = seen.iter().map(|r| r.header("If-None-Match")).collect();
+    assert_eq!(
+        tags,
+        [
+            None,
+            Some("\"v1\""),
+            Some("\"v2\""),
+            Some("\"v2\""),
+            Some("\"v2\""),
+            Some("\"v2\""),
+            Some("\"v3\""),
+            None,
+        ]
+    );
+    for r in &seen {
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.body, seen[0].body);
+    }
+}
+
+#[test]
+fn get_revalidation_is_keyed_by_url_and_a_stray_304_is_no_data() {
+    let body = fixture("fdsn/station_channel.txt");
+    let (base, server) = http_server(vec![
+        Reply::etag(200, Some("\"tw\""), body.clone()),
+        // Another URL has no cached entry: no If-None-Match is sent, and a
+        // 304 without a cached body counts as "no data".
+        Reply::etag(304, None, Vec::new()),
+        Reply::etag(304, None, Vec::new()),
+    ]);
+    let c = client(&base);
+    let tw = StationQuery {
+        network: Some("TW".into()),
+        ..Default::default()
+    };
+    let iu = StationQuery {
+        network: Some("IU".into()),
+        ..Default::default()
+    };
+    let first = c.stations(&tw).unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(c.stations(&iu), Ok(vec![]));
+    // A clone shares the cache.
+    assert_eq!(c.clone().stations(&tw).unwrap(), first);
+
+    let seen = server.join().unwrap();
+    let tags: Vec<Option<&str>> = seen.iter().map(|r| r.header("If-None-Match")).collect();
+    assert_eq!(tags, [None, None, Some("\"tw\"")]);
 }
 
 /// Live smoke tests; need the network.

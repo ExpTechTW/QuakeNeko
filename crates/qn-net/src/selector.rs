@@ -13,7 +13,7 @@ use qn_core::Nslc;
 
 /// A single wildcard pattern matching `NET.STA.LOC.CHA`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamPattern {
+pub(crate) struct StreamPattern {
     pub net: String,
     pub sta: String,
     pub loc: String,
@@ -56,12 +56,13 @@ impl StreamPattern {
         })
     }
 
-    /// True when `nslc` matches all four pattern fields.
+    /// True when `nslc` matches all four pattern fields (the stream codes
+    /// are upper-cased first).
     pub fn matches(&self, nslc: &Nslc) -> bool {
-        glob_match(&self.net, &nslc.net.to_uppercase())
-            && glob_match(&self.sta, &nslc.sta.to_uppercase())
-            && loc_match(&self.loc, &nslc.loc.to_uppercase())
-            && glob_match(&self.cha, &nslc.cha.to_uppercase())
+        field_match(&self.net, &nslc.net)
+            && field_match(&self.sta, &nslc.sta)
+            && loc_match(&self.loc, &nslc.loc)
+            && field_match(&self.cha, &nslc.cha)
     }
 
     /// Returns the exact [`Nslc`] if the pattern contains no wildcards (`*`, `?`).
@@ -117,10 +118,6 @@ impl StreamFilter {
         self.patterns.is_empty()
     }
 
-    pub fn patterns(&self) -> &[StreamPattern] {
-        &self.patterns
-    }
-
     /// True if any pattern matches `nslc` (or if the filter is empty).
     pub fn matches(&self, nslc: &Nslc) -> bool {
         self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(nslc))
@@ -151,22 +148,46 @@ fn loc_match(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
         return true;
     }
+    // "--" upper-cases to itself.
     let v = if value == "--" { "" } else { value };
-    glob_match(pattern, v)
+    field_match(pattern, v)
 }
 
-/// Simple `*` and `?` glob matcher on ASCII/UTF-8 slices.
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+/// `glob_match(pattern, &value.to_uppercase())`, without the allocation when
+/// both sides are ASCII (there Unicode and ASCII upper-casing agree).
+fn field_match(pattern: &str, value: &str) -> bool {
+    if pattern.is_ascii() && value.is_ascii() {
+        glob(pattern.as_bytes(), value.as_bytes(), b'*', b'?', |b| {
+            b.to_ascii_uppercase()
+        })
+    } else {
+        glob_match(pattern, &value.to_uppercase())
+    }
+}
+
+/// Simple `*` and `?` glob matcher on ASCII/UTF-8 slices; `?` is one
+/// character.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        glob(pattern.as_bytes(), text.as_bytes(), b'*', b'?', |b| b)
+    } else {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        glob(&p, &t, '*', '?', |c| c)
+    }
+}
+
+/// Backtracking `star`/`any` glob over symbols; `fold` maps each text symbol
+/// before it is compared with a literal pattern symbol.
+fn glob<T: Copy + PartialEq>(p: &[T], t: &[T], star: T, any: T, fold: impl Fn(T) -> T) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == any || p[pi] == fold(t[ti])) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == star {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
@@ -178,7 +199,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == star {
         pi += 1;
     }
     pi == p.len()
@@ -191,7 +212,7 @@ mod tests {
     #[test]
     fn parses_comma_and_space_patterns_and_matches_wildcards() {
         let f = StreamFilter::parse("TW.*.*.BH?, IU.TATO.00.BHZ; AM.R1234.--.EH?");
-        assert_eq!(f.patterns().len(), 3);
+        assert_eq!(f.patterns.len(), 3);
         assert!(f.matches(&Nslc::new("TW", "NACB", "", "BHZ")));
         assert!(f.matches(&Nslc::new("TW", "YULB", "00", "BHN")));
         assert!(!f.matches(&Nslc::new("TW", "NACB", "", "HHZ")));
@@ -207,6 +228,107 @@ mod tests {
         assert!(f.matches(&Nslc::new("TW", "SSLB", "", "BHZ")));
         assert!(f.matches(&Nslc::new("GE", "APE", "00", "HHN")));
         assert!(!f.matches(&Nslc::new("GE", "MORC", "", "BHZ")));
+    }
+
+    #[test]
+    fn ascii_matching_folds_the_stream_case_only() {
+        let f = StreamFilter::parse("tw.*.*.bh?");
+        assert!(f.matches(&Nslc::new("TW", "NACB", "", "BHZ")));
+        assert!(f.matches(&Nslc::new("tw", "nacb", "", "bhz")));
+        assert!(!f.matches(&Nslc::new("TW", "NACB", "", "BHZX")));
+        assert!(!f.matches(&Nslc::new("TWX", "NACB", "", "BHZ")));
+        let f = StreamFilter::parse("TW.NAC?.--.*");
+        assert!(f.matches(&Nslc::new("TW", "NACB", "", "HHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "NACBX", "", "HHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "NACB", "00", "HHZ")));
+        // A stored "--" location counts as empty.
+        let dashed = Nslc {
+            loc: "--".into(),
+            ..Nslc::new("TW", "NACB", "", "BHZ")
+        };
+        assert!(f.matches(&dashed));
+        assert!(StreamFilter::parse("TW.NACB..BHZ").matches(&dashed));
+        assert!(!StreamFilter::parse("TW.NACB.00.BHZ").matches(&dashed));
+        // Patterns built by hand are not upper-cased: lower-case letters in
+        // them never match (the stream side is upper-cased).
+        let p = StreamPattern {
+            net: "tw".into(),
+            sta: "*".into(),
+            loc: "*".into(),
+            cha: "*".into(),
+        };
+        assert!(!p.matches(&Nslc::new("tw", "NACB", "", "BHZ")));
+        let p = StreamPattern {
+            net: "T*".into(),
+            ..p
+        };
+        assert!(p.matches(&Nslc::new("tw", "NACB", "", "BHZ")));
+        // An empty filter matches everything.
+        assert!(StreamFilter::parse(" ,; ").matches(&Nslc::new("X", "Y", "", "Z")));
+    }
+
+    #[test]
+    fn non_ascii_patterns_and_streams_use_unicode_case_and_chars() {
+        // Unicode upper-casing of both sides.
+        let f = StreamFilter::parse("TW.\u{f1}*");
+        assert_eq!(f.patterns[0].sta, "\u{d1}*");
+        assert!(f.matches(&Nslc::new("TW", "\u{f1}acb", "", "BHZ")));
+        assert!(f.matches(&Nslc::new("TW", "\u{d1}", "", "BHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "nacb", "", "BHZ")));
+        // `?` is one character, not one byte.
+        let f = StreamFilter::parse("TW.?ACB");
+        assert!(f.matches(&Nslc::new("TW", "\u{f1}ACB", "", "BHZ")));
+        assert!(f.matches(&Nslc::new("TW", "\u{6771}acb", "", "BHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "ACB", "", "BHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "\u{f1}\u{f1}ACB", "", "BHZ")));
+        // Upper-casing may lengthen the stream code: "ß" becomes "SS".
+        let f = StreamFilter::parse("XX.SS?");
+        assert!(f.matches(&Nslc::new("XX", "\u{df}a", "", "BHZ")));
+        assert!(!f.matches(&Nslc::new("XX", "\u{df}", "", "BHZ")));
+        // A non-ASCII pattern against ASCII streams.
+        let f = StreamFilter::parse("TW.\u{c9}*");
+        assert!(!f.matches(&Nslc::new("TW", "EACB", "", "BHZ")));
+        assert!(f.matches(&Nslc::new("TW", "\u{e9}acb", "", "BHZ")));
+        let f = StreamFilter::parse("TW.A\u{c9}?");
+        assert!(!f.matches(&Nslc::new("TW", "AEX", "", "BHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "AE", "", "BHZ")));
+        assert!(f.matches(&Nslc::new("TW", "a\u{e9}x", "", "BHZ")));
+        // Non-ASCII location and channel codes.
+        let f = StreamFilter::parse("TW.NACB.\u{e9}?.*");
+        assert!(f.matches(&Nslc::new("TW", "NACB", "\u{c9}1", "BHZ")));
+        assert!(!f.matches(&Nslc::new("TW", "NACB", "E1", "BHZ")));
+    }
+
+    #[test]
+    fn glob_matching() {
+        for (p, t, want) in [
+            ("", "", true),
+            ("*", "", true),
+            ("**", "", true),
+            ("?", "", false),
+            ("", "a", false),
+            ("a*c", "abbc", true),
+            ("a*c", "abbd", false),
+            ("a*b*c", "aXbYc", true),
+            ("a*b", "aXbYb", true),
+            ("a*b", "aXbY", false),
+            ("*b", "bbb", true),
+            ("a?c", "abc", true),
+            ("a?c", "ac", false),
+            ("ab", "AB", false),
+            ("*", "*", true),
+            ("a*", "a*", true),
+            ("?", "*", true),
+            ("A?", "A\u{d1}", true),
+            ("A??", "A\u{d1}", false),
+            ("A*\u{d1}", "Axx\u{d1}", true),
+            ("\u{d1}?", "\u{d1}\u{6771}", true),
+            ("\u{d1}", "N", false),
+            ("\u{d1}*", "", false),
+            ("N", "\u{d1}", false),
+        ] {
+            assert_eq!(glob_match(p, t), want, "{p:?} vs {t:?}");
+        }
     }
 
     #[test]

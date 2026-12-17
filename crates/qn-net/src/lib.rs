@@ -40,20 +40,18 @@ pub mod waveserver;
 
 pub use fdsn::{
     Area, DataRequest, DataselectReply, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient,
-    FdsnError, IRIS_FDSN, Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN, dataselect_body,
-    encode_query_value,
+    FdsnError, Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN,
 };
 pub use global_stations::{
-    GLOBAL_STATIONS_FILENAME, GLOBAL_STATIONS_URL, GlobalStationCatalog, GlobalStationEntry,
-    global_catalog, lookup_global_station, search_global_stations, set_global_catalog,
-    spawn_global_catalog_loader,
+    GLOBAL_STATIONS_FILENAME, GlobalStationCatalog, GlobalStationEntry, global_catalog,
+    lookup_global_station, search_global_stations, set_global_catalog, spawn_global_catalog_loader,
 };
 pub use seedlink::{
-    DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, IRIS_SEEDLINK, SeedLinkConfig, SeedLinkConn,
-    SeedLinkError, SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams,
+    DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, SeedLinkConfig, SeedLinkConn, SeedLinkError,
+    SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams,
     list_streams_keep_conn, spawn, spawn_with_conn,
 };
-pub use selector::{StreamFilter, StreamPattern, glob_match};
+pub use selector::StreamFilter;
 pub use slinfo::{StationInfo, StreamInfo, parse_info_stations, parse_info_streams};
 pub use sntp::{
     ClockStatus, DEFAULT_SAMPLES, DEFAULT_SYNC_INTERVAL, EXPTECH_NTP, FALLBACK_NTP, NetClock,
@@ -61,7 +59,4 @@ pub use sntp::{
 };
 pub use stationxml::parse_station_xml;
 pub use text::{parse_event_text, parse_station_text};
-pub use waveserver::{
-    DEFAULT_WAVESERVER_PORT, WaveMenuEntry, WaveServerClient, WaveServerError, parse_menu_scnl,
-    parse_tracebuf2_stream, parse_winston_metadata,
-};
+pub use waveserver::{DEFAULT_WAVESERVER_PORT, WaveMenuEntry, WaveServerClient, WaveServerError};

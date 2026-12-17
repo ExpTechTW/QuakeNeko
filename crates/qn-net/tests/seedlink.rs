@@ -616,6 +616,38 @@ fn list_errors() {
 }
 
 #[test]
+fn info_hello_shares_the_deadline_and_honours_stop() {
+    // Only the first line of the HELLO answer arrives: one deadline covers
+    // the whole exchange.
+    let (l, addr) = sl_listener();
+    let server = std::thread::spawn(move || {
+        let mut c = sl_accept(&l);
+        c.expect("HELLO");
+        c.send(b"SeedLink v3.1 (QuakeNeko mock)\r\n");
+        let _ = c.read_cmd_within(Duration::from_secs(1));
+    });
+    let t = Instant::now();
+    assert_eq!(
+        list_stations(&addr, Duration::from_millis(300)),
+        Err(SeedLinkError::Timeout)
+    );
+    assert!(t.elapsed() < Duration::from_secs(1));
+    server.join().unwrap();
+
+    // A stop request while waiting for the HELLO answer.
+    let (l, addr) = sl_listener();
+    let server = std::thread::spawn(move || {
+        let mut c = sl_accept(&l);
+        c.expect("HELLO");
+        let _ = c.read_cmd_within(Duration::from_secs(1));
+    });
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let r = qn_net::list_streams_keep_conn(&addr, Duration::from_secs(5), &stop);
+    assert!(matches!(r, Err(SeedLinkError::Io(ref m)) if m == "stopped"));
+    server.join().unwrap();
+}
+
+#[test]
 fn real_info_packets_decode_to_xml_text() {
     let raw = fixture("seedlink/info_packets.bin");
     assert_eq!(&raw[..8], b"SLINFO *");

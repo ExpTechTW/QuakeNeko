@@ -14,8 +14,6 @@ use std::time::Duration;
 
 /// EarthScope (formerly IRIS DMC) web services — the default.
 pub const EARTHSCOPE_FDSN: &str = "https://service.earthscope.org";
-/// The legacy IRIS host; it now answers with a 301 redirect to EarthScope.
-pub const IRIS_FDSN: &str = "https://service.iris.edu";
 /// USGS ComCat, for `fdsnws-event` (EarthScope no longer serves events).
 pub const USGS_FDSN: &str = "https://earthquake.usgs.gov";
 /// The User-Agent sent with every request.
@@ -32,18 +30,19 @@ const ETAG_CACHE_CAP: usize = 256;
 /// Maximum response body size cached for `If-None-Match` / `304 Not Modified`.
 const ETAG_MAX_BODY: usize = 16 << 20;
 
+/// Bodies are shared (`Arc`), so a lookup does not copy them.
 #[derive(Default, Debug)]
 struct EtagCache {
-    entries: HashMap<String, (String, Vec<u8>)>,
+    entries: HashMap<String, (String, Arc<[u8]>)>,
     order: VecDeque<String>,
 }
 
 impl EtagCache {
-    fn get(&self, key: &str) -> Option<(String, Vec<u8>)> {
+    fn get(&self, key: &str) -> Option<(String, Arc<[u8]>)> {
         self.entries.get(key).cloned()
     }
 
-    fn insert(&mut self, key: String, etag: String, body: Vec<u8>) {
+    fn insert(&mut self, key: String, etag: String, body: Arc<[u8]>) {
         if etag.is_empty() || body.len() > ETAG_MAX_BODY {
             return;
         }
@@ -241,7 +240,7 @@ pub struct EventSummary {
 }
 
 /// Percent-encodes a query value, keeping `A-Z a-z 0-9 - . _ ~ * , :`.
-pub fn encode_query_value(s: &str) -> String {
+fn encode_query_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~*,:".contains(&b) {
@@ -319,7 +318,7 @@ impl Params {
 }
 
 /// Bulk POST body for dataselect: `NET STA LOC CHA START END` per line.
-pub fn dataselect_body(reqs: &[DataRequest]) -> String {
+fn dataselect_body(reqs: &[DataRequest]) -> String {
     reqs.iter()
         .map(|r| {
             format!(
@@ -400,7 +399,6 @@ fn decode_text(bytes: Vec<u8>) -> String {
 #[derive(Clone, Debug)]
 pub struct FdsnClient {
     base: String,
-    timeout: Duration,
     agent: ureq::Agent,
     etags: Arc<Mutex<EtagCache>>,
 }
@@ -417,10 +415,14 @@ fn make_agent(timeout: Duration) -> ureq::Agent {
 impl FdsnClient {
     /// A client for `base_url` (e.g. [`EARTHSCOPE_FDSN`]); 60 s timeout.
     pub fn new(base_url: &str) -> Self {
-        let timeout = Duration::from_secs(60);
+        Self::new_with_timeout(base_url, Duration::from_secs(60))
+    }
+
+    /// A client for `base_url` with an overall per-request timeout. Builds
+    /// one HTTP agent, where `new(..).with_timeout(..)` builds two.
+    pub fn new_with_timeout(base_url: &str, timeout: Duration) -> Self {
         Self {
             base: base_url.trim().trim_end_matches('/').to_string(),
-            timeout,
             agent: make_agent(timeout),
             etags: Arc::new(Mutex::new(EtagCache::default())),
         }
@@ -430,7 +432,6 @@ impl FdsnClient {
     pub fn with_timeout(self, timeout: Duration) -> Self {
         Self {
             agent: make_agent(timeout),
-            timeout,
             ..self
         }
     }
@@ -446,11 +447,6 @@ impl FdsnClient {
     /// The base URL, without a trailing slash.
     pub fn base_url(&self) -> &str {
         &self.base
-    }
-
-    /// The per-request timeout.
-    pub fn timeout(&self) -> Duration {
-        self.timeout
     }
 
     /// The `fdsnws-station` query URL.
@@ -637,7 +633,7 @@ fn finish(
     limit: u64,
     etags: &Mutex<EtagCache>,
     cache_key: String,
-    cached_body: Option<Vec<u8>>,
+    cached_body: Option<Arc<[u8]>>,
 ) -> Result<Option<Vec<u8>>, FdsnError> {
     finish_with_status(resp, limit, etags, cache_key, cached_body).map(|(_, body)| body)
 }
@@ -649,7 +645,7 @@ fn finish_with_status(
     limit: u64,
     etags: &Mutex<EtagCache>,
     cache_key: String,
-    cached_body: Option<Vec<u8>>,
+    cached_body: Option<Arc<[u8]>>,
 ) -> Result<(u16, Option<Vec<u8>>), FdsnError> {
     let mut resp = resp.map_err(|e| FdsnError::Transport(e.to_string()))?;
     let status = resp.status().as_u16();
@@ -662,14 +658,14 @@ fn finish_with_status(
         .map(str::to_string);
     if status == 304 {
         if let Some(body) = cached_body {
+            let bytes = body.to_vec();
             if let Some(new_etag) = etag {
-                etags.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                    cache_key,
-                    new_etag,
-                    body.clone(),
-                );
+                etags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, new_etag, body);
             }
-            return Ok((200, Some(body)));
+            return Ok((200, Some(bytes)));
         }
         return Ok((status, None));
     }
@@ -682,11 +678,14 @@ fn finish_with_status(
     match status {
         200 => {
             let bytes = body?;
-            if let Some(tag) = etag {
+            // Skip the copy for bodies the cache would refuse anyway.
+            if let Some(tag) = etag
+                && bytes.len() <= ETAG_MAX_BODY
+            {
                 etags.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     cache_key,
                     tag,
-                    bytes.clone(),
+                    Arc::from(bytes.as_slice()),
                 );
             }
             Ok((status, Some(bytes)))
@@ -773,6 +772,45 @@ mod tests {
     }
 
     #[test]
+    fn etag_cache_skips_unusable_entries_and_evicts_oldest_first() {
+        let mut c = EtagCache::default();
+        c.insert("a".into(), String::new(), vec![1].into());
+        assert!(c.get("a").is_none(), "empty tag");
+        c.insert("a".into(), "e".into(), vec![0; ETAG_MAX_BODY + 1].into());
+        assert!(c.get("a").is_none(), "oversize body");
+        c.insert("a".into(), "e".into(), vec![7; ETAG_MAX_BODY].into());
+        assert_eq!(c.get("a").unwrap().1.len(), ETAG_MAX_BODY);
+        c.insert("a".into(), "e1".into(), vec![1, 2].into());
+        // Unusable replacements leave the entry as it was.
+        c.insert("a".into(), "e2".into(), vec![0; ETAG_MAX_BODY + 1].into());
+        c.insert("a".into(), String::new(), vec![3].into());
+        let (etag, body) = c.get("a").unwrap();
+        assert_eq!((etag.as_str(), &*body), ("e1", &[1u8, 2][..]));
+
+        for i in 0..ETAG_CACHE_CAP - 1 {
+            c.insert(format!("k{i}"), "e".into(), vec![i as u8].into());
+        }
+        assert_eq!(
+            (c.entries.len(), c.order.len()),
+            (ETAG_CACHE_CAP, ETAG_CACHE_CAP)
+        );
+        // Replacing keeps the key's place in the eviction order.
+        c.insert("a".into(), "e3".into(), vec![3].into());
+        assert_eq!(c.entries.len(), ETAG_CACHE_CAP);
+        c.insert("new".into(), "e".into(), vec![9].into());
+        assert!(c.get("a").is_none(), "oldest evicted");
+        assert_eq!(&*c.get("k0").unwrap().1, &[0u8][..]);
+        assert_eq!(&*c.get("new").unwrap().1, &[9u8][..]);
+        assert_eq!(
+            (c.entries.len(), c.order.len()),
+            (ETAG_CACHE_CAP, ETAG_CACHE_CAP)
+        );
+        c.insert("newer".into(), "e".into(), vec![10].into());
+        assert!(c.get("k0").is_none());
+        assert!(c.get("k1").is_some());
+    }
+
+    #[test]
     fn latin1_fallback() {
         assert_eq!(decode_text(b"caf\xc3\xa9".to_vec()), "café");
         assert_eq!(decode_text(b"caf\xe9".to_vec()), "café");
@@ -786,7 +824,8 @@ mod tests {
         assert_eq!(OrderBy::MagnitudeAsc.as_str(), "magnitude-asc");
         let c = FdsnClient::new("https://example.org/ ").with_timeout(Duration::from_secs(5));
         assert_eq!(c.base_url(), "https://example.org");
-        assert_eq!(c.timeout(), Duration::from_secs(5));
+        let c = FdsnClient::new_with_timeout(" https://example.org//", Duration::from_secs(5));
+        assert_eq!(c.base_url(), "https://example.org");
         assert_eq!(
             c.dataselect_url(),
             "https://example.org/fdsnws/dataselect/1/query"

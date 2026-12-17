@@ -16,7 +16,7 @@ use qn_core::{Station, StationId};
 use serde::Serialize;
 
 /// Default raw GitHub URL for the one-time global station catalog download.
-pub const GLOBAL_STATIONS_URL: &str =
+const GLOBAL_STATIONS_URL: &str =
     "https://raw.githubusercontent.com/ExpTechTW/QuakeNeko/main/data/stations-global.tsv.gz";
 
 /// File name inside the application's cache directory.
@@ -219,17 +219,23 @@ impl GlobalStationCatalog {
             return Vec::new();
         }
         let mut ranked: Vec<(u8, usize)> = Vec::new();
+        // `net.sta`, ASCII-lowercased, reused for every entry.
+        let mut code_lc = String::new();
         for (idx, e) in self.entries.iter().enumerate() {
-            let sta_lc = e.sta.to_ascii_lowercase();
-            let net_lc = e.net.to_ascii_lowercase();
-            let code_lc = format!("{net_lc}.{sta_lc}");
+            code_lc.clear();
+            code_lc.push_str(&e.net);
+            code_lc.push('.');
+            code_lc.push_str(&e.sta);
+            code_lc.make_ascii_lowercase();
+            let net_lc = &code_lc[..e.net.len()];
+            let sta_lc = &code_lc[e.net.len() + 1..];
             let rank = if code_lc == q || sta_lc == q {
                 if e.active { 0 } else { 1 }
             } else if sta_lc.starts_with(&q) || code_lc.starts_with(&q) {
                 if e.active { 2 } else { 3 }
             } else if net_lc == q {
                 if e.active { 4 } else { 5 }
-            } else if code_lc.contains(&q) || e.name.to_ascii_lowercase().contains(&q) {
+            } else if code_lc.contains(&q) || contains_ignore_ascii_case(&e.name, &q) {
                 if e.active { 6 } else { 7 }
             } else {
                 continue;
@@ -247,6 +253,15 @@ impl GlobalStationCatalog {
             .map(|(_, idx)| self.entries[idx].clone())
             .collect()
     }
+}
+
+/// `haystack.to_ascii_lowercase().contains(needle_lc)` without the copy;
+/// `needle_lc` must already be ASCII-lowercased and non-empty.
+fn contains_ignore_ascii_case(haystack: &str, needle_lc: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle_lc.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lc.as_bytes()))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) {
@@ -368,6 +383,132 @@ PS\tISG\t24.3793\t124.2347\t27\tIshigaki, Ryukyu Islands, Japan\t1\t
         // Exact code search finds retired station cleanly too.
         let exact = cat.search("JP.JMJ", 10);
         assert_eq!(exact[0].sta, "JMJ");
+    }
+
+    const RANKING_TSV: &str = "\
+IU\tTATO\t24.97\t121.49\t160\tTaipei, Taiwan\t1\t
+TW\tTAT\t25.18\t121.52\t800\tTatun\t1\t
+TW\tTATO\t25.17\t121.51\t790\tTatun Old\t0\t2001
+JP\tJMJ\t24.81\t125.29\t43\tMiyakojima Island\t0\t2013
+JP\tJMJ2\t24.74\t125.32\t46\tMiyakojima Island\t1\t
+TA\tA01\t35.00\t-100.00\t500\tTA test\t1\t
+CH\tSAEN\t47.25\t9.34\t2500\tS\u{e4}ntis\t1\t
+C\tNUNO\t-33.45\t-70.60\t600\t\u{d1}u\u{f1}oa, Santiago\t1\t
+JP\tTKY\t35.71\t139.76\t20\t\u{6771}\u{4eac}\u{5927}\u{5b66}\t1\t
+iu\tlowr\t10.00\t10.00\t0\tlowercase codes\t1\t
+XX\tDUP\t1.00\t1.00\t0\tfirst\t1\t
+XX\tDUP\t1.00\t1.00\t0\tsecond\t1\t
+";
+
+    fn codes(hits: &[GlobalStationEntry]) -> Vec<String> {
+        hits.iter()
+            .map(|e| format!("{}.{} {}", e.net, e.sta, e.name))
+            .collect()
+    }
+
+    /// Pins the rank order (exact, prefix, network, substring; active
+    /// before retired; then net and station, byte order) and the ASCII-only
+    /// case folding (non-ASCII letters must match exactly).
+    #[test]
+    fn search_ranking_snapshot() {
+        let cat = GlobalStationCatalog::parse_tsv(RANKING_TSV);
+        assert_eq!(cat.len(), 12);
+        let q = |query: &str, limit: usize| codes(&cat.search(query, limit));
+        assert_eq!(
+            q("tato", 10),
+            ["IU.TATO Taipei, Taiwan", "TW.TATO Tatun Old"]
+        );
+        assert_eq!(
+            q("TAT", 10),
+            [
+                "TW.TAT Tatun",
+                "IU.TATO Taipei, Taiwan",
+                "TW.TATO Tatun Old"
+            ]
+        );
+        assert_eq!(
+            q("ta", 10),
+            [
+                "IU.TATO Taipei, Taiwan",
+                "TA.A01 TA test",
+                "TW.TAT Tatun",
+                "TW.TATO Tatun Old",
+            ]
+        );
+        assert_eq!(q("tiago", 10), ["C.NUNO \u{d1}u\u{f1}oa, Santiago"]);
+        assert_eq!(q("ta", 2), ["IU.TATO Taipei, Taiwan", "TA.A01 TA test"]);
+        assert_eq!(
+            q("jp", 10),
+            [
+                "JP.JMJ2 Miyakojima Island",
+                "JP.TKY \u{6771}\u{4eac}\u{5927}\u{5b66}",
+                "JP.JMJ Miyakojima Island",
+            ]
+        );
+        assert_eq!(
+            q("JP.JMJ", 10),
+            ["JP.JMJ Miyakojima Island", "JP.JMJ2 Miyakojima Island"]
+        );
+        assert_eq!(
+            q("miyako", 10),
+            ["JP.JMJ2 Miyakojima Island", "JP.JMJ Miyakojima Island"]
+        );
+        assert_eq!(q("  Tatun  ", 10), ["TW.TAT Tatun", "TW.TATO Tatun Old"]);
+        assert_eq!(q("u.t", 10), ["IU.TATO Taipei, Taiwan"]);
+        // Codes fold ASCII case; ties sort by the stored bytes ("IU" < "iu").
+        assert_eq!(q("LOWR", 10), ["iu.lowr lowercase codes"]);
+        assert_eq!(
+            q("IU", 10),
+            ["IU.TATO Taipei, Taiwan", "iu.lowr lowercase codes"]
+        );
+        // Duplicate ids keep file order (stable sort).
+        assert_eq!(q("dup", 10), ["XX.DUP first", "XX.DUP second"]);
+        assert_eq!(
+            cat.get(&StationId::new("XX", "DUP")).unwrap().name,
+            "second"
+        );
+        // Every code contains '.', so this lists the whole catalog.
+        assert_eq!(
+            q(".", 20),
+            [
+                "C.NUNO \u{d1}u\u{f1}oa, Santiago",
+                "CH.SAEN S\u{e4}ntis",
+                "IU.TATO Taipei, Taiwan",
+                "JP.JMJ2 Miyakojima Island",
+                "JP.TKY \u{6771}\u{4eac}\u{5927}\u{5b66}",
+                "TA.A01 TA test",
+                "TW.TAT Tatun",
+                "XX.DUP first",
+                "XX.DUP second",
+                "iu.lowr lowercase codes",
+                "JP.JMJ Miyakojima Island",
+                "TW.TATO Tatun Old",
+            ]
+        );
+        assert!(q("", 10).is_empty());
+        assert!(q("   ", 10).is_empty());
+        assert!(q("tato", 0).is_empty());
+        assert!(q("nothing-like-this", 10).is_empty());
+    }
+
+    #[test]
+    fn search_folds_only_ascii_case_in_non_ascii_queries() {
+        let cat = GlobalStationCatalog::parse_tsv(RANKING_TSV);
+        let q = |query: &str| codes(&cat.search(query, 10));
+        // ASCII letters fold, the non-ASCII ones must match exactly.
+        assert_eq!(q("s\u{e4}ntis"), ["CH.SAEN S\u{e4}ntis"]);
+        assert_eq!(q("S\u{e4}NTIS"), ["CH.SAEN S\u{e4}ntis"]);
+        assert!(q("S\u{c4}NTIS").is_empty());
+        assert_eq!(q("u\u{f1}oa"), ["C.NUNO \u{d1}u\u{f1}oa, Santiago"]);
+        assert!(q("U\u{d1}OA").is_empty());
+        assert!(q("\u{f1}u\u{f1}oa").is_empty());
+        assert_eq!(
+            q("\u{6771}\u{4eac}"),
+            ["JP.TKY \u{6771}\u{4eac}\u{5927}\u{5b66}"]
+        );
+        assert_eq!(q("\u{5b66}"), ["JP.TKY \u{6771}\u{4eac}\u{5927}\u{5b66}"]);
+        // A query longer than any name or code.
+        assert!(q(&"\u{6771}".repeat(40)).is_empty());
     }
 
     #[test]

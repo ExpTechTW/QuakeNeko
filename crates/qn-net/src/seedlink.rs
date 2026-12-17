@@ -23,9 +23,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// EarthScope's public real-time server (RingServer; speaks SeedLink 3.1 and 4).
 pub const EARTHSCOPE_SEEDLINK: &str = "rtserve.earthscope.org:18000";
-/// The former IRIS host. Retired: the name no longer resolves (NXDOMAIN,
-/// checked 2026-11-07); kept for configurations that still mention it.
-pub const IRIS_SEEDLINK: &str = "rtserve.iris.washington.edu:18000";
 /// The default server.
 pub const DEFAULT_SEEDLINK: &str = EARTHSCOPE_SEEDLINK;
 
@@ -373,6 +370,21 @@ impl Conn {
         }
     }
 
+    /// Sends `HELLO` and logs the two-line answer; `deadline()` bounds each
+    /// line.
+    fn hello(
+        &mut self,
+        server: &str,
+        deadline: impl Fn() -> Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), Halt> {
+        self.send("HELLO")?;
+        let software = self.read_line(deadline(), stop)?;
+        let organization = self.read_line(deadline(), stop)?;
+        log::info!("SeedLink {server}: {software} / {organization}");
+        Ok(())
+    }
+
     /// Takes one complete packet off the buffer, if there is one.
     fn next_packet(&mut self) -> Result<Option<(Kind, Vec<u8>)>, SeedLinkError> {
         let n = self.buf.len().min(HEADER_LEN);
@@ -590,10 +602,7 @@ impl Worker {
         let cfg = &self.cfg;
         let deadline = || after(cfg.timeout);
         if send_hello {
-            conn.send("HELLO")?;
-            let software = conn.read_line(deadline(), &self.stop)?;
-            let organization = conn.read_line(deadline(), &self.stop)?;
-            log::info!("SeedLink {}: {software} / {organization}", cfg.server);
+            conn.hello(&cfg.server, deadline, &self.stop)?;
         }
 
         let mut accepted = 0usize;
@@ -699,10 +708,7 @@ fn info_text_conn(
         Halt::Stop => SeedLinkError::Io("stopped".into()),
     };
     let mut conn = Conn::connect(server, timeout)?;
-    conn.send("HELLO")?;
-    let software = conn.read_line(deadline, stop).map_err(flat)?;
-    let organization = conn.read_line(deadline, stop).map_err(flat)?;
-    log::info!("SeedLink {server}: {software} / {organization}");
+    conn.hello(server, || deadline, stop).map_err(flat)?;
     conn.send(&format!("INFO {level}"))?;
     let mut text = String::new();
     loop {

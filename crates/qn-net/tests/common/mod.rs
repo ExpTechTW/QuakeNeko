@@ -67,6 +67,8 @@ pub enum Reply {
     Send {
         status: u16,
         content_type: &'static str,
+        /// An `ETag` header value to send, if any.
+        etag: Option<&'static str>,
         body: Vec<u8>,
     },
     /// Read the request, then say nothing for this long.
@@ -78,6 +80,7 @@ impl Reply {
         Self::Send {
             status: 200,
             content_type,
+            etag: None,
             body: body.into(),
         }
     }
@@ -85,7 +88,17 @@ impl Reply {
         Self::Send {
             status,
             content_type: "text/plain",
+            etag: None,
             body: body.as_bytes().to_vec(),
+        }
+    }
+    /// A reply with an optional `ETag` header.
+    pub fn etag(status: u16, etag: Option<&'static str>, body: impl Into<Vec<u8>>) -> Self {
+        Self::Send {
+            status,
+            content_type: "application/octet-stream",
+            etag,
+            body: body.into(),
         }
     }
 }
@@ -153,10 +166,12 @@ pub fn http_server(replies: Vec<Reply>) -> (String, JoinHandle<Vec<HttpRequest>>
                 Reply::Send {
                     status,
                     content_type,
+                    etag,
                     body,
                 } => {
+                    let etag = etag.map(|e| format!("ETag: {e}\r\n")).unwrap_or_default();
                     let head = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = s.write_all(head.as_bytes());

@@ -32,6 +32,10 @@ pub enum WaveServerError {
     ServerFlag(String),
 }
 
+fn io_err(e: std::io::Error) -> WaveServerError {
+    WaveServerError::Io(e.to_string())
+}
+
 /// One entry from a `MENU: <id> SCNL` reply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveMenuEntry {
@@ -105,17 +109,20 @@ impl WaveServerClient {
         )))
     }
 
-    /// Queries `MENU: 1 SCNL` and parses every available channel entry.
-    pub fn menu(&self) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
+    /// Connects, sends `cmd` and reads the first line of the reply; returns
+    /// the reader positioned after it.
+    fn request(&self, cmd: &[u8]) -> Result<(BufReader<TcpStream>, String), WaveServerError> {
         let mut stream = self.connect()?;
-        stream
-            .write_all(b"MENU: 1 SCNL\n")
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        stream.write_all(cmd).map_err(io_err)?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        reader.read_line(&mut line).map_err(io_err)?;
+        Ok((reader, line))
+    }
+
+    /// Queries `MENU: 1 SCNL` and parses every available channel entry.
+    pub fn menu(&self) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
+        let (_, line) = self.request(b"MENU: 1 SCNL\n")?;
         parse_menu_scnl(&line)
     }
 
@@ -123,15 +130,7 @@ impl WaveServerClient {
     /// Plain Earthworm WaveServerV servers do not implement this command, in which
     /// case callers should treat errors gracefully as empty metadata.
     pub fn winston_channels(&self) -> Result<Vec<Station>, WaveServerError> {
-        let mut stream = self.connect()?;
-        stream
-            .write_all(b"GETCHANNELS: 1 METADATA\n")
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
-        let mut reader = BufReader::new(stream);
-        let mut header = String::new();
-        reader
-            .read_line(&mut header)
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let (mut reader, header) = self.request(b"GETCHANNELS: 1 METADATA\n")?;
         let tokens: Vec<&str> = header.split_whitespace().collect();
         let count: usize = tokens.get(1).and_then(|s| s.parse().ok()).ok_or_else(|| {
             WaveServerError::Protocol(format!("unexpected GETCHANNELS reply: {}", header.trim()))
@@ -139,9 +138,7 @@ impl WaveServerClient {
         let mut lines = Vec::with_capacity(count.min(100_000));
         for _ in 0..count.min(100_000) {
             let mut row = String::new();
-            let n = reader
-                .read_line(&mut row)
-                .map_err(|e| WaveServerError::Io(e.to_string()))?;
+            let n = reader.read_line(&mut row).map_err(io_err)?;
             if n == 0 {
                 break;
             }
@@ -160,7 +157,6 @@ impl WaveServerClient {
         if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
             return Ok(Vec::new());
         }
-        let mut stream = self.connect()?;
         let loc = if nslc.loc.is_empty() {
             "--"
         } else {
@@ -170,14 +166,7 @@ impl WaveServerClient {
             "GETSCNLRAW: 1 {} {} {} {} {:.3} {:.3}\n",
             nslc.sta, nslc.cha, nslc.net, loc, t0, t1
         );
-        stream
-            .write_all(cmd.as_bytes())
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
-        let mut reader = BufReader::new(stream);
-        let mut header = String::new();
-        reader
-            .read_line(&mut header)
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        let (mut reader, header) = self.request(cmd.as_bytes())?;
         let tokens: Vec<&str> = header.split_whitespace().collect();
         // Format: reqid pinno sta cha net loc flag [datatype start end nbytes]
         if tokens.len() < 7 {
@@ -205,16 +194,14 @@ impl WaveServerClient {
             )));
         }
         let mut buf = vec![0u8; nbytes];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| WaveServerError::Io(e.to_string()))?;
+        reader.read_exact(&mut buf).map_err(io_err)?;
         parse_tracebuf2_stream(&buf)
     }
 }
 
 /// Parses a `MENU: <id> SCNL` reply line.
 /// Format: `<req_id> <pinno> <sta> <cha> <net> <loc> <start> <end> <dtype> ...`
-pub fn parse_menu_scnl(line: &str) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
+fn parse_menu_scnl(line: &str) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
         return Err(WaveServerError::Protocol("empty MENU reply".into()));
@@ -253,7 +240,7 @@ pub fn parse_menu_scnl(line: &str) -> Result<Vec<WaveMenuEntry>, WaveServerError
 /// Parses Winston `GETCHANNELS: <id> METADATA` rows into [`Station`] entries.
 /// Each row is colon-delimited:
 /// `sid:STA$CHA$NET[$LOC]:start:end:lon:lat:height:alias:unit:...`
-pub fn parse_winston_metadata(lines: &[String]) -> Vec<Station> {
+fn parse_winston_metadata(lines: &[String]) -> Vec<Station> {
     let mut map: BTreeMap<StationId, Station> = BTreeMap::new();
     for line in lines {
         let fields: Vec<&str> = line.trim().split(':').collect();
@@ -300,7 +287,7 @@ pub fn parse_winston_metadata(lines: &[String]) -> Vec<Station> {
 }
 
 /// Decodes a sequence of concatenated Earthworm TraceBuf2 packets into [`Trace`]s.
-pub fn parse_tracebuf2_stream(bytes: &[u8]) -> Result<Vec<Trace>, WaveServerError> {
+fn parse_tracebuf2_stream(bytes: &[u8]) -> Result<Vec<Trace>, WaveServerError> {
     let mut offset = 0usize;
     let mut traces = Vec::new();
     while offset + TRACEBUF2_HEADER_LEN <= bytes.len() {
@@ -467,6 +454,155 @@ mod tests {
         assert_eq!(stations.len(), 1);
         assert_eq!(stations[0].id, StationId::new("TW", "NACB"));
         assert_eq!(stations[0].channels.len(), 2);
+    }
+
+    /// Serves one scripted reply per connection; returns the address and the
+    /// command lines seen.
+    fn scripted_server(replies: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                seen.push(line);
+                sock.write_all(&reply).unwrap();
+            }
+            seen
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn tcp_replies_flags_and_errors() {
+        let payload = make_tracebuf2_i4("TW", "NACB", "", "BHZ", 1_700_000_100.0, 20.0, &[1, 2]);
+        let mut raw_ok = format!(
+            "1 101 NACB BHZ TW -- F i4 1700000100.0 1700000100.05 {}\n",
+            payload.len()
+        )
+        .into_bytes();
+        raw_ok.extend_from_slice(&payload);
+        let mut truncated = b"1 101 NACB BHZ TW -- F i4 1 2 100\n".to_vec();
+        truncated.extend_from_slice(&payload[..10]);
+        let (addr, server) = scripted_server(vec![
+            b"1 2\n\
+              1:NACB$BHZ$TW$--:1700000000:1700003600:121.59:24.17:150.0::counts\n\
+              2:TATO$BHZ$IU$00:1700000000:1700003600:121.49:24.97:160.0::counts\n"
+                .to_vec(),
+            b"1 5\n1:NACB$BHZ$TW:0:0:121.59:24.17:150.0::counts\n".to_vec(),
+            b"ERROR\n".to_vec(),
+            b"".to_vec(),
+            raw_ok,
+            b"1 101 NACB BHZ TW 00 FL\n".to_vec(),
+            b"1 101 NACB BHZ TW -- FX\n".to_vec(),
+            b"1 101 NACB\n".to_vec(),
+            b"1 101 NACB BHZ TW -- F i4 1 2\n".to_vec(),
+            b"1 101 NACB BHZ TW -- F i4 1 2 0\n".to_vec(),
+            format!("1 101 NACB BHZ TW -- F i4 1 2 {}\n", MAX_RAW_BYTES + 1).into_bytes(),
+            truncated,
+        ]);
+        let client = WaveServerClient::new(addr.as_str()).with_timeout(Duration::from_secs(5));
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let nacb00 = Nslc::new("TW", "NACB", "00", "BHZ");
+        let (t0, t1) = (1_700_000_000.0, 1_700_000_200.5);
+
+        let stations = client.winston_channels().unwrap();
+        let ids: Vec<String> = stations
+            .iter()
+            .map(|s| format!("{}.{}", s.id.net, s.id.sta))
+            .collect();
+        assert_eq!(ids, ["IU.TATO", "TW.NACB"]);
+        assert_eq!(stations[0].channels[0].loc, "00");
+        // Fewer rows than announced: what arrived is kept.
+        assert_eq!(client.winston_channels().unwrap().len(), 1);
+        assert_eq!(
+            client.winston_channels(),
+            Err(WaveServerError::Protocol(
+                "unexpected GETCHANNELS reply: ERROR".into()
+            ))
+        );
+        assert_eq!(
+            client.menu(),
+            Err(WaveServerError::Protocol("empty MENU reply".into()))
+        );
+        let traces = client.get_raw(&nacb, t0, t1).unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].data, vec![1.0f32, 2.0]);
+        assert_eq!(client.get_raw(&nacb00, t0, t1), Ok(vec![]));
+        assert_eq!(
+            client.get_raw(&nacb, t0, t1),
+            Err(WaveServerError::ServerFlag("FX".into()))
+        );
+        assert_eq!(
+            client.get_raw(&nacb, t0, t1),
+            Err(WaveServerError::Protocol(
+                "short GETSCNLRAW reply: 1 101 NACB".into()
+            ))
+        );
+        assert_eq!(
+            client.get_raw(&nacb, t0, t1),
+            Err(WaveServerError::Protocol(
+                "missing byte count in: 1 101 NACB BHZ TW -- F i4 1 2".into()
+            ))
+        );
+        assert_eq!(client.get_raw(&nacb, t0, t1), Ok(vec![]));
+        assert_eq!(
+            client.get_raw(&nacb, t0, t1),
+            Err(WaveServerError::Protocol(format!(
+                "GETSCNLRAW reply too large ({} bytes)",
+                MAX_RAW_BYTES + 1
+            )))
+        );
+        assert!(matches!(
+            client.get_raw(&nacb, t0, t1),
+            Err(WaveServerError::Io(_))
+        ));
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0], "GETCHANNELS: 1 METADATA\n");
+        assert_eq!(seen[3], "MENU: 1 SCNL\n");
+        assert_eq!(
+            seen[4],
+            "GETSCNLRAW: 1 NACB BHZ TW -- 1700000000.000 1700000200.500\n"
+        );
+        assert_eq!(
+            seen[5],
+            "GETSCNLRAW: 1 NACB BHZ TW 00 1700000000.000 1700000200.500\n"
+        );
+        assert_eq!(seen.len(), 12);
+    }
+
+    #[test]
+    fn connect_and_window_errors() {
+        let free = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let client = WaveServerClient::new(free.as_str()).with_timeout(Duration::from_secs(2));
+        // An empty or reversed window returns nothing without connecting.
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        assert_eq!(client.get_raw(&nacb, 10.0, 10.0), Ok(vec![]));
+        assert_eq!(client.get_raw(&nacb, f64::NAN, 10.0), Ok(vec![]));
+        let io_msg = |e: WaveServerError| match e {
+            WaveServerError::Io(msg) => msg,
+            other => panic!("{other:?}"),
+        };
+        let refused = format!("connect {free}: ");
+        let msg = io_msg(client.menu().unwrap_err());
+        assert!(msg.starts_with(&refused), "{msg}");
+        let msg = io_msg(client.winston_channels().unwrap_err());
+        assert!(msg.starts_with(&refused), "{msg}");
+        let msg = io_msg(client.get_raw(&nacb, 0.0, 1.0).unwrap_err());
+        assert!(msg.starts_with(&refused), "{msg}");
+        let bad = WaveServerClient::new("127.0.0.1:notaport");
+        let msg = io_msg(bad.menu().unwrap_err());
+        assert!(msg.starts_with("resolve 127.0.0.1:notaport: "), "{msg}");
+        assert_eq!(WaveServerClient::new(" ew://host ").addr(), "host:16022");
+        assert_eq!(WaveServerClient::new("wws://host:1").addr(), "host:1");
     }
 
     #[test]
