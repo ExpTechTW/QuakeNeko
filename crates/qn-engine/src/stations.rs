@@ -459,16 +459,45 @@ pub(crate) fn enrich_stations_from_response_db(
     fills
 }
 
-/// The bundled `GDMSstations.csv`, parsed once: with the networks it names,
-/// and with every station put in `TW`.
-fn gdms_stations() -> &'static (Vec<Station>, Vec<Station>) {
-    static GDMS: OnceLock<(Vec<Station>, Vec<Station>)> = OnceLock::new();
+/// The bundled `GDMSstations.csv` with the networks it names, parsed once
+/// and indexed by id and by station code; the first line wins either way.
+struct GdmsList {
+    stations: Vec<Station>,
+    by_id: HashMap<StationId, usize>,
+    by_sta: HashMap<String, usize>,
+}
+
+impl GdmsList {
+    /// The first line with `id`, else the first with its station code.
+    ///
+    /// The list with every station put in `TW` needs no index of its own:
+    /// `TW.<sta>` would find there the line the station code alone finds
+    /// here.
+    fn find(&self, id: &StationId) -> Option<&Station> {
+        self.by_id
+            .get(id)
+            .or_else(|| self.by_sta.get(&id.sta))
+            .map(|&i| &self.stations[i])
+    }
+}
+
+fn gdms_list() -> &'static GdmsList {
+    static GDMS: OnceLock<GdmsList> = OnceLock::new();
     GDMS.get_or_init(|| {
-        let csv = crate::assets::GDMS_STATIONS_CSV;
-        (
-            qn_pipeline::stations::parse_station_csv(csv, None).unwrap_or_default(),
-            qn_pipeline::stations::parse_station_csv(csv, Some("TW")).unwrap_or_default(),
-        )
+        let stations =
+            qn_pipeline::stations::parse_station_csv(crate::assets::GDMS_STATIONS_CSV, None)
+                .unwrap_or_default();
+        let mut by_id = HashMap::new();
+        let mut by_sta = HashMap::new();
+        for (i, st) in stations.iter().enumerate() {
+            by_id.entry(st.id.clone()).or_insert(i);
+            by_sta.entry(st.id.sta.clone()).or_insert(i);
+        }
+        GdmsList {
+            stations,
+            by_id,
+            by_sta,
+        }
     })
 }
 
@@ -482,67 +511,66 @@ pub(crate) fn build_offline_stations(
     rates: &HashMap<Nslc, f64>,
     hints: &[Station],
 ) -> Vec<Station> {
-    let (gdms_raw, gdms_tw) = gdms_stations();
+    let gdms = gdms_list();
+    // Each id's hints in their order, so the first hit wins as in a scan.
+    let mut hints_by_id: HashMap<&StationId, Vec<&Station>> = HashMap::new();
+    for hint in hints {
+        hints_by_id.entry(&hint.id).or_default().push(hint);
+    }
 
     let mut by_sta: BTreeMap<StationId, Station> = BTreeMap::new();
     for nslc in channels {
         let sid = nslc.station_id();
-        let entry = by_sta.entry(sid.clone()).or_insert_with(|| {
-            let global_hit = qn_net::lookup_global_station(&sid).map(|e| e.to_station());
-            let matched = hints
-                .iter()
-                .find(|s| s.id == sid && is_located(s))
-                .or(global_hit.as_ref())
-                .or_else(|| gdms_raw.iter().find(|s| s.id == sid))
-                .or_else(|| gdms_tw.iter().find(|s| s.id == sid))
-                .or_else(|| gdms_raw.iter().find(|s| s.id.sta == sid.sta))
-                .or_else(|| hints.iter().find(|s| s.id == sid));
-            match matched {
-                Some(s) => Station {
-                    id: sid.clone(),
-                    lat: s.lat,
-                    lon: s.lon,
-                    elev_m: s.elev_m,
-                    name: s.name.clone(),
-                    channels: s.channels.clone(),
-                },
-                None => Station {
-                    id: sid.clone(),
-                    lat: f64::NAN,
-                    lon: f64::NAN,
-                    elev_m: 0.0,
-                    name: String::new(),
-                    channels: Vec::new(),
-                },
-            }
-        });
-        let rate = rates.get(nslc).copied().unwrap_or(100.0);
-        if !entry
-            .channels
-            .iter()
-            .any(|c| c.loc == nslc.loc && c.cha == nslc.cha)
-        {
-            let hinted_ch = hints
-                .iter()
-                .filter(|s| s.id == sid)
-                .flat_map(|s| s.channels.iter())
-                .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)
-                .cloned();
-            entry.channels.push(hinted_ch.unwrap_or_else(|| {
-                let azimuth = if nslc.cha.ends_with('E') { 90.0 } else { 0.0 };
-                let dip = if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 };
-                ChannelInfo {
-                    loc: nslc.loc.clone(),
-                    cha: nslc.cha.clone(),
-                    rate,
-                    azimuth,
-                    dip,
-                    ..ChannelInfo::default()
-                }
-            }));
+        let same_id = hints_by_id.get(&sid).map_or(&[][..], Vec::as_slice);
+        let entry = by_sta
+            .entry(sid)
+            .or_insert_with_key(|sid| offline_station(sid, same_id, gdms));
+        let wanted = |c: &&ChannelInfo| c.loc == nslc.loc && c.cha == nslc.cha;
+        if entry.channels.iter().any(|c| wanted(&c)) {
+            continue;
         }
+        let channel = match same_id.iter().flat_map(|s| &s.channels).find(wanted) {
+            Some(hinted) => hinted.clone(),
+            None => ChannelInfo {
+                loc: nslc.loc.clone(),
+                cha: nslc.cha.clone(),
+                rate: rates.get(nslc).copied().unwrap_or(100.0),
+                azimuth: if nslc.cha.ends_with('E') { 90.0 } else { 0.0 },
+                dip: if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 },
+                ..ChannelInfo::default()
+            },
+        };
+        entry.channels.push(channel);
     }
     by_sta.into_values().collect()
+}
+
+/// The station `id` starts from, given its `hints` in order: the first
+/// located hint, the global catalogue, the bundled GDMS list, the first hint
+/// at all, or a placeholder without coordinates.
+fn offline_station(id: &StationId, hints: &[&Station], gdms: &GdmsList) -> Station {
+    let like = |s: &Station| Station {
+        id: id.clone(),
+        ..s.clone()
+    };
+    if let Some(hint) = hints.iter().find(|s| is_located(s)) {
+        return like(hint);
+    }
+    if let Some(entry) = qn_net::lookup_global_station(id) {
+        return Station {
+            id: id.clone(),
+            ..entry.to_station()
+        };
+    }
+    match gdms.find(id).or_else(|| hints.first().copied()) {
+        Some(s) => like(s),
+        None => Station {
+            id: id.clone(),
+            lat: f64::NAN,
+            lon: f64::NAN,
+            ..Station::default()
+        },
+    }
 }
 
 /// Merges FDSN or learned station metadata with every subscribed stream, so
@@ -871,15 +899,229 @@ mod tests {
         }
     }
 
+    /// A hint channel with no location code.
+    fn hinted_channel(cha: &str, rate: f64) -> ChannelInfo {
+        ChannelInfo {
+            loc: String::new(),
+            cha: cha.into(),
+            rate,
+            ..ChannelInfo::default()
+        }
+    }
+
+    /// `(net, sta, cha)` triples as channels with no location code.
+    fn subscribed(list: &[(&str, &str, &str)]) -> Vec<Nslc> {
+        list.iter()
+            .map(|(net, sta, cha)| Nslc::new(net, sta, "", cha))
+            .collect()
+    }
+
+    /// Each station as `id lat lon elev "name" [loc.cha@rate …]`, NaN shown.
+    fn offline_summary(stations: &[Station]) -> Vec<String> {
+        stations
+            .iter()
+            .map(|s| {
+                let channels: Vec<String> = s
+                    .channels
+                    .iter()
+                    .map(|c| format!("{}.{}@{}", c.loc, c.cha, c.rate))
+                    .collect();
+                format!(
+                    "{} {} {} {} {:?} [{}]",
+                    s.id,
+                    s.lat,
+                    s.lon,
+                    s.elev_m,
+                    s.name,
+                    channels.join(" ")
+                )
+            })
+            .collect()
+    }
+
+    /// Several hints with one id: the first located one gives the station,
+    /// the first of all when none is located, and a channel the station
+    /// lacks comes from the first hint of that id, in hint order, that lists
+    /// it.
+    #[test]
+    fn offline_stations_take_the_first_hint_of_an_id() {
+        let hints = vec![
+            station(
+                "UNL",
+                f64::NAN,
+                "Unlocated",
+                vec![hinted_channel("HHN", 1.0)],
+            ),
+            station("TWO", 10.0, "First", vec![hinted_channel("HHZ", 2.0)]),
+            station("UNL", 30.0, "Located", vec![hinted_channel("HHZ", 3.0)]),
+            station(
+                "TWO",
+                20.0,
+                "Second",
+                vec![hinted_channel("HHZ", 4.0), hinted_channel("HHN", 5.0)],
+            ),
+            station(
+                "DUP",
+                f64::NAN,
+                "DupFirst",
+                vec![hinted_channel("HHZ", 6.0)],
+            ),
+            station(
+                "DUP",
+                f64::NAN,
+                "DupSecond",
+                vec![hinted_channel("HHZ", 7.0), hinted_channel("HHE", 8.0)],
+            ),
+            station(
+                "UNL",
+                40.0,
+                "LocatedLater",
+                vec![hinted_channel("HHE", 9.0)],
+            ),
+        ];
+        let nslcs = subscribed(&[
+            ("XX", "UNL", "HHE"),
+            ("XX", "TWO", "HHZ"),
+            ("XX", "DUP", "HHE"),
+            ("XX", "UNL", "HHZ"),
+            ("XX", "TWO", "HHN"),
+            ("XX", "UNL", "HHN"),
+            ("XX", "TWO", "HHE"),
+            ("XX", "DUP", "HHZ"),
+            ("XX", "TWO", "HHZ"),
+        ]);
+        let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+        assert_eq!(
+            offline_summary(&stations),
+            [
+                r#"XX.DUP NaN 121 10 "DupFirst" [.HHZ@6 .HHE@8]"#,
+                r#"XX.TWO 10 121 10 "First" [.HHZ@2 .HHN@5 .HHE@100]"#,
+                r#"XX.UNL 30 121 10 "Located" [.HHZ@3 .HHE@9 .HHN@1]"#,
+            ]
+        );
+    }
+
+    /// The bundled list knows each station under its own network, as TW
+    /// and, for any other network, by its code alone; that code match beats
+    /// a hint without coordinates, whose channels still count, and a located
+    /// hint beats the list.
+    #[test]
+    fn offline_stations_find_gdms_stations_by_id_as_tw_and_by_code() {
+        let hints = vec![
+            Station {
+                id: StationId::new("XX", "ALS"),
+                lat: f64::NAN,
+                lon: f64::NAN,
+                elev_m: 0.0,
+                name: "HintOnly".into(),
+                channels: vec![hinted_channel("HHZ", 50.0)],
+            },
+            Station {
+                id: StationId::new("CWASN", "ANP"),
+                lat: 1.0,
+                lon: 2.0,
+                elev_m: 3.0,
+                name: "Hinted".into(),
+                channels: Vec::new(),
+            },
+        ];
+        let nslcs = subscribed(&[
+            ("XX", "ALS", "HHZ"),
+            ("TW", "ALS", "HHZ"),
+            ("CWASN", "ALS", "HHZ"),
+            ("TSMIP", "A002(TAP002)", "HNZ"),
+            ("TW", "A002(TAP002)", "HNZ"),
+            ("CWASN", "ANP", "HHZ"),
+            ("YY", "A002(TAP002)", "HNZ"),
+        ]);
+        let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+        assert_eq!(
+            offline_summary(&stations),
+            [
+                r#"CWASN.ALS 23.5084 120.8134 2417 "" [.HHZ@100]"#,
+                r#"CWASN.ANP 1 2 3 "Hinted" [.HHZ@100]"#,
+                r#"TSMIP.A002(TAP002) 25.1258 121.4669 10 "" [.HNZ@100]"#,
+                r#"TW.A002(TAP002) 25.1258 121.4669 10 "" [.HNZ@100]"#,
+                r#"TW.ALS 23.5084 120.8134 2417 "" [.HHZ@100]"#,
+                r#"XX.ALS 23.5084 120.8134 2417 "" [.HHZ@50]"#,
+                r#"YY.A002(TAP002) 25.1258 121.4669 10 "" [.HNZ@100]"#,
+            ]
+        );
+    }
+
+    /// Stations come sorted by id whatever the order of the channels or the
+    /// hints; a station's channels keep the order they were first asked for.
+    #[test]
+    fn offline_stations_come_sorted_by_id_with_channels_in_first_seen_order() {
+        let hints = vec![
+            station("ORD", 22.0, "Ord", Vec::new()),
+            Station {
+                id: StationId::new("AA", "ORD"),
+                ..station("ORD", 23.0, "AaOrd", Vec::new())
+            },
+        ];
+        let nslcs = subscribed(&[
+            ("XX", "ORD", "HHN"),
+            ("ZZ", "NONE", "EHZ"),
+            ("AA", "ORD", "HHZ"),
+            ("XX", "ORD", "HHZ"),
+            ("XX", "ORD", "HHN"),
+            ("XX", "ORD", "HHE"),
+        ]);
+        let expected = [
+            r#"AA.ORD 23 121 10 "AaOrd" [.HHZ@100]"#,
+            r#"XX.ORD 22 121 10 "Ord" [.HHN@100 .HHZ@100 .HHE@100]"#,
+            r#"ZZ.NONE NaN NaN 0 "" [.EHZ@100]"#,
+        ];
+        let forward = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+        assert_eq!(offline_summary(&forward), expected);
+        let reversed_hints: Vec<Station> = hints.iter().rev().cloned().collect();
+        let again = build_offline_stations(&nslcs, &HashMap::new(), &reversed_hints);
+        assert_eq!(offline_summary(&again), expected);
+        let reversed: Vec<Nslc> = nslcs.iter().rev().cloned().collect();
+        let backwards = build_offline_stations(&reversed, &HashMap::new(), &hints);
+        assert_eq!(
+            offline_summary(&backwards),
+            [
+                expected[0],
+                r#"XX.ORD 22 121 10 "Ord" [.HHE@100 .HHN@100 .HHZ@100]"#,
+                expected[2],
+            ]
+        );
+    }
+
     /// The only test of this binary that installs a global catalogue: the
     /// catalogue is a process static.
     #[test]
     fn global_catalog_fills_missing_coords_and_fdsn_overrides_it() {
         let cat = qn_net::GlobalStationCatalog::parse_tsv(
             "JP\tJMJ\t24.7900\t125.2800\t40.0\tMiyakojima\t0\t2013\n\
-             TW\tNACB\t24.0000\t121.0000\t10.0\tGlobalOld\t1\t\n",
+             TW\tNACB\t24.0000\t121.0000\t10.0\tGlobalOld\t1\t\n\
+             CWASN\tBGSB\t24.5000\t120.5000\t5.0\tGlobalBgsb\t1\t\n\
+             XX\tGLB\t23.0000\t120.0000\t1.0\tGlobalGlb\t1\t\n",
         );
         qn_net::set_global_catalog(std::sync::Arc::new(cat));
+
+        // The catalogue beats the bundled GDMS list and a hint without
+        // coordinates, whose channels still count.
+        let unlocated_hint = vec![station(
+            "GLB",
+            f64::NAN,
+            "HintGlb",
+            vec![hinted_channel("HHZ", 7.0)],
+        )];
+        let baseline = build_offline_stations(
+            &subscribed(&[("XX", "GLB", "HHZ"), ("CWASN", "BGSB", "HHZ")]),
+            &HashMap::new(),
+            &unlocated_hint,
+        );
+        assert_eq!(
+            offline_summary(&baseline),
+            [
+                r#"CWASN.BGSB 24.5 120.5 5 "GlobalBgsb" [.HHZ@100]"#,
+                r#"XX.GLB 23 120 1 "GlobalGlb" [.HHZ@7]"#,
+            ]
+        );
 
         let fdsn_hint = vec![Station {
             id: StationId::new("TW", "NACB"),

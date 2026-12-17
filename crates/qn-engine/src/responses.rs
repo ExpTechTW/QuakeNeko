@@ -375,6 +375,18 @@ fn parse_resp_date(raw: &str) -> Result<Option<f64>, String> {
     ))
 }
 
+/// Stage `sequence` with nothing filled in yet.
+fn empty_stage(sequence: u32) -> RespStage {
+    RespStage {
+        sequence,
+        input_units: String::new(),
+        output_units: String::new(),
+        filter: None,
+        decimation: None,
+        gain: None,
+    }
+}
+
 /// Parses a SEED RESP text file containing one or more channel epochs.
 pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, String> {
     let mut epochs: Vec<RespEpoch> = Vec::new();
@@ -437,14 +449,7 @@ pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, 
                     .filter(|r| r.len() >= 2)
                     .map(|r| Complex64::new(r[0], r[1]))
                     .collect();
-                let stage = stage_map.entry(seq).or_insert_with(|| RespStage {
-                    sequence: seq,
-                    input_units: String::new(),
-                    output_units: String::new(),
-                    filter: None,
-                    decimation: None,
-                    gain: None,
-                });
+                let stage = stage_map.entry(seq).or_insert_with(|| empty_stage(seq));
                 stage.input_units = resp_unit(&b, "F05")?;
                 stage.output_units = resp_unit(&b, "F06")?;
                 stage.filter = Some(RespFilter::Paz(RespPaz {
@@ -470,14 +475,7 @@ pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, 
                     .into_iter()
                     .filter_map(|r| r.first().copied())
                     .collect();
-                let stage = stage_map.entry(seq).or_insert_with(|| RespStage {
-                    sequence: seq,
-                    input_units: String::new(),
-                    output_units: String::new(),
-                    filter: None,
-                    decimation: None,
-                    gain: None,
-                });
+                let stage = stage_map.entry(seq).or_insert_with(|| empty_stage(seq));
                 stage.input_units = resp_unit(&b, "F05")?;
                 stage.output_units = resp_unit(&b, "F06")?;
                 match &mut stage.filter {
@@ -506,14 +504,7 @@ pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, 
                     .into_iter()
                     .filter_map(|r| r.first().copied())
                     .collect();
-                let stage = stage_map.entry(seq).or_insert_with(|| RespStage {
-                    sequence: seq,
-                    input_units: String::new(),
-                    output_units: String::new(),
-                    filter: None,
-                    decimation: None,
-                    gain: None,
-                });
+                let stage = stage_map.entry(seq).or_insert_with(|| empty_stage(seq));
                 stage.input_units = resp_unit(&b, "F06")?;
                 stage.output_units = resp_unit(&b, "F07")?;
                 match &mut stage.filter {
@@ -527,14 +518,7 @@ pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, 
             }
             "057" => {
                 let seq = resp_f64(&b, "F03")? as u32;
-                let stage = stage_map.entry(seq).or_insert_with(|| RespStage {
-                    sequence: seq,
-                    input_units: String::new(),
-                    output_units: String::new(),
-                    filter: None,
-                    decimation: None,
-                    gain: None,
-                });
+                let stage = stage_map.entry(seq).or_insert_with(|| empty_stage(seq));
                 stage.decimation = Some(RespDecimation {
                     input_sample_rate: resp_f64(&b, "F04")?,
                     factor: resp_f64(&b, "F05")? as u32,
@@ -552,14 +536,7 @@ pub fn parse_seed_resp(text: &str, source_file: &str) -> Result<Vec<RespEpoch>, 
                         ep.sensitivity = Some((gain, freq));
                     }
                 } else {
-                    let stage = stage_map.entry(seq).or_insert_with(|| RespStage {
-                        sequence: seq,
-                        input_units: String::new(),
-                        output_units: String::new(),
-                        filter: None,
-                        decimation: None,
-                        gain: None,
-                    });
+                    let stage = stage_map.entry(seq).or_insert_with(|| empty_stage(seq));
                     stage.gain = Some((gain, freq));
                 }
             }
@@ -657,6 +634,13 @@ fn xml_attr(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Sets `slot` to the number `val` holds; leaves it when `val` holds none.
+fn set_parsed<T: std::str::FromStr>(slot: &mut T, val: &str) {
+    if let Ok(v) = val.parse() {
+        *slot = v;
+    }
 }
 
 fn local_name(bytes: &[u8]) -> &str {
@@ -759,34 +743,16 @@ pub fn parse_seiscomp_xml(text: &str, source_file: &str) -> Result<Vec<RespEpoch
                         s.unit = val.to_ascii_uppercase();
                     }
                 } else if let Some((_, dl)) = cur_dl.as_mut() {
-                    if tag == "gain"
-                        && let Ok(g) = val.parse::<f64>()
-                    {
-                        dl.gain = g;
+                    if tag == "gain" {
+                        set_parsed(&mut dl.gain, &val);
                     }
                 } else if let Some((_, p)) = cur_paz.as_mut() {
                     match tag {
                         "type" => p.kind = val.chars().next().unwrap_or('A'),
-                        "gain" => {
-                            if let Ok(g) = val.parse::<f64>() {
-                                p.gain = g;
-                            }
-                        }
-                        "gainFrequency" => {
-                            if let Ok(f) = val.parse::<f64>() {
-                                p.gain_freq = f;
-                            }
-                        }
-                        "normalizationFactor" => {
-                            if let Ok(a0) = val.parse::<f64>() {
-                                p.norm_factor = a0;
-                            }
-                        }
-                        "normalizationFrequency" => {
-                            if let Ok(f) = val.parse::<f64>() {
-                                p.norm_freq = f;
-                            }
-                        }
+                        "gain" => set_parsed(&mut p.gain, &val),
+                        "gainFrequency" => set_parsed(&mut p.gain_freq, &val),
+                        "normalizationFactor" => set_parsed(&mut p.norm_factor, &val),
+                        "normalizationFrequency" => set_parsed(&mut p.norm_freq, &val),
                         "zeros" => p.zeros = parse_complex_pairs(&val),
                         "poles" => p.poles = parse_complex_pairs(&val),
                         _ => {}
@@ -998,14 +964,7 @@ pub fn parse_stationxml_responses(text: &str, source_file: &str) -> Result<Vec<R
                         let seq = xml_attr(&e, b"number")
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(1);
-                        cur_stage = Some(RespStage {
-                            sequence: seq,
-                            input_units: String::new(),
-                            output_units: String::new(),
-                            filter: None,
-                            decimation: None,
-                            gain: None,
-                        });
+                        cur_stage = Some(empty_stage(seq));
                     }
                     "PolesZeros" => {
                         cur_paz = Some(RespPaz {
@@ -1054,16 +1013,8 @@ pub fn parse_stationxml_responses(text: &str, source_file: &str) -> Result<Vec<R
 
                 if let Some((_, re, im)) = cur_complex.as_mut() {
                     match tag {
-                        "Real" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                *re = v;
-                            }
-                        }
-                        "Imaginary" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                *im = v;
-                            }
-                        }
+                        "Real" => set_parsed(re, &val),
+                        "Imaginary" => set_parsed(im, &val),
                         _ => {}
                     }
                 } else if let Some(p) = cur_paz.as_mut() {
@@ -1071,16 +1022,8 @@ pub fn parse_stationxml_responses(text: &str, source_file: &str) -> Result<Vec<R
                         (_, "PzTransferFunctionType") => {
                             p.laplace_hz = val.contains("HERTZ");
                         }
-                        (_, "NormalizationFactor") => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                p.a0 = v;
-                            }
-                        }
-                        (_, "NormalizationFrequency") => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                p.a0_freq = v;
-                            }
-                        }
+                        (_, "NormalizationFactor") => set_parsed(&mut p.a0, &val),
+                        (_, "NormalizationFrequency") => set_parsed(&mut p.a0_freq, &val),
                         ("InputUnits", "Name") => {
                             if let Some(st) = cur_stage.as_mut() {
                                 st.input_units = val.to_ascii_uppercase();
@@ -1121,59 +1064,23 @@ pub fn parse_stationxml_responses(text: &str, source_file: &str) -> Result<Vec<R
                     }
                 } else if let Some(d) = cur_decim.as_mut() {
                     match tag {
-                        "InputSampleRate" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                d.input_sample_rate = v;
-                            }
-                        }
-                        "Factor" => {
-                            if let Ok(v) = val.parse::<u32>() {
-                                d.factor = v;
-                            }
-                        }
-                        "Offset" => {
-                            if let Ok(v) = val.parse::<i32>() {
-                                d.offset = v;
-                            }
-                        }
-                        "Delay" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                d.estimated_delay = v;
-                            }
-                        }
-                        "Correction" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                d.correction_applied = v;
-                            }
-                        }
+                        "InputSampleRate" => set_parsed(&mut d.input_sample_rate, &val),
+                        "Factor" => set_parsed(&mut d.factor, &val),
+                        "Offset" => set_parsed(&mut d.offset, &val),
+                        "Delay" => set_parsed(&mut d.estimated_delay, &val),
+                        "Correction" => set_parsed(&mut d.correction_applied, &val),
                         _ => {}
                     }
                 } else if let Some((g, f)) = cur_stage_gain.as_mut() {
                     match tag {
-                        "Value" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                *g = v;
-                            }
-                        }
-                        "Frequency" => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                *f = v;
-                            }
-                        }
+                        "Value" => set_parsed(g, &val),
+                        "Frequency" => set_parsed(f, &val),
                         _ => {}
                     }
                 } else if let Some((g, f)) = cur_sens.as_mut() {
                     match (parent, tag) {
-                        ("InstrumentSensitivity", "Value") => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                *g = v;
-                            }
-                        }
-                        ("InstrumentSensitivity", "Frequency") => {
-                            if let Ok(v) = val.parse::<f64>() {
-                                *f = v;
-                            }
-                        }
+                        ("InstrumentSensitivity", "Value") => set_parsed(g, &val),
+                        ("InstrumentSensitivity", "Frequency") => set_parsed(f, &val),
                         ("InputUnits", "Name") => {
                             sens_input_unit = val.to_ascii_uppercase();
                         }
@@ -1541,6 +1448,113 @@ B058F05     Frequency of sensitivity:              1.0
             store.revision().unwrap() > rev4,
             "a clear grows the revision"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// One `TW.<sta>.10.HHZ` epoch from 2012-159 (2012-06-07) on, in SEED
+    /// RESP, with `gain` as its stage gain and sensitivity.
+    fn one_epoch_resp(sta: &str, gain: f64) -> String {
+        format!(
+            "B050F03     Station:     {sta}
+B050F16     Network:     TW
+B052F03     Location:    10
+B052F04     Channel:     HHZ
+B052F22     Start date:  2012,159,00:00:00.0000
+B052F23     End date:    No Ending Time
+B053F03     Transfer function type:                A [Laplace Transform (Rad/sec)]
+B053F04     Stage sequence number:                 1
+B053F05     Response in units lookup:              M/S - Velocity in Meters per Second
+B053F06     Response out units lookup:             V - Volts
+B053F07     A0 normalization factor:               1.0
+B053F08     Normalization frequency:               1
+B053F09     Number of zeroes:                      1
+B053F14     Number of poles:                       1
+B053F10-13    0  0.000000E+00  0.000000E+00  0.000000E+00  0.000000E+00
+B053F15-18    0 -1.000000E+00  0.000000E+00  0.000000E+00  0.000000E+00
+B058F03     Stage sequence number:                 1
+B058F04     Gain:                                  {gain:.1}
+B058F05     Frequency of gain:                     1.0
+B058F03     Stage sequence number:                 0
+B058F04     Sensitivity:                           {gain:.1}
+B058F05     Frequency of sensitivity:              1.0
+"
+        )
+    }
+
+    /// A key that comes back within one import counts once as added (when
+    /// it is new) and then as replaced each time, whatever file or format
+    /// or code case it comes in; the last one wins. A file that fails to
+    /// parse is an error, not an epoch.
+    #[test]
+    fn an_import_counts_a_key_repeated_within_it_as_added_once_then_replaced() {
+        let tmp = std::env::temp_dir().join(format!("qn-resp-dup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let batch = tmp.join("batch");
+        fs::create_dir_all(&batch).unwrap();
+        let old = tmp.join("old.resp");
+        fs::write(&old, one_epoch_resp("ALS", 1000.0)).unwrap();
+        fs::write(batch.join("1.resp"), one_epoch_resp("ALS", 2500.0)).unwrap();
+        fs::write(batch.join("2.resp"), one_epoch_resp("BBB", 10.0)).unwrap();
+        fs::write(
+            batch.join("3.resp"),
+            one_epoch_resp("BBB", 20.0) + &one_epoch_resp("BBB", 30.0),
+        )
+        .unwrap();
+        fs::write(
+            batch.join("4.xml"),
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="tw"><Station code="bbb">
+    <Channel code="hhz" locationCode="10" startDate="2012-06-07T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>40.0</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#,
+        )
+        .unwrap();
+        fs::write(
+            batch.join("5.xml"),
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XX"><Station code="BAD"></Network></FDSNStationXML>"#,
+        )
+        .unwrap();
+        fs::write(batch.join("6.txt"), "not a response").unwrap();
+
+        let store = ResponseStore::open_in_memory().unwrap();
+        let first = store.import_paths(&[old]).unwrap();
+        let stats = first.last_import.unwrap();
+        assert_eq!((stats.added, stats.replaced), (1, 0));
+
+        let summary = store.import_paths(&[batch]).unwrap();
+        let stats = summary.last_import.unwrap();
+        assert_eq!(stats.files_scanned, 6);
+        assert_eq!(stats.added, 1, "BBB is new once");
+        assert_eq!(stats.replaced, 4, "ALS once, BBB three more times");
+        assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+        assert!(stats.errors[0].starts_with("batch/5.xml: "));
+        assert_eq!(summary.epoch_count, 2);
+
+        let t_2020 = parse_iso_utc("2020-06-01T00:00:00Z").unwrap();
+        match store.lookup(&Nslc::new("TW", "BBB", "10", "HHZ"), t_2020) {
+            ResponseLookup::Matched(ep) => {
+                assert_eq!(ep.overall_sensitivity(), 40.0);
+                assert_eq!(ep.source_file, "batch/4.xml");
+            }
+            other => panic!("expected the last BBB epoch, got {other:?}"),
+        }
+        match store.lookup(&Nslc::new("TW", "ALS", "10", "HHZ"), t_2020) {
+            ResponseLookup::Matched(ep) => assert_eq!(ep.overall_sensitivity(), 2500.0),
+            other => panic!("expected the replaced ALS epoch, got {other:?}"),
+        }
+
+        // Importing the same batch again replaces every epoch it holds.
+        let stats = store
+            .import_paths(&[tmp.join("batch")])
+            .unwrap()
+            .last_import
+            .unwrap();
+        assert_eq!((stats.added, stats.replaced), (0, 5));
 
         let _ = fs::remove_dir_all(&tmp);
     }

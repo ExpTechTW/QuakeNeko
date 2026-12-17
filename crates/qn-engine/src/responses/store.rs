@@ -18,7 +18,7 @@ use qn_core::Nslc;
 use qn_dsp::RespEpoch;
 use qn_store::{Store, StoreError, WriteTx};
 use rayon::prelude::*;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -169,19 +169,10 @@ pub(crate) fn write_row(
     ])
 }
 
-/// Whether a row with `row`'s key is stored.
-fn row_exists(conn: &Connection, row: &EpochRow) -> Result<bool, rusqlite::Error> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT 1 FROM response_epochs \
-         WHERE net = ?1 AND sta = ?2 AND loc = ?3 AND cha = ?4 AND start_ms = ?5",
-    )?;
-    Ok(stmt
-        .query_row(
-            params![row.net, row.sta, row.loc, row.cha, row.start_ms],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+/// The rows stored.
+fn row_count(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM response_epochs", [], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
 }
 
 /// The response epochs in the settings store. Cheap to clone: every clone
@@ -310,14 +301,15 @@ impl ResponseStore {
         let now = now_unix_s();
         let before = self.last_import().clone();
         let written = self.store.write(|tx| {
+            let stored_before = row_count(tx)?;
             for row in &rows {
-                if row_exists(tx, row)? {
-                    stats.replaced += 1;
-                } else {
-                    stats.added += 1;
-                }
                 write_row(tx, row, ResponseOrigin::User, true, now)?;
             }
+            // One transaction, no deletes: the rows the table grew by are
+            // the keys it did not hold (a key repeated within the import
+            // counts once), and every other row written replaced one.
+            stats.added = row_count(tx)?.saturating_sub(stored_before);
+            stats.replaced = rows.len().saturating_sub(stats.added);
             // Even an import that added nothing changes the summary (its
             // counts and errors), so every window hears about it.
             tx.touch_table(RESPONSES_TABLE);
