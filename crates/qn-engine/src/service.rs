@@ -471,6 +471,10 @@ impl Actor {
             self.run_monitor_startup();
         }
         let mut next_tick = Instant::now();
+        // Each host's event receiver, kept across wakes so draining them
+        // reuses one buffer. Emptied right after the drain: a link reaped
+        // or restarted below must not stay in it.
+        let mut link_rxs: Vec<(String, Receiver<SeedLinkEvent>)> = Vec::new();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
                 self.on_msg(msg);
@@ -489,11 +493,11 @@ impl Actor {
                 self.on_monitor(out);
             }
             let mut sta_triggered = false;
-            let link_rxs: Vec<(String, Receiver<SeedLinkEvent>)> = self
-                .host_links
-                .iter()
-                .filter_map(|(k, h)| h.handle.as_ref().map(|sl| (k.clone(), sl.events.clone())))
-                .collect();
+            link_rxs.extend(
+                self.host_links.iter().filter_map(|(k, h)| {
+                    h.handle.as_ref().map(|sl| (k.clone(), sl.events.clone()))
+                }),
+            );
             for (host_key, rx) in &link_rxs {
                 while let Ok(ev) = rx.try_recv() {
                     if self.on_seedlink_host(host_key, ev) {
@@ -501,6 +505,7 @@ impl Actor {
                     }
                 }
             }
+            link_rxs.clear();
             if sta_triggered {
                 self.pump_monitor();
             }
@@ -532,18 +537,14 @@ impl Actor {
                 }
             }
             let wait = wake_at.saturating_duration_since(now_inst);
-            let active_rxs: Vec<Receiver<SeedLinkEvent>> = self
-                .host_links
-                .values()
-                .filter_map(|h| h.handle.as_ref().map(|sl| sl.events.clone()))
-                .collect();
-            let monitor_rx = self.monitor_rx.clone();
+            // Nothing changes `self` while it waits, so the select borrows
+            // the receivers of the links as they are now.
             let mut sel = crossbeam_channel::Select::new();
             let _cmd = sel.recv(&cmd_rx);
             let _job = sel.recv(&done_rx);
-            let _monitor = sel.recv(&monitor_rx);
-            for rx in &active_rxs {
-                sel.recv(rx);
+            let _monitor = sel.recv(&self.monitor_rx);
+            for sl in self.host_links.values().filter_map(|h| h.handle.as_ref()) {
+                sel.recv(&sl.events);
             }
             let _ = sel.ready_timeout(wait);
         }
@@ -607,9 +608,7 @@ impl Actor {
                 tz_offset_secs,
                 version,
                 reply,
-            } => {
-                let _ = reply.send(self.render_report_png(theme, tz_offset_secs, version));
-            }
+            } => self.render_report(theme, tz_offset_secs, version, reply),
             Msg::SearchStreams {
                 query,
                 limit,
@@ -918,17 +917,7 @@ impl Actor {
         if !self.offline_mode {
             self.poll_non_seedlink_sources(now);
         }
-        let had_data = !self.dirty.is_empty();
-        if had_data {
-            let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
-            let version = nslcs
-                .iter()
-                .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
-                .max()
-                .unwrap_or(0);
-            self.dirty.clear();
-            self.emit(EngineEvent::DataChanged { nslcs, version });
-        }
+        let had_data = self.emit_data_changed();
         self.emit_frames();
         if had_data
             || self
@@ -964,6 +953,23 @@ impl Actor {
             self.pump_monitor();
             self.emit_monitor_view(false);
         }
+    }
+
+    /// One [`EngineEvent::DataChanged`] for the channels written since the
+    /// last one (sorted), with the newest buffer version among them. Nothing
+    /// when none were. Returns whether it was sent.
+    fn emit_data_changed(&mut self) -> bool {
+        if self.dirty.is_empty() {
+            return false;
+        }
+        let nslcs: Vec<Nslc> = std::mem::take(&mut self.dirty).into_iter().collect();
+        let version = nslcs
+            .iter()
+            .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
+            .max()
+            .unwrap_or(0);
+        self.emit(EngineEvent::DataChanged { nslcs, version });
+        true
     }
 
     fn inspect(&self) -> Inspect {

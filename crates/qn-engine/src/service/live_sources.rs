@@ -447,6 +447,9 @@ impl Actor {
     }
 
     pub(super) fn poll_non_seedlink_sources(&mut self, now: Epoch) {
+        if !self.sources.iter().any(may_poll) {
+            return;
+        }
         let visible_nslcs: BTreeSet<Nslc> = self
             .viewport_windows
             .iter()
@@ -454,11 +457,7 @@ impl Actor {
             .collect();
         for idx in 0..self.sources.len() {
             let src = &self.sources[idx];
-            if src.config.protocol == SourceProtocol::Seedlink
-                || src.poll_in_flight
-                || src.subscribed.is_empty()
-                || src.phase == LinkPhase::Error
-            {
+            if !may_poll(src) {
                 continue;
             }
             let interval = Duration::from_secs(src.config.poll_secs.clamp(3, 300));
@@ -625,6 +624,15 @@ impl Actor {
     }
 }
 
+/// Whether [`Actor::poll_non_seedlink_sources`] may poll `src` (its interval
+/// aside): not SeedLink, no poll in flight, something subscribed, no error.
+fn may_poll(src: &ActiveSource) -> bool {
+    src.config.protocol != SourceProtocol::Seedlink
+        && !src.poll_in_flight
+        && !src.subscribed.is_empty()
+        && src.phase != LinkPhase::Error
+}
+
 /// The endpoint an archive client of `config` talks to, for de-duplication:
 /// the FDSN base URL the client was built from, or the wave server's
 /// `host:port`. An FDSN source keeps its URL in `endpoint`, not in `fdsn`.
@@ -648,14 +656,15 @@ fn archive_clients(sources: &[ActiveSource], nslcs: &[Nslc]) -> Vec<ArchiveClien
         };
         let endpoint_key = archive_key(&s.config, &client);
         let fdsn_only = s.config.is_fdsn_only();
+        let by_station_list = !s.stations_pending && !s.stations.is_empty();
+        // Parsed once per source, and only when the filter decides.
+        let filter = (fdsn_only && !by_station_list).then(|| StreamFilter::parse(&s.config.filter));
         let is_match = nslcs.iter().any(|nslc| {
             let sid = nslc.station_id();
             if fdsn_only {
-                if !s.stations_pending && !s.stations.is_empty() {
-                    s.stations.iter().any(|st| st.id == sid)
-                } else {
-                    let filter = StreamFilter::parse(&s.config.filter);
-                    filter.is_empty() || filter.matches(nslc)
+                match &filter {
+                    None => s.stations.iter().any(|st| st.id == sid),
+                    Some(filter) => filter.is_empty() || filter.matches(nslc),
                 }
             } else {
                 s.subscribed.contains(nslc) || s.stations.iter().any(|st| st.id == sid)
@@ -680,6 +689,7 @@ fn archive_clients(sources: &[ActiveSource], nslcs: &[Nslc]) -> Vec<ArchiveClien
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qn_core::Station;
 
     fn fdsn_source(id: &str, endpoint: &str, streams: Vec<Nslc>) -> ActiveSource {
         let config = DataSourceConfig {
@@ -748,5 +758,77 @@ mod tests {
             urls(&clients),
             ["http://127.0.0.1:4/y", "http://127.0.0.1:3/x"]
         );
+    }
+
+    /// A SeedLink source running on its FDSN only: `filter` names a station
+    /// list when it has one, else its stream filter decides (empty = all).
+    fn fdsn_only_source(port: u16, filter: &str, stations: Vec<Station>) -> ActiveSource {
+        let mut src = fdsn_source("fdsn-only", "relay.invalid:18000", Vec::new());
+        src.config.protocol = SourceProtocol::Seedlink;
+        src.config.fdsn = format!("http://127.0.0.1:{port}/f");
+        src.config.filter = filter.into();
+        src.fdsn_client = src.config.effective_fdsn().map(FdsnClient::new);
+        src.stations = stations;
+        src
+    }
+
+    #[test]
+    fn fdsn_only_sources_match_by_station_list_else_by_filter() {
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let yoj = Nslc::new("JP", "YOJ", "", "BHZ");
+        let tw = fdsn_only_source(5, "TW.*.*.BH?", Vec::new());
+        assert!(tw.config.is_fdsn_only());
+        let any = fdsn_only_source(6, "", Vec::new());
+        let listed = fdsn_only_source(7, "TW.*", vec![Station::new("JP", "YOJ", 24.5, 123.0, 0.0)]);
+        let mut pending =
+            fdsn_only_source(8, "TW.*", vec![Station::new("JP", "YOJ", 24.5, 123.0, 0.0)]);
+        pending.stations_pending = true;
+        let sources = [tw, any, listed, pending];
+        assert_eq!(
+            urls(&archive_clients(&sources, std::slice::from_ref(&nacb))),
+            [
+                "http://127.0.0.1:5/f",
+                "http://127.0.0.1:6/f",
+                "http://127.0.0.1:8/f",
+                "http://127.0.0.1:7/f",
+            ],
+            "the filter decides while the list is pending"
+        );
+        assert_eq!(
+            urls(&archive_clients(&sources, std::slice::from_ref(&yoj))),
+            [
+                "http://127.0.0.1:6/f",
+                "http://127.0.0.1:7/f",
+                "http://127.0.0.1:5/f",
+                "http://127.0.0.1:8/f",
+            ]
+        );
+        assert_eq!(
+            urls(&archive_clients(&sources, &[])),
+            [
+                "http://127.0.0.1:5/f",
+                "http://127.0.0.1:6/f",
+                "http://127.0.0.1:7/f",
+                "http://127.0.0.1:8/f",
+            ],
+            "nothing asked: none matches"
+        );
+    }
+
+    #[test]
+    fn only_idle_subscribed_non_seedlink_sources_are_polled() {
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let ready = fdsn_source("ready", "http://127.0.0.1:9/z", vec![nacb.clone()]);
+        assert!(may_poll(&ready));
+        let mut seedlink = fdsn_source("sl", "127.0.0.1:18000", vec![nacb.clone()]);
+        seedlink.config.protocol = SourceProtocol::Seedlink;
+        let mut busy = fdsn_source("busy", "http://127.0.0.1:9/z", vec![nacb.clone()]);
+        busy.poll_in_flight = true;
+        let idle = fdsn_source("idle", "http://127.0.0.1:9/z", Vec::new());
+        let mut failed = fdsn_source("failed", "http://127.0.0.1:9/z", vec![nacb]);
+        failed.phase = LinkPhase::Error;
+        for src in [seedlink, busy, idle, failed] {
+            assert!(!may_poll(&src), "{}", src.config.id);
+        }
     }
 }

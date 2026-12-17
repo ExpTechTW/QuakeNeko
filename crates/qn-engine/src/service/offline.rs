@@ -96,34 +96,10 @@ impl Actor {
             self.session.clear_workspace();
         }
 
-        let mut min_t = self.offline_span.map_or(f64::INFINITY, |(t0, _)| t0);
-        let mut max_t = self.offline_span.map_or(f64::NEG_INFINITY, |(_, t1)| t1);
-        let mut rates: HashMap<Nslc, f64> = HashMap::new();
-        let now = self.clock.now();
-        for trace in decoded {
-            if trace.data.is_empty() || !trace.start.is_finite() || !trace.rate.is_finite() {
-                continue;
-            }
-            let nslc = trace.nslc.clone();
-            let t0 = trace.start;
-            let t1 = trace.end_exclusive();
-            if t0 < min_t {
-                min_t = t0;
-            }
-            if t1 > max_t {
-                max_t = t1;
-            }
-            rates.entry(nslc.clone()).or_insert(trace.rate);
-            self.viewports.note_samples(&nslc, t0, t1);
-            self.helicorders.note_samples(&nslc, t0, t1);
-            self.store.insert_live(trace, now);
-            self.dirty.insert(nslc.clone());
-            if !self.subscribed.contains(&nslc) {
-                self.subscribed.push(nslc);
-            }
-            self.offline_traces += 1;
-        }
-        sort_unique(&mut self.subscribed);
+        let span = self
+            .offline_span
+            .unwrap_or((f64::INFINITY, f64::NEG_INFINITY));
+        let (rates, (min_t, max_t)) = self.ingest_traces(decoded, span);
         for name in loaded_names {
             if !self.offline_files.contains(&name) {
                 self.offline_files.push(name);
@@ -141,27 +117,8 @@ impl Actor {
         // filled, which is filled again for the new span.
         let mut hints = decoded_stations;
         hints.extend(self.response_fills.stripped(&self.stations));
-        hints.extend(self.station_registry.stations_for(&self.subscribed));
-        self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
-        self.response_fills =
-            enrich_stations_from_response_db(&mut self.stations, 0.5 * (min_t + max_t));
-        self.stations_pending = false;
-        self.coverage_dirty = true;
-        self.auto_queue_tables();
-
-        self.emit(EngineEvent::StationsUpdated {
-            stations: self.stations.clone(),
-        });
-        let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
-        let version = nslcs
-            .iter()
-            .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
-            .max()
-            .unwrap_or(0);
-        self.dirty.clear();
-        if !nslcs.is_empty() {
-            self.emit(EngineEvent::DataChanged { nslcs, version });
-        }
+        self.rebuild_offline_stations(hints, &rates, 0.5 * (min_t + max_t));
+        self.emit_data_changed();
         self.emit(EngineEvent::MseedLoaded(MseedLoadedView {
             files: self.offline_files.clone(),
             channels: self.subscribed.clone(),
@@ -188,42 +145,23 @@ impl Actor {
         const HISTORY_MAX_S: f64 = 6.0 * 3600.0;
 
         if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
-            self.emit(EngineEvent::HistoryState(HistoryView {
-                state: "error".into(),
-                t0: None,
-                t1: None,
-                channels: Vec::new(),
-                traces: 0,
-                error: Some("invalid time range".into()),
-                progress: None,
-                report: None,
-            }));
+            self.emit_history(HistoryView::error(None, "invalid time range", None));
             return;
         }
         if t1 - t0 > HISTORY_MAX_S {
-            self.emit(EngineEvent::HistoryState(HistoryView {
-                state: "error".into(),
-                t0: Some(t0),
-                t1: Some(t1),
-                channels: Vec::new(),
-                traces: 0,
-                error: Some("time span exceeds 6 hours".into()),
-                progress: None,
-                report: None,
-            }));
+            self.emit_history(HistoryView::error(
+                Some((t0, t1)),
+                "time span exceeds 6 hours",
+                None,
+            ));
             return;
         }
         if targets.iter().all(|target| target.channels.is_empty()) {
-            self.emit(EngineEvent::HistoryState(HistoryView {
-                state: "error".into(),
-                t0: Some(t0),
-                t1: Some(t1),
-                channels: Vec::new(),
-                traces: 0,
-                error: Some("no stations selected".into()),
-                progress: None,
-                report: None,
-            }));
+            self.emit_history(HistoryView::error(
+                Some((t0, t1)),
+                "no stations selected",
+                None,
+            ));
             return;
         }
 
@@ -237,22 +175,17 @@ impl Actor {
 
         self.history_seq = self.history_seq.wrapping_add(1);
         let seq = self.history_seq;
-        self.emit(EngineEvent::HistoryState(HistoryView {
-            state: "loading".into(),
-            t0: Some(t0),
-            t1: Some(t1),
-            channels: Vec::new(),
-            traces: 0,
-            error: None,
-            progress: Some(HistoryProgressView {
+        self.emit_history(HistoryView::loading(
+            t0,
+            t1,
+            HistoryProgressView {
                 stage: "discovering".into(),
                 done: 0,
                 total: 0,
                 elapsed_s: 0.0,
                 eta_s: None,
-            }),
-            report: None,
-        }));
+            },
+        ));
         if self
             .jobs
             .send(Job::HistoryFetch {
@@ -265,16 +198,11 @@ impl Actor {
             })
             .is_err()
         {
-            self.emit(EngineEvent::HistoryState(HistoryView {
-                state: "error".into(),
-                t0: Some(t0),
-                t1: Some(t1),
-                channels: Vec::new(),
-                traces: 0,
-                error: Some("archive workers have stopped".into()),
-                progress: None,
-                report: None,
-            }));
+            self.emit_history(HistoryView::error(
+                Some((t0, t1)),
+                "archive workers have stopped",
+                None,
+            ));
         }
     }
 
@@ -288,16 +216,7 @@ impl Actor {
         if seq != self.history_seq {
             return;
         }
-        self.emit(EngineEvent::HistoryState(HistoryView {
-            state: "loading".into(),
-            t0: Some(t0),
-            t1: Some(t1),
-            channels: Vec::new(),
-            traces: 0,
-            error: None,
-            progress: Some(progress),
-            report: None,
-        }));
+        self.emit_history(HistoryView::loading(t0, t1, progress));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -316,30 +235,16 @@ impl Actor {
         let decoded = match traces {
             Ok(list) if !list.is_empty() => list,
             Ok(_) => {
-                self.emit(EngineEvent::HistoryState(HistoryView {
-                    state: "error".into(),
-                    t0: Some(t0),
-                    t1: Some(t1),
-                    channels: Vec::new(),
-                    traces: 0,
-                    error: Some("no waveform data available in this time range".into()),
-                    progress: None,
+                self.emit_history(HistoryView::error(
+                    Some((t0, t1)),
+                    "no waveform data available in this time range",
                     report,
-                }));
+                ));
                 return;
             }
             Err(err) => {
                 self.problem(format!("history fetch failed: {err}"));
-                self.emit(EngineEvent::HistoryState(HistoryView {
-                    state: "error".into(),
-                    t0: Some(t0),
-                    t1: Some(t1),
-                    channels: Vec::new(),
-                    traces: 0,
-                    error: Some(err),
-                    progress: None,
-                    report,
-                }));
+                self.emit_history(HistoryView::error(Some((t0, t1)), err, report));
                 return;
             }
         };
@@ -353,18 +258,54 @@ impl Actor {
         self.offline_traces = 0;
         self.session.clear_workspace();
 
-        let now = self.clock.now();
+        let (rates, _) = self.ingest_traces(decoded, (f64::INFINITY, f64::NEG_INFINITY));
+
+        // What the fetch learned reaches every engine (docs/STATE.md D20);
+        // what they learned fills the rest.
+        self.station_registry.record(&fetched_stations);
+        self.rebuild_offline_stations(fetched_stations, &rates, 0.5 * (t0 + t1));
+        self.emit_data_changed();
+        self.emit_history(HistoryView::ready(
+            t0,
+            t1,
+            self.subscribed.clone(),
+            self.offline_traces,
+            report,
+        ));
+        self.refresh_station_qc(true);
+        self.event_replaced();
+    }
+
+    /// Puts decoded traces in the store as offline data. Traces without
+    /// samples, or with a non-finite start or rate, are skipped. Each kept
+    /// trace is noted for the viewers, marks its channel dirty and
+    /// subscribed, and counts in `offline_traces`; the subscribed list ends
+    /// sorted. Returns the first rate seen per channel and `span` widened to
+    /// the kept traces.
+    fn ingest_traces(
+        &mut self,
+        traces: Vec<Trace>,
+        span: (Epoch, Epoch),
+    ) -> (HashMap<Nslc, f64>, (Epoch, Epoch)) {
+        let (mut min_t, mut max_t) = span;
         let mut rates: HashMap<Nslc, f64> = HashMap::new();
-        for trace in decoded {
+        let now = self.clock.now();
+        for trace in traces {
             if trace.data.is_empty() || !trace.start.is_finite() || !trace.rate.is_finite() {
                 continue;
             }
             let nslc = trace.nslc.clone();
-            let s0 = trace.start;
-            let s1 = trace.end_exclusive();
+            let t0 = trace.start;
+            let t1 = trace.end_exclusive();
+            if t0 < min_t {
+                min_t = t0;
+            }
+            if t1 > max_t {
+                max_t = t1;
+            }
             rates.entry(nslc.clone()).or_insert(trace.rate);
-            self.viewports.note_samples(&nslc, s0, s1);
-            self.helicorders.note_samples(&nslc, s0, s1);
+            self.viewports.note_samples(&nslc, t0, t1);
+            self.helicorders.note_samples(&nslc, t0, t1);
             self.store.insert_live(trace, now);
             self.dirty.insert(nslc.clone());
             if !self.subscribed.contains(&nslc) {
@@ -373,42 +314,523 @@ impl Actor {
             self.offline_traces += 1;
         }
         sort_unique(&mut self.subscribed);
+        (rates, (min_t, max_t))
+    }
 
-        // What the fetch learned reaches every engine (docs/STATE.md D20);
-        // what they learned fills the rest.
-        self.station_registry.record(&fetched_stations);
-        let mut hints = fetched_stations;
+    /// The stations of the subscribed channels, from `hints` and then what
+    /// the engines learned (the shared registry), with responses from the
+    /// response store at `mid`. Queues their 3-D tables and sends them.
+    fn rebuild_offline_stations(
+        &mut self,
+        mut hints: Vec<Station>,
+        rates: &HashMap<Nslc, f64>,
+        mid: Epoch,
+    ) {
         hints.extend(self.station_registry.stations_for(&self.subscribed));
-        self.stations = build_offline_stations(&self.subscribed, &rates, &hints);
-        self.response_fills = enrich_stations_from_response_db(&mut self.stations, 0.5 * (t0 + t1));
+        self.stations = build_offline_stations(&self.subscribed, rates, &hints);
+        self.response_fills = enrich_stations_from_response_db(&mut self.stations, mid);
         self.stations_pending = false;
         self.coverage_dirty = true;
         self.auto_queue_tables();
-
         self.emit(EngineEvent::StationsUpdated {
             stations: self.stations.clone(),
         });
-        let nslcs: Vec<Nslc> = self.dirty.iter().cloned().collect();
-        let version = nslcs
-            .iter()
-            .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
-            .max()
-            .unwrap_or(0);
-        self.dirty.clear();
-        if !nslcs.is_empty() {
-            self.emit(EngineEvent::DataChanged { nslcs, version });
+    }
+
+    fn emit_history(&mut self, view: HistoryView) {
+        self.emit(EngineEvent::HistoryState(view));
+    }
+}
+
+impl HistoryView {
+    /// A fetch that failed or was refused; `span` is `None` when the asked
+    /// range was not a valid one.
+    fn error(
+        span: Option<(Epoch, Epoch)>,
+        error: impl Into<String>,
+        report: Option<HistoryReport>,
+    ) -> Self {
+        Self {
+            state: "error".into(),
+            t0: span.map(|(t0, _)| t0),
+            t1: span.map(|(_, t1)| t1),
+            channels: Vec::new(),
+            traces: 0,
+            error: Some(error.into()),
+            progress: None,
+            report,
         }
-        self.emit(EngineEvent::HistoryState(HistoryView {
+    }
+
+    fn loading(t0: Epoch, t1: Epoch, progress: HistoryProgressView) -> Self {
+        Self {
+            state: "loading".into(),
+            t0: Some(t0),
+            t1: Some(t1),
+            channels: Vec::new(),
+            traces: 0,
+            error: None,
+            progress: Some(progress),
+            report: None,
+        }
+    }
+
+    fn ready(
+        t0: Epoch,
+        t1: Epoch,
+        channels: Vec<Nslc>,
+        traces: usize,
+        report: Option<HistoryReport>,
+    ) -> Self {
+        Self {
             state: "ready".into(),
             t0: Some(t0),
             t1: Some(t1),
-            channels: self.subscribed.clone(),
-            traces: self.offline_traces,
+            channels,
+            traces,
             error: None,
             progress: None,
             report,
-        }));
-        self.refresh_station_qc(true);
-        self.event_replaced();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use qn_core::Phase;
+
+    use crate::service::{EngineConfig, ManualClock};
+    use crate::sources::SourceProtocol;
+
+    const T0: Epoch = 1_700_000_000.0;
+
+    /// An actor with no worker threads or sources at `now`, and the far
+    /// end of its job channel (dropped = the workers have stopped).
+    fn actor(now: Epoch) -> (Actor, Receiver<EngineEvent>, Receiver<Job>) {
+        let (events, rx) = unbounded();
+        let (jobs, jobs_rx) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let actor = Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(now)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        (actor, rx, jobs_rx)
+    }
+
+    fn target(channels: Vec<Nslc>) -> HistoryFetchTarget {
+        HistoryFetchTarget {
+            id: "fdsn".into(),
+            name: "FDSN".into(),
+            protocol: SourceProtocol::Fdsn,
+            endpoint: "http://127.0.0.1:9".into(),
+            filter: String::new(),
+            channels,
+        }
+    }
+
+    fn nacb_z() -> Nslc {
+        Nslc::new("TW", "NACB", "", "BHZ")
+    }
+
+    fn history_states(rx: &Receiver<EngineEvent>) -> Vec<HistoryView> {
+        rx.try_iter()
+            .filter_map(|event| match event {
+                EngineEvent::HistoryState(view) => Some(view),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn error_view(t0: Option<Epoch>, t1: Option<Epoch>, error: &str) -> HistoryView {
+        HistoryView {
+            state: "error".into(),
+            t0,
+            t1,
+            channels: Vec::new(),
+            traces: 0,
+            error: Some(error.into()),
+            progress: None,
+            report: None,
+        }
+    }
+
+    /// The three refusals answer with one error state and change nothing:
+    /// the engine stays live and no fetch is counted.
+    #[test]
+    fn history_preconditions_refuse_with_one_error_and_change_nothing() {
+        let (mut actor, rx, jobs) = actor(T0);
+        let one = || vec![target(vec![nacb_z()])];
+        let cases = [
+            (f64::NAN, T0, error_view(None, None, "invalid time range")),
+            (T0, T0, error_view(None, None, "invalid time range")),
+            (T0, T0 - 1.0, error_view(None, None, "invalid time range")),
+            (
+                T0,
+                T0 + 6.0 * 3600.0 + 0.5,
+                error_view(Some(T0), Some(T0 + 21_600.5), "time span exceeds 6 hours"),
+            ),
+        ];
+        for (t0, t1, want) in cases {
+            actor.fetch_history(t0, t1, one(), Vec::new());
+            let events: Vec<EngineEvent> = rx.try_iter().collect();
+            assert_eq!(events.len(), 1, "one notice for {t0}..{t1}");
+            let EngineEvent::HistoryState(view) = &events[0] else {
+                panic!("not a history state: {:?}", events[0]);
+            };
+            assert_eq!(view, &want);
+        }
+        for targets in [Vec::new(), vec![target(Vec::new()), target(Vec::new())]] {
+            actor.fetch_history(T0, T0 + 60.0, targets, Vec::new());
+            assert_eq!(
+                history_states(&rx),
+                vec![error_view(
+                    Some(T0),
+                    Some(T0 + 60.0),
+                    "no stations selected"
+                )]
+            );
+        }
+        assert!(!actor.offline_mode, "a refusal leaves the engine live");
+        assert_eq!(actor.history_seq, 0, "a refusal is no fetch");
+        assert!(jobs.try_recv().is_err(), "a refusal sends no job");
+    }
+
+    /// A valid fetch goes offline, says `loading` (discovering), and sends
+    /// the job; without workers it says why it stopped.
+    #[test]
+    fn history_fetch_loads_then_reports_stopped_workers() {
+        let (mut actor, rx, jobs) = actor(T0);
+        let loading = HistoryView {
+            state: "loading".into(),
+            t0: Some(T0),
+            t1: Some(T0 + 60.0),
+            channels: Vec::new(),
+            traces: 0,
+            error: None,
+            progress: Some(HistoryProgressView {
+                stage: "discovering".into(),
+                done: 0,
+                total: 0,
+                elapsed_s: 0.0,
+                eta_s: None,
+            }),
+            report: None,
+        };
+        actor.fetch_history(T0, T0 + 60.0, vec![target(vec![nacb_z()])], Vec::new());
+        assert!(actor.offline_mode);
+        assert_eq!(actor.history_seq, 1);
+        assert_eq!(history_states(&rx), vec![loading.clone()]);
+        let Ok(Job::HistoryFetch {
+            seq,
+            targets,
+            t0,
+            t1,
+            timeout,
+            ..
+        }) = jobs.try_recv()
+        else {
+            panic!("no history job");
+        };
+        assert_eq!((seq, t0, t1), (1, T0, T0 + 60.0));
+        assert_eq!(targets, vec![target(vec![nacb_z()])]);
+        assert!(timeout >= Duration::from_secs(60));
+
+        drop(jobs);
+        actor.fetch_history(T0, T0 + 60.0, vec![target(vec![nacb_z()])], Vec::new());
+        assert_eq!(actor.history_seq, 2);
+        assert_eq!(
+            history_states(&rx),
+            vec![
+                loading,
+                error_view(Some(T0), Some(T0 + 60.0), "archive workers have stopped"),
+            ]
+        );
+    }
+
+    /// Progress and results of the current fetch reach the page; a stale
+    /// fetch's are ignored. No data and a failure are errors carrying the
+    /// report; data is `ready` after the stations and the data notice.
+    #[test]
+    fn history_results_follow_the_current_fetch() {
+        let (mut actor, rx, _jobs) = actor(T0);
+        actor.fetch_history(T0, T0 + 60.0, vec![target(vec![nacb_z()])], Vec::new());
+        let _ = rx.try_iter().count();
+        let progress = HistoryProgressView {
+            stage: "waveforms".into(),
+            done: 2,
+            total: 5,
+            elapsed_s: 1.5,
+            eta_s: Some(2.0),
+        };
+        actor.on_history_progress(0, T0, T0 + 60.0, progress.clone());
+        actor.on_history_fetch(0, T0, T0 + 60.0, Ok(Vec::new()), Vec::new(), None);
+        assert!(rx.try_iter().next().is_none(), "a stale fetch says nothing");
+
+        actor.on_history_progress(1, T0, T0 + 60.0, progress.clone());
+        assert_eq!(
+            history_states(&rx),
+            vec![HistoryView {
+                state: "loading".into(),
+                t0: Some(T0),
+                t1: Some(T0 + 60.0),
+                channels: Vec::new(),
+                traces: 0,
+                error: None,
+                progress: Some(progress),
+                report: None,
+            }]
+        );
+
+        let report = HistoryReport {
+            requested: 1,
+            missing: 1,
+            ..HistoryReport::default()
+        };
+        actor.on_history_fetch(
+            1,
+            T0,
+            T0 + 60.0,
+            Ok(Vec::new()),
+            Vec::new(),
+            Some(report.clone()),
+        );
+        let mut empty = error_view(
+            Some(T0),
+            Some(T0 + 60.0),
+            "no waveform data available in this time range",
+        );
+        empty.report = Some(report.clone());
+        assert_eq!(history_states(&rx), vec![empty]);
+
+        actor.on_history_fetch(
+            1,
+            T0,
+            T0 + 60.0,
+            Err("boom".into()),
+            Vec::new(),
+            Some(report.clone()),
+        );
+        let events: Vec<EngineEvent> = rx.try_iter().collect();
+        assert!(
+            matches!(&events[0], EngineEvent::Problem { message } if message == "history fetch failed: boom")
+        );
+        let mut failed = error_view(Some(T0), Some(T0 + 60.0), "boom");
+        failed.report = Some(report.clone());
+        assert!(
+            matches!(&events[1], EngineEvent::HistoryState(view) if *view == failed),
+            "{events:?}"
+        );
+
+        let nacb_n = Nslc::new("TW", "NACB", "", "BHN");
+        actor.session.place(nacb_z(), Phase::P, T0 + 10.0);
+        let traces = vec![
+            Trace::new(nacb_z(), T0, 1.0, vec![1.0; 60]),
+            Trace::new(nacb_n.clone(), T0 + 5.0, 1.0, vec![2.0; 30]),
+            Trace::new(nacb_n.clone(), T0 + 40.0, 1.0, Vec::new()),
+        ];
+        actor.on_history_fetch(
+            1,
+            T0,
+            T0 + 60.0,
+            Ok(traces),
+            Vec::new(),
+            Some(report.clone()),
+        );
+        let events: Vec<EngineEvent> = rx.try_iter().collect();
+        let kinds = kinds(&events);
+        let stations = position(&kinds, "stations");
+        let data = position(&kinds, "data");
+        let ready = position(&kinds, "history");
+        assert!(stations < data && data < ready, "{kinds:?}");
+        let EngineEvent::DataChanged { nslcs, version } = &events[data] else {
+            unreachable!();
+        };
+        assert_eq!(nslcs, &vec![nacb_n.clone(), nacb_z()]);
+        assert_eq!(*version, max_version(&actor, nslcs));
+        let EngineEvent::HistoryState(view) = &events[ready] else {
+            unreachable!();
+        };
+        assert_eq!(
+            view,
+            &HistoryView {
+                state: "ready".into(),
+                t0: Some(T0),
+                t1: Some(T0 + 60.0),
+                channels: vec![nacb_n, nacb_z()],
+                traces: 2,
+                error: None,
+                progress: None,
+                report: Some(report),
+            }
+        );
+        assert_eq!(actor.offline_span, Some((T0, T0 + 60.0)));
+        assert!(actor.dirty.is_empty());
+        assert!(actor.session.workspace().picks().is_empty(), "a new window");
+    }
+
+    fn kinds(events: &[EngineEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .map(|event| match event {
+                EngineEvent::StationsUpdated { .. } => "stations",
+                EngineEvent::DataChanged { .. } => "data",
+                EngineEvent::HistoryState(_) => "history",
+                EngineEvent::MseedLoaded(_) => "loaded",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    fn position(kinds: &[&str], kind: &str) -> usize {
+        let mut found = kinds.iter().enumerate().filter(|(_, k)| **k == kind);
+        let (index, _) = found
+            .next()
+            .unwrap_or_else(|| panic!("no {kind}: {kinds:?}"));
+        assert!(found.next().is_none(), "two {kind}: {kinds:?}");
+        index
+    }
+
+    fn max_version(actor: &Actor, nslcs: &[Nslc]) -> u64 {
+        nslcs
+            .iter()
+            .filter_map(|n| actor.store.buffer(n).map(qn_core::TraceBuffer::version))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qn-engine-offline-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn write_mseed(path: &std::path::Path, traces: &[Trace]) {
+        let bytes =
+            qn_mseed::write_traces(traces, qn_mseed::Encoding::Float32, 512).expect("miniSEED");
+        std::fs::write(path, bytes).expect("write miniSEED");
+    }
+
+    fn loaded(events: &[EngineEvent]) -> MseedLoadedView {
+        events
+            .iter()
+            .find_map(|event| match event {
+                EngineEvent::MseedLoaded(view) => Some(view.clone()),
+                _ => None,
+            })
+            .expect("a loaded notice")
+    }
+
+    /// `append` adds the files to those loaded: the channels, the span and
+    /// the trace count grow, and the picks stay. Without it the new files
+    /// replace everything.
+    #[test]
+    fn load_mseed_append_adds_to_the_loaded_files() {
+        let dir = temp_dir("append");
+        let a = dir.join("a.mseed");
+        let b = dir.join("b.mseed");
+        let nacb_n = Nslc::new("TW", "NACB", "", "BHN");
+        let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+        write_mseed(&a, &[Trace::new(nacb_z(), T0, 1.0, vec![1.0; 60])]);
+        write_mseed(
+            &b,
+            &[
+                Trace::new(nacb_n.clone(), T0 + 30.0, 1.0, vec![2.0; 90]),
+                Trace::new(yulb.clone(), T0 + 100.0, 1.0, vec![3.0; 60]),
+            ],
+        );
+        let (mut actor, rx, _jobs) = actor(T0 + 3_600.0);
+
+        actor.load_mseed(Vec::new(), false);
+        assert!(rx.try_iter().next().is_none(), "no paths: nothing happens");
+        assert!(!actor.offline_mode);
+
+        actor.load_mseed(vec![a.clone()], false);
+        let events: Vec<EngineEvent> = rx.try_iter().collect();
+        assert_eq!(
+            loaded(&events),
+            MseedLoadedView {
+                files: vec!["a.mseed".into()],
+                channels: vec![nacb_z()],
+                t0: T0,
+                t1: T0 + 60.0,
+                traces: 1,
+            }
+        );
+        actor.session.place(nacb_z(), Phase::P, T0 + 10.0);
+
+        actor.load_mseed(vec![b.clone()], true);
+        let events: Vec<EngineEvent> = rx.try_iter().collect();
+        let kinds = kinds(&events);
+        let stations = position(&kinds, "stations");
+        let data = position(&kinds, "data");
+        let done = position(&kinds, "loaded");
+        assert!(stations < data && data < done, "{kinds:?}");
+        let EngineEvent::StationsUpdated { stations } = &events[stations] else {
+            unreachable!();
+        };
+        let ids: Vec<String> = stations.iter().map(|s| s.id.to_string()).collect();
+        assert_eq!(ids, vec!["TW.NACB".to_string(), "TW.YULB".to_string()]);
+        let EngineEvent::DataChanged { nslcs, version } = &events[data] else {
+            unreachable!();
+        };
+        assert_eq!(
+            nslcs,
+            &vec![nacb_n.clone(), yulb.clone()],
+            "only the new data"
+        );
+        assert_eq!(*version, max_version(&actor, nslcs));
+        assert_eq!(
+            loaded(&events),
+            MseedLoadedView {
+                files: vec!["a.mseed".into(), "b.mseed".into()],
+                channels: vec![nacb_n.clone(), nacb_z(), yulb.clone()],
+                t0: T0,
+                t1: T0 + 160.0,
+                traces: 3,
+            }
+        );
+        assert_eq!(actor.offline_span, Some((T0, T0 + 160.0)));
+        assert_eq!(actor.session.workspace().picks().len(), 1, "picks stay");
+
+        // The same file again is not listed twice, but its traces count.
+        actor.load_mseed(vec![b.clone()], true);
+        let again = loaded(&rx.try_iter().collect::<Vec<_>>());
+        assert_eq!(
+            again.files,
+            vec!["a.mseed".to_string(), "b.mseed".to_string()]
+        );
+        assert_eq!(again.traces, 5);
+
+        actor.load_mseed(vec![a], false);
+        let events: Vec<EngineEvent> = rx.try_iter().collect();
+        assert_eq!(
+            loaded(&events),
+            MseedLoadedView {
+                files: vec!["a.mseed".into()],
+                channels: vec![nacb_z()],
+                t0: T0,
+                t1: T0 + 60.0,
+                traces: 1,
+            }
+        );
+        assert!(actor.session.workspace().picks().is_empty(), "replaced");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,7 @@
 //! new workspace from [`crate::auto`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use qn_core::{
     CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource,
@@ -664,7 +665,7 @@ pub struct TableView {
 }
 
 /// Picks and predicted arrivals attached to frame rows, keyed by `NET.STA`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameOverlay {
     pub picks: Vec<(String, crate::frame::PickMark)>,
     pub arrivals: Vec<(String, ArrivalMark)>,
@@ -719,6 +720,9 @@ pub struct EventSession {
     pub autopick: Option<PickMethod>,
     /// Set while [`crate::EngineCommand::ComputeMagnitudes`] is waiting on the store.
     pub magnitudes_waiting: bool,
+    /// [`Self::overlay`] at this [`Self::revision`]: built on first use,
+    /// dropped by every [`Self::touch`].
+    overlay_cache: OnceLock<FrameOverlay>,
 }
 
 impl EventSession {
@@ -1476,8 +1480,16 @@ impl EventSession {
         }
     }
 
+    /// [`Self::overlay`], built once per revision. The frames ask for it on
+    /// every tick; it changes only with the current event's picks or
+    /// arrivals, or which event is current, and each such change touches.
+    pub fn frame_overlay(&self) -> &FrameOverlay {
+        self.overlay_cache.get_or_init(|| self.overlay())
+    }
+
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.overlay_cache.take();
     }
 
     fn prerequisites(&self) -> PrerequisiteView {
@@ -3392,5 +3404,283 @@ mod tests {
         assert!(after.fallback_1d);
         assert!(after.magnitudes_stale);
         assert_eq!(after.magnitudes.len(), 1);
+    }
+
+    /// What the frames would draw from the cache, primed before a call.
+    fn cached_overlay(session: &EventSession) -> FrameOverlay {
+        session.frame_overlay().clone()
+    }
+
+    /// Runs `call`: either the revision moves on, or the overlay is the one
+    /// cached before the call. Then the cache is the fresh overlay.
+    fn overlay_step(session: &mut EventSession, what: &str, call: impl FnOnce(&mut EventSession)) {
+        let before = cached_overlay(session);
+        let revision = session.revision();
+        call(session);
+        let fresh = session.overlay();
+        if session.revision() == revision {
+            assert_eq!(
+                fresh, before,
+                "{what} changed the overlay without a new revision"
+            );
+        }
+        assert_eq!(cached_overlay(session), fresh, "{what}: stale overlay");
+    }
+
+    /// The frames' overlay is cached on the revision, so every call that
+    /// changes the current event's picks or arrivals, or which event is
+    /// current, must also move the revision on.
+    #[test]
+    fn the_overlay_never_changes_without_a_new_revision() {
+        let mut session = EventSession::default();
+        let s = &mut session;
+        overlay_step(s, "place A", |s| {
+            s.place(nslc("A"), Phase::P, 10.0);
+        });
+        for (sta, phase, t) in [
+            ("B", Phase::P, 11.0),
+            ("C", Phase::S, 12.0),
+            ("D", Phase::P, 13.0),
+        ] {
+            overlay_step(s, "place", |s| {
+                s.place(nslc(sta), phase, t);
+            });
+        }
+        overlay_step(s, "place A again", |s| {
+            s.place(nslc("A"), Phase::P, 10.0);
+        });
+        let a = pick_id(s, "A", Phase::P, Some("e1"));
+        let c = pick_id(s, "C", Phase::S, Some("e1"));
+        let d = pick_id(s, "D", Phase::P, Some("e1"));
+        for time in [10.5, 10.5] {
+            overlay_step(s, "move_pick", |s| {
+                s.move_pick(&a, time);
+            });
+        }
+        overlay_step(s, "move_pick missing", |s| {
+            s.move_pick("p999", 1.0);
+        });
+        for phase in [Phase::P, Phase::P, Phase::S] {
+            overlay_step(s, "set_phase", |s| {
+                s.set_phase(&c, phase);
+            });
+        }
+        for value in [0.05, 0.05] {
+            overlay_step(s, "set_uncertainty", |s| {
+                s.set_uncertainty(&a, value);
+            });
+        }
+        for polarity in [Polarity::Up, Polarity::Up, Polarity::Down] {
+            overlay_step(s, "set_polarity", |s| {
+                s.set_polarity(&a, polarity);
+            });
+        }
+        for weight in [2, 2, 0] {
+            overlay_step(s, "set_weight", |s| {
+                s.set_weight(&a, weight);
+            });
+        }
+        overlay_step(s, "unassociate", |s| {
+            s.unassociate_pick(&d);
+        });
+        overlay_step(s, "unassociate again", |s| {
+            s.unassociate_pick(&d);
+        });
+        overlay_step(s, "associate", |s| {
+            s.associate_pick(&d);
+        });
+        overlay_step(s, "associate again", |s| {
+            s.associate_pick(&d);
+        });
+        let scope = Scope {
+            t0: 0.0,
+            t1: 100.0,
+            channels: vec![nslc("A")],
+        };
+        for scope in [Some(scope.clone()), Some(scope), None] {
+            overlay_step(s, "set_scope", |s| {
+                s.set_scope(scope);
+            });
+        }
+        overlay_step(s, "grow_scope", |s| {
+            s.grow_scope(&nslc("B"), &[], 1_000.0);
+        });
+        overlay_step(s, "set_origin", |s| {
+            s.set_origin(located(0.1), arrival(10.2), false);
+        });
+        let current = s.current_id().to_string();
+        overlay_step(s, "set_origin_for", |s| {
+            s.set_origin_for(&current, located(0.2), arrival(10.3), true);
+        });
+        overlay_step(s, "set_origin_and_magnitudes_for", |s| {
+            s.set_origin_and_magnitudes_for(
+                &current,
+                located(0.3),
+                arrival(10.4),
+                false,
+                vec![magnitude(3.0)],
+                Vec::new(),
+                None,
+            );
+        });
+        overlay_step(s, "set_magnitudes", |s| {
+            s.set_magnitudes(vec![magnitude(3.1)])
+        });
+        overlay_step(s, "set_magnitudes_for", |s| {
+            s.set_magnitudes_for(&current, vec![magnitude(3.2)]);
+        });
+        overlay_step(s, "set_magnitudes_and_cmt_for", |s| {
+            s.set_magnitudes_and_cmt_for(&current, Vec::new(), Vec::new(), None);
+        });
+        overlay_step(s, "mark_loading", |s| {
+            s.mark_loading();
+        });
+        overlay_step(s, "mark_pending", |s| s.mark_pending("picking"));
+        overlay_step(s, "set_progress", |s| s.set_progress("picking", 1, 3));
+        overlay_step(s, "start_rows", EventSession::start_rows);
+        for update in [
+            RowUpdate::Started,
+            RowUpdate::ReadTo(50.0),
+            RowUpdate::Done,
+            RowUpdate::Done,
+            RowUpdate::Failed("x".into()),
+        ] {
+            overlay_step(s, "update_row", |s| {
+                s.update_row("TW.A", update);
+            });
+        }
+        overlay_step(s, "stop_running", EventSession::stop_running);
+        overlay_step(s, "finish_cancelled", EventSession::finish_cancelled);
+        overlay_step(s, "set_message", |s| s.set_message(MessageView::new("x")));
+        overlay_step(s, "note", |s| s.note(MessageView::new("y")));
+        overlay_step(s, "fail", |s| s.fail(MessageView::new("z")));
+        let tables = TableView {
+            requested: 2,
+            ..TableView::default()
+        };
+        for tables in [tables, tables] {
+            overlay_step(s, "set_tables", |s| s.set_tables(tables));
+        }
+        for tables in [TableView::default(), TableView::default()] {
+            overlay_step(s, "tables_changed", |s| {
+                s.tables_changed(tables);
+            });
+        }
+        overlay_step(s, "flags", |s| {
+            s.autopick = Some(PickMethod::StaLta);
+            s.magnitudes_waiting = true;
+        });
+        overlay_step(s, "mark_saved", |s| {
+            s.mark_saved("a.json".into(), MessageView::new("event.saved"));
+        });
+        for _ in 0..2 {
+            overlay_step(s, "ensure_id", |s| {
+                s.ensure_id(|| "named".into());
+            });
+        }
+
+        // Which event is current.
+        overlay_step(s, "new_event", |s| {
+            s.new_event();
+        });
+        let fresh = s.current_id().to_string();
+        overlay_step(s, "place on the new event", |s| {
+            s.place(nslc("E"), Phase::P, 20.0);
+        });
+        overlay_step(s, "set_origin_for another event", |s| {
+            s.set_origin_for("e1", located(0.4), arrival(10.6), false);
+        });
+        for id in ["e1", "e1", "e999", fresh.as_str()] {
+            overlay_step(s, "select_event", |s| {
+                s.select_event(id);
+            });
+        }
+        for _ in 0..2 {
+            overlay_step(s, "add_reference", |s| {
+                s.add_reference(reference("us1", 50.0));
+            });
+            overlay_step(s, "select e1", |s| {
+                s.select_event("e1");
+            });
+        }
+        let mut opened = Event {
+            id: "saved".into(),
+            ..Event::default()
+        };
+        opened.picks.push(Pick::manual(nslc("F"), Phase::P, 30.0));
+        opened.picks.push(Pick::manual(nslc("A"), Phase::P, 10.5));
+        let state = SavedState {
+            arrivals: arrival(30.5),
+            ..SavedState::default()
+        };
+        for _ in 0..2 {
+            overlay_step(s, "add_opened", |s| {
+                s.add_opened(opened.clone(), state.clone(), "b.json".into());
+            });
+            overlay_step(s, "select e1", |s| {
+                s.select_event("e1");
+            });
+        }
+        let auto = Event {
+            id: "auto".into(),
+            picks: vec![automatic("G", Phase::P, 40.0)],
+            ..Event::default()
+        };
+        for _ in 0..2 {
+            overlay_step(s, "add_auto", |s| {
+                s.add_auto("auto.1", auto.clone());
+            });
+        }
+
+        // Whole-workspace changes.
+        let same = outcome(s, AutoSummary::default());
+        overlay_step(s, "apply_auto unchanged", |s| s.apply_auto(same, &[]));
+        let mut ws = s.workspace().clone();
+        let current = s.current_id().to_string();
+        ws.add_pick(automatic("H", Phase::P, 41.0), Some(current));
+        let changed = AutoOutcome {
+            workspace: ws,
+            summary: AutoSummary::default(),
+        };
+        overlay_step(s, "apply_auto", |s| s.apply_auto(changed, &[]));
+        for _ in 0..3 {
+            overlay_step(s, "undo", |s| {
+                s.undo();
+            });
+        }
+        for _ in 0..4 {
+            overlay_step(s, "redo", |s| {
+                s.redo();
+            });
+        }
+        while s.undo() {}
+        overlay_step(s, "undo with nothing left", |s| {
+            s.undo();
+        });
+        while s.redo() {}
+        overlay_step(s, "redo with nothing left", |s| {
+            s.redo();
+        });
+        let g = pick_id(s, "G", Phase::P, Some(s.current_id()));
+        overlay_step(s, "delete_pick", |s| {
+            s.delete_pick(&g);
+        });
+        overlay_step(s, "delete_pick missing", |s| {
+            s.delete_pick(&g);
+        });
+        let current = s.current_id().to_string();
+        overlay_step(s, "remove_event keeping picks", |s| {
+            s.remove_event(&current, true);
+        });
+        let current = s.current_id().to_string();
+        overlay_step(s, "remove_event", |s| {
+            s.remove_event(&current, false);
+        });
+        overlay_step(s, "remove_event missing", |s| {
+            s.remove_event("e999", false);
+        });
+        for _ in 0..2 {
+            overlay_step(s, "clear_workspace", EventSession::clear_workspace);
+        }
     }
 }

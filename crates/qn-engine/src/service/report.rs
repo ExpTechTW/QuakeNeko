@@ -1,16 +1,48 @@
 //! The event report image.
 
+use std::path::{Path, PathBuf};
+
+use crossbeam_channel::{Sender, bounded};
 use qn_core::Nslc;
 
 use super::Actor;
 
+/// The reply to a report request.
+type ReportReply = Sender<Result<Vec<u8>, String>>;
+
 impl Actor {
-    pub(super) fn render_report_png(
+    /// Answers a report request. The input is read here, on the actor, from
+    /// the event, the stations and the store as they are now; loading the
+    /// fonts, rasterising the PNG and the reply run on a thread of their
+    /// own, so ticks, frames and SeedLink go on meanwhile.
+    pub(super) fn render_report(
         &self,
         theme: qn_report::Theme,
         tz_offset_secs: i32,
         version: String,
-    ) -> Result<Vec<u8>, String> {
+        reply: ReportReply,
+    ) {
+        match self.report_input(tz_offset_secs, version) {
+            Ok(input) => ReportJob {
+                input,
+                theme,
+                data_dir: self.cfg.data_dir.clone(),
+                reply,
+            }
+            .spawn(),
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
+    /// The report's input for the current event: an error when it has no
+    /// complete location.
+    pub(super) fn report_input(
+        &self,
+        tz_offset_secs: i32,
+        version: String,
+    ) -> Result<qn_report::LocationReportInput, String> {
         let view = self.session.view();
         let origin = view
             .origin
@@ -185,9 +217,7 @@ impl Actor {
             waveforms,
             app_version: version,
         };
-
-        let fonts = crate::assets::load_report_fonts(self.cfg.data_dir.as_deref())?;
-        qn_report::render_location_report(&input, theme, &fonts)
+        Ok(input)
     }
 
     fn build_report_waveforms(
@@ -286,6 +316,54 @@ impl Actor {
         }
         out
     }
+}
+
+/// A report input waiting to be rasterised and sent.
+struct ReportJob {
+    input: qn_report::LocationReportInput,
+    theme: qn_report::Theme,
+    data_dir: Option<PathBuf>,
+    reply: ReportReply,
+}
+
+impl ReportJob {
+    /// Runs on a new thread. Should no thread start, it runs here as before.
+    fn spawn(self) {
+        let (tx, rx) = bounded::<ReportJob>(1);
+        let started = std::thread::Builder::new()
+            .name("qn-report".into())
+            .spawn(move || {
+                if let Ok(job) = rx.recv() {
+                    job.run();
+                }
+            });
+        let job = match started {
+            Ok(_) => match tx.send(self) {
+                Ok(()) => return,
+                Err(err) => err.into_inner(),
+            },
+            Err(err) => {
+                log::warn!("report: no thread for the image ({err}); rendering on the engine");
+                self
+            }
+        };
+        job.run();
+    }
+
+    fn run(self) {
+        let png = render_report_png(&self.input, self.theme, self.data_dir.as_deref());
+        let _ = self.reply.send(png);
+    }
+}
+
+/// The PNG of `input`, with the report fonts found from `data_dir`.
+fn render_report_png(
+    input: &qn_report::LocationReportInput,
+    theme: qn_report::Theme,
+    data_dir: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let fonts = crate::assets::load_report_fonts(data_dir)?;
+    qn_report::render_location_report(input, theme, &fonts)
 }
 
 fn classify_report_source(
@@ -454,6 +532,232 @@ fn rasterize_report_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crossbeam_channel::{bounded, unbounded};
+    use qn_core::{Arrival, Epoch, MagType, Magnitude, Origin, Phase, Station, Trace};
+
+    use crate::event::Reference;
+    use crate::frame::ArrivalMark;
+    use crate::service::{EngineConfig, ManualClock, Msg};
+
+    /// 2026-12-13 09:39:06.87 UTC.
+    fn origin_time() -> Epoch {
+        qn_core::time::from_ymdhms(2026, 12, 13, 9, 39, 6.87)
+    }
+
+    /// An actor with no worker threads or sources, an hour after the event.
+    fn actor() -> Actor {
+        let (events, _) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(origin_time() + 3_600.0)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        )
+    }
+
+    /// The reply to one [`Msg::RenderReport`] (UTC+8, a fixed version).
+    fn render(actor: &mut Actor, theme: qn_report::Theme) -> Result<Vec<u8>, String> {
+        let (reply, rx) = bounded(1);
+        actor.on_msg(Msg::RenderReport {
+            theme,
+            tz_offset_secs: 8 * 3600,
+            version: "26w51a".into(),
+            reply,
+        });
+        rx.recv_timeout(Duration::from_secs(120))
+            .expect("the report is answered")
+    }
+
+    fn arrival(
+        nslc: &Nslc,
+        phase: Phase,
+        distance_km: f64,
+        azimuth: f64,
+        residual: f64,
+    ) -> Arrival {
+        Arrival {
+            nslc: nslc.clone(),
+            phase: Some(phase),
+            distance_km,
+            azimuth,
+            residual,
+            weight: 0.9,
+            used: true,
+            ..Arrival::default()
+        }
+    }
+
+    fn origin() -> Origin {
+        let t = origin_time();
+        let mut origin = Origin {
+            rms: 0.21,
+            erh_km: 0.8,
+            erz_km: 1.4,
+            gap_deg: 121.0,
+            dmin_km: 35.1,
+            quality: 'B',
+            quality_fit: 'A',
+            quality_geometry: 'B',
+            n_stations: 3,
+            n_p: 3,
+            n_s: 1,
+            velocity_model: "H14 1-D".into(),
+            ..Origin::default()
+        };
+        origin.hypo.time = t;
+        origin.hypo.lat = 23.95;
+        origin.hypo.lon = 121.62;
+        origin.hypo.depth_km = 12.3;
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+        let sslb = Nslc::new("TW", "SSLB", "", "HHZ");
+        origin.arrivals = vec![
+            arrival(&nacb, Phase::P, 35.1, 4.0, -0.12),
+            arrival(&nacb, Phase::S, 35.1, 4.0, -0.14),
+            arrival(&yulb, Phase::P, 58.3, 208.0, -0.18),
+            arrival(&sslb, Phase::P, 63.1, 263.0, 0.32),
+            Arrival {
+                used: false,
+                ..arrival(&sslb, Phase::S, 63.1, 263.0, 2.5)
+            },
+        ];
+        origin
+    }
+
+    /// A located catalogue event with picks, a magnitude, stations and
+    /// waveforms in the store: every part of the report has something.
+    fn located_actor() -> Actor {
+        let mut actor = actor();
+        let t = origin_time();
+        let now = t + 3_600.0;
+        actor.session.add_reference(Reference {
+            catalog_id: "cwa2026121309".into(),
+            time: t,
+            lat: 23.9,
+            lon: 121.6,
+            depth_km: Some(10.0),
+            magnitude: Some(4.3),
+            mag_type: Some("ML".into()),
+            place: "花蓮縣近海".into(),
+        });
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+        let sslb = Nslc::new("TW", "SSLB", "", "HHZ");
+        for (nslc, phase, dt) in [
+            (&nacb, Phase::P, 6.3),
+            (&nacb, Phase::S, 11.1),
+            (&yulb, Phase::P, 9.5),
+            (&sslb, Phase::P, 10.4),
+        ] {
+            actor.session.place(nslc.clone(), phase, t + dt);
+        }
+        let marks = vec![(
+            "TW.NACB".to_string(),
+            ArrivalMark {
+                phase: "P".into(),
+                time: t + 6.2,
+            },
+        )];
+        actor.session.set_origin(origin(), marks, false);
+        actor.session.set_magnitudes(vec![Magnitude {
+            mag_type: MagType::ML,
+            value: 4.2,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::new(),
+        }]);
+        actor.stations = vec![
+            Station::new("TW", "NACB", 24.17, 121.59, 100.0),
+            Station::new("TW", "YULB", 23.39, 121.30, 250.0),
+            Station::new("TW", "SSLB", 23.79, 120.95, 1_800.0),
+            Station::new("TW", "NACB", 24.0, 121.0, 0.0),
+            Station::new("TW", "TATO", f64::NAN, 121.0, 0.0),
+        ];
+        for (k, (nslc, rate)) in [(&nacb, 20.0), (&yulb, 20.0), (&sslb, 100.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let t0 = t - 30.0;
+            let n = (150.0 * rate) as usize;
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    let x = i as f64 / rate;
+                    let burst = if x > 36.0 + k as f64 { 40.0 } else { 1.0 };
+                    (burst * (x * 7.3).sin() + 0.3 * (x * 1.9 + k as f64).cos()) as f32
+                })
+                .collect();
+            actor
+                .store
+                .insert_live(Trace::new(nslc.clone(), t0, rate, data), now);
+            actor.subscribed.push(nslc.clone());
+        }
+        actor
+    }
+
+    /// FNV-1a, 64 bits: a stable hash of the PNG bytes.
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn a_report_needs_a_complete_origin() {
+        let mut actor = actor();
+        assert_eq!(
+            render(&mut actor, qn_report::Theme::Dark),
+            Err("目前事件尚未定位，無法產生定位報告圖片".to_string())
+        );
+        let mut origin = origin();
+        origin.hypo.depth_km = f64::NAN;
+        actor.session.set_origin(origin, Vec::new(), false);
+        assert_eq!(
+            render(&mut actor, qn_report::Theme::Light),
+            Err("定位參數不完整，無法產生報告圖片".to_string())
+        );
+    }
+
+    /// The PNG of a fixed event: 1920×1080, and (on the platform it was
+    /// recorded on) the exact bytes.
+    #[test]
+    fn the_report_png_of_a_fixed_event_is_pinned() {
+        let mut actor = located_actor();
+        for (theme, pinned) in [
+            (qn_report::Theme::Dark, (364_173, 0xbe8d_9ad4_e921_4fad)),
+            (qn_report::Theme::Light, (284_010, 0x2a9b_c672_3e96_0c47)),
+        ] {
+            let png = render(&mut actor, theme).expect("a PNG");
+            assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            let w = u32::from_be_bytes(png[16..20].try_into().expect("width"));
+            let h = u32::from_be_bytes(png[20..24].try_into().expect("height"));
+            assert_eq!((w, h), (1920, 1080));
+            if theme == qn_report::Theme::Dark {
+                // On any target: the thread's reply is the input's PNG.
+                let input = actor
+                    .report_input(8 * 3600, "26w51a".into())
+                    .expect("the input");
+                let inline = render_report_png(&input, theme, None).expect("an inline PNG");
+                assert!(inline == png, "the reply is the input's PNG");
+            }
+            if let Ok(dir) = std::env::var("QN_REPORT_DUMP_DIR") {
+                let path = std::path::Path::new(&dir).join(format!("engine_{theme:?}.png"));
+                std::fs::write(path, &png).expect("dump the PNG");
+            }
+            // Rasterising and font hinting may round differently on other
+            // targets, so the bytes are pinned where they were recorded.
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                assert_eq!((png.len(), fnv1a(&png)), pinned, "{theme:?}");
+            }
+        }
+    }
 
     #[test]
     fn report_time_formatters_never_panic_and_round_centiseconds() {

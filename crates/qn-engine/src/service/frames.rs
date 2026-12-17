@@ -19,6 +19,12 @@ impl Actor {
         }
         let mut windows = self.viewports.visible_windows(now);
         windows.extend(self.helicorders.visible_windows(now));
+        if !windows.is_empty() && windows == self.viewport_windows {
+            // The store was given these very windows (every viewer change
+            // refreshes, and the page's own windows only apply with no
+            // viewer), so an unchanged view costs no copy.
+            return;
+        }
         // Only mark global coverage dirty when the set of visible viewers or
         // channels changes (or a fixed window jumps). Smooth live-tail ticking
         // already triggers `moved` on the live viewport itself without forcing
@@ -29,8 +35,8 @@ impl Actor {
                     && a.nslc == b.nslc
                     && ((a.t1 - b.t1).abs() <= 2.0 && ((a.t1 - a.t0) - (b.t1 - b.t0)).abs() <= 1e-6)
             });
-        self.viewport_windows = windows.clone();
-        self.store.set_visible(windows);
+        self.store.set_visible(windows.clone());
+        self.viewport_windows = windows;
         if !same_shape {
             self.coverage_dirty = true;
         }
@@ -44,8 +50,8 @@ impl Actor {
             self.emit(EngineEvent::CoverageChanged);
         }
         let now = self.effective_now();
-        let overlay = self.session.overlay();
-        for bytes in self.viewports.poll_frames(&self.store, now, &overlay) {
+        let overlay = self.session.frame_overlay();
+        for bytes in self.viewports.poll_frames(&self.store, now, overlay) {
             self.emit(EngineEvent::Frame(bytes));
         }
         for bytes in self.helicorders.poll_frames(&self.store, now) {
@@ -197,6 +203,109 @@ mod tests {
         );
         tick(&mut actor, &clock);
         assert_eq!(frames(&rx), 1, "samples inside the window send a frame");
+    }
+
+    fn fixed(id: &str, rows: &[&Nslc], t0: Epoch, t1: Epoch) -> ViewportSpec {
+        ViewportSpec {
+            id: id.into(),
+            rows: rows
+                .iter()
+                .map(|nslc| RowSpec::new((*nslc).clone(), RowKind::Wave))
+                .collect(),
+            window: TimeWindow::Fixed { t0, t1 },
+            px_width: 300.0,
+            display: DisplayOptions::default(),
+        }
+    }
+
+    /// The viewers' windows reach the store (seen through what it would
+    /// still fetch), and coverage is redrawn only when their shape changes.
+    #[test]
+    fn viewer_windows_reach_the_store_and_a_new_shape_redraws_coverage() {
+        let now = 100_000.0;
+        let (mut actor, _clock, _rx) = actor(now);
+        let z = Nslc::new("TW", "NACB", "", "BHZ");
+        let n = Nslc::new("TW", "NACB", "", "BHN");
+        let wanted = |actor: &Actor, nslc: &Nslc, t0: Epoch, t1: Epoch| {
+            actor.store.archive_pending(nslc, t0, t1, now)
+        };
+
+        // Windows the page set while no viewer is open stay until one opens.
+        actor.store.set_visible(vec![crate::store::VisibleWindow {
+            viewer: "page".into(),
+            nslc: n.clone(),
+            t0: now - 1_000.0,
+            t1: now - 900.0,
+        }]);
+        actor.refresh_viewports(now);
+        assert!(!actor.coverage_dirty);
+        assert!(actor.viewport_windows.is_empty());
+        assert!(wanted(&actor, &n, now - 1_000.0, now - 900.0));
+
+        // A viewer's windows replace them.
+        assert!(
+            actor
+                .viewports
+                .set(fixed("main", &[&z], now - 3_500.0, now - 3_200.0))
+        );
+        actor.refresh_viewports(now);
+        assert!(actor.coverage_dirty, "a new viewer");
+        assert_eq!(actor.viewport_windows.len(), 1);
+        assert!(wanted(&actor, &z, now - 3_500.0, now - 3_200.0));
+        assert!(
+            wanted(&actor, &z, now - 3_790.0, now - 3_750.0),
+            "with its margin"
+        );
+        assert!(!wanted(&actor, &n, now - 1_000.0, now - 900.0));
+
+        // The same windows again: nothing to redraw, the store keeps them.
+        actor.coverage_dirty = false;
+        let before = actor.viewport_windows.clone();
+        actor.refresh_viewports(now);
+        assert!(!actor.coverage_dirty);
+        assert_eq!(actor.viewport_windows, before);
+        assert!(wanted(&actor, &z, now - 3_500.0, now - 3_200.0));
+
+        // A small slide of the same span keeps the shape, but the windows follow.
+        assert!(
+            actor
+                .viewports
+                .set(fixed("main", &[&z], now - 3_499.0, now - 3_199.0))
+        );
+        actor.refresh_viewports(now);
+        assert!(!actor.coverage_dirty, "a slide of under 2 s");
+        assert_eq!(actor.viewport_windows[0].t0, before[0].t0 + 1.0);
+        assert_eq!(actor.viewport_windows[0].t1, before[0].t1 + 1.0);
+        assert!(wanted(&actor, &z, now - 3_200.0, now - 3_199.0));
+
+        // A jump, another span, or another row is a new shape.
+        for (rows, t0, t1) in [
+            (vec![&z], now - 3_000.0, now - 2_700.0),
+            (vec![&z], now - 3_000.0, now - 2_600.0),
+            (vec![&z, &n], now - 3_000.0, now - 2_600.0),
+        ] {
+            actor.coverage_dirty = false;
+            assert!(actor.viewports.set(fixed("main", &rows, t0, t1)));
+            actor.refresh_viewports(now);
+            assert!(actor.coverage_dirty, "{} rows {t0}..{t1}", rows.len());
+            assert_eq!(actor.viewport_windows.len(), rows.len());
+            for nslc in rows {
+                assert!(wanted(&actor, nslc, t0, t1));
+            }
+        }
+        // The first window's margin is no longer on screen.
+        assert!(!wanted(&actor, &z, now - 3_790.0, now - 3_750.0));
+
+        // The last viewer closed: no windows.
+        actor.coverage_dirty = false;
+        assert!(actor.viewports.remove("main"));
+        actor.refresh_viewports(now);
+        assert!(actor.coverage_dirty);
+        assert!(actor.viewport_windows.is_empty());
+        assert!(!wanted(&actor, &z, now - 3_000.0, now - 2_600.0));
+        actor.coverage_dirty = false;
+        actor.refresh_viewports(now);
+        assert!(!actor.coverage_dirty, "already empty");
     }
 
     #[test]
