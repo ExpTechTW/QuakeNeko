@@ -13,7 +13,9 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use crate::hub::ShellHub;
 use crate::lock;
 use crate::modes::{Mode, SMOKE_DONE, SMOKE_FRAME, bridge_override, smoke_ok};
-use crate::notice::{Retained, is_helicorder_window, publish_frame, retained_notices, send_notice};
+use crate::notice::{
+    Pages, Retained, is_helicorder_window, publish_frame, retained_notices, send_notice,
+};
 
 pub(crate) struct Shell {
     pub(crate) engine: EngineHandle,
@@ -22,8 +24,9 @@ pub(crate) struct Shell {
     pub(crate) shared: Arc<SharedState>,
     pub(crate) frames: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
     /// Each page's notice channel. A notice reaches it as JSON text
-    /// ([`crate::notice::send_notice`]).
-    pub(crate) notices: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
+    /// ([`crate::notice::send_notice`]). Every notice is stored and sent
+    /// under this lock ([`Pages`]).
+    pub(crate) notices: Mutex<Pages>,
     /// Frames and notices for one bridge client. `None` in the windowed app.
     pub(crate) output: Mutex<Option<OutputSink>>,
     pub(crate) last_frame: Mutex<Vec<u8>>,
@@ -51,6 +54,11 @@ pub(crate) struct Shell {
     pub(crate) events_dir: Option<PathBuf>,
     pub(crate) mode: Mode,
     pub(crate) stop: AtomicBool,
+    /// Runs once inside the next [`Self::subscribe_events`], after the
+    /// replay is read and before it is sent, under the pages' lock: a test
+    /// publishes from another thread there.
+    #[cfg(test)]
+    pub(crate) subscribe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// One frame or notice for a bridge client.
@@ -153,6 +161,8 @@ impl Shell {
             events_dir,
             mode,
             stop: AtomicBool::new(false),
+            #[cfg(test)]
+            subscribe_hook: Mutex::new(None),
         }
     }
 
@@ -221,17 +231,28 @@ impl Shell {
         label: &str,
         channel: Channel<InvokeResponseBody>,
     ) -> Result<(), String> {
-        lock(&self.notices).insert(label.to_string(), channel.clone());
-        for notice in retained_notices(self) {
+        // Registered and replayed under the pages' lock ([`Pages`]): no
+        // notice is stored or sent between, so the page gets the replay
+        // first, whole, then every later notice in order.
+        let mut pages = lock(&self.notices);
+        pages.insert(label.to_string(), channel.clone());
+        let replay = retained_notices(self);
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.subscribe_hook).take() {
+            hook();
+        }
+        for notice in replay {
             let _sent = send_notice(&channel, &notice);
         }
-        if let Some(last) = lock(&self.last_notice).clone() {
+        let last = lock(&self.last_notice).clone();
+        if let Some(last) = last {
             let _sent = send_notice(&channel, &last);
         }
         let handoff = lock(&self.handoffs).remove(label);
         if let Some(notice) = handoff {
             let _sent = send_notice(&channel, &notice);
         }
+        drop(pages);
         Ok(())
     }
 
@@ -240,19 +261,13 @@ impl Shell {
     /// review hand-off, `review::EventRef::notice`). A page not subscribed
     /// yet, such as one still loading, gets it once when it subscribes.
     pub(crate) fn hand_off(&self, label: &str, notice: Value) {
-        let channel = {
-            let channels = lock(&self.notices);
-            match channels.get(label) {
-                Some(channel) => channel.clone(),
-                None => {
-                    // Under the channels' lock, so a subscription either
-                    // finds it or was there to take it directly.
-                    lock(&self.handoffs).insert(label.to_string(), notice);
-                    return;
-                }
-            }
-        };
-        if send_notice(&channel, &notice).is_err() {
+        // Under the pages' lock ([`Pages`]), so a subscription either finds
+        // it kept or was there to take it directly, after its replay.
+        let pages = lock(&self.notices);
+        let sent = pages
+            .get(label)
+            .is_some_and(|channel| send_notice(channel, &notice).is_ok());
+        if !sent {
             lock(&self.handoffs).insert(label.to_string(), notice);
         }
     }

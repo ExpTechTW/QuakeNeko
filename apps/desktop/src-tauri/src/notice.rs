@@ -1,5 +1,6 @@
 //! Engine events to page notices and frames: forwarding, retention and replay.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -309,52 +310,54 @@ pub(crate) fn send_notice(
     channel.send(IpcResponse::body(notice)?)
 }
 
+/// The pages' notice channels, by window label: [`Shell::notices`], locked.
+/// Every notice a page or the bridge client gets is stored and sent under
+/// this lock, and a page registers and gets its replay under it too, so the
+/// replay and the live notices reach each page as one ordered stream, and
+/// what a page holds of each retained kind ends equal to what is stored.
+/// Sending never blocks: a page's channel posts a script to its webview
+/// (`Webview::eval` sends to the event loop and does not wait), the bridge
+/// client's is an unbounded channel. Nothing under it calls the engine.
+pub(crate) type Pages = HashMap<String, Channel<InvokeResponseBody>>;
+
 /// Stores `notice` for later pages and sends it to every page and the
 /// bridge client. Its JSON text is made once, for every page: never from
 /// the typed views, whose key order differs without `preserve_order`.
 pub(crate) fn publish_notice(shell: &Shell, notice: impl Into<Arc<Value>>) {
-    let notice: Arc<Value> = notice.into();
+    let mut pages = lock(&shell.notices);
+    publish_locked(shell, &mut pages, notice.into());
+}
+
+/// [`publish_notice`] with the pages already locked.
+fn publish_locked(shell: &Shell, pages: &mut Pages, notice: Arc<Value>) {
     let kind = notice.get("type").and_then(Value::as_str);
+    if let Some(kind) = kind {
+        let mut retained = lock(&shell.retained);
+        if retained.is_older(kind, &notice) {
+            return;
+        }
+        retained.keep(kind, Arc::clone(&notice));
+    }
     // An alert is said once: a page that subscribes later must not raise it again.
-    let keep_last = kind != Some("monitor_alert");
-    let output = lock(&shell.output).clone();
-    let targets: Vec<(String, Channel<InvokeResponseBody>)> = {
-        // Stored before the pages are read, under their lock, so a page that
-        // subscribes meanwhile gets the notice either sent or replayed.
-        let channels = lock(&shell.notices);
-        if let Some(kind) = kind {
-            let mut retained = lock(&shell.retained);
-            if retained.is_older(kind, &notice) {
-                return;
-            }
-            retained.keep(kind, Arc::clone(&notice));
-        }
-        if keep_last {
-            *lock(&shell.last_notice) = Some(Arc::clone(&notice));
-        }
-        channels
-            .iter()
-            .map(|(label, ch)| (label.clone(), ch.clone()))
-            .collect()
-    };
-    if !targets.is_empty() {
+    if kind != Some("monitor_alert") {
+        *lock(&shell.last_notice) = Some(Arc::clone(&notice));
+    }
+    if !pages.is_empty() {
         let mut body = IpcResponse::body(&*notice).ok();
-        let last = targets.len() - 1;
+        let last = pages.len() - 1;
         let mut dead = Vec::new();
-        for (n, (label, channel)) in targets.into_iter().enumerate() {
+        for (n, (label, channel)) in pages.iter().enumerate() {
             // The last page takes the text, the others a copy.
             let page_body = if n == last { body.take() } else { body.clone() };
             if !page_body.is_some_and(|page_body| channel.send(page_body).is_ok()) {
-                dead.push(label);
+                dead.push(label.clone());
             }
         }
-        if !dead.is_empty() {
-            let mut map = lock(&shell.notices);
-            for label in dead {
-                map.remove(&label);
-            }
+        for label in dead {
+            pages.remove(&label);
         }
     }
+    let output = lock(&shell.output).clone();
     if let Some(output) = output {
         let _sent = output.tx.send(OutputItem::Notice(notice));
     }
@@ -615,23 +618,27 @@ pub(crate) fn retained_notices(shell: &Shell) -> Vec<Arc<Value>> {
     lock(&shell.retained).in_order()
 }
 
-/// Sends the latest notice again for a page that just subscribed. The lock must be
-/// released first: `publish_notice` takes the same one, and a guard created in an
-/// `if let` scrutinee would live for the whole block.
+/// Sends the latest notice again for a client that just attached. Read and
+/// sent under the pages' lock ([`Pages`]), so no other notice falls between.
+/// The last notice's own lock is released first: publishing takes it.
 #[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
 pub(crate) fn replay_last_notice(shell: &Shell) {
+    let mut pages = lock(&shell.notices);
     let last = lock(&shell.last_notice).clone();
     if let Some(notice) = last {
-        publish_notice(shell, notice);
+        publish_locked(shell, &mut pages, notice);
     }
 }
 
 /// The engine starts before the page subscribes, so what it has already
-/// announced is repeated to a client that has just attached.
+/// announced is repeated to a client that has just attached: read and sent
+/// under the pages' lock ([`Pages`]), so a newer notice cannot be stored
+/// between and then replaced by the older one read before it.
 #[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
 pub(crate) fn replay_retained(shell: &Shell) {
+    let mut pages = lock(&shell.notices);
     for notice in retained_notices(shell) {
-        publish_notice(shell, notice);
+        publish_locked(shell, &mut pages, notice);
     }
 }
 
@@ -639,6 +646,7 @@ pub(crate) fn replay_retained(shell: &Shell) {
 /// The windowed page subscribes first, so this is not part of that replay.
 #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
 pub(crate) fn replay_status(shell: &Shell) {
+    let mut pages = lock(&shell.notices);
     let Some(status) = shell.retained_notice("status") else {
         return;
     };
@@ -646,7 +654,7 @@ pub(crate) fn replay_status(shell: &Shell) {
     if last.as_deref() == Some(&*status) {
         return;
     }
-    publish_notice(shell, status);
+    publish_locked(shell, &mut pages, status);
 }
 
 #[cfg(test)]
@@ -1484,6 +1492,52 @@ pub(crate) mod tests {
             assert_eq!(notice_of(next_item(&out)), *notice);
         }
         assert!(out.try_recv().is_err());
+        shell.shutdown();
+    }
+
+    /// A notice published while a page subscribes, after the replay was
+    /// read and before it is sent, reaches the page after the whole replay:
+    /// the page ends with the newest value of each kind, the one stored.
+    #[test]
+    fn a_publish_during_a_subscription_never_leaves_the_page_older() {
+        let shell =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
+        let config = |revision: u64| json!({"type": "config", "config": {"revision": revision}});
+        let stations = |n: u64| json!({"type": "stations", "stations": [n]});
+        publish_notice(&shell, config(1));
+        publish_notice(&shell, stations(1));
+
+        let (joined_tx, joined_rx) = mpsc::channel();
+        let publisher = Arc::clone(&shell);
+        *lock(&shell.subscribe_hook) = Some(Box::new(move || {
+            let (done_tx, done_rx) = mpsc::channel();
+            let thread = thread::spawn(move || {
+                publish_notice(&publisher, config(2));
+                publish_notice(&publisher, stations(2));
+                let _sent = done_tx.send(());
+            });
+            // Unless the subscription holds it back, the publish lands here,
+            // between the replay being read and being sent.
+            let _landed = done_rx.recv_timeout(Duration::from_millis(500));
+            let _sent = joined_tx.send(thread);
+        }));
+        let (page, rx) = page_channel();
+        shell.subscribe_events("main", page).expect("subscribe");
+        joined_rx
+            .recv()
+            .expect("the hook ran")
+            .join()
+            .expect("the publisher finished");
+
+        let got: Vec<Value> = rx.try_iter().collect();
+        let kinds: Vec<String> = got.iter().map(kind_of).collect();
+        let last_of = |kind: &str| got.iter().rev().find(|n| n["type"] == kind).cloned();
+        assert_eq!(last_of("config"), Some(config(2)), "{kinds:?}");
+        assert_eq!(last_of("stations"), Some(stations(2)), "{kinds:?}");
+        assert_eq!(shell.retained_notice("config").as_deref(), Some(&config(2)));
+        // The replay first, whole: the retained kinds, then the last notice.
+        assert_eq!(kinds[..3], ["config", "stations", "stations"], "{got:?}");
+        assert_eq!(got[0], config(1));
         shell.shutdown();
     }
 

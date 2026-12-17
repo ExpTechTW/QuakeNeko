@@ -959,11 +959,8 @@ mod tests {
         let (page, rx) = page_channel();
         file.subscribe_events(&label, page)
             .expect("manual subscribes");
-        // Its new engine's first notices (`saved_events`) may reach the page
-        // between the subscription and the replay.
-        let notice = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(2)).ok())
-            .find(|notice| notice["type"] == "config")
-            .expect("replay");
+        let notice = rx.recv_timeout(Duration::from_secs(2)).expect("replay");
+        assert_eq!(notice["type"], json!("config"));
         assert_eq!(notice["config"]["map"]["base"], json!("terrain"));
 
         // An older view, published late, never replaces the retained one.
