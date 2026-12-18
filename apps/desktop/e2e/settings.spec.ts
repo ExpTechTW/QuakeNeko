@@ -969,7 +969,7 @@ test("the analysis window's 儀器響應 opens the same import as Settings, and 
   const missing = page.locator("[data-open-responses=missing]")
   await expect(missing).toBeVisible()
   await expect(page.locator("main")).toContainText(
-    "Import SEED RESP, SeisComP XML or StationXML files or folders in Instrument responses; the analysis runs again after the import."
+    "Drop response files on this window, or import SEED RESP, SeisComP XML or StationXML files or folders in Instrument responses; the analysis runs again after the import."
   )
   expect(await runs()).toBe(1)
 
