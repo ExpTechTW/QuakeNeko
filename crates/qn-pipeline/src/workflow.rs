@@ -358,6 +358,7 @@ pub fn detection_of(score: &Score) -> Detection {
                 pdet: *p,
             })
             .collect(),
+        plane_wave: None,
     }
 }
 

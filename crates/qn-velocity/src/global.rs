@@ -1,0 +1,303 @@
+//! Global 1-D first-arrival travel times for distant sources: the IASP91
+//! table (`assets/velocity/iasp91_tt.txt`, [`GLOBAL_TT_FILE`]) that the
+//! automatic monitor's teleseismic check uses, with bilinear interpolation
+//! in distance and source depth.
+//!
+//! The text format (written by `examples/iasp91_table.rs`): `#` comment
+//! lines, then `name <text>`, `delta_step_deg <deg>`, `delta_count <n>`,
+//! `depths_km <z0> <z1> …` (increasing, the first 0), and one row per phase
+//! and depth, `P <depth> <t0> … <t(n−1)>` (P rows, then S rows, each in
+//! the order of `depths_km`): the first-arrival time in seconds at
+//! distances `0, step, 2·step, …` for a receiver at the surface.
+
+use std::path::Path;
+
+use qn_core::Phase;
+
+use crate::error::VelocityError;
+
+/// The bundled table's file name, in the velocity directory.
+pub const GLOBAL_TT_FILE: &str = "iasp91_tt.txt";
+
+/// First-arrival P and S times on a (distance, depth) grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalTravelTimes {
+    name: String,
+    delta_step: f64,
+    n_delta: usize,
+    depths: Vec<f64>,
+    /// P times, `depths.len()` rows of `n_delta`.
+    p: Vec<f64>,
+    /// S times, the same shape.
+    s: Vec<f64>,
+}
+
+impl GlobalTravelTimes {
+    /// Parses the table text; `origin` names it in errors.
+    pub fn parse(text: &str, origin: &str) -> Result<Self, VelocityError> {
+        let err = |line: usize, msg: String| VelocityError::parse(origin, line, msg);
+        let mut name = None;
+        let mut delta_step = None;
+        let mut n_delta = None;
+        let mut depths: Option<Vec<f64>> = None;
+        let mut p = Vec::new();
+        let mut s = Vec::new();
+        let mut rows_p = 0usize;
+        let mut rows_s = 0usize;
+        let mut last_line = 0;
+        for (i, raw) in text.lines().enumerate() {
+            let line_no = i + 1;
+            last_line = line_no;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let key = fields.next().unwrap_or_default();
+            let number = |f: &str| -> Result<f64, VelocityError> {
+                f.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| err(line_no, format!("{f:?} is not a finite number")))
+            };
+            match key {
+                "name" => name = Some(fields.collect::<Vec<_>>().join(" ")),
+                "delta_step_deg" => {
+                    let v = number(fields.next().unwrap_or_default())?;
+                    if v <= 0.0 {
+                        return Err(err(line_no, format!("delta step {v} must be > 0")));
+                    }
+                    delta_step = Some(v);
+                }
+                "delta_count" => {
+                    let f = fields.next().unwrap_or_default();
+                    let v =
+                        f.parse::<usize>().ok().filter(|&n| n >= 2).ok_or_else(|| {
+                            err(line_no, format!("delta count {f:?} must be ≥ 2"))
+                        })?;
+                    n_delta = Some(v);
+                }
+                "depths_km" => {
+                    let v = fields.map(number).collect::<Result<Vec<f64>, _>>()?;
+                    if v.is_empty() || v[0] != 0.0 || v.windows(2).any(|w| w[1] <= w[0]) {
+                        return Err(err(
+                            line_no,
+                            "depths must start at 0 and increase".to_string(),
+                        ));
+                    }
+                    depths = Some(v);
+                }
+                "P" | "S" => {
+                    let (Some(n), Some(depths)) = (n_delta, depths.as_ref()) else {
+                        return Err(err(
+                            line_no,
+                            "a row before delta_count and depths_km".to_string(),
+                        ));
+                    };
+                    let (rows, out) = if key == "P" {
+                        (&mut rows_p, &mut p)
+                    } else {
+                        (&mut rows_s, &mut s)
+                    };
+                    let Some(&want) = depths.get(*rows) else {
+                        return Err(err(line_no, format!("more {key} rows than depths")));
+                    };
+                    let z = number(fields.next().unwrap_or_default())?;
+                    if z != want {
+                        return Err(err(
+                            line_no,
+                            format!("{key} row for depth {z}, expected {want}"),
+                        ));
+                    }
+                    let times = fields.map(number).collect::<Result<Vec<f64>, _>>()?;
+                    if times.len() != n {
+                        return Err(err(line_no, format!("{} times, expected {n}", times.len())));
+                    }
+                    if times.iter().any(|&t| t < 0.0) {
+                        return Err(err(line_no, "negative travel time".to_string()));
+                    }
+                    out.extend(times);
+                    *rows += 1;
+                }
+                other => return Err(err(line_no, format!("unknown key {other:?}"))),
+            }
+        }
+        let missing = |what: &str| err(last_line, format!("no {what}"));
+        let delta_step = delta_step.ok_or_else(|| missing("delta_step_deg"))?;
+        let n_delta = n_delta.ok_or_else(|| missing("delta_count"))?;
+        let depths = depths.ok_or_else(|| missing("depths_km"))?;
+        if rows_p != depths.len() || rows_s != depths.len() {
+            return Err(err(
+                last_line,
+                format!("{rows_p} P and {rows_s} S rows for {} depths", depths.len()),
+            ));
+        }
+        Ok(Self {
+            name: name.unwrap_or_default(),
+            delta_step,
+            n_delta,
+            depths,
+            p,
+            s,
+        })
+    }
+
+    /// Reads the table file at `path`.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, VelocityError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| VelocityError::io(path, e))?;
+        Self::parse(&text, &path.display().to_string())
+    }
+
+    /// The model's name (`IASP91`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The largest distance covered, degrees.
+    pub fn max_delta_deg(&self) -> f64 {
+        self.delta_step * (self.n_delta - 1) as f64
+    }
+
+    /// The deepest source covered, km.
+    pub fn max_depth_km(&self) -> f64 {
+        self.depths.last().copied().unwrap_or(0.0)
+    }
+
+    /// The depth nodes, km.
+    pub fn depths_km(&self) -> &[f64] {
+        &self.depths
+    }
+
+    /// The first-arrival time (s) of `phase` from a source `depth_km` deep to
+    /// a surface receiver `delta_deg` away, bilinear between the nodes;
+    /// `None` outside `[0, max_delta_deg] × [0, max_depth_km]` or for a
+    /// non-finite input.
+    pub fn time(&self, phase: Phase, delta_deg: f64, depth_km: f64) -> Option<f64> {
+        let table = match phase {
+            Phase::P => &self.p,
+            Phase::S => &self.s,
+        };
+        if !(delta_deg >= 0.0 && delta_deg <= self.max_delta_deg()) {
+            return None;
+        }
+        if !(depth_km >= 0.0 && depth_km <= self.max_depth_km()) {
+            return None;
+        }
+        let x = delta_deg / self.delta_step;
+        let i = (x.floor() as usize).min(self.n_delta - 2);
+        let fx = x - i as f64;
+        let k = self
+            .depths
+            .partition_point(|&z| z <= depth_km)
+            .saturating_sub(1)
+            .min(self.depths.len().saturating_sub(2));
+        let row = |k: usize| {
+            let r = &table[k * self.n_delta..(k + 1) * self.n_delta];
+            r[i] + fx * (r[i + 1] - r[i])
+        };
+        if self.depths.len() == 1 {
+            return Some(row(0));
+        }
+        let (z0, z1) = (self.depths[k], self.depths[k + 1]);
+        let fz = (depth_km - z0) / (z1 - z0);
+        let (a, b) = (row(k), row(k + 1));
+        Some(a + fz * (b - a))
+    }
+
+    /// [`Self::time`] of P.
+    pub fn p(&self, delta_deg: f64, depth_km: f64) -> Option<f64> {
+        self.time(Phase::P, delta_deg, depth_km)
+    }
+
+    /// [`Self::time`] of S.
+    pub fn s(&self, delta_deg: f64, depth_km: f64) -> Option<f64> {
+        self.time(Phase::S, delta_deg, depth_km)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two depths, three distances: P = 10·Δ + z/10, S = 2·P.
+    const SMALL: &str = "# test\nname Linear\ndelta_step_deg 1\ndelta_count 3\n\
+        depths_km 0 100\nP 0 0 10 20\nP 100 10 20 30\nS 0 0 20 40\nS 100 20 40 60\n";
+
+    #[test]
+    fn parses_and_interpolates_bilinearly() {
+        let t = GlobalTravelTimes::parse(SMALL, "small").unwrap();
+        assert_eq!(t.name(), "Linear");
+        assert_eq!(t.max_delta_deg(), 2.0);
+        assert_eq!(t.max_depth_km(), 100.0);
+        assert_eq!(t.depths_km(), &[0.0, 100.0]);
+        // Nodes, edges and the inside of a cell: the table is linear in
+        // both, so bilinear interpolation is exact.
+        for (d, z) in [
+            (0.0, 0.0),
+            (2.0, 100.0),
+            (1.5, 50.0),
+            (0.25, 75.0),
+            (2.0, 0.0),
+        ] {
+            let want = 10.0 * d + z / 10.0;
+            assert!((t.p(d, z).unwrap() - want).abs() < 1e-12, "{d} {z}");
+            assert!((t.s(d, z).unwrap() - 2.0 * want).abs() < 1e-12, "{d} {z}");
+            assert_eq!(t.time(Phase::P, d, z), t.p(d, z));
+        }
+    }
+
+    #[test]
+    fn out_of_range_is_none() {
+        let t = GlobalTravelTimes::parse(SMALL, "small").unwrap();
+        for (d, z) in [
+            (-0.1, 10.0),
+            (2.01, 10.0),
+            (1.0, -1.0),
+            (1.0, 100.5),
+            (f64::NAN, 0.0),
+            (1.0, f64::INFINITY),
+        ] {
+            assert_eq!(t.p(d, z), None, "{d} {z}");
+            assert_eq!(t.s(d, z), None, "{d} {z}");
+        }
+    }
+
+    #[test]
+    fn malformed_tables_are_errors() {
+        let bad = [
+            ("", "no delta_step_deg"),
+            ("delta_step_deg 0\n", "must be > 0"),
+            ("delta_count 1\n", "must be ≥ 2"),
+            ("depths_km 5 10\n", "start at 0"),
+            ("depths_km 0 0\n", "start at 0"),
+            ("P 0 1 2\n", "a row before"),
+            ("wat 1\n", "unknown key"),
+        ];
+        for (text, want) in bad {
+            let e = GlobalTravelTimes::parse(text, "t").unwrap_err().to_string();
+            assert!(e.contains(want), "{text:?}: {e}");
+        }
+        let head = "delta_step_deg 1\ndelta_count 2\ndepths_km 0 10\n";
+        for (rows, want) in [
+            ("P 0 1\n", "1 times, expected 2"),
+            ("P 5 1 2\n", "depth 5, expected 0"),
+            ("P 0 1 x\n", "not a finite number"),
+            ("P 0 1 -2\n", "negative"),
+            ("P 0 1 2\nP 10 1 2\nP 20 1 2\n", "more P rows"),
+            ("P 0 1 2\nP 10 1 2\nS 0 1 2\n", "2 P and 1 S rows"),
+        ] {
+            let text = format!("{head}{rows}");
+            let e = GlobalTravelTimes::parse(&text, "t")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{rows:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn load_reports_a_missing_file() {
+        let e = GlobalTravelTimes::load("/nonexistent/iasp91_tt.txt").unwrap_err();
+        assert!(matches!(e, VelocityError::Io { .. }));
+    }
+}

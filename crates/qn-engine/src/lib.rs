@@ -59,8 +59,8 @@ pub use intensity_map::{
 pub use monitor::{
     ArrivalCircleItem, AutoEventFileError, AutoEventItem, AutoMagnitude, AutoOrigin,
     MONITOR_MIN_STATIONS, MonitorCirclesView, MonitorInstrument, MonitorPickItem, MonitorScanView,
-    MonitorSettings, MonitorState, MonitorView, ReplayView, auto_file_name, find_auto_event,
-    local_midnight, monitor_instruments, validate_replay, write_auto_event,
+    MonitorSettings, MonitorState, MonitorView, ReplayView, TeleseismItem, auto_file_name,
+    find_auto_event, local_midnight, monitor_instruments, validate_replay, write_auto_event,
 };
 /// An automatic event's status, as [`AutoEventItem::status`] carries it.
 pub use qn_pipeline::realtime::EventStatus;

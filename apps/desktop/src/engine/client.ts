@@ -1768,6 +1768,31 @@ export interface MonitorView {
   error: string | null
   /** While a replay runs: its window and the replay clock. */
   replay: { t0: number; t1: number; now: number } | null
+  /**
+   * Distant earthquakes the teleseismic sentinel detected that are still
+   * active (their surface waves have not passed the network yet): their
+   * phases are not taken for local events. Not displayed yet.
+   */
+  teleseisms: TeleseismItem[]
+}
+
+/** One active teleseismic detection in {@link MonitorView}. */
+export interface TeleseismItem {
+  id: number
+  origin_time: number
+  lat: number
+  lon: number
+  depth_km: number
+  /** Epicentral distance to the association grid's centre, km. */
+  distance_km: number
+  /** Stations whose P fit (distant ones, then the network's). */
+  n_stations: number
+  rms_s: number
+  /** Predicted P and S at the grid's centre. */
+  p_at_network: number | null
+  s_at_network: number | null
+  detected_at: number
+  active_until: number
 }
 
 /** Live read-head scan progress emitted while the auto monitor picks. */

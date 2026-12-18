@@ -473,6 +473,7 @@ mod tests {
                     pdet: 0.031,
                 },
             ],
+            plane_wave: None,
         });
         let text = event_to_json(&e).unwrap();
         assert!(text.contains("\"llr\": 12.345678"));
@@ -485,6 +486,7 @@ mod tests {
             llr: f64::NAN,
             magnitude: None,
             silent: Vec::new(),
+            plane_wave: None,
         });
         let text = event_to_json(&e).unwrap();
         assert!(text.contains("\"llr\": null"));

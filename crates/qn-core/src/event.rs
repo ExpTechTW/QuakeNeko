@@ -255,6 +255,35 @@ pub struct Detection {
     /// [`Detection::MAX_SILENT`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub silent: Vec<SilentStation>,
+    /// A plane wave fitted to the first P of each station, when at least
+    /// four stations have one (the automatic monitor's teleseismic flag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_wave: Option<PlaneWave>,
+}
+
+/// A plane wave least-squares fitted to an event's first P arrivals
+/// (`t = t0 + s·x`, stations projected on a local plane). A P that crosses
+/// the network as a nearly flat front (apparent velocity above any crustal
+/// or upper-mantle P, and fitting about as well as the location) is what a
+/// distant earthquake's P looks like, so such an event is
+/// [`PlaneWave::suspect`]: flagged, never removed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlaneWave {
+    /// Apparent velocity across the network, km/s (`1/|s|`; ∞ for a front
+    /// arriving everywhere at once).
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub apparent_velocity_km_s: f64,
+    /// Direction the wave comes from, degrees clockwise from north.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub back_azimuth_deg: f64,
+    /// RMS of the plane's residuals, s.
+    #[serde(with = "crate::serde_nan", default = "crate::serde_nan::nan")]
+    pub rms_s: f64,
+    /// Stations fitted (one first P each).
+    pub n_stations: usize,
+    /// The front looks teleseismic: fast and fitting about as well as the
+    /// location did.
+    pub suspect: bool,
 }
 
 impl Detection {

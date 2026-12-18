@@ -335,6 +335,7 @@ impl Actor {
                     .as_ref()
                     .map_or(0, |m| recent_picks(m, cycle_now));
                 track.stats.error = None;
+                track.stats.teleseisms = report.teleseisms.clone();
                 let label = if replay { "replay" } else { "live" };
                 track.log_cycle(label, cycle_now, &report, &data);
                 report.changes

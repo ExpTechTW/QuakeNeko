@@ -425,7 +425,8 @@ fn replaying_the_m5_makes_one_final_event_its_file_and_one_alert() {
             "replay",
             "state",
             "stations_live",
-            "stations_total"
+            "stations_total",
+            "teleseisms"
         ]
     );
     assert_eq!(view["state"], "stopped");

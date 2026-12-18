@@ -35,11 +35,20 @@
 //!    (with [`MonitorConfig::magnitude`], measured by
 //!    [`crate::magnitude::compute_magnitudes`]).
 //!
+//! Alongside, a teleseismic sentinel ([`teleseism`]) locates distant
+//! earthquakes from the P picks of stations beyond the associator's reach
+//! ([`StepReport::teleseisms`]); while one is active, an accepted local
+//! candidate made of its predicted P and S is not an event
+//! ([`StepReport::teleseismic_rejected`]). Every event carries a plane-wave
+//! fit of its P ([`qn_core::Detection::plane_wave`]), flagged when the
+//! front looks teleseismic.
+//!
 //! The monitor keeps no clock: `now` is the caller's (the engine clock, or a
 //! replay's). Persist each [`EventChange`] with [`auto_event_xml`] and read
 //! the files back with [`parse_auto_event_xml`] and [`Monitor::restore`].
 
 mod pool;
+pub mod teleseism;
 mod tracker;
 mod xml;
 
@@ -59,6 +68,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub use pool::PickPool;
+pub use teleseism::{TeleConfig, TeleDetection, TeleRejection, matching_picks, plane_wave_of};
 pub use tracker::Tracker;
 pub use xml::{auto_event_xml, parse_auto_event_xml};
 
@@ -112,6 +122,8 @@ pub struct MonitorConfig {
     pub locate: AutoLocateConfig,
     /// Magnitudes (`None`: not measured).
     pub magnitude: Option<MagnitudeConfig>,
+    /// The teleseismic sentinel and the plane-wave flag.
+    pub teleseism: TeleConfig,
 }
 
 impl Default for MonitorConfig {
@@ -134,6 +146,7 @@ impl Default for MonitorConfig {
             pick: AutoPickConfig::default(),
             locate: AutoLocateConfig::default(),
             magnitude: None,
+            teleseism: TeleConfig::default(),
         }
     }
 }
@@ -177,7 +190,7 @@ impl MonitorConfig {
         if self.withdraw_after == 0 {
             return bad("withdraw_after must be ≥ 1".into());
         }
-        Ok(())
+        self.teleseism.validate()
     }
 }
 
@@ -317,8 +330,15 @@ pub struct StepReport {
     /// association was done.
     pub no_data: bool,
     /// Every located candidate of the association and the likelihood's
-    /// verdict on it (accepted ones became this cycle's solutions).
+    /// verdict on it (accepted ones became this cycle's solutions, unless
+    /// in [`Self::teleseismic_rejected`]).
     pub judged: Vec<Judgement>,
+    /// The sentinel's active teleseismic detections after the cycle.
+    pub teleseisms: Vec<TeleDetection>,
+    /// The ids of those found this cycle.
+    pub new_teleseisms: Vec<u64>,
+    /// Accepted candidates that were a detection's phases, not events.
+    pub teleseismic_rejected: Vec<TeleRejection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,6 +408,8 @@ pub struct Monitor {
     data_since: Option<Epoch>,
     /// The previous cycle's `now`.
     last_now: Option<Epoch>,
+    /// The teleseismic sentinel.
+    sentinel: teleseism::Sentinel,
 }
 
 /// Every maximal contiguous finite run of `t`, as `[start, end]` sample times.
@@ -512,7 +534,19 @@ impl Monitor {
             gf_store: None,
             data_since: None,
             last_now: None,
+            sentinel: teleseism::Sentinel::default(),
         })
+    }
+
+    /// Gives the teleseismic sentinel its global travel times (`None`: the
+    /// sentinel is off).
+    pub fn set_global_travel_times(&mut self, table: Option<Arc<qn_velocity::GlobalTravelTimes>>) {
+        self.sentinel.set_table(table);
+    }
+
+    /// The active teleseismic detections.
+    pub fn teleseisms(&self) -> &[TeleDetection] {
+        self.sentinel.detections()
     }
 
     /// Configures the Taiwan regional Green's-function store path used to compute
@@ -591,6 +625,15 @@ impl Monitor {
         // 1. Pick.
         let picked = self.pick(now, traces, picker, control)?;
         self.note_data(now, picked.first_data);
+        let new_teleseisms = self.sentinel.update(
+            now,
+            self.pool.picks(),
+            stations,
+            &teleseism::Area::of(&self.cfg.locate),
+            self.cfg.window_s,
+            self.cfg.pool_keep_s,
+            &self.cfg.teleseism,
+        );
 
         // 2. Events whose origin left the window are final.
         let mut changes = self.tracker.finalize(now, &self.cfg);
@@ -598,8 +641,9 @@ impl Monitor {
         // 3–4. Associate, locate, track, measure over the full window.
         let no_data = picked.live < self.cfg.min_stations;
         let mut judged = Vec::new();
+        let mut teleseismic_rejected = Vec::new();
         if !no_data {
-            judged = self.associate_and_track(
+            (judged, teleseismic_rejected) = self.associate_and_track(
                 now,
                 traces,
                 stations,
@@ -617,6 +661,9 @@ impl Monitor {
             took: started.elapsed(),
             no_data,
             judged,
+            teleseisms: self.sentinel.detections().to_vec(),
+            new_teleseisms,
+            teleseismic_rejected,
         })
     }
 
@@ -723,7 +770,10 @@ impl Monitor {
     /// the window, tracks the solutions (measuring the events created and
     /// updated), then finalizes the open events whose waves have passed
     /// every online station (`station_ends`: each station's data end). The
-    /// changes go to `changes`; returns every judged candidate.
+    /// changes go to `changes`; returns every judged candidate and the
+    /// accepted ones the sentinel took for a teleseism's phases (their
+    /// picks marked, the rest associated once more). Each solution gets its
+    /// plane wave.
     fn associate_and_track(
         &mut self,
         now: Epoch,
@@ -732,12 +782,23 @@ impl Monitor {
         model: &ResolvedModel,
         station_ends: Vec<(StationId, Epoch)>,
         changes: &mut Vec<EventChange>,
-    ) -> Result<Vec<Judgement>> {
+    ) -> Result<(Vec<Judgement>, Vec<TeleRejection>)> {
         let cfg = &self.cfg;
         let locate_cfg = &cfg.locate;
-        let picks = self.pool.within(now - cfg.window_s, now);
+        let window = self.pool.within(now - cfg.window_s, now);
+        let unmarked: Vec<Pick>;
+        let mut picks = window;
+        if self.sentinel.has_marks() {
+            unmarked = window
+                .iter()
+                .filter(|p| !self.sentinel.is_marked(p, cfg.dedupe_s))
+                .cloned()
+                .collect();
+            picks = &unmarked;
+        }
         let mut judged = Vec::new();
-        let solutions = if picks.len() < locate_cfg.assoc.min_picks {
+        let mut rejected = Vec::new();
+        let mut solutions = if picks.len() < locate_cfg.assoc.min_picks {
             Vec::new()
         } else {
             // The likelihood's evidence: each station's runs of data and
@@ -758,7 +819,7 @@ impl Monitor {
             );
             let cached =
                 cached_grid_for(&mut self.cached_grid, stations, model, &locate_cfg.assoc)?;
-            let out = associate_and_judge(
+            let mut out = associate_and_judge(
                 picks,
                 stations,
                 model,
@@ -766,9 +827,42 @@ impl Monitor {
                 Some(cached),
                 Some(&evidence),
             )?;
+            let (mut events, mut why) = self.sentinel.screen(out.events, stations, &cfg.teleseism);
+            if !why.is_empty() {
+                let rest: Vec<Pick> = picks
+                    .iter()
+                    .filter(|p| !self.sentinel.is_marked(p, cfg.dedupe_s))
+                    .cloned()
+                    .collect();
+                out = if rest.len() < locate_cfg.assoc.min_picks {
+                    Default::default()
+                } else {
+                    associate_and_judge(
+                        &rest,
+                        stations,
+                        model,
+                        locate_cfg,
+                        Some(cached),
+                        Some(&evidence),
+                    )?
+                };
+                let (again, more) = self.sentinel.screen(out.events, stations, &cfg.teleseism);
+                events = again;
+                why.extend(more);
+            }
             judged = out.judged;
-            out.events
+            rejected = why;
+            events
         };
+        for e in &mut solutions {
+            let plane = plane_wave_of(e, stations, &cfg.teleseism);
+            e.detection
+                .get_or_insert_with(|| qn_core::Detection {
+                    llr: f64::NAN,
+                    ..Default::default()
+                })
+                .plane_wave = plane;
+        }
         let snapshot = solutions.clone();
         let mut measure = cfg.magnitude.as_ref().map(|mc| Measure {
             cfg: mc,
@@ -803,7 +897,7 @@ impl Monitor {
                 waves_passed(&ev.event, &online_ends, stations, model, max_tt)
             }));
         }
-        Ok(judged)
+        Ok((judged, rejected))
     }
 }
 

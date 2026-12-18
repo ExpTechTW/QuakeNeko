@@ -118,3 +118,10 @@ pub fn load_station_terms(velocity_dir: &Path) -> Result<StationTerms, VelocityE
         ssst.is_file().then_some(ssst.as_path()),
     )
 }
+
+/// The bundled global travel-time table ([`crate::GLOBAL_TT_FILE`]).
+pub fn load_global_travel_times(
+    velocity_dir: &Path,
+) -> Result<crate::GlobalTravelTimes, VelocityError> {
+    crate::GlobalTravelTimes::load(velocity_dir.join(crate::GLOBAL_TT_FILE))
+}

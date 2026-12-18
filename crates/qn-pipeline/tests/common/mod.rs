@@ -157,6 +157,48 @@ pub fn records(
     out
 }
 
+/// Three-component records as [`records`] makes them, with the arrivals
+/// given: per station, `(P time, S time if any, P amplitude)` for each
+/// wave.
+pub fn records_at(
+    stations: &[Station],
+    arrivals: &[Vec<(Epoch, Option<Epoch>, f64)>],
+    start: Epoch,
+    len_s: f64,
+    seed: u64,
+) -> Vec<Trace> {
+    let rate = 100.0;
+    let n = (len_s * rate) as usize;
+    let mut out = Vec::new();
+    for (k, (st, waves)) in stations.iter().zip(arrivals).enumerate() {
+        let mut rng = Rng::new(seed + k as u64 * 7919);
+        let phase0 = rng.uniform() * std::f64::consts::TAU;
+        for (c, (pw, sw)) in [('Z', (1.0, 0.3)), ('N', (0.35, 1.0)), ('E', (0.3, 0.9))] {
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = start + i as f64 / rate;
+                    let mut v = 20.0 * rng.normal()
+                        + 60.0 * (2.0 * std::f64::consts::PI * 0.2 * (t - start) + phase0).sin();
+                    for &(tp, ts, a) in waves {
+                        v += a * pw * wavelet(t, tp, 6.0, 1.5);
+                        if let Some(ts) = ts {
+                            v += 2.0 * a * sw * wavelet(t, ts, 3.0, 2.5);
+                        }
+                    }
+                    v.round() as f32
+                })
+                .collect();
+            out.push(Trace::new(
+                Nslc::new(&st.id.net, &st.id.sta, "", &format!("HH{c}")),
+                start,
+                rate,
+                data,
+            ));
+        }
+    }
+    out
+}
+
 /// A Taiwan-like network: 14 CWA stations around eastern Taiwan.
 pub const NETWORK: [&str; 14] = [
     "HWA", "EGC", "ESL", "ETM", "ECB", "EHP", "ENA", "CHK", "YUS", "WPL", "NSK", "WNT", "STY",

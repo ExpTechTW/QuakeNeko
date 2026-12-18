@@ -14,6 +14,9 @@
 //! - A synthetic quake through PhaseNet: one event near the truth; streams
 //!   that restart on gaps and when time goes backwards; too few stations.
 //! - Persistence: JSON round trip and restore.
+//! - A teleseism (synthetic, IASP91 times): its P across the network make a
+//!   ghost unless the sentinel, fed by distant stations, detects it first;
+//!   a local quake during the detection is still an event.
 
 mod common;
 
@@ -30,7 +33,7 @@ use qn_pipeline::realtime::{
 };
 use qn_pipeline::resp::{RespSet, attach_responses};
 use qn_pipeline::stations::StationIndex;
-use qn_velocity::BundledModel;
+use qn_velocity::{BundledModel, GlobalTravelTimes};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -509,6 +512,207 @@ fn synthetic_quake_through_phasenet() {
     );
     assert!(dh < 2.0 && (o.hypo.depth_km - q.depth_km).abs() < 3.0);
     assert!((o.hypo.time - q.time).abs() < 0.5);
+}
+
+/// The 2026-12-18 M 7.1 east of Hokkaido (USGS us7000u727), at a
+/// synthetic time.
+const TELE: (f64, f64, f64) = (44.0264, 147.6085, 79.7);
+
+/// Geocentric distance (degrees), as travel-time tables take it.
+fn geocentric_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let f = 1.0 / 298.257_223_563;
+    let unit = |lat: f64, lon: f64| {
+        let g = ((1.0f64 - f).powi(2) * lat.to_radians().tan()).atan();
+        let lo = lon.to_radians();
+        [g.cos() * lo.cos(), g.cos() * lo.sin(), g.sin()]
+    };
+    let (a, b) = (unit(lat1, lon1), unit(lat2, lon2));
+    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees()
+}
+
+fn iasp91() -> GlobalTravelTimes {
+    GlobalTravelTimes::load(assets().join("velocity/iasp91_tt.txt")).unwrap()
+}
+
+/// Seven distant stations (Japan, Korea, China, Russia: beyond the
+/// associator's 900 km of the Taiwan grid).
+fn distant_stations() -> Vec<Station> {
+    [
+        ("S1", 35.7, 139.7),
+        ("S2", 34.7, 135.5),
+        ("S3", 33.6, 130.4),
+        ("S4", 37.5, 127.0),
+        ("S5", 43.1, 141.3),
+        ("S6", 39.9, 116.4),
+        ("S7", 48.5, 135.1),
+    ]
+    .iter()
+    .map(|&(s, la, lo)| Station::new("XX", s, la, lo, 0.0))
+    .collect()
+}
+
+/// A teleseism's P (IASP91, from `t0`) at every station, the distant ones
+/// and the 14 of the network, and a local M~3 at `t0 + 480 s` in the
+/// network (its P and S at the network only), through PhaseNet with the
+/// sentinel's table or without. Returns the monitor and its cycles.
+fn teleseism_run(with_table: bool, local: bool) -> (Monitor, Vec<(f64, StepReport)>, f64) {
+    let (net, _) = network();
+    let far = distant_stations();
+    let all: Vec<Station> = far.iter().chain(&net).cloned().collect();
+    let idx = StationIndex::new(all.clone());
+    let table = iasp91();
+    let t0 = 1_800_000_000.0;
+    let quake = Quake {
+        lat: 23.85,
+        lon: 121.45,
+        depth_km: 12.0,
+        time: t0 + 480.0,
+        amp: 3000.0,
+    };
+    let m = h14();
+    let arrivals: Vec<Vec<(f64, Option<f64>, f64)>> = all
+        .iter()
+        .map(|st| {
+            let d = geocentric_deg(TELE.0, TELE.1, st.lat, st.lon);
+            let mut waves = vec![(t0 + table.p(d, TELE.2).unwrap(), None, 1500.0)];
+            if local && st.id.net == "TW" {
+                let r = km_between(quake.lat, quake.lon, st.lat, st.lon).hypot(quake.depth_km);
+                waves.push((
+                    arrival(&m, &quake, st, qn_core::Phase::P),
+                    Some(arrival(&m, &quake, st, qn_core::Phase::S)),
+                    quake.amp * 30.0 / r.max(5.0),
+                ));
+            }
+            waves
+        })
+        .collect();
+    let len = 780.0;
+    let traces = records_at(&all, &arrivals, t0, len, 23);
+    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    if with_table {
+        monitor.set_global_travel_times(Some(std::sync::Arc::new(table)));
+    }
+    let steps = replay(
+        &mut monitor,
+        &traces,
+        (t0, t0 + len),
+        &idx,
+        &phasenet(),
+        &model,
+    );
+    check_ids(&monitor, &all_changes(&steps));
+    (monitor, steps, t0)
+}
+
+/// Without the table, the teleseism's P alone (no S) across the network
+/// make an event under it: a ghost, deep and fitted as a plane wave.
+/// With it, the sentinel detects the teleseism from the distant P before
+/// its P reaches the network (near the truth), and the ghost is not an
+/// event: no event at all.
+#[test]
+fn teleseism_ghost_without_the_sentinel_and_none_with_it() {
+    eprintln!("teleseism without the sentinel:");
+    let (control, _, t0) = teleseism_run(false, false);
+    let ghosts: Vec<&AutoEvent> = control.events().iter().collect();
+    for g in &ghosts {
+        let o = g.event.origin.as_ref().unwrap();
+        let pw = g
+            .event
+            .detection
+            .as_ref()
+            .and_then(|d| d.plane_wave.clone());
+        eprintln!(
+            "  ghost {} {:?}: {:.2}N {:.2}E {:.0} km, RMS {:.2}, plane {pw:?}",
+            g.id, g.status, o.hypo.lat, o.hypo.lon, o.hypo.depth_km, o.rms
+        );
+    }
+    assert!(!ghosts.is_empty(), "the teleseism's P make no ghost");
+    assert!(ghosts.iter().all(|g| {
+        g.event
+            .detection
+            .as_ref()
+            .and_then(|d| d.plane_wave.as_ref())
+            .is_some_and(|p| p.suspect && p.apparent_velocity_km_s > 9.0)
+    }));
+    assert!(control.teleseisms().is_empty());
+
+    eprintln!("teleseism with the sentinel:");
+    let (monitor, steps, _) = teleseism_run(true, false);
+    let found: Vec<(f64, &qn_pipeline::realtime::TeleDetection)> = steps
+        .iter()
+        .flat_map(|(now, r)| {
+            r.teleseisms
+                .iter()
+                .filter(|d| r.new_teleseisms.contains(&d.id))
+                .map(move |d| (*now, d))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let (at, d) = found[0];
+    eprintln!("  {} (at +{:.0} s)", d.summary(), at - t0);
+    let p_network = d.p_at_network.unwrap();
+    assert!(at < p_network, "detected after the P reached the network");
+    assert!(km_between(d.lat, d.lon, TELE.0, TELE.1) < 100.0);
+    assert!((d.origin_time - t0).abs() < 5.0);
+    assert!(d.n_stations() >= 5);
+    let rejected: Vec<_> = steps
+        .iter()
+        .flat_map(|(_, r)| r.teleseismic_rejected.iter())
+        .collect();
+    for r in &rejected {
+        eprintln!("  {}", r.summary());
+    }
+    assert!(!rejected.is_empty());
+    assert!(monitor.events().is_empty(), "{:#?}", monitor.events());
+    // Refitted as the other distant P and then the network's came in.
+    let last = steps
+        .iter()
+        .rev()
+        .find_map(|(_, r)| r.teleseisms.first())
+        .unwrap();
+    eprintln!("  last: {}", last.summary());
+    assert_eq!(last.id, d.id);
+    assert!(last.n_stations() >= 7 + 10, "{last:?}");
+    assert!(km_between(last.lat, last.lon, TELE.0, TELE.1) < 20.0);
+    assert!((last.origin_time - t0).abs() < 1.0);
+}
+
+/// A local quake two minutes after the teleseism's P crossed the network,
+/// while the detection is active: still an event, near the truth, its
+/// plane wave not suspect.
+#[test]
+fn local_quake_during_a_teleseism_is_an_event() {
+    let (monitor, steps, t0) = teleseism_run(true, true);
+    assert!(steps.iter().any(|(_, r)| !r.teleseisms.is_empty()));
+    let events: Vec<&AutoEvent> = monitor
+        .events()
+        .iter()
+        .filter(|e| e.status != EventStatus::Withdrawn)
+        .collect();
+    assert_eq!(events.len(), 1, "{:#?}", monitor.events());
+    let o = events[0].event.origin.as_ref().unwrap();
+    let dh = km_between(o.hypo.lat, o.hypo.lon, 23.85, 121.45);
+    eprintln!(
+        "local event: Δh {dh:.2} km, Δt {:.2} s, plane {:?}",
+        o.hypo.time - (t0 + 480.0),
+        events[0]
+            .event
+            .detection
+            .as_ref()
+            .and_then(|d| d.plane_wave.as_ref())
+    );
+    assert!(dh < 3.0 && (o.hypo.time - (t0 + 480.0)).abs() < 0.5);
+    let plane = events[0]
+        .event
+        .detection
+        .as_ref()
+        .and_then(|d| d.plane_wave.as_ref())
+        .unwrap();
+    assert!(!plane.suspect);
 }
 
 /// The streams at the monitor level: no new data → nothing picked; a gap →

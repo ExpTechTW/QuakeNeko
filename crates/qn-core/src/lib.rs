@@ -21,7 +21,7 @@ pub mod traveltime;
 
 pub use event::{
     Arrival, CmtSolution, CmtWaveformFit, Detection, Event, FocalPlane, Hypocenter, MagType,
-    Magnitude, Origin, SilentStation, StationMagnitude,
+    Magnitude, Origin, PlaneWave, SilentStation, StationMagnitude,
 };
 pub use nslc::{Nslc, StationId};
 pub use pick::{Onset, Phase, Pick, PickSource, Polarity};

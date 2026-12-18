@@ -40,8 +40,8 @@ use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl};
 use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::realtime::{
-    AutoEvent, EventChange, EventStatus, Monitor, MonitorConfig, StepReport, auto_event_xml,
-    parse_auto_event_xml,
+    AutoEvent, EventChange, EventStatus, Monitor, MonitorConfig, StepReport, TeleDetection,
+    auto_event_xml, parse_auto_event_xml,
 };
 use qn_pipeline::stations::StationIndex;
 use serde::{Deserialize, Serialize};
@@ -224,6 +224,49 @@ pub struct MonitorView {
     pub events_today: usize,
     pub error: Option<String>,
     pub replay: Option<ReplayView>,
+    /// Distant earthquakes the teleseismic sentinel detected and still
+    /// active (their surface waves have not yet passed the network): their
+    /// phases are not taken for local events.
+    pub teleseisms: Vec<TeleseismItem>,
+}
+
+/// A teleseismic detection in [`MonitorView`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TeleseismItem {
+    pub id: u64,
+    pub origin_time: Epoch,
+    pub lat: f64,
+    pub lon: f64,
+    pub depth_km: f64,
+    /// Epicentral distance to the association grid's centre, km.
+    pub distance_km: f64,
+    /// Stations whose P fit (distant ones, then the network's).
+    pub n_stations: usize,
+    pub rms_s: f64,
+    /// Predicted P and S at the grid's centre.
+    pub p_at_network: Option<Epoch>,
+    pub s_at_network: Option<Epoch>,
+    pub detected_at: Epoch,
+    pub active_until: Epoch,
+}
+
+impl From<&TeleDetection> for TeleseismItem {
+    fn from(d: &TeleDetection) -> Self {
+        Self {
+            id: d.id,
+            origin_time: d.origin_time,
+            lat: d.lat,
+            lon: d.lon,
+            depth_km: d.depth_km,
+            distance_km: d.distance_km,
+            n_stations: d.n_stations(),
+            rms_s: d.rms_s,
+            p_at_network: d.p_at_network,
+            s_at_network: d.s_at_network,
+            detected_at: d.detected_at,
+            active_until: d.active_until,
+        }
+    }
 }
 
 /// An automatic event's origin in [`AutoEventItem`].
@@ -1475,6 +1518,8 @@ pub(crate) struct Stats {
     pub lag_s: Option<f64>,
     pub picks_10m: usize,
     pub error: Option<String>,
+    /// The sentinel's active teleseismic detections after the last cycle.
+    pub teleseisms: Vec<TeleDetection>,
 }
 
 /// One monitor (live or replay), its events and their files.
@@ -1536,13 +1581,24 @@ impl Track {
         Ok(removed)
     }
 
-    /// Logs a finished cycle (`debug` on `qn_engine::monitor`): what the
-    /// pipeline did, how far behind `now` the data were, how far each
+    /// Logs a finished cycle on `qn_engine::monitor`: at `info`, each new
+    /// teleseismic detection and each candidate taken for a teleseism's
+    /// phases; at `debug`, what the pipeline did, how far behind `now` the data were, how far each
     /// station's common end (its picker cursor once picked) moved since the
     /// last cycle, and every located candidate with its likelihood verdict
     /// (LLR, magnitude estimate, top silent stations with their `Pdet`).
     /// Remembers the ends for the next one.
     pub fn log_cycle(&mut self, label: &str, now: Epoch, report: &StepReport, data: &CycleData) {
+        for d in report
+            .teleseisms
+            .iter()
+            .filter(|d| report.new_teleseisms.contains(&d.id))
+        {
+            log::info!(target: "qn_engine::monitor", "{label} {}", d.summary());
+        }
+        for r in &report.teleseismic_rejected {
+            log::info!(target: "qn_engine::monitor", "{label} {}", r.summary());
+        }
         if log::log_enabled!(target: "qn_engine::monitor", log::Level::Debug) {
             let lags: Vec<f64> = data.ends.iter().map(|(_, end)| now - end).collect();
             let q = |v: &[f64], q: f64| quantile(v, q).map_or("-".into(), |x| format!("{x:.1}"));
@@ -2030,6 +2086,7 @@ impl MonitorRuntime {
             picks_10m: stats.picks_10m,
             events_today: track.events_today(now),
             error: stats.error.clone(),
+            teleseisms: stats.teleseisms.iter().map(TeleseismItem::from).collect(),
             replay: self.replay.as_ref().map(|r| ReplayView {
                 t0: r.t0,
                 t1: r.t1,
@@ -2056,6 +2113,7 @@ pub(crate) fn new_monitor(settings: &MonitorSettings) -> Monitor {
         Monitor::new(MonitorConfig::default()).expect("the default monitor config is valid")
     });
     monitor.set_gf_store_path(crate::assets::gf_store_path(None));
+    monitor.set_global_travel_times(crate::assets::global_travel_times());
     monitor
 }
 
@@ -2894,9 +2952,11 @@ mod tests {
                 "replay",
                 "state",
                 "stations_live",
-                "stations_total"
+                "stations_total",
+                "teleseisms"
             ]
         );
+        assert_eq!(json["teleseisms"], serde_json::json!([]));
         assert_eq!(
             serde_json::to_value(MonitorState::NoData).unwrap(),
             "no_data"

@@ -692,7 +692,7 @@ pub(crate) mod tests {
     use qn_engine::{
         AutoEventItem, AutoMagnitude, AutoOrigin, CatalogItem, CatalogView, EventSession,
         EventSource, EventStatus, MonitorState, MonitorView, ReplayView, RowUpdate, SavedEvent,
-        SavedEventsView,
+        SavedEventsView, TeleseismItem,
     };
     use std::io::ErrorKind;
     use std::net::UdpSocket;
@@ -862,6 +862,20 @@ pub(crate) mod tests {
                 t1: 2.0,
                 now: 1.5,
             }),
+            teleseisms: vec![TeleseismItem {
+                id: 1,
+                origin_time: 100.0,
+                lat: 44.0,
+                lon: 147.6,
+                depth_km: 80.0,
+                distance_km: 3270.0,
+                n_stations: 6,
+                rms_s: 0.5,
+                p_at_network: Some(456.0),
+                s_at_network: None,
+                detected_at: 280.0,
+                active_until: 1600.0,
+            }],
         };
         let notice = notice_json(&shell, &EngineEvent::Monitor(view)).expect("monitor notice");
         assert_eq!(notice["type"], "monitor");
@@ -877,7 +891,13 @@ pub(crate) mod tests {
         assert_eq!(m["events_today"], 1);
         assert!(m["error"].is_null());
         assert_eq!(m["replay"], json!({"t0": 1.0, "t1": 2.0, "now": 1.5}));
-        assert_eq!(m.as_object().unwrap().len(), 11);
+        let tele = &m["teleseisms"][0];
+        assert_eq!(tele["id"], 1);
+        assert_eq!(tele["distance_km"], 3270.0);
+        assert_eq!(tele["n_stations"], 6);
+        assert_eq!(tele["p_at_network"], 456.0);
+        assert!(tele["s_at_network"].is_null());
+        assert_eq!(m.as_object().unwrap().len(), 12);
         publish_notice(&shell, notice.clone());
         assert_eq!(shell.retained_notice("monitor").as_deref(), Some(&notice));
 

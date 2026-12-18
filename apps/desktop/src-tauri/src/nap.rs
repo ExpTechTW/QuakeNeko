@@ -98,6 +98,7 @@ mod tests {
                 t1: 1.0,
                 now: 0.0,
             }),
+            teleseisms: Vec::new(),
         }
     }
 

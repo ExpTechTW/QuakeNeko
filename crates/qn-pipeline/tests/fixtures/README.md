@@ -152,3 +152,25 @@ Four 180 s single-channel windows (54 KB) of raw counts that the drift rules
 flag: one Taiwan broadband during the 2026-12-18 M7.1's surface waves and
 three real drifts (CWA ELD and ECB, JMA JKA). Sources, spans and how they
 were cut are in `qc/README.md`.
+
+## `teleseism_20261218/`
+
+The 2026-12-18 M 7.1 east of Hokkaido (USGS us7000u727, 12:54:45.853Z,
+44.0264N 147.6085E, 79.7 km) as the live monitor's pick pool saw it, for
+`realtime::teleseism::tests::nemuro_ghost_is_suppressed`. Picks only, no
+waveforms (about 3 KB).
+
+- `stations.csv`: the monitor's 18 stations that day and the four ExpTech
+  (ET) stations, coordinates from their StationXML (elevations left at 0).
+- `picks.csv`: the PhaseNet picks of a replay of 12:50–13:45 through the
+  monitor (the engine's settings: 30 s cycles, 300 s window, bundled
+  PhaseNet, TW-H14 1-D) that reached the pool by 13:07 (two of them before
+  the event), with `seen`, the cycle each first reached the pool. The ET
+  stations' data were not available, so seven `hypothetical` P picks were
+  added at the stations that did not pick it (the four ET, IU.TATO, TW.YHNB, TW.NACB): IASP91 P from the USGS
+  hypocentre + 3 s (the real Taiwan P were 2.6–3.9 s late) + a fixed
+  offset of −0.7 … +0.8 s, `seen` at the first cycle 35 s after the pick
+  (PhaseNet's commit lag in the replay).
+
+With these, the associator accepts a ghost 25.6N 122.3E 229 km at 13:01:30;
+the sentinel detects the teleseism at 12:57:00 from the distant P.

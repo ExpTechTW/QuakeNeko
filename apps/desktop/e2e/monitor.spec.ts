@@ -66,6 +66,7 @@ function monitorView(extra: Partial<MonitorView> = {}): MonitorView {
     events_today: 2,
     error: null,
     replay: null,
+    teleseisms: [],
     ...extra,
   }
 }

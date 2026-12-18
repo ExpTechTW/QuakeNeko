@@ -15,8 +15,8 @@
 use std::fmt::Write as _;
 
 use qn_core::{
-    Arrival, CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Onset, Origin, Phase,
-    Pick, PickSource, Polarity, StationId, StationMagnitude, geo, time,
+    Arrival, CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Onset,
+    Origin, Phase, Pick, PickSource, PlaneWave, Polarity, StationId, StationMagnitude, geo, time,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event as XmlEvent};
@@ -477,6 +477,14 @@ pub fn auto_event_xml(e: &AutoEvent) -> String {
     if let Some(cmt) = &e.event.cmt {
         write_cmt(&mut out, cmt);
     }
+    if let Some(plane) = e
+        .event
+        .detection
+        .as_ref()
+        .and_then(|d| d.plane_wave.as_ref())
+    {
+        write_plane_wave(&mut out, plane);
+    }
     write_revisions(&mut out, &e.revisions);
     for (k, p) in e.event.picks.iter().enumerate() {
         write_pick(&mut out, base, k, p, e.status);
@@ -653,6 +661,20 @@ fn write_cmt(out: &mut String, cmt: &CmtSolution) {
         cmt.mt[0], cmt.mt[1], cmt.mt[2], cmt.mt[3], cmt.mt[4], cmt.mt[5]
     );
     let _ = writeln!(out, "{I1}</qn:cmt>");
+}
+
+/// The plane wave through the first P arrivals (`qn:planeWave`), the
+/// monitor's teleseismic flag ([`PlaneWave::suspect`]).
+fn write_plane_wave(out: &mut String, plane: &PlaneWave) {
+    let _ = writeln!(
+        out,
+        "{I1}<qn:planeWave apparentVelocityKmS=\"{}\" backAzimuthDeg=\"{}\" rmsS=\"{}\" nStations=\"{}\" suspect=\"{}\"/>",
+        plane.apparent_velocity_km_s,
+        fmt_f64(plane.back_azimuth_deg),
+        fmt_f64(plane.rms_s),
+        plane.n_stations,
+        plane.suspect,
+    );
 }
 
 /// Complete revision bulletin (`qn:revisions`): 初報 / 更正報 / 最終報 /
@@ -1171,6 +1193,7 @@ struct Parser {
     cur_mag: Option<Magnitude>,
     station_mags: Vec<StationMagBuilder>,
     cur_sm: Option<StationMagBuilder>,
+    plane_wave: Option<PlaneWave>,
 }
 
 impl Parser {
@@ -1196,6 +1219,7 @@ impl Parser {
             cur_mag: None,
             station_mags: Vec::new(),
             cur_sm: None,
+            plane_wave: None,
         }
     }
 
@@ -1215,11 +1239,22 @@ impl Parser {
             cur_arrival,
             cur_mag,
             cur_sm,
+            plane_wave,
             ..
         } = self;
         let name = String::from_utf8_lossy(el.name().as_ref()).into_owned();
         let parent = path.last().map(String::as_str).unwrap_or("");
         match name.as_str() {
+            "qn:planeWave" => {
+                let num = |k: &str| attr_f64(el, k).unwrap_or(f64::NAN);
+                *plane_wave = Some(PlaneWave {
+                    apparent_velocity_km_s: num("apparentVelocityKmS"),
+                    back_azimuth_deg: num("backAzimuthDeg"),
+                    rms_s: num("rmsS"),
+                    n_stations: attr_usize(el, "nStations").unwrap_or(0),
+                    suspect: attr_bool(el, "suspect").unwrap_or(false),
+                });
+            }
             "qn:monitor" => {
                 *saw_monitor = true;
                 if let Some(id) = attr_str(el, "eventId") {
@@ -1869,6 +1904,7 @@ impl Parser {
             mut origins,
             mut magnitudes,
             station_mags,
+            plane_wave,
             ..
         } = self;
 
@@ -1949,7 +1985,12 @@ impl Parser {
                 magnitudes,
                 cmt: None,
                 comment,
-                detection: None,
+                // Only the plane wave of the verdict is written.
+                detection: plane_wave.map(|plane| Detection {
+                    llr: f64::NAN,
+                    plane_wave: Some(plane),
+                    ..Detection::default()
+                }),
             },
             revisions,
         })
@@ -2263,6 +2304,7 @@ mod tests {
                 station: "TW.ECB".into(),
                 pdet: 0.875,
             }],
+            plane_wave: None,
         });
         b.event.picks[0].snr = Some(7.25);
         b.event.picks[1].source = PickSource::Ml("EQTransformer".into());
@@ -2315,6 +2357,35 @@ mod tests {
             fits: Vec::new(),
         });
         vec![a, b, c, d]
+    }
+
+    /// The plane wave of the verdict is written (`qn:planeWave`) and read
+    /// back, an infinite apparent velocity included; the rest of the
+    /// verdict is not written, and an event without a plane wave writes
+    /// none.
+    #[test]
+    fn plane_wave_round_trips() {
+        let mut a = sample_event();
+        assert!(!auto_event_xml(&a).contains("qn:planeWave"));
+        for (vapp, suspect) in [(12.345_678, true), (f64::INFINITY, false)] {
+            let plane = PlaneWave {
+                apparent_velocity_km_s: vapp,
+                back_azimuth_deg: 41.25,
+                rms_s: 0.0625,
+                n_stations: 5,
+                suspect,
+            };
+            a.event.detection = Some(Detection {
+                llr: 13.5,
+                plane_wave: Some(plane.clone()),
+                ..Detection::default()
+            });
+            let xml = auto_event_xml(&a);
+            assert!(xml.contains("<qn:planeWave "), "{xml}");
+            let d = parse_auto_event_xml(&xml).unwrap().event.detection.unwrap();
+            assert_eq!(d.plane_wave, Some(plane));
+            assert!(d.llr.is_nan() && d.magnitude.is_none() && d.silent.is_empty());
+        }
     }
 
     /// The writer's output and the reader's result, to the byte and to the

@@ -164,6 +164,7 @@ const RUNNING: MonitorView = {
   events_today: 2,
   error: null,
   replay: null,
+  teleseisms: [],
 }
 
 function autoItem(

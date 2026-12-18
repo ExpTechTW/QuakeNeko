@@ -14,6 +14,9 @@
 //!   ([`StationTerms`]) to any model.
 //! - [`BundledModel`] — the bundled models by name, loaded from a directory
 //!   the caller gives.
+//! - [`GlobalTravelTimes`] — IASP91 first-arrival P and S times to 100° for
+//!   distant sources (the monitor's teleseismic check), not a
+//!   [`TravelTimeModel`].
 //!
 //! Units: km, s, km/s; depth positive down below sea level, receiver
 //! elevation in km above sea level. Per-station data are looked up by
@@ -27,6 +30,7 @@
 //! take-off angle.
 
 pub mod error;
+pub mod global;
 mod gomath;
 pub mod layered;
 pub mod model3d;
@@ -35,10 +39,11 @@ pub mod terms;
 pub mod tt3d;
 
 pub use error::VelocityError;
+pub use global::{GLOBAL_TT_FILE, GlobalTravelTimes};
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
 pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};
 pub use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTime, TravelTimeModel};
-pub use registry::{BundledModel, load_station_terms, table_cache};
+pub use registry::{BundledModel, load_global_travel_times, load_station_terms, table_cache};
 pub use terms::{StationTerms, WithStationTerms};
 pub use tt3d::{BuildParams, Domain, Station3D, StationTables, TableCache, TableSet, VelocityGrid};
 

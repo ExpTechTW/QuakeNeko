@@ -1,5 +1,6 @@
 //! Bundled assets the pipeline needs: velocity models (read from a directory by
-//! `qn_pipeline::models::ModelRegistry`) and the PhaseNet model.
+//! `qn_pipeline::models::ModelRegistry`), the IASP91 table of the monitor's
+//! teleseismic sentinel, and the PhaseNet model.
 //!
 //! They are embedded in the binary. [`assets_dir`] writes the embedded copies
 //! under the given directory, or under the temporary directory when none is
@@ -15,6 +16,7 @@ const REPORT_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
 static REPORT_FONTS_CACHE: OnceLock<Result<Arc<qn_report::Fonts>, String>> = OnceLock::new();
+static GLOBAL_TT_CACHE: OnceLock<Option<Arc<qn_velocity::GlobalTravelTimes>>> = OnceLock::new();
 
 /// Registers the packaged application resource directory (called by the Tauri shell).
 pub fn register_resource_dir(dir: PathBuf) {
@@ -132,6 +134,24 @@ pub const PHASENET_ONNX: &[u8] = include_bytes!("../../../assets/models/phasenet
 /// The GDMS (Taiwan) station list, `network,station,lat,lon,elevation_m`.
 pub const GDMS_STATIONS_CSV: &str = include_str!("../../../assets/stations/GDMSstations.csv");
 
+/// IASP91 first-arrival P and S times to 100° (`qn_velocity::GlobalTravelTimes`).
+pub const IASP91_TT: &str = include_str!("../../../assets/velocity/iasp91_tt.txt");
+
+/// [`IASP91_TT`], parsed once; `None` (logged) if it does not parse.
+pub fn global_travel_times() -> Option<Arc<qn_velocity::GlobalTravelTimes>> {
+    GLOBAL_TT_CACHE
+        .get_or_init(
+            || match qn_velocity::GlobalTravelTimes::parse(IASP91_TT, "iasp91_tt.txt") {
+                Ok(t) => Some(Arc::new(t)),
+                Err(err) => {
+                    log::warn!("teleseismic sentinel off: {err}");
+                    None
+                }
+            },
+        )
+        .clone()
+}
+
 /// Files under `assets/` the registry reads, embedded.
 const EMBEDDED: &[(&str, &[u8])] = &[
     (
@@ -153,6 +173,10 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     (
         "velocity/tw_ps_h14.bin",
         include_bytes!("../../../assets/velocity/tw_ps_h14.bin"),
+    ),
+    (
+        "velocity/iasp91_tt.txt",
+        include_bytes!("../../../assets/velocity/iasp91_tt.txt"),
     ),
     (
         "stations/GDMSstations.csv",
@@ -205,6 +229,8 @@ mod tests {
     fn source_tree_assets_are_found_and_extraction_works() {
         assert!(PHASENET_ONNX.len() > 100_000);
         assert!(GDMS_STATIONS_CSV.lines().count() > 100);
+        let tt = global_travel_times().expect("the IASP91 table parses");
+        assert_eq!((tt.max_delta_deg(), tt.max_depth_km()), (100.0, 700.0));
         assert!(is_assets_dir(&assets_dir(None)));
         let dir = std::env::temp_dir().join(format!("qn-assets-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
