@@ -55,21 +55,13 @@ import { formatSpan } from "@/wave/span.ts"
 import { cn } from "cn"
 import { HistoryReportChip } from "./HistoryReportChip.tsx"
 import { HistoryStationPicker } from "./HistoryStationPicker.tsx"
+import { HISTORY_SPANS, historyQueryBase } from "./historyWindow.ts"
 import {
   buildHistoryTargets,
   historyStationKey,
   listedHistoryKeys,
 } from "./historyTargets.ts"
 import { MENU_POSITIONER } from "./menu.ts"
-
-const HISTORY_SPANS: readonly { secs: number; key: string }[] = [
-  { secs: 300, key: "history.span_5m" },
-  { secs: 600, key: "history.span_10m" },
-  { secs: 1800, key: "history.span_30m" },
-  { secs: 3600, key: "history.span_1h" },
-  { secs: 7200, key: "history.span_2h" },
-  { secs: 21600, key: "history.span_6h" },
-]
 
 const QUICK_AGO: readonly { secs: number; key: string }[] = [
   { secs: 900, key: "history.ago_15m" },
@@ -92,21 +84,6 @@ const NUDGES: readonly { delta: number; label: string }[] = [
 /** The span of `t0`–`t1` as the query shows it: whole seconds, at least 1. */
 function rangeSpan(t0: number, t1: number): number {
   return Math.max(1, Math.round(t1 - t0))
-}
-
-/** The span of a loaded window when it is one of the listed spans. */
-function listedSpan(
-  t0: number | null | undefined,
-  t1: number | null | undefined
-): number | undefined {
-  if (t0 === null || t0 === undefined || t1 === null || t1 === undefined) {
-    return undefined
-  }
-  if (t1 <= t0) {
-    return undefined
-  }
-  const diff = Math.round(t1 - t0)
-  return HISTORY_SPANS.some((s) => s.secs === diff) ? diff : undefined
 }
 
 /** A fetch the engine refused, such as one naming a source just disabled. */
@@ -200,15 +177,16 @@ export function HistoryQueryBar({
   const [searchJumpTargets, setSearchJumpTargets] = useState<
     GlobalStationEntry[]
   >([])
-  // The query (start and span) follows the engine's loaded window until the
-  // user changes it; a fetch hands it over. Without a loaded window it keeps
-  // what it shows: the opening window's, or the last quarter hour.
-  const loadedT0 = history?.t0
-  const loadedStart =
-    loadedT0 !== null && loadedT0 !== undefined
-      ? Math.floor(loadedT0)
-      : undefined
-  const loadedSpan = listedSpan(loadedT0, history?.t1)
+  // The query (start and span) follows the data the session holds until the
+  // user changes it: the imported files' whole span (a fetch fills their
+  // gaps), else the last fetch's window (src/shell/historyWindow.ts). With
+  // neither it keeps what it shows: the opening window's, or the last
+  // quarter hour.
+  const files = useSessionSelector((state) => state.mseed)
+  const { start: loadedStart, span: loadedSpan } = historyQueryBase(
+    files,
+    history
+  )
   const start = useFollowedDraft(loadedStart, () =>
     initialT0 !== null
       ? Math.floor(initialT0)
