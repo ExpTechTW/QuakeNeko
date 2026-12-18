@@ -319,6 +319,13 @@ pub(super) fn discover_seedlink_host(
     }
 }
 
+/// Channel patterns the FDSN station queries ask for. The list mirrors the
+/// instrument codes [`is_broadband_or_short`] accepts, because one station can
+/// be published under different instruments: `BH?`/`HH?` for broadbands, `HL?`
+/// for the ExpTech accelerometers that only carry HL*, and `SN?` for the
+/// ES-Net series. Keeping it in one place stops the queries from drifting apart.
+pub(super) const STATION_QUERY_CHANNELS: &str = "BH?,BL?,BN?,HH?,HL?,HN?,EH?,EL?,EN?,SH?,SL?,SN?";
+
 pub(super) fn is_broadband_or_short(cha: &str) -> bool {
     let bytes = cha.as_bytes();
     bytes.len() == 3
@@ -761,5 +768,41 @@ mod tests {
         assert!(picked.iter().any(|n| n.net == "IU" && n.sta == "MAJO"));
         assert!(!picked.iter().any(|n| n.net == "1E"));
         assert!(!picked.iter().any(|n| n.sta == "ANMO"));
+    }
+
+    #[test]
+    fn station_query_channels_cover_every_accepted_instrument() {
+        let listed: Vec<&str> = STATION_QUERY_CHANNELS.split(',').collect();
+        for band in ['B', 'H', 'E', 'S'] {
+            for instrument in ['H', 'L', 'N'] {
+                let channel = format!("{band}{instrument}Z");
+                assert!(
+                    is_broadband_or_short(&channel),
+                    "{channel} is a station channel"
+                );
+                let pattern = format!("{band}{instrument}?");
+                assert!(
+                    listed.contains(&pattern.as_str()),
+                    "{pattern} missing from the station queries"
+                );
+            }
+        }
+    }
+
+    /// The station queries and grouping must not drift apart: a code that is
+    /// queried but absent from `DEFAULT_BANDS` is subscribed, counted, and
+    /// then dropped before auto-pick and the auto monitor ever see it.
+    #[test]
+    fn station_query_channels_are_all_grouping_bands() {
+        for code in STATION_QUERY_CHANNELS.split(',') {
+            let band = code.trim().trim_end_matches('?');
+            assert_eq!(band.len(), 2, "{code} is not a band + instrument code");
+            assert!(
+                qn_pipeline::grouping::DEFAULT_BANDS
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(band)),
+                "{code} is queried but missing from DEFAULT_BANDS"
+            );
+        }
     }
 }
