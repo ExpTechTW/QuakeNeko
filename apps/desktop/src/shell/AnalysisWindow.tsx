@@ -23,6 +23,7 @@ import type {
 } from "@/engine/client.ts"
 import { localClock, localStamp, zoneLabel } from "@/event/format.ts"
 import { fill, translate } from "@/i18n/index.ts"
+import { formatSignificant } from "@/lib/significant.ts"
 import { token } from "@/lib/tokens.ts"
 import {
   attachConfigMirror,
@@ -822,13 +823,11 @@ export function AnalysisWindow({
                         label="CWA PGV (cm/s)"
                         peaks={a.cwa.max_vel}
                         vec={a.cwa.pgv_cm_s}
-                        digits={3}
                       />
                       <GmRow
                         label="CWA PGD (cm)"
                         peaks={a.cwa.max_disp}
                         vec={a.cwa.pgd_cm}
-                        digits={3}
                       />
                       <GmRow
                         label="JMA / NIED PGA (gal)"
@@ -839,13 +838,11 @@ export function AnalysisWindow({
                         label="JMA / NIED PGV (cm/s)"
                         peaks={a.jma.max_vel}
                         vec={a.jma.pgv_cm_s}
-                        digits={3}
                       />
                       <GmRow
                         label="JMA PGD (cm)"
                         peaks={a.jma.max_disp}
                         vec={a.jma.pgd_cm}
-                        digits={3}
                       />
                       {a.csis.available ? (
                         <>
@@ -853,13 +850,11 @@ export function AnalysisWindow({
                             label="CSIS PGA (m/s²)"
                             peaks={a.csis.max_acc_m_s2}
                             vec={a.csis.pga_m_s2}
-                            digits={4}
                           />
                           <GmRow
                             label="CSIS PGV (m/s)"
                             peaks={a.csis.max_vel_m_s}
                             vec={a.csis.pgv_m_s}
-                            digits={4}
                           />
                         </>
                       ) : null}
@@ -1244,25 +1239,24 @@ function IntensityCard({
   )
 }
 
+/** One row of peaks, each with four significant digits (`formatSignificant`). */
 function GmRow({
   label,
   peaks,
   vec,
-  digits = 2,
 }: {
   label: string
   peaks: { ns: number; ew: number; ud: number }
   vec: number
-  digits?: number
 }) {
   return (
     <tr>
       <td className="py-1 pr-2 font-sans text-muted-foreground">{label}</td>
-      <td className="px-2 py-1 text-right">{fmtNum(peaks.ns, digits)}</td>
-      <td className="px-2 py-1 text-right">{fmtNum(peaks.ew, digits)}</td>
-      <td className="px-2 py-1 text-right">{fmtNum(peaks.ud, digits)}</td>
+      <td className="px-2 py-1 text-right">{formatSignificant(peaks.ns)}</td>
+      <td className="px-2 py-1 text-right">{formatSignificant(peaks.ew)}</td>
+      <td className="px-2 py-1 text-right">{formatSignificant(peaks.ud)}</td>
       <td className="py-1 pl-2 text-right font-semibold text-foreground">
-        {fmtNum(vec, digits)}
+        {formatSignificant(vec)}
       </td>
     </tr>
   )

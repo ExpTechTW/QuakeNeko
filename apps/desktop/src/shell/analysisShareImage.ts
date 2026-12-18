@@ -6,6 +6,7 @@ import type {
 import { localClock, localStamp } from "@/event/format.ts"
 import type { Locale } from "@/i18n/index.ts"
 import { fill, translate } from "@/i18n/index.ts"
+import { formatSignificant } from "@/lib/significant.ts"
 import { COMPONENT_COLORS } from "./AnalysisCharts.tsx"
 
 export const ANALYSIS_SHARE_WIDTH = 2400
@@ -1753,37 +1754,37 @@ function drawSummaryTablePanel(
     {
       label: "CWA PGA (gal)",
       vals: [
-        fmtNum(a.cwa.max_acc.ns, 2),
-        fmtNum(a.cwa.max_acc.ew, 2),
-        fmtNum(a.cwa.max_acc.ud, 2),
-        fmtNum(a.cwa.pga_gal, 2),
+        formatSignificant(a.cwa.max_acc.ns),
+        formatSignificant(a.cwa.max_acc.ew),
+        formatSignificant(a.cwa.max_acc.ud),
+        formatSignificant(a.cwa.pga_gal),
       ],
     },
     {
       label: "CWA PGV (cm/s)",
       vals: [
-        fmtNum(a.cwa.max_vel.ns, 2),
-        fmtNum(a.cwa.max_vel.ew, 2),
-        fmtNum(a.cwa.max_vel.ud, 2),
-        fmtNum(a.cwa.pgv_cm_s, 2),
+        formatSignificant(a.cwa.max_vel.ns),
+        formatSignificant(a.cwa.max_vel.ew),
+        formatSignificant(a.cwa.max_vel.ud),
+        formatSignificant(a.cwa.pgv_cm_s),
       ],
     },
     {
       label: "CWA PGD (cm)",
       vals: [
-        fmtNum(a.cwa.max_disp.ns, 2),
-        fmtNum(a.cwa.max_disp.ew, 2),
-        fmtNum(a.cwa.max_disp.ud, 2),
-        fmtNum(a.cwa.pgd_cm, 2),
+        formatSignificant(a.cwa.max_disp.ns),
+        formatSignificant(a.cwa.max_disp.ew),
+        formatSignificant(a.cwa.max_disp.ud),
+        formatSignificant(a.cwa.pgd_cm),
       ],
     },
     {
-      label: "JMA PGA / PGD",
+      label: "JMA PGA (gal)",
       vals: [
-        fmtNum(a.jma.max_acc.ns, 1),
-        fmtNum(a.jma.max_acc.ew, 1),
-        fmtNum(a.jma.max_acc.ud, 1),
-        fmtNum(a.jma.pga_gal, 1),
+        formatSignificant(a.jma.max_acc.ns),
+        formatSignificant(a.jma.max_acc.ew),
+        formatSignificant(a.jma.max_acc.ud),
+        formatSignificant(a.jma.pga_gal),
       ],
     },
     {
