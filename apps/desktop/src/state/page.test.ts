@@ -112,6 +112,33 @@ it("records mseed_loaded summary for file mode", () => {
   expect(next.mseed).toEqual(mseed)
 })
 
+it("keeps the files' view when a fetch fills their gaps, drops it when it replaces them", () => {
+  const mseed = {
+    files: ["jma.csv"],
+    channels: [{ net: "JP", sta: "ABC", loc: "", cha: "HNZ" }],
+    t0: 100,
+    t1: 700,
+    traces: 3,
+  }
+  const held = reducePage(initialPage, { type: "mseed_loaded", mseed })
+  const history = (state: "loading" | "ready", merged?: boolean) => ({
+    type: "history" as const,
+    history: {
+      state,
+      t0: 100,
+      t1: 700,
+      channels: [],
+      traces: 0,
+      error: null,
+      ...(merged === undefined ? {} : { merged }),
+    },
+  })
+  expect(reducePage(held, history("loading")).mseed).toBe(mseed)
+  expect(reducePage(held, history("ready", true)).mseed).toBe(mseed)
+  expect(reducePage(held, history("ready", false)).mseed).toBeNull()
+  expect(reducePage(held, history("ready")).mseed).toBeNull()
+})
+
 function pickItem(nslc: string, time: number): PickItem {
   return {
     id: `${nslc}|P|${time}`,

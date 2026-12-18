@@ -454,6 +454,10 @@ pub struct HistoryView {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<HistoryProgressView>,
+    /// On `ready`: the fetch filled the gaps of the data held (files or
+    /// earlier fetches its window overlaps or touches) instead of
+    /// replacing it.
+    pub merged: bool,
     /// Per-station outcome of the finished fetch (`ready` or `error`):
     /// stations without samples, and those loaded from a fallback source.
     #[serde(default, skip_serializing_if = "Option::is_none")]

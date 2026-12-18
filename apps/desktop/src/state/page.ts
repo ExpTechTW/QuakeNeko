@@ -92,9 +92,7 @@ export function reducePage(
     return {
       ...base,
       mseed:
-        remaining.length === 0
-          ? null
-          : { ...state.mseed, channels: remaining },
+        remaining.length === 0 ? null : { ...state.mseed, channels: remaining },
     }
   }
   if (notice.type === "mseed_loaded") {
@@ -105,7 +103,15 @@ export function reducePage(
     }
   }
   if (notice.type === "history") {
-    return { ...base, history: notice.history }
+    // A fetch that replaced the data drops the files' view; one that filled
+    // their gaps keeps it.
+    const replaced =
+      notice.history.state === "ready" && notice.history.merged !== true
+    return {
+      ...base,
+      history: notice.history,
+      mseed: replaced ? null : base.mseed,
+    }
   }
   if (notice.type === "sources") {
     return { ...base, sources: notice.sources }

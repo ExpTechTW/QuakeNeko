@@ -331,10 +331,7 @@ export interface MagnitudeDiagnosticView {
  * waves (`isQcFault`).
  */
 export type QcReason =
-  | "dead_channel"
-  | "clipped"
-  | "baseline_drift"
-  | "teleseismic"
+  "dead_channel" | "clipped" | "baseline_drift" | "teleseismic"
 
 /**
  * Whether a QC reason (`QcReason`) is a fault that excludes the channel:
@@ -397,10 +394,7 @@ export interface ChannelBufferInfo {
 
 /** How a channel's response was found; each has its label `cd.resp_<status>`. */
 export type ResponseMatchStatus =
-  | "matched_db"
-  | "matched_metadata"
-  | "out_of_range"
-  | "missing"
+  "matched_db" | "matched_metadata" | "out_of_range" | "missing"
 
 export interface ChannelResponseDetails {
   status: ResponseMatchStatus | string
@@ -520,12 +514,7 @@ export interface CmtView {
  * each has its label `job.<stage>`.
  */
 export type JobStage =
-  | "loading"
-  | "model"
-  | "picking"
-  | "associating"
-  | "locating"
-  | "magnitudes"
+  "loading" | "model" | "picking" | "associating" | "locating" | "magnitudes"
 
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {
@@ -733,7 +722,11 @@ export type EngineNotice =
   /** Per-source live connection statuses across all configured sources. */
   | { type: "sources"; sources: SourceStatusView[] }
   /** Stations & channels flagged by basic waveform QC. */
-  | { type: "station_qc"; issues: StationQcIssue[]; channels?: ChannelQcIssue[] }
+  | {
+      type: "station_qc"
+      issues: StationQcIssue[]
+      channels?: ChannelQcIssue[]
+    }
   /**
    * How far the newest intensity map request (`intensityMap`) has got:
    * `done` of `total` stations read. Not retained.
@@ -1952,6 +1945,11 @@ export interface HistoryView {
   traces: number
   error: string | null
   progress?: HistoryProgressView | null
+  /**
+   * On `ready`: the fetch filled the gaps of the data held (the files or
+   * earlier fetches its window overlaps or touches) instead of replacing it.
+   */
+  merged?: boolean
   /** Set on `ready` and `error` when stations were selected. */
   report?: HistoryReportView | null
 }
@@ -2367,10 +2365,7 @@ export interface EngineClient {
     tzOffsetSecs: number,
     defaultName?: string
   ): Promise<string | null>
-  savePngBytes(
-    pngBase64: string,
-    defaultName?: string
-  ): Promise<string | null>
+  savePngBytes(pngBase64: string, defaultName?: string): Promise<string | null>
   logDir(): Promise<string | null>
   openLogDir(): Promise<void>
   openLogWindow(): Promise<void>
@@ -2632,10 +2627,7 @@ export class TauriEngine implements EngineClient {
     return invoke("pick_and_import_response_folders")
   }
 
-  queryResponses(
-    filter = "",
-    limit = 100
-  ): Promise<ResponseEpochEntry[]> {
+  queryResponses(filter = "", limit = 100): Promise<ResponseEpochEntry[]> {
     return invoke("query_responses", { filter, limit })
   }
 
@@ -2748,7 +2740,6 @@ export class TauriEngine implements EngineClient {
       limit,
     })
   }
-
 
   fetchHistory(
     t0: number,
@@ -2998,9 +2989,7 @@ export class MockEngine implements EngineClient {
         }
         const rest = view.sources.filter((s) => s.id !== cmd.id)
         const at =
-          cmd.before === null
-            ? -1
-            : rest.findIndex((s) => s.id === cmd.before)
+          cmd.before === null ? -1 : rest.findIndex((s) => s.id === cmd.before)
         const sources =
           at < 0
             ? [...rest, moved]
@@ -3687,11 +3676,7 @@ export class MockEngine implements EngineClient {
     return Promise.resolve()
   }
 
-  openAnalysisWindow(
-    _nslc: string,
-    _t0?: number,
-    _t1?: number
-  ): Promise<void> {
+  openAnalysisWindow(_nslc: string, _t0?: number, _t1?: number): Promise<void> {
     return Promise.resolve()
   }
 
@@ -3699,7 +3684,9 @@ export class MockEngine implements EngineClient {
     _nslc: string,
     _opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
   ): Promise<ChannelAnalysisReport> {
-    return Promise.reject(new Error("analyzeChannel not available in fake engine"))
+    return Promise.reject(
+      new Error("analyzeChannel not available in fake engine")
+    )
   }
 
   /** Every `intensityMap` window asked for, in order. */
@@ -3725,7 +3712,9 @@ export class MockEngine implements EngineClient {
     _nslc: string,
     _opts?: { t0?: number; t1?: number }
   ): Promise<ChannelDetailsReport> {
-    return Promise.reject(new Error("inspectChannel not available in fake engine"))
+    return Promise.reject(
+      new Error("inspectChannel not available in fake engine")
+    )
   }
 
   /** The summary of the mock's response epochs, as the store computes it. */
@@ -3987,9 +3976,7 @@ export class MockEngine implements EngineClient {
     }
     return Promise.resolve(
       this.globalStations
-        .filter((e) =>
-          `${e.net}.${e.sta} ${e.name}`.toLowerCase().includes(q)
-        )
+        .filter((e) => `${e.net}.${e.sta} ${e.name}`.toLowerCase().includes(q))
         .slice(0, limit)
     )
   }

@@ -249,31 +249,62 @@ impl Actor {
             }
         };
 
-        self.abandon_job();
-        self.store.clear();
-        self.subscribed.clear();
-        self.stations.clear();
-        self.offline_files.clear();
-        self.offline_span = Some((t0, t1));
-        self.offline_traces = 0;
-        self.session.clear_workspace();
+        // A fetch over the data held fills its gaps: its traces join the
+        // files and the earlier fetches, and the picks stay. A window apart
+        // from them starts over.
+        let held = self.held_span_reaching(t0, t1);
+        let span = match held {
+            Some((s0, s1)) => (s0.min(t0), s1.max(t1)),
+            None => {
+                self.abandon_job();
+                self.store.clear();
+                self.subscribed.clear();
+                self.stations.clear();
+                self.offline_files.clear();
+                self.offline_traces = 0;
+                self.session.clear_workspace();
+                (t0, t1)
+            }
+        };
+        self.offline_span = Some(span);
 
         let (rates, _) = self.ingest_traces(decoded, (f64::INFINITY, f64::NEG_INFINITY));
 
         // What the fetch learned reaches every engine (docs/STATE.md D20);
-        // what they learned fills the rest.
+        // what they learned fills the rest. Merged, the stations already
+        // loaded go in without what the response store filled, which is
+        // filled again for the whole span.
         self.station_registry.record(&fetched_stations);
-        self.rebuild_offline_stations(fetched_stations, &rates, 0.5 * (t0 + t1));
+        let mut hints = fetched_stations;
+        if held.is_some() {
+            hints.extend(self.response_fills.stripped(&self.stations));
+        }
+        self.rebuild_offline_stations(hints, &rates, 0.5 * (span.0 + span.1));
         self.emit_data_changed();
         self.emit_history(HistoryView::ready(
             t0,
             t1,
             self.subscribed.clone(),
             self.offline_traces,
+            held.is_some(),
             report,
         ));
         self.refresh_station_qc(true);
-        self.event_replaced();
+        if held.is_some() {
+            self.emit_event();
+            self.emit_frames();
+        } else {
+            self.event_replaced();
+        }
+    }
+
+    /// The span of the offline data held when it overlaps or touches
+    /// `[t0, t1]`: a fetch there fills its gaps instead of replacing it.
+    fn held_span_reaching(&self, t0: Epoch, t1: Epoch) -> Option<(Epoch, Epoch)> {
+        if !self.offline_mode || self.subscribed.is_empty() {
+            return None;
+        }
+        self.offline_span.filter(|&(s0, s1)| s0 <= t1 && t0 <= s1)
     }
 
     /// Puts decoded traces in the store as offline data. Traces without
@@ -358,6 +389,7 @@ impl HistoryView {
             traces: 0,
             error: Some(error.into()),
             progress: None,
+            merged: false,
             report,
         }
     }
@@ -371,6 +403,7 @@ impl HistoryView {
             traces: 0,
             error: None,
             progress: Some(progress),
+            merged: false,
             report: None,
         }
     }
@@ -380,6 +413,7 @@ impl HistoryView {
         t1: Epoch,
         channels: Vec<Nslc>,
         traces: usize,
+        merged: bool,
         report: Option<HistoryReport>,
     ) -> Self {
         Self {
@@ -390,6 +424,7 @@ impl HistoryView {
             traces,
             error: None,
             progress: None,
+            merged,
             report,
         }
     }
@@ -461,6 +496,7 @@ mod tests {
             traces: 0,
             error: Some(error.into()),
             progress: None,
+            merged: false,
             report: None,
         }
     }
@@ -525,6 +561,7 @@ mod tests {
                 elapsed_s: 0.0,
                 eta_s: None,
             }),
+            merged: false,
             report: None,
         };
         actor.fetch_history(T0, T0 + 60.0, vec![target(vec![nacb_z()])], Vec::new());
@@ -588,6 +625,7 @@ mod tests {
                 traces: 0,
                 error: None,
                 progress: Some(progress),
+                merged: false,
                 report: None,
             }]
         );
@@ -671,12 +709,78 @@ mod tests {
                 traces: 2,
                 error: None,
                 progress: None,
+                merged: false,
                 report: Some(report),
             }
         );
         assert_eq!(actor.offline_span, Some((T0, T0 + 60.0)));
         assert!(actor.dirty.is_empty());
         assert!(actor.session.workspace().picks().is_empty(), "a new window");
+    }
+
+    /// A fetch whose window overlaps or touches the data held fills its
+    /// gaps: the files' traces and the picks stay, the span grows to cover
+    /// both, and the ready state says it merged. A window apart from the
+    /// data replaces it.
+    #[test]
+    fn history_fetch_over_the_held_data_fills_its_gaps() {
+        let dir = temp_dir("fill");
+        let file = dir.join("a.mseed");
+        write_mseed(&file, &[Trace::new(nacb_z(), T0, 1.0, vec![1.0; 60])]);
+        let (mut actor, rx, _jobs) = actor(T0 + 3_600.0);
+        actor.load_mseed(vec![file], false);
+        actor.session.place(nacb_z(), Phase::P, T0 + 10.0);
+        let _ = rx.try_iter().count();
+
+        let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+        // The last state of a fetch: the one after `loading`.
+        let finished =
+            |rx: &Receiver<EngineEvent>| history_states(rx).pop().expect("a history state");
+        let fetch = |actor: &mut Actor, t0: Epoch, t1: Epoch, traces: Vec<Trace>| {
+            actor.fetch_history(t0, t1, vec![target(vec![yulb.clone()])], Vec::new());
+            let seq = actor.history_seq;
+            actor.on_history_fetch(seq, t0, t1, Ok(traces), Vec::new(), None);
+        };
+
+        // Touching the files' end, and reaching past it.
+        fetch(
+            &mut actor,
+            T0 + 60.0,
+            T0 + 120.0,
+            vec![
+                Trace::new(yulb.clone(), T0 + 60.0, 1.0, vec![3.0; 60]),
+                Trace::new(nacb_z(), T0 + 60.0, 1.0, vec![2.0; 60]),
+            ],
+        );
+        let view = finished(&rx);
+        assert!(view.merged, "{view:?}");
+        assert_eq!(view.channels, vec![nacb_z(), yulb.clone()]);
+        assert_eq!(view.traces, 3, "the file's trace counts too");
+        assert_eq!(actor.offline_span, Some((T0, T0 + 120.0)));
+        assert_eq!(actor.offline_files, vec!["a.mseed".to_string()]);
+        assert_eq!(actor.session.workspace().picks().len(), 1, "picks stay");
+        let ids: Vec<String> = actor.stations.iter().map(|s| s.id.to_string()).collect();
+        assert_eq!(ids, vec!["TW.NACB".to_string(), "TW.YULB".to_string()]);
+        let held = actor.store.buffer(&nacb_z()).expect("NACB held");
+        assert_eq!(held.total_samples(), 120, "the file and the fetch join");
+        assert!(held.gaps().is_empty(), "{:?}", held.gaps());
+
+        // A window apart from the data starts over.
+        let later = T0 + 1_800.0;
+        fetch(
+            &mut actor,
+            later,
+            later + 60.0,
+            vec![Trace::new(yulb.clone(), later, 1.0, vec![4.0; 60])],
+        );
+        let view = finished(&rx);
+        assert!(!view.merged);
+        assert_eq!(view.channels, vec![yulb]);
+        assert_eq!(view.traces, 1);
+        assert_eq!(actor.offline_span, Some((later, later + 60.0)));
+        assert!(actor.offline_files.is_empty());
+        assert!(actor.session.workspace().picks().is_empty(), "a new window");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn kinds(events: &[EngineEvent]) -> Vec<&'static str> {
