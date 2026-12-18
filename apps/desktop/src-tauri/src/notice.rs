@@ -377,14 +377,16 @@ fn responses_revision(notice: &Value) -> Option<u64> {
     notice.get("revision")?.as_u64()
 }
 
-/// The `responses` notice: the summary of the response epochs in the store
-/// at store revision `revision` (docs/STATE.md 3.5, P15).
+/// The `responses` notice: the summary of the response epochs in the store,
+/// with the temporary epochs' counts, at `revision`: the sum of both stores'
+/// revisions, which grows with a write to either (docs/STATE.md 3.5, P15).
 pub(crate) fn responses_notice(summary: &ResponseInventorySummary, revision: u64) -> Value {
     json!({ "type": "responses", "summary": summary, "revision": revision })
 }
 
 /// Store changes that name the response table: an import, a download, a
-/// delete or a clear, in any window or engine, or another process.
+/// delete or a clear, in any window or engine, or another process; in the
+/// temporary store, an import, a delete, a clear or a save.
 pub(crate) fn changes_responses(change: &StoreChange) -> bool {
     change.tables.iter().any(|table| table == RESPONSES_TABLE)
 }
@@ -395,7 +397,7 @@ pub(crate) fn publish_responses(shells: &[Arc<Shell>]) {
     let Some(first) = shells.first() else {
         return;
     };
-    let (summary, revision) = first.shared.responses.summary_with_revision();
+    let (summary, revision) = first.shared.responses_summary_with_revision();
     let notice = Arc::new(responses_notice(&summary, revision));
     for shell in shells {
         publish_notice(shell, Arc::clone(&notice));
@@ -455,7 +457,9 @@ pub(crate) fn changes_time(change: &StoreChange) -> bool {
 /// The `qn-shared` thread (docs/STATE.md 3.2). It publishes the settings
 /// view and the responses summary into every shell `targets` lists now,
 /// retained for pages that subscribe later, and again after each change of
-/// the settings or of the response table ([`responses_changed`]). A change of
+/// the settings or of the response table, saved or temporary
+/// ([`responses_changed`]). One thread hears both stores, so the summaries
+/// it publishes go out in the order it read them. A change of
 /// `time.ntp_server`, from `set{time}` in any window or a restored backup,
 /// also points the shared clock at the new server first
 /// (docs/STATE.md D3, D15). `targets` holds its shells weakly and returns
@@ -467,6 +471,7 @@ where
 {
     // Subscribed before the first view is read, so no change falls between.
     let changes = shared.config.subscribe();
+    let temporary = shared.temporary_responses.store().subscribe();
     if let Some(shells) = targets() {
         publish_config(&shells);
         publish_responses(&shells);
@@ -474,14 +479,28 @@ where
     thread::Builder::new()
         .name("qn-shared".into())
         .spawn(move || {
-            while let Ok(change) = changes.recv() {
-                let mut send = sends_config(&change);
-                let mut time = changes_time(&change);
-                let mut responses = changes_responses(&change);
-                // One view for a burst of commits.
+            loop {
+                let (mut send, mut time, mut responses) = crossbeam_channel::select! {
+                    recv(changes) -> change => {
+                        let Ok(change) = change else { break };
+                        (
+                            sends_config(&change),
+                            changes_time(&change),
+                            changes_responses(&change),
+                        )
+                    }
+                    recv(temporary) -> change => {
+                        let Ok(change) = change else { break };
+                        (false, false, changes_responses(&change))
+                    }
+                };
+                // One view for a burst of commits, in either store.
                 while let Ok(more) = changes.try_recv() {
                     send |= sends_config(&more);
                     time |= changes_time(&more);
+                    responses |= changes_responses(&more);
+                }
+                while let Ok(more) = temporary.try_recv() {
                     responses |= changes_responses(&more);
                 }
                 if !(send || responses) {

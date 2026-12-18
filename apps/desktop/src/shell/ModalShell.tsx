@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import type { ReactNode, RefObject } from "react"
 
 import { buttonVariants } from "@/components/ui/button.tsx"
 import {
@@ -13,18 +13,22 @@ import { useActions, useLocale } from "@/state/provider.tsx"
 /**
  * The open `workspace.modal`: a titled dialog that closes the modal.
  * `className` lays out the popup (Settings: a column whose body fills it).
+ * `initialFocus` is the element focused when it opens (the first control
+ * otherwise: the close button).
  */
 export function ModalShell({
   kind,
   title,
   size = "sm",
   className,
+  initialFocus,
   children,
 }: {
   kind: string
   title: string
   size?: DialogSize
   className?: string
+  initialFocus?: RefObject<HTMLElement | null>
   children: ReactNode
 }) {
   const { t } = useLocale()
@@ -38,6 +42,7 @@ export function ModalShell({
       }}
       size={size}
       className={className}
+      initialFocus={initialFocus}
       data-overlay="modal"
       data-modal={kind}
     >

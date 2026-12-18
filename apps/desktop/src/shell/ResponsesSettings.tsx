@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { isTauri } from "@tauri-apps/api/core"
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import {
+  ClockIcon,
   DatabaseIcon,
   FolderInputIcon,
+  SaveIcon,
   SearchIcon,
   Trash2Icon,
   UploadIcon,
@@ -16,6 +18,10 @@ import type { EngineClient, ResponseEpochEntry } from "@/engine/client.ts"
 import { localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { useResponsesSummary } from "@/state/config.ts"
+import {
+  temporaryResponseActions,
+  type TemporaryResponseActions,
+} from "@/state/responseDrops.ts"
 import { cn } from "cn"
 
 function formatDate(epochS: number): string {
@@ -24,6 +30,130 @@ function formatDate(epochS: number): string {
 
 function nslcLabel(row: ResponseEpochEntry): string {
   return `${row.net}.${row.sta}.${row.loc || "--"}.${row.cha}`
+}
+
+/** The most temporary epochs the section lists. */
+const TEMPORARY_ROWS = 200
+
+/**
+ * `暫時使用中（關閉 QuakeNeko 後移除）`: the temporary epochs, each with a
+ * 暫時 badge and 保存 / 移除, the section with 全部保存 / 全部移除.
+ * Nothing when there are none.
+ */
+export function TemporaryResponsesSection({
+  rows,
+  busy,
+  t,
+  run,
+  actions,
+}: {
+  rows: ResponseEpochEntry[]
+  busy: boolean
+  t: (key: string) => string
+  /** Runs one change (the panel's busy and error handling). */
+  run: (change: () => Promise<unknown>) => void
+  actions: TemporaryResponseActions
+}) {
+  if (rows.length === 0) {
+    return null
+  }
+  return (
+    <div
+      data-temporary-responses
+      className="mt-2.5 rounded-[2px] border border-accent/40 bg-accent/5 p-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-ui-sm font-medium text-foreground">
+          <ClockIcon className="size-3.5 text-accent" />
+          <span>{t("responses.temporary_title")}</span>
+        </span>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            data-ui="control"
+            data-temporary-save-all
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => run(actions.saveAll)}
+          >
+            <SaveIcon className="size-3.5" />
+            <span>{t("responses.temporary_save_all")}</span>
+          </Button>
+          <Button
+            type="button"
+            data-ui="control"
+            data-temporary-remove-all
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            className="text-muted-foreground hover:text-danger"
+            onClick={() => run(actions.removeAll)}
+          >
+            <Trash2Icon className="size-3.5" />
+            <span>{t("responses.temporary_remove_all")}</span>
+          </Button>
+        </div>
+      </div>
+      <div className="mt-1.5 max-h-60 divide-y divide-border/50 overflow-y-auto rounded-[2px] border border-border/60 bg-background/60 font-mono text-micro">
+        {rows.map((row) => {
+          const key = `${row.net}.${row.sta}.${row.loc}.${row.cha}.${row.start_ms}`
+          const endLabel =
+            row.end !== null ? formatDate(row.end) : t("responses.epoch_open")
+          return (
+            <div
+              key={key}
+              data-temporary-response-row={nslcLabel(row)}
+              className="flex items-center justify-between gap-2 px-2 py-1 hover:bg-raised/40"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="shrink-0 rounded-[2px] border border-accent/60 bg-accent/15 px-1 font-sans text-micro text-foreground">
+                  {t("responses.temporary_badge")}
+                </span>
+                <span className="shrink-0 font-semibold text-foreground">
+                  {nslcLabel(row)}
+                </span>
+                <span className="shrink-0 text-muted-foreground">
+                  {formatDate(row.start)} ~ {endLabel}
+                </span>
+                <span
+                  className="min-w-0 truncate text-muted-foreground/80"
+                  title={row.source_file}
+                >
+                  {row.source_file}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <Button
+                  type="button"
+                  data-ui="control"
+                  data-temporary-save
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => run(() => actions.save(row))}
+                >
+                  {t("responses.temporary_save")}
+                </Button>
+                <Button
+                  type="button"
+                  data-ui="control"
+                  data-temporary-remove
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy}
+                  className="text-muted-foreground hover:text-danger"
+                  onClick={() => run(() => actions.remove(row))}
+                >
+                  {t("responses.temporary_remove")}
+                </Button>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
 }
 
 /**
@@ -46,6 +176,8 @@ export function ResponsesSettingsSection({
 }) {
   const summary = useResponsesSummary(engine)
   const [rows, setRows] = useState<ResponseEpochEntry[]>([])
+  const [temporaryRows, setTemporaryRows] = useState<ResponseEpochEntry[]>([])
+  const temporary = useMemo(() => temporaryResponseActions(engine), [engine])
   const [query, setQuery] = useState("")
   const [busy, setBusy] = useState(false)
   const [dragging, setDragging] = useState(false)
@@ -75,6 +207,30 @@ export function ResponsesSettingsSection({
     }, 120)
     return () => window.clearTimeout(timer)
   }, [query, summary, refreshRows])
+
+  // The temporary epochs follow every new summary too.
+  useEffect(() => {
+    if (!summary || summary.temporary_epoch_count === 0) {
+      setTemporaryRows([])
+      return
+    }
+    let live = true
+    engine
+      .queryTemporaryResponses("", TEMPORARY_ROWS)
+      .then((list) => {
+        if (live) {
+          setTemporaryRows(list)
+        }
+      })
+      .catch((err: unknown) => {
+        if (live) {
+          setError(err instanceof Error ? err.message : String(err))
+        }
+      })
+    return () => {
+      live = false
+    }
+  }, [engine, summary])
 
   /** Runs one change; the new summary arrives as a notice. */
   const run = useCallback(async (change: () => Promise<unknown>) => {
@@ -250,6 +406,14 @@ export function ResponsesSettingsSection({
               channels: String(summary.channel_count),
               epochs: String(summary.epoch_count),
             })}
+            {summary.temporary_epoch_count > 0 ? (
+              <span data-responses-temporary-counts className="text-accent">
+                {" · "}
+                {fill(t("responses.temporary_counts"), {
+                  epochs: String(summary.temporary_epoch_count),
+                })}
+              </span>
+            ) : null}
           </span>
         ) : null}
       </div>
@@ -273,6 +437,14 @@ export function ResponsesSettingsSection({
           {lastImport.errors.slice(0, 2).join(" · ")}
         </p>
       ) : null}
+
+      <TemporaryResponsesSection
+        rows={temporaryRows}
+        busy={busy}
+        t={t}
+        run={(change) => void run(change)}
+        actions={temporary}
+      />
 
       {summary && summary.epoch_count > 0 ? (
         <div className="mt-2.5 border-t border-border/70 pt-2">

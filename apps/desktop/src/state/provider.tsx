@@ -49,6 +49,7 @@ import { KeyRegistry, type PaneKeyHandler } from "./keys.ts"
 import { bootLayout, syncLayout } from "./layout.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import { prefsActions, startupSpanOf } from "./prefs.ts"
+import { routeWindowDrop } from "./responseDrops.ts"
 import type { WorkspaceLayout } from "./sections.ts"
 import { versionLabel } from "./updater.ts"
 import {
@@ -58,6 +59,7 @@ import {
   groupStationRows,
   LAYOUT_SLICES,
   nslcKey,
+  settingsOpen,
   withLayout,
   WorkspaceStore,
   type BoundActions,
@@ -263,7 +265,10 @@ export function WorkspaceProvider({
       .catch(() => undefined)
   }, [engine, locale, mode, sessions])
 
-  // Manual mode: accept drag-and-drop of seismic waveform files directly onto the window.
+  // Manual mode: files dropped on the window. Waveforms load at once;
+  // response files open a dialog asking how to use them. While Settings is
+  // open it owns the drop (its responses panel saves them) and this does
+  // nothing: decided when the drop comes, from the one modal slot.
   useEffect(() => {
     if (mode !== "manual") {
       return undefined
@@ -276,15 +281,15 @@ export function WorkspaceProvider({
           if (!active || ev.payload.type !== "drop") {
             return
           }
-          const paths = ev.payload.paths.filter((p) => p.trim().length > 0)
-          if (paths.length > 0) {
-            const append = sessions.getState().mseed !== null
-            void engine
-              .importMseedPaths(paths, append)
-              .catch((error: unknown) => {
-                reportToEngine("error", `importMseedPaths: ${String(error)}`)
-              })
-          }
+          void routeWindowDrop(ev.payload.paths, {
+            engine,
+            owned: settingsOpen(store.getState()),
+            append: sessions.getState().mseed !== null,
+            askResponses: (paths) => store.actions.askResponses(paths),
+            report: (error) => {
+              reportToEngine("error", `importMseedPaths: ${String(error)}`)
+            },
+          })
         })
       )
       .then((fn) => {
@@ -299,7 +304,7 @@ export function WorkspaceProvider({
       active = false
       unlisten?.()
     }
-  }, [engine, mode, sessions])
+  }, [engine, mode, sessions, store])
 
   useEffect(() => {
     let cancelled = false

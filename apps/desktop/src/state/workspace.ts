@@ -88,6 +88,8 @@ export type Modal =
   | { kind: "share_report"; waitAutoId?: string }
   /** A wave row's details over the time range it showed (`t0`..`t1`). */
   | { kind: "channel_details"; nslc: string; t0?: number; t1?: number }
+  /** Response files dropped on the review desk: use them for now or save them. */
+  | { kind: "response_import"; paths: string[] }
 
 export interface LeftState {
   tab: LeftTab
@@ -205,6 +207,11 @@ export interface WorkspaceState {
   /** (P) Each automatic event's revision when the 事件 tab last showed it. */
   autoSeen: AutoSeen
   modal: Modal
+  /**
+   * Response files dropped while another modal was open: asked about once
+   * it closes (`askResponses`). Not persisted.
+   */
+  pendingResponses: string[]
   /** A one-shot "fly here" or "return to default/latest" request for the map; `seq` makes repeats distinct. */
   mapFocus:
     | { lat: number; lon: number; seq: number }
@@ -285,6 +292,7 @@ export function defaultWorkspace(): WorkspaceState {
     logSeen: 0,
     autoSeen: {},
     modal: null,
+    pendingResponses: [],
     mapFocus: null,
     inspectorReveal: null,
   }
@@ -1020,8 +1028,56 @@ function openModal(state: WorkspaceState, modal: Modal): WorkspaceState {
   return withSlice(state, "modal", modal)
 }
 
+/**
+ * Closes the open modal. Response files dropped meanwhile are asked about
+ * next: their dialog takes the slot.
+ */
 function closeModal(state: WorkspaceState): WorkspaceState {
+  if (state.pendingResponses.length > 0) {
+    return {
+      ...state,
+      modal: { kind: "response_import", paths: state.pendingResponses },
+      pendingResponses: [],
+    }
+  }
   return withSlice(state, "modal", null)
+}
+
+/**
+ * Asks how to use response files dropped on the review desk: their dialog
+ * opens now, or, while another modal holds the one slot (another response
+ * dialog too), once that one closes. A path asked about already is not
+ * asked about twice.
+ */
+function askResponses(
+  state: WorkspaceState,
+  paths: readonly string[]
+): WorkspaceState {
+  const fresh = [...new Set(paths)].filter((path) => path.length > 0)
+  if (state.modal === null) {
+    return fresh.length > 0
+      ? withSlice(state, "modal", { kind: "response_import", paths: fresh })
+      : state
+  }
+  const asked = state.modal.kind === "response_import" ? state.modal.paths : []
+  const queued = fresh.filter(
+    (path) => !asked.includes(path) && !state.pendingResponses.includes(path)
+  )
+  return queued.length > 0
+    ? withSlice(state, "pendingResponses", [
+        ...state.pendingResponses,
+        ...queued,
+      ])
+    : state
+}
+
+/**
+ * True while Settings is open (also on its shortcuts tab). Settings owns
+ * every file dropped on the window then: its responses panel saves them,
+ * and the review desk's own drop handler does nothing.
+ */
+export function settingsOpen(state: Pick<WorkspaceState, "modal">): boolean {
+  return state.modal?.kind === "settings" || state.modal?.kind === "shortcuts"
 }
 
 /** Flies the map camera to a point without changing which left tab is open. */
@@ -1137,6 +1193,7 @@ export const actions = {
   markAutoSeen,
   openModal,
   closeModal,
+  askResponses,
   focusMap,
   resetMapFocus,
   showOnMap,

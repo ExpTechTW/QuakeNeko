@@ -235,7 +235,8 @@ impl Actor {
             .or(mid_window)
             .unwrap_or(now);
 
-        let response = match crate::responses::lookup_response(nslc, ref_epoch) {
+        let hit = crate::responses::lookup_response_hit(nslc, ref_epoch);
+        let response = match hit.lookup {
             crate::responses::ResponseLookup::Matched(ep) => {
                 let sens = ep.overall_sensitivity();
                 let mut zeros_count = 0usize;
@@ -267,6 +268,7 @@ impl Actor {
                     poles_count,
                     normalization_a0: norm_a0,
                     available_epochs: Vec::new(),
+                    temporary: hit.temporary,
                 }
             }
             crate::responses::ResponseLookup::OutOfRange(spans) => {
@@ -473,7 +475,8 @@ mod tests {
     use qn_core::{Paz, Phase, ResponseUnits, Station, StationId, Trace};
 
     use crate::responses::{
-        INSTALL_TEST_LOCK, ResponseStore, import_stationxml_str, install_responses,
+        INSTALL_TEST_LOCK, ResponseOrigin, ResponseStore, import_stationxml_str, install_responses,
+        install_temporary_responses, parse_stationxml_responses,
     };
     use crate::service::{EngineConfig, ManualClock};
 
@@ -671,7 +674,8 @@ mod tests {
     "zeros_count": 1,
     "poles_count": 2,
     "normalization_a0": 2.0,
-    "available_epochs": []
+    "available_epochs": [],
+    "temporary": false
   },
   "event": {
     "has_origin": false,
@@ -702,7 +706,7 @@ mod tests {
   }
 }"#;
 
-    const MISSING_RESPONSE: &str = r#"{"status":"missing","format":"","source_file":"","sensitivity":null,"sensitivity_freq":null,"input_units":"","epoch_start":null,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[]}"#;
+    const MISSING_RESPONSE: &str = r#"{"status":"missing","format":"","source_file":"","sensitivity":null,"sensitivity_freq":null,"input_units":"","epoch_start":null,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[],"temporary":false}"#;
 
     /// The report of a station with a store response, a buffer with a gap,
     /// QC over the centred 600 s, and two picks.
@@ -748,17 +752,17 @@ mod tests {
             serde_json::to_string(&report.response).unwrap()
         };
         // Only an epoch that ended: its span.
-        let ended = r#"{"status":"out_of_range","format":"","source_file":"","sensitivity":null,"sensitivity_freq":null,"input_units":"","epoch_start":null,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[{"start":1262304000.0,"end":1420070400.0,"source_file":"FDSN (test)","format":"StationXML"}]}"#;
+        let ended = r#"{"status":"out_of_range","format":"","source_file":"","sensitivity":null,"sensitivity_freq":null,"input_units":"","epoch_start":null,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[{"start":1262304000.0,"end":1420070400.0,"source_file":"FDSN (test)","format":"StationXML"}],"temporary":false}"#;
         assert_eq!(response(&snap("HHN")), ended);
         // An ended epoch and poles and zeros in the metadata: the metadata.
         assert_eq!(
             response(&snap("HH2")),
-            r#"{"status":"matched_metadata","format":"StationXML","source_file":"","sensitivity":800.0,"sensitivity_freq":2.0,"input_units":"M/S","epoch_start":1500000000.0,"epoch_end":null,"stage_count":1,"has_paz":true,"zeros_count":1,"poles_count":1,"normalization_a0":3.0,"available_epochs":[]}"#
+            r#"{"status":"matched_metadata","format":"StationXML","source_file":"","sensitivity":800.0,"sensitivity_freq":2.0,"input_units":"M/S","epoch_start":1500000000.0,"epoch_end":null,"stage_count":1,"has_paz":true,"zeros_count":1,"poles_count":1,"normalization_a0":3.0,"available_epochs":[],"temporary":false}"#
         );
         // No epoch, a gain in the metadata: the metadata.
         assert_eq!(
             response(&snap("HHE")),
-            r#"{"status":"matched_metadata","format":"StationXML","source_file":"","sensitivity":900.0,"sensitivity_freq":5.0,"input_units":"M/S**2","epoch_start":1500000000.0,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[]}"#
+            r#"{"status":"matched_metadata","format":"StationXML","source_file":"","sensitivity":900.0,"sensitivity_freq":5.0,"input_units":"M/S**2","epoch_start":1500000000.0,"epoch_end":null,"stage_count":0,"has_paz":false,"zeros_count":0,"poles_count":0,"normalization_a0":null,"available_epochs":[],"temporary":false}"#
         );
         // No epoch of its own, but one of its station's HH channels ended.
         assert_eq!(response(&snap("HH1")), ended);
@@ -767,6 +771,53 @@ mod tests {
             response(&Nslc::new("QZ", "GONE", "", "BHZ")),
             MISSING_RESPONSE
         );
+    }
+
+    /// A temporary epoch answers before a saved one of the same channel and
+    /// says so; once it is removed the saved one answers again.
+    #[test]
+    fn channel_details_mark_a_temporary_response() {
+        let _guard = INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        install_responses(saved.clone());
+        install_temporary_responses(temporary.clone());
+        let xml = |value: f64| {
+            format!(
+                r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="QZ"><Station code="TEMP">
+    <Channel code="HHZ" locationCode="" startDate="2020-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>{value}</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+            )
+        };
+        let parsed = |value, label| parse_stationxml_responses(&xml(value), label).unwrap();
+        saved
+            .insert_epochs(parsed(100.0, "saved.xml"), ResponseOrigin::User)
+            .unwrap();
+        temporary
+            .insert_epochs(parsed(200.0, "temp.xml"), ResponseOrigin::User)
+            .unwrap();
+
+        let (actor, _rx) = actor();
+        let nslc = Nslc::new("QZ", "TEMP", "", "HHZ");
+        let response = actor.inspect_channel_details(&nslc, None, None).response;
+        assert_eq!(response.status, "matched_db");
+        assert!(response.temporary);
+        assert_eq!(response.source_file, "temp.xml");
+        assert_eq!(response.sensitivity, Some(200.0));
+
+        temporary.clear().unwrap();
+        let response = actor.inspect_channel_details(&nslc, None, None).response;
+        assert_eq!(response.status, "matched_db");
+        assert!(!response.temporary);
+        assert_eq!(response.source_file, "saved.xml");
+        assert_eq!(response.sensitivity, Some(100.0));
     }
 
     /// A clock tear (a seam under one sample) splits the buffer but is not a

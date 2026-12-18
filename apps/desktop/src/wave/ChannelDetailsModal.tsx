@@ -97,7 +97,7 @@ function formatPlainSummary(
     )
   }
   lines.push(
-    `${t("cd.response")}: ${r.response.status}${r.response.format ? ` (${r.response.format}${r.response.source_file ? ` · ${r.response.source_file}` : ""})` : ""} sens=${fmtSci(r.response.sensitivity)} ${r.response.input_units} stages=${r.response.stage_count} PAZ=${r.response.has_paz ? `${r.response.zeros_count}Z/${r.response.poles_count}P` : "none"}`
+    `${t("cd.response")}: ${r.response.status}${r.response.temporary ? ` [${t("responses.temporary_response")}]` : ""}${r.response.format ? ` (${r.response.format}${r.response.source_file ? ` · ${r.response.source_file}` : ""})` : ""} sens=${fmtSci(r.response.sensitivity)} ${r.response.input_units} stages=${r.response.stage_count} PAZ=${r.response.has_paz ? `${r.response.zeros_count}Z/${r.response.poles_count}P` : "none"}`
   )
   if (r.event.has_origin) {
     lines.push(
@@ -684,10 +684,19 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
               title={t("cd.sec_response")}
               badge={
                 respMatched ? (
-                  <Badge tone="ok">
-                    <CheckCircle2Icon className="size-3" />
-                    {t(`cd.resp_${report.response.status}`)}
-                  </Badge>
+                  <span className="inline-flex items-center gap-1">
+                    <Badge tone="ok">
+                      <CheckCircle2Icon className="size-3" />
+                      {t(`cd.resp_${report.response.status}`)}
+                    </Badge>
+                    {report.response.temporary ? (
+                      <span data-cd-temporary-response>
+                        <Badge tone="warn">
+                          {t("responses.temporary_response")}
+                        </Badge>
+                      </span>
+                    ) : null}
+                  </span>
                 ) : (
                   <Badge tone="warn">
                     <AlertTriangleIcon className="size-3" />

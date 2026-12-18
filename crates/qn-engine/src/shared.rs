@@ -21,7 +21,10 @@ use qn_store::{Store, StoreError};
 use qn_velocity::BuildParams;
 
 use crate::config::ConfigStore;
-use crate::responses::ResponseStore;
+use crate::responses::{
+    ResponseInventorySummary, ResponseStore, combined_summary_with_revision, install_responses,
+    install_temporary_responses,
+};
 use crate::service::{CatalogItem, EngineClock};
 use crate::stations::StationRegistry;
 
@@ -63,8 +66,13 @@ pub struct SharedState {
     pub config: ConfigStore,
     /// The instrument response epochs in [`Self::store`] (P15). The desktop
     /// shell installs it for the engine's free lookup functions
-    /// ([`crate::install_responses`]).
+    /// ([`Self::install_responses`]).
     pub responses: ResponseStore,
+    /// The temporary response epochs: the ones the user chose to use only
+    /// until QuakeNeko quits, over a private in-memory store that never
+    /// touches [`Self::store`]. Every engine and window of the process
+    /// shares it; lookups prefer it at the same channel match.
+    pub temporary_responses: ResponseStore,
     /// The station metadata every engine reads and writes (docs/STATE.md R3).
     pub stations: StationRegistry,
     /// The 3-D travel-time table services every engine builds through
@@ -84,10 +92,12 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Start the clock `spec` describes over `store`.
-    pub fn new(store: Store, spec: ClockSpec) -> Arc<SharedState> {
+    /// Start the clock `spec` describes over `store`. Fails only when the
+    /// in-memory store of the temporary responses cannot be opened.
+    pub fn new(store: Store, spec: ClockSpec) -> Result<Arc<SharedState>, StoreError> {
         let config = ConfigStore::new(store.clone());
         let responses = ResponseStore::new(store.clone());
+        let temporary_responses = ResponseStore::open_temporary()?;
         let followed_ntp = stored_ntp_server(&config);
         let handle = match spec {
             ClockSpec::System => None,
@@ -104,22 +114,44 @@ impl SharedState {
         let clock = handle
             .as_ref()
             .map_or_else(NetClock::system, |h| Arc::clone(&h.clock));
-        Arc::new(SharedState {
+        Ok(Arc::new(SharedState {
             store,
             config,
             responses,
+            temporary_responses,
             stations: StationRegistry::new(),
             tables: TableRegistry::new(),
             catalog: Mutex::new(Vec::new()),
             clock,
             handle: Mutex::new(handle),
             followed_ntp: Mutex::new(followed_ntp),
-        })
+        }))
     }
 
     /// A private in-memory store: the check modes, the bridge and tests.
     pub fn in_memory(spec: ClockSpec) -> Result<Arc<SharedState>, StoreError> {
-        Ok(SharedState::new(Store::in_memory()?, spec))
+        SharedState::new(Store::in_memory()?, spec)
+    }
+
+    /// Installs [`Self::responses`] and [`Self::temporary_responses`] for
+    /// the engine's free lookup functions ([`crate::install_responses`],
+    /// [`crate::install_temporary_responses`]), before any engine starts.
+    pub fn install_responses(&self) {
+        install_responses(self.responses.clone());
+        install_temporary_responses(self.temporary_responses.clone());
+    }
+
+    /// The saved responses' summary with the temporary counts, and the
+    /// revision the `responses` notice carries
+    /// ([`combined_summary_with_revision`]): it grows with every write to
+    /// either store.
+    pub fn responses_summary_with_revision(&self) -> (ResponseInventorySummary, u64) {
+        combined_summary_with_revision(&self.responses, Some(&self.temporary_responses))
+    }
+
+    /// [`Self::responses_summary_with_revision`] without the revision.
+    pub fn responses_summary(&self) -> ResponseInventorySummary {
+        self.responses_summary_with_revision().0
     }
 
     /// Open `<dir>/quakeneko.db`, creating `dir` first.
@@ -383,7 +415,8 @@ mod tests {
                 host: None,
                 fallbacks: Vec::new(),
             },
-        );
+        )
+        .expect("shared state");
         assert_eq!(shared.clock_status().server, stored);
         shared.stop_clock();
 
@@ -393,7 +426,8 @@ mod tests {
                 host: Some(forced.clone()),
                 fallbacks: Vec::new(),
             },
-        );
+        )
+        .expect("shared state");
         assert_eq!(shared.clock_status().server, forced);
         shared.stop_clock();
     }
@@ -426,7 +460,8 @@ mod tests {
                 host: Some(forced.clone()),
                 fallbacks: Vec::new(),
             },
-        );
+        )
+        .expect("shared state");
         assert!(!shared.follow_time_settings());
         assert_eq!(shared.clock_status().server, forced);
 
@@ -590,5 +625,73 @@ mod tests {
         assert_ne!(*a, *b);
         let debug = format!("{a:?}");
         assert!(debug.starts_with("SharedState"), "{debug}");
+    }
+
+    /// The temporary responses live in their own in-memory store: an import
+    /// there leaves the settings file's table empty; the summary counts
+    /// them, with a revision that grows; installing puts both stores where
+    /// the engine's free lookups find them.
+    #[test]
+    fn temporary_responses_stay_out_of_the_settings_file() {
+        let _guard = crate::responses::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "qn-shared-temp-responses-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = SharedState::new(
+            SharedState::open_store(&dir).expect("open the settings"),
+            ClockSpec::System,
+        )
+        .expect("shared state");
+        assert!(shared.temporary_responses.is_temporary());
+        assert!(!shared.responses.is_temporary());
+        assert!(shared.temporary_responses.store().path().is_none());
+        assert_eq!(shared.store.path(), Some(store_path(&dir).as_path()));
+
+        let file = dir.join("TW.xml");
+        std::fs::write(
+            &file,
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="TW"><Station code="TMPS">
+    <Channel code="HHZ" locationCode="" startDate="2018-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>7.0</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#,
+        )
+        .expect("write");
+        let (_, before) = shared.responses_summary_with_revision();
+        shared
+            .temporary_responses
+            .import_paths(&[file])
+            .expect("import");
+        let (summary, after) = shared.responses_summary_with_revision();
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (0, 1));
+        assert!(after > before);
+        assert_eq!(shared.responses_summary(), summary);
+        let rows: i64 = shared
+            .store
+            .read(|c| {
+                c.query_row("SELECT COUNT(*) FROM response_epochs", [], |r| r.get(0))
+                    .map_err(StoreError::from)
+            })
+            .expect("count");
+        assert_eq!(rows, 0, "nothing in the settings file");
+
+        shared.install_responses();
+        assert!(crate::responses::installed_temporary_responses().is_some());
+        assert_eq!(
+            crate::responses::responses_summary().temporary_epoch_count,
+            1
+        );
+        let nslc = qn_core::Nslc::new("TW", "TMPS", "", "HHZ");
+        assert!(crate::responses::lookup_response_hit(&nslc, 1_600_000_000.0).temporary);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

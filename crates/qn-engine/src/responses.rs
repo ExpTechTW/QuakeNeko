@@ -11,20 +11,37 @@
 //! duplicate epochs (even from different filenames or formats) are cleanly
 //! overwritten while distinct historical time ranges are preserved.
 //!
-//! - [`store`](ResponseStore): the typed view, the installed store and the
+//! Beside the saved epochs, a process keeps **temporary** ones: a second
+//! [`ResponseStore`] over a private in-memory store, for a response the user
+//! wants only until QuakeNeko quits. They are never written to disk and never
+//! touch a saved epoch; a lookup prefers them at the same channel match
+//! ([`lookup_in_stores`]).
+//!
+//! - [`store`](ResponseStore): the typed view, the installed stores and the
 //!   free functions engines call;
-//! - [`ResponsesCodec`]: the `responses` section of the settings archive.
+//! - [`ResponsesCodec`]: the `responses` section of the settings archive;
+//! - [`classify_dropped_paths`]: response files told from everything else a
+//!   user drops on a window.
 
 mod codec;
+mod sniff;
 mod store;
 
 pub use codec::{RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, ResponsesCodec};
+pub use sniff::{
+    DroppedPaths, MAX_DROP_FILES, SNIFF_BYTES, classify_dropped_paths, is_response_file,
+    looks_like_response,
+};
 #[cfg(test)]
 pub(crate) use store::INSTALL_TEST_LOCK;
 pub use store::{
-    RESPONSES_TABLE, ResponseOrigin, ResponseStore, clear_responses, delete_response_epoch,
-    has_response_at, import_response_paths, import_stationxml_str, install_responses,
-    installed_responses, lookup_response, query_responses, responses_summary,
+    RESPONSES_TABLE, ResponseOrigin, ResponseStore, clear_responses, clear_temporary_responses,
+    combined_summary_with_revision, delete_response_epoch, delete_temporary_response_epoch,
+    has_response_at, import_response_paths, import_stationxml_str, import_temporary_response_paths,
+    install_responses, install_temporary_responses, installed_responses,
+    installed_temporary_responses, lookup_in_stores, lookup_response, lookup_response_hit,
+    query_responses, query_temporary_responses, responses_summary, save_temporary_response_epoch,
+    save_temporary_responses,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -50,6 +67,10 @@ pub struct ResponseImportStats {
 }
 
 /// Summary of the SQLite response store shown in Settings and Analysis windows.
+///
+/// The counts and `last_import` are the saved epochs'. The `temporary_*`
+/// fields count the temporary epochs ([`combined_summary_with_revision`]);
+/// they are zero in the summary of one store alone.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ResponseInventorySummary {
     pub db_path: String,
@@ -58,6 +79,14 @@ pub struct ResponseInventorySummary {
     pub epoch_count: usize,
     pub formats: Vec<String>,
     pub last_import: Option<ResponseImportStats>,
+    /// Stations with a temporary epoch.
+    pub temporary_station_count: usize,
+    /// Channels with a temporary epoch.
+    pub temporary_channel_count: usize,
+    /// Temporary epochs: kept until QuakeNeko quits, never written to disk.
+    pub temporary_epoch_count: usize,
+    /// Counts from the most recent temporary import.
+    pub temporary_last_import: Option<ResponseImportStats>,
 }
 
 /// One searchable epoch row returned to the Settings management table.
@@ -75,6 +104,8 @@ pub struct ResponseEpochEntry {
     pub stage_count: usize,
     pub sensitivity: Option<f64>,
     pub input_units: String,
+    /// A temporary epoch: kept until QuakeNeko quits, never written to disk.
+    pub temporary: bool,
 }
 
 /// Time validity window of an available epoch (used when a channel exists at other times).
@@ -92,6 +123,34 @@ pub enum ResponseLookup {
     Matched(RespEpoch),
     OutOfRange(Vec<ResponseEpochSpan>),
     NotFound,
+}
+
+/// How closely the channel of a found epoch matches the channel looked up,
+/// closest first: an exact match beats every fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseMatch {
+    /// The same network, station, location and channel codes.
+    Exact,
+    /// The same channel at another location code (`""` ↔ `"00"`, or the
+    /// only other location stored).
+    Location,
+    /// The horizontal alias of the channel (`N` ↔ `1`, `E` ↔ `2`).
+    Alias,
+    /// The horizontal alias at another location code.
+    AliasLocation,
+}
+
+/// A lookup across the temporary and the saved epochs ([`lookup_in_stores`]):
+/// the answer, how its channel matched, and which store it came from.
+#[derive(Clone, Debug)]
+pub struct ResponseHit {
+    pub lookup: ResponseLookup,
+    /// How the matched epoch's channel matched; `None` unless
+    /// [`ResponseLookup::Matched`].
+    pub level: Option<ResponseMatch>,
+    /// The matched epoch is a temporary one.
+    pub temporary: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -214,14 +273,28 @@ fn collect_files_with_labels(
 // Format detection
 // ---------------------------------------------------------------------------
 
-fn is_seiscomp_xml(text: &str) -> bool {
-    let head = &text[..text.len().min(1024)];
-    head.contains("<seiscomp")
+/// At most the first `max` bytes of `text`, cut at a character boundary.
+fn text_head(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
+/// A SeisComP XML document: its `<seiscomp>` root, or the SeisComP schema
+/// namespace (`…/ns/seiscomp3-schema/…`) when the root has a prefix.
+fn is_seiscomp_xml(text: &str) -> bool {
+    let head = text_head(text, 1024);
+    head.contains("<seiscomp") || head.contains("/ns/seiscomp")
+}
+
+/// An FDSN StationXML document: its `<FDSNStationXML>` root, or the
+/// StationXML namespace (`http://www.fdsn.org/xml/station/1`) when the root
+/// has a prefix.
 fn is_station_xml(text: &str) -> bool {
-    let head = &text[..text.len().min(1024)];
-    head.contains("<FDSNStationXML")
+    let head = text_head(text, 1024);
+    head.contains("<FDSNStationXML") || head.contains("fdsn.org/xml/station")
 }
 
 fn is_seed_resp(text: &str) -> bool {
@@ -1641,6 +1714,520 @@ B058F05     Frequency of sensitivity:              1.0
         assert_eq!(after.epoch_count, 0);
         assert!(!has_response_at(&nslc, t));
         assert_eq!(clear_responses().unwrap().epoch_count, 0);
+    }
+
+    /// One StationXML epoch of `TW.<sta>.<loc>.<cha>` from `start` (an
+    /// RFC 3339 date) to `end`, with sensitivity `value`.
+    fn epoch_xml(
+        sta: &str,
+        loc: &str,
+        cha: &str,
+        start: &str,
+        end: Option<&str>,
+        value: f64,
+    ) -> String {
+        let end = end.map_or_else(String::new, |e| format!(r#" endDate="{e}""#));
+        format!(
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="TW"><Station code="{sta}">
+    <Channel code="{cha}" locationCode="{loc}" startDate="{start}"{end}>
+      <Response><InstrumentSensitivity><Value>{value}</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+        )
+    }
+
+    /// Stores the epoch [`epoch_xml`] describes in `store` as a `user` row.
+    #[allow(clippy::too_many_arguments)]
+    fn put(
+        store: &ResponseStore,
+        sta: &str,
+        loc: &str,
+        cha: &str,
+        start: &str,
+        end: Option<&str>,
+        value: f64,
+        label: &str,
+    ) {
+        let parsed =
+            parse_stationxml_responses(&epoch_xml(sta, loc, cha, start, end, value), label)
+                .unwrap();
+        assert_eq!(
+            store.insert_epochs(parsed, ResponseOrigin::User).unwrap(),
+            1
+        );
+    }
+
+    /// The full row of `TW.<sta>` in `store`: everything but `updated_at`.
+    fn row_of(store: &ResponseStore, sta: &str) -> Option<(String, String, String, f64)> {
+        store
+            .store()
+            .read(|c| {
+                c.query_row(
+                    "SELECT origin, source_file, epoch_json, sensitivity \
+                     FROM response_epochs WHERE sta = ?1",
+                    [sta],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(qn_store::StoreError::from)
+            })
+            .unwrap()
+    }
+
+    fn sensitivity_of(lookup: &ResponseLookup) -> Option<f64> {
+        match lookup {
+            ResponseLookup::Matched(ep) => Some(ep.overall_sensitivity()),
+            _ => None,
+        }
+    }
+
+    /// A temporary import never touches the saved table: the saved row of
+    /// the same key stays as it was after the import, after a clear of the
+    /// temporary store, and after the app-level clear (the free function
+    /// the shell's command runs), and the saved store's revision never
+    /// moves.
+    #[test]
+    fn a_temporary_import_never_changes_the_saved_table() {
+        let _guard = store::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = std::env::temp_dir().join(format!("qn-resp-temp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mine = tmp.join("mine.resp");
+        let theirs = tmp.join("theirs.resp");
+        fs::write(&mine, one_epoch_resp("ALS", 1000.0)).unwrap();
+        fs::write(&theirs, one_epoch_resp("ALS", 2500.0)).unwrap();
+
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        assert!(temporary.is_temporary() && !saved.is_temporary());
+        assert!(temporary.store().path().is_none(), "kept in memory");
+        saved.import_paths(&[mine]).unwrap();
+        let before = row_of(&saved, "ALS").expect("the saved row");
+        let saved_revision = saved.revision().unwrap();
+        let saved_changes = saved.store().subscribe();
+
+        let summary = temporary
+            .import_paths(std::slice::from_ref(&theirs))
+            .unwrap();
+        assert_eq!(summary.epoch_count, 1);
+        assert_eq!(row_of(&saved, "ALS").as_ref(), Some(&before));
+        assert_eq!(
+            row_of(&temporary, "ALS").map(|r| r.3),
+            Some(2500.0),
+            "the temporary row of the same key"
+        );
+
+        temporary.clear().unwrap();
+        assert_eq!(row_of(&saved, "ALS").as_ref(), Some(&before));
+
+        install_responses(saved.clone());
+        install_temporary_responses(temporary.clone());
+        let summary = import_temporary_response_paths(&[theirs]).unwrap();
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (1, 1));
+        let summary = clear_temporary_responses().unwrap();
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (1, 0));
+        assert_eq!(row_of(&saved, "ALS").as_ref(), Some(&before));
+        assert_eq!(saved.revision().unwrap(), saved_revision);
+        assert!(saved_changes.try_recv().is_err(), "no saved write at all");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Each store reports which step of the fallbacks answered.
+    #[test]
+    fn lookup_with_match_names_the_fallback_that_answered() {
+        let store = ResponseStore::open_in_memory().unwrap();
+        let start = "2018-01-01T00:00:00Z";
+        put(&store, "EXA", "10", "HHZ", start, None, 1.0, "a");
+        put(&store, "LOC", "00", "HHZ", start, None, 2.0, "b");
+        put(&store, "ALI", "", "HH1", start, None, 3.0, "c");
+        put(&store, "ALL", "00", "HH2", start, None, 4.0, "d");
+        let t = parse_iso_utc("2020-01-01T00:00:00Z").unwrap();
+        let level = |sta: &str, loc: &str, cha: &str| {
+            store
+                .lookup_with_match(&Nslc::new("TW", sta, loc, cha), t)
+                .1
+        };
+        assert_eq!(level("EXA", "10", "HHZ"), Some(ResponseMatch::Exact));
+        assert_eq!(level("LOC", "", "HHZ"), Some(ResponseMatch::Location));
+        assert_eq!(level("ALI", "", "HHN"), Some(ResponseMatch::Alias));
+        assert_eq!(level("ALL", "", "HHE"), Some(ResponseMatch::AliasLocation));
+        assert_eq!(level("NONE", "", "HHZ"), None);
+        // Spans out of range name their step too.
+        let early = parse_iso_utc("2010-01-01T00:00:00Z").unwrap();
+        let (lookup, level) = store.lookup_with_match(&Nslc::new("TW", "EXA", "10", "HHZ"), early);
+        assert!(matches!(lookup, ResponseLookup::OutOfRange(_)));
+        assert_eq!(level, Some(ResponseMatch::Exact));
+        assert!(ResponseMatch::Exact < ResponseMatch::Location);
+        assert!(ResponseMatch::Location < ResponseMatch::Alias);
+        assert!(ResponseMatch::Alias < ResponseMatch::AliasLocation);
+    }
+
+    /// A temporary epoch beats a saved one at the same match; an exact saved
+    /// one beats a temporary fallback; any match beats spans out of range;
+    /// spans of both stores join, the temporary ones first; with no
+    /// temporary epochs the saved lookup is unchanged.
+    #[test]
+    fn lookup_in_stores_prefers_the_closer_match_then_the_temporary_epoch() {
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        let start = "2018-01-01T00:00:00Z";
+        let t = parse_iso_utc("2020-01-01T00:00:00Z").unwrap();
+        let find = |sta: &str, loc: &str, cha: &str| {
+            lookup_in_stores(
+                Some(&temporary),
+                Some(&saved),
+                &Nslc::new("TW", sta, loc, cha),
+                t,
+            )
+        };
+
+        // The same exact key in both: the temporary one.
+        put(&saved, "SAME", "10", "HHZ", start, None, 1.0, "saved");
+        put(&temporary, "SAME", "10", "HHZ", start, None, 2.0, "temp");
+        let hit = find("SAME", "10", "HHZ");
+        assert_eq!(sensitivity_of(&hit.lookup), Some(2.0));
+        assert!(hit.temporary);
+        assert_eq!(hit.level, Some(ResponseMatch::Exact));
+        // The same fallback in both (location): the temporary one.
+        let hit = find("SAME", "", "HHZ");
+        assert_eq!(sensitivity_of(&hit.lookup), Some(2.0));
+        assert_eq!(
+            (hit.level, hit.temporary),
+            (Some(ResponseMatch::Location), true)
+        );
+
+        // An exact saved epoch beats a temporary one at another location.
+        put(&saved, "EXCT", "00", "HHZ", start, None, 3.0, "saved");
+        put(&temporary, "EXCT", "", "HHZ", start, None, 4.0, "temp");
+        let hit = find("EXCT", "00", "HHZ");
+        assert_eq!(sensitivity_of(&hit.lookup), Some(3.0));
+        assert_eq!(
+            (hit.level, hit.temporary),
+            (Some(ResponseMatch::Exact), false)
+        );
+        // ... and the other way round.
+        let hit = find("EXCT", "", "HHZ");
+        assert_eq!(sensitivity_of(&hit.lookup), Some(4.0));
+        assert_eq!(
+            (hit.level, hit.temporary),
+            (Some(ResponseMatch::Exact), true)
+        );
+
+        // A temporary alias matches where the saved exact epoch has ended.
+        put(
+            &saved,
+            "ENDD",
+            "",
+            "HHN",
+            start,
+            Some("2019-01-01T00:00:00Z"),
+            5.0,
+            "saved",
+        );
+        put(&temporary, "ENDD", "", "HH1", start, None, 6.0, "temp");
+        let hit = find("ENDD", "", "HHN");
+        assert_eq!(sensitivity_of(&hit.lookup), Some(6.0));
+        assert_eq!(
+            (hit.level, hit.temporary),
+            (Some(ResponseMatch::Alias), true)
+        );
+
+        // Out of range in both: every span, the temporary ones first.
+        put(
+            &saved,
+            "SPAN",
+            "",
+            "HHZ",
+            start,
+            Some("2019-01-01T00:00:00Z"),
+            7.0,
+            "saved",
+        );
+        put(
+            &temporary,
+            "SPAN",
+            "",
+            "HHZ",
+            "2021-01-01T00:00:00Z",
+            None,
+            8.0,
+            "temp",
+        );
+        let hit = find("SPAN", "", "HHZ");
+        match &hit.lookup {
+            ResponseLookup::OutOfRange(spans) => {
+                let files: Vec<&str> = spans.iter().map(|s| s.source_file.as_str()).collect();
+                assert_eq!(files, ["temp", "saved"]);
+            }
+            other => panic!("expected spans, got {other:?}"),
+        }
+        assert_eq!((hit.level, hit.temporary), (None, false));
+        assert!(matches!(
+            find("NONE", "", "HHZ").lookup,
+            ResponseLookup::NotFound
+        ));
+
+        // An empty temporary store, or none: the saved store's own answer.
+        temporary.clear().unwrap();
+        for sta in ["SAME", "EXCT", "ENDD", "SPAN", "NONE"] {
+            for (loc, cha) in [("10", "HHZ"), ("", "HHZ"), ("00", "HHZ"), ("", "HHN")] {
+                let nslc = Nslc::new("TW", sta, loc, cha);
+                let (own, level) = saved.lookup_with_match(&nslc, t);
+                for temp in [Some(&temporary), None] {
+                    let hit = lookup_in_stores(temp, Some(&saved), &nslc, t);
+                    assert_eq!(format!("{:?}", hit.lookup), format!("{own:?}"));
+                    assert!(!hit.temporary);
+                    if matches!(own, ResponseLookup::Matched(_)) {
+                        assert_eq!(hit.level, level);
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            lookup_in_stores(None, None, &Nslc::new("TW", "SAME", "10", "HHZ"), t).lookup,
+            ResponseLookup::NotFound
+        ));
+    }
+
+    /// Saving one temporary epoch, then all, writes `user` rows into the
+    /// saved store with an import's replace rule (a downloaded and an
+    /// imported epoch of the same key are replaced) and takes them out of
+    /// the temporary store; the files they came from are not needed.
+    #[test]
+    fn saving_promotes_temporary_epochs_as_user_rows_and_empties_the_temporary_store() {
+        let tmp = std::env::temp_dir().join(format!("qn-resp-save-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        let start = "2018-01-01T00:00:00Z";
+        // AAA downloaded, BBB imported, both saved; CCC only temporary.
+        let downloaded = parse_stationxml_responses(
+            &epoch_xml("AAA", "", "HHZ", start, None, 1.0),
+            "FDSN (test)",
+        )
+        .unwrap();
+        assert_eq!(
+            saved
+                .insert_epochs(downloaded, ResponseOrigin::Fdsn)
+                .unwrap(),
+            1
+        );
+        put(&saved, "BBB", "", "HHZ", start, None, 2.0, "mine.xml");
+        for (sta, value) in [("AAA", 10.0), ("BBB", 20.0), ("CCC", 30.0)] {
+            let file = tmp.join(format!("{sta}.xml"));
+            fs::write(&file, epoch_xml(sta, "", "HHZ", start, None, value)).unwrap();
+            temporary.import_paths(&[file]).unwrap();
+        }
+        fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(temporary.summary().epoch_count, 3);
+
+        let changes = saved.store().subscribe();
+        let row = &temporary.query("AAA", 10).unwrap()[0];
+        assert!(row.temporary);
+        let moved = temporary
+            .promote_epoch_into(&saved, "tw", "aaa", "--", "hhz", row.start_ms)
+            .unwrap();
+        assert_eq!(moved, 1);
+        let change = changes.try_recv().expect("saving marks the saved table");
+        assert_eq!(change.tables, vec![RESPONSES_TABLE.to_string()]);
+        let aaa = row_of(&saved, "AAA").unwrap();
+        assert_eq!(
+            (aaa.0.as_str(), aaa.1.as_str(), aaa.3),
+            ("user", "AAA.xml", 10.0)
+        );
+        assert!(row_of(&temporary, "AAA").is_none());
+        assert_eq!(temporary.summary().epoch_count, 2);
+        assert_eq!(
+            temporary
+                .promote_epoch_into(&saved, "TW", "AAA", "", "HHZ", row.start_ms)
+                .unwrap(),
+            0,
+            "gone from the temporary store"
+        );
+
+        assert_eq!(temporary.promote_all_into(&saved).unwrap(), 2);
+        let bbb = row_of(&saved, "BBB").unwrap();
+        assert_eq!((bbb.0.as_str(), bbb.3), ("user", 20.0), "replaced");
+        let ccc = row_of(&saved, "CCC").unwrap();
+        assert_eq!((ccc.0.as_str(), ccc.3), ("user", 30.0), "added");
+        assert_eq!(temporary.summary().epoch_count, 0);
+        assert_eq!(saved.summary().epoch_count, 3);
+        assert!(saved.query("", 10).unwrap().iter().all(|r| !r.temporary));
+        assert_eq!(
+            temporary.promote_all_into(&saved).unwrap(),
+            0,
+            "nothing left"
+        );
+        assert!(saved.promote_all_into(&saved.clone()).is_err(), "one store");
+    }
+
+    /// The combined summary counts the temporary epochs beside the saved
+    /// ones; its revision is the sum of both stores' revisions, so it grows
+    /// with a write to either. Query rows say which store they came from.
+    #[test]
+    fn summary_and_query_include_and_flag_temporary_entries() {
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        let start = "2018-01-01T00:00:00Z";
+        put(&saved, "SAV", "", "HHZ", start, None, 1.0, "saved.xml");
+        let (alone, revision) = combined_summary_with_revision(&saved, None);
+        assert_eq!(revision, saved.revision().unwrap());
+        assert_eq!((alone.epoch_count, alone.temporary_epoch_count), (1, 0));
+        let (summary, before) = combined_summary_with_revision(&saved, Some(&temporary));
+        assert_eq!(summary, alone);
+        assert_eq!(before, revision);
+
+        let tmp = std::env::temp_dir().join(format!("qn-resp-sum-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("two.xml");
+        fs::write(
+            &file,
+            epoch_xml("TMA", "", "HHZ", start, None, 2.0)
+                .replace("</Station>", r#"</Station><Station code="TMB"><Channel code="HHZ" locationCode="" startDate="2018-01-01T00:00:00Z"><Response><InstrumentSensitivity><Value>3.0</Value><Frequency>1.0</Frequency><InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response></Channel><Channel code="HHN" locationCode="" startDate="2018-01-01T00:00:00Z"><Response><InstrumentSensitivity><Value>4.0</Value><Frequency>1.0</Frequency><InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response></Channel></Station>"#),
+        )
+        .unwrap();
+        temporary.import_paths(&[file]).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let (summary, after) = combined_summary_with_revision(&saved, Some(&temporary));
+        assert!(after > before, "a temporary write grows the revision");
+        assert_eq!(
+            after,
+            saved.revision().unwrap() + temporary.revision().unwrap()
+        );
+        assert_eq!(
+            (
+                summary.station_count,
+                summary.epoch_count,
+                summary.temporary_station_count,
+                summary.temporary_channel_count,
+                summary.temporary_epoch_count,
+            ),
+            (1, 1, 2, 3, 3)
+        );
+        let stats = summary.temporary_last_import.expect("the temporary import");
+        assert_eq!((stats.files_scanned, stats.added), (1, 3));
+        assert!(
+            summary.last_import.is_none(),
+            "the saved import counts stay"
+        );
+
+        put(&saved, "SAV2", "", "HHZ", start, None, 1.0, "saved.xml");
+        let (_, later) = combined_summary_with_revision(&saved, Some(&temporary));
+        assert!(later > after, "a saved write grows it too");
+
+        let temp_rows = temporary.query("tm", 10).unwrap();
+        assert_eq!(temp_rows.len(), 3);
+        assert!(temp_rows.iter().all(|r| r.temporary));
+        let saved_rows = saved.query("", 10).unwrap();
+        assert_eq!(saved_rows.len(), 2);
+        assert!(saved_rows.iter().all(|r| !r.temporary));
+    }
+
+    /// The temporary free functions use the installed temporary store, and
+    /// the lookups prefer it; installing a saved store again uninstalls it.
+    #[test]
+    fn the_temporary_free_functions_use_the_installed_temporary_store() {
+        let _guard = store::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        install_responses(saved.clone());
+        assert!(
+            import_temporary_response_paths(&[]).is_err(),
+            "none installed"
+        );
+        assert!(query_temporary_responses("", 10).unwrap().is_empty());
+        install_temporary_responses(temporary.clone());
+        assert!(installed_temporary_responses().is_some_and(|s| s.is_temporary()));
+
+        let tmp = std::env::temp_dir().join(format!("qn-resp-free-temp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let start = "2018-01-01T00:00:00Z";
+        for sta in ["FRA", "FRB", "FRC"] {
+            fs::write(
+                tmp.join(format!("{sta}.xml")),
+                epoch_xml(sta, "", "HHZ", start, None, 9.0),
+            )
+            .unwrap();
+        }
+        let summary = import_temporary_response_paths(std::slice::from_ref(&tmp)).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (0, 3));
+        assert_eq!(summary.temporary_last_import.unwrap().added, 3);
+        assert_eq!(responses_summary().temporary_epoch_count, 3);
+
+        let t = parse_iso_utc("2020-01-01T00:00:00Z").unwrap();
+        let fra = Nslc::new("TW", "FRA", "", "HHZ");
+        assert!(has_response_at(&fra, t));
+        let hit = lookup_response_hit(&fra, t);
+        assert!(hit.temporary);
+        assert_eq!(sensitivity_of(&lookup_response(&fra, t)), Some(9.0));
+
+        let rows = query_temporary_responses("FRA", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].temporary);
+        let summary =
+            save_temporary_response_epoch("TW", "FRA", "", "HHZ", rows[0].start_ms).unwrap();
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (1, 2));
+        assert!(!lookup_response_hit(&fra, t).temporary, "now saved");
+        assert_eq!(query_responses("FRA", 10).unwrap().len(), 1);
+
+        let frb = query_temporary_responses("FRB", 10).unwrap();
+        let summary =
+            delete_temporary_response_epoch("TW", "FRB", "", "HHZ", frb[0].start_ms).unwrap();
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (1, 1));
+        assert!(!has_response_at(&Nslc::new("TW", "FRB", "", "HHZ"), t));
+
+        let summary = save_temporary_responses().unwrap();
+        assert_eq!((summary.epoch_count, summary.temporary_epoch_count), (2, 0));
+        assert_eq!(origin_of(&saved, "FRC").as_deref(), Some("user"));
+        assert_eq!(clear_temporary_responses().unwrap().epoch_count, 2);
+
+        install_responses(saved);
+        assert!(installed_temporary_responses().is_none());
+    }
+
+    /// A StationXML or SeisComP document whose root carries a namespace
+    /// prefix is read too.
+    #[test]
+    fn prefixed_xml_roots_are_read() {
+        let tmp = std::env::temp_dir().join(format!("qn-resp-prefix-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("prefixed.xml");
+        fs::write(
+            &file,
+            r#"<?xml version="1.0"?>
+<fsx:FDSNStationXML xmlns:fsx="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
+  <fsx:Network code="TW"><fsx:Station code="PFX">
+    <fsx:Channel code="HHZ" locationCode="" startDate="2018-01-01T00:00:00Z">
+      <fsx:Response><fsx:InstrumentSensitivity><fsx:Value>42.0</fsx:Value>
+        <fsx:Frequency>1.0</fsx:Frequency>
+        <fsx:InputUnits><fsx:Name>M/S</fsx:Name></fsx:InputUnits></fsx:InstrumentSensitivity></fsx:Response>
+    </fsx:Channel>
+  </fsx:Station></fsx:Network>
+</fsx:FDSNStationXML>"#,
+        )
+        .unwrap();
+        let eps = parse_response_file(&file, "prefixed.xml").unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].overall_sensitivity(), 42.0);
+        assert!(is_seiscomp_xml(
+            r#"<sc:seiscomp xmlns:sc="http://geofon.gfz-potsdam.de/ns/seiscomp3-schema/0.10">"#
+        ));
+        // A head cut inside a character is cut before it.
+        let text = format!("{}響", "a".repeat(1023));
+        assert_eq!(text_head(&text, 1024).len(), 1023);
     }
 
     #[test]

@@ -733,7 +733,8 @@ mod tests {
                 host: None,
                 fallbacks: Vec::new(),
             },
-        );
+        )
+        .expect("shared state");
         let live = Arc::new(shell_on(Mode::Normal, shared));
         spawn_forwarder(&live);
         let hub = ShellHub::new(live, None, None);
@@ -984,7 +985,8 @@ mod tests {
                 host: None,
                 fallbacks: Vec::new(),
             },
-        );
+        )
+        .expect("shared state");
         let live = Arc::new(shell_on(Mode::Normal, shared));
         spawn_forwarder(&live);
         let hub = ShellHub::new(live, None, None);
@@ -1802,6 +1804,183 @@ mod tests {
             crate::notice::responses_notice(&qn_engine::ResponseInventorySummary::default(), 1);
         publish_notice(&later, stale);
         assert_eq!(retained_responses(&later), Some((revision, 0)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        hub.shutdown_all();
+    }
+    /// The `responses` notices a page gets until the one at `revision`:
+    /// their revisions (never going back) and the last summary; then the
+    /// `stations` notice of the engine's refresh, as [`responses_until`].
+    fn revisions_until(rx: &mpsc::Receiver<Value>, revision: u64) -> (Vec<u64>, Value) {
+        let mut seen = Vec::new();
+        let summary = loop {
+            let notice = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("no responses notice at revision {revision}"));
+            if notice["type"] != json!("responses") {
+                continue;
+            }
+            let got = notice["revision"].as_u64().expect("revision");
+            if let Some(last) = seen.last() {
+                assert!(got >= *last, "revision {got} after {last}");
+            }
+            seen.push(got);
+            if got == revision {
+                break notice["summary"].clone();
+            }
+            assert!(got < revision, "revision {got} came before {revision}");
+        };
+        loop {
+            let notice = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the engine refreshed its stations");
+            if notice["type"] == json!("stations") {
+                return (seen, summary);
+            }
+        }
+    }
+
+    /// A temporary import, delete, clear or save, from any window, reaches
+    /// every window as a `responses` notice and every engine as
+    /// `RefreshResponses`, exactly like a saved-store change; the notice's
+    /// revision (the sum of both stores') never goes back across writes to
+    /// the two stores, so no window drops a newer summary as stale. The
+    /// saved store is never written by a temporary change.
+    #[test]
+    fn temporary_responses_reach_every_window_with_growing_revisions() {
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        spawn_forwarder(&live);
+        let hub = ShellHub::new(live, None, None);
+        let shared = Arc::clone(&hub.shared);
+        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let (main_page, main_rx) = page_channel();
+        let (file_page, file_rx) = page_channel();
+        hub.live
+            .subscribe_events("main", main_page)
+            .expect("main subscribes");
+        file.subscribe_events(&label, file_page)
+            .expect("manual subscribes");
+
+        let dir = std::env::temp_dir().join(format!(
+            "qn-hub-temp-responses-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let write = |sta: &str| {
+            let path = dir.join(format!("{sta}.xml"));
+            std::fs::write(
+                &path,
+                format!(
+                    r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XQ"><Station code="{sta}">
+    <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>4.2E8</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+                ),
+            )
+            .expect("write");
+            path
+        };
+        let revision = || shared.responses_summary_with_revision().1;
+        let mut seen: Vec<u64> = Vec::new();
+        let mut expect = |want: u64, check: &dyn Fn(&Value)| {
+            for (n, rx) in [&main_rx, &file_rx].into_iter().enumerate() {
+                let (revisions, summary) = revisions_until(rx, want);
+                check(&summary);
+                if n == 0 {
+                    seen.extend(revisions);
+                }
+            }
+        };
+
+        // A temporary import, as the dialog's "Use for now" makes it.
+        shared
+            .temporary_responses
+            .import_paths(&[write("QNTA")])
+            .expect("temporary import");
+        let saved_revision = shared.responses.revision().expect("revision");
+        expect(revision(), &|summary| {
+            assert_eq!(summary["epoch_count"], json!(0));
+            assert_eq!(summary["temporary_epoch_count"], json!(1));
+            assert_eq!(summary["temporary_last_import"]["added"], json!(1));
+            assert_eq!(summary["last_import"], Value::Null);
+        });
+        assert_eq!(
+            shared.responses.revision().expect("revision"),
+            saved_revision,
+            "the saved store was not written"
+        );
+
+        // A saved import in between: the sum keeps growing.
+        shared
+            .responses
+            .import_paths(&[write("QNSV")])
+            .expect("saved import");
+        expect(revision(), &|summary| {
+            assert_eq!(summary["epoch_count"], json!(1));
+            assert_eq!(summary["temporary_epoch_count"], json!(1));
+        });
+
+        // Save the temporary epoch: one write to each store.
+        let row = &shared.temporary_responses.query("QNTA", 10).expect("query")[0];
+        assert!(row.temporary);
+        shared
+            .temporary_responses
+            .promote_epoch_into(&shared.responses, "XQ", "QNTA", "00", "HHZ", row.start_ms)
+            .expect("save");
+        expect(revision(), &|summary| {
+            assert_eq!(summary["epoch_count"], json!(2));
+            assert_eq!(summary["temporary_epoch_count"], json!(0));
+        });
+
+        // Another temporary import, a delete, then an import and a clear.
+        shared
+            .temporary_responses
+            .import_paths(&[write("QNTB")])
+            .expect("temporary import");
+        expect(revision(), &|summary| {
+            assert_eq!(summary["temporary_epoch_count"], json!(1));
+        });
+        let row = &shared.temporary_responses.query("QNTB", 10).expect("query")[0];
+        shared
+            .temporary_responses
+            .delete_epoch("XQ", "QNTB", "00", "HHZ", row.start_ms)
+            .expect("delete");
+        expect(revision(), &|summary| {
+            assert_eq!(summary["temporary_epoch_count"], json!(0));
+        });
+        shared
+            .temporary_responses
+            .import_paths(&[write("QNTC")])
+            .expect("temporary import");
+        shared.temporary_responses.clear().expect("clear");
+        let last = revision();
+        expect(last, &|summary| {
+            assert_eq!(summary["epoch_count"], json!(2));
+            assert_eq!(summary["temporary_epoch_count"], json!(0));
+            assert_eq!(summary["temporary_last_import"], Value::Null);
+        });
+        assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "{seen:?}");
+
+        // Retained everywhere at the sum; a summary read from the saved
+        // store alone is older and never replaces it.
+        assert_eq!(retained_responses(&hub.live), Some((last, 2)));
+        assert_eq!(retained_responses(&file), Some((last, 2)));
+        let (_, later) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(retained_responses(&later), Some((last, 2)));
+        let (alone, alone_revision) = shared.responses.summary_with_revision();
+        assert!(alone_revision < last);
+        publish_notice(
+            &later,
+            crate::notice::responses_notice(&alone, alone_revision),
+        );
+        assert_eq!(retained_responses(&later), Some((last, 2)));
 
         let _ = std::fs::remove_dir_all(&dir);
         hub.shutdown_all();

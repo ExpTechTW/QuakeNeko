@@ -21,6 +21,7 @@ bridge = ["dep:tungstenite"]
 [dependencies]
 base64 = "0.22"
 chrono.workspace = true
+crossbeam-channel.workspace = true
 env_logger.workspace = true
 flate2 = "1"
 log.workspace = true

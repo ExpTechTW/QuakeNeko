@@ -13,6 +13,7 @@ import {
   nslcKey,
   readLayout,
   RIGHT_WIDTH,
+  settingsOpen,
   withLayout,
   stationOf,
   toNslc,
@@ -438,6 +439,56 @@ describe("panels and transient state", () => {
     expect(shown.modal).toEqual(details)
     expect(a.openModal(shown, { kind: "settings" })).toBe(shown)
     expect(a.closeModal(shown).modal).toBeNull()
+  })
+
+  it("dropped response files are asked about now, or once the open modal closes", () => {
+    const asked = a.askResponses(defaultWorkspace(), [
+      "/r/a.xml",
+      "/r/a.xml",
+      "",
+    ])
+    expect(asked.modal).toEqual({
+      kind: "response_import",
+      paths: ["/r/a.xml"],
+    })
+    expect(asked.pendingResponses).toEqual([])
+    expect(a.askResponses(defaultWorkspace(), [""]).modal).toBeNull()
+
+    // A second drop while the dialog is open waits for it; a file it already
+    // asks about is not asked about twice.
+    const queued = a.askResponses(asked, ["/r/a.xml", "/r/b.xml"])
+    expect(queued.modal).toBe(asked.modal)
+    expect(queued.pendingResponses).toEqual(["/r/b.xml"])
+    expect(a.askResponses(queued, ["/r/b.xml"])).toBe(queued)
+    const next = a.closeModal(queued)
+    expect(next.modal).toEqual({ kind: "response_import", paths: ["/r/b.xml"] })
+    expect(next.pendingResponses).toEqual([])
+    expect(a.closeModal(next).modal).toBeNull()
+
+    // Another modal keeps its slot until it closes.
+    const details = a.openModal(defaultWorkspace(), {
+      kind: "channel_details",
+      nslc: "TW.NACB..BHZ",
+      t0: 10,
+      t1: 70,
+    })
+    const waiting = a.askResponses(details, ["/r/c.xml"])
+    expect(waiting.modal).toBe(details.modal)
+    expect(a.closeModal(waiting).modal).toEqual({
+      kind: "response_import",
+      paths: ["/r/c.xml"],
+    })
+  })
+
+  it("Settings owns drops while it is open, on any tab", () => {
+    const state = defaultWorkspace()
+    expect(settingsOpen(state)).toBe(false)
+    expect(settingsOpen(a.openModal(state, { kind: "settings" }))).toBe(true)
+    expect(
+      settingsOpen(a.openModal(state, { kind: "settings", tab: "responses" }))
+    ).toBe(true)
+    expect(settingsOpen(a.openModal(state, { kind: "shortcuts" }))).toBe(true)
+    expect(settingsOpen(a.askResponses(state, ["/r/a.xml"]))).toBe(false)
   })
 
   it("the side column widths are clamped to whole pixels within their limits", () => {

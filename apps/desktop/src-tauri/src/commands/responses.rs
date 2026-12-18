@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use qn_engine::SharedState;
+
 use super::blocking;
 use crate::hub::ShellHub;
 
@@ -38,13 +40,40 @@ pub(crate) async fn inspect_channel(
 // The response epochs live in the settings store (P15). Every write marks
 // the `response_epochs` table; the `qn-shared` thread then publishes the
 // `responses` notice into every window and sends `RefreshResponses` to every
-// engine (docs/STATE.md R5, D18), so these commands notify nobody.
+// engine (docs/STATE.md R5, D18), so these commands notify nobody. The
+// temporary epochs, kept in memory until QuakeNeko quits, are a second store
+// that thread hears the same way. Every command answers the summary of both
+// ([`SharedState::responses_summary`]).
+
+/// Runs `change` on the shared state off the async runtime, then reads the
+/// summary of both stores.
+async fn change_responses<T: Send + 'static>(
+    hub: &ShellHub,
+    change: impl FnOnce(&SharedState) -> Result<T, String> + Send + 'static,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    let shared = Arc::clone(&hub.shared);
+    blocking(move || {
+        change(&shared)?;
+        Ok(shared.responses_summary())
+    })
+    .await?
+}
 
 #[tauri::command]
 pub(crate) fn get_responses_summary(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> qn_engine::ResponseInventorySummary {
-    hub.shared.responses.summary()
+    hub.shared.responses_summary()
+}
+
+/// Splits paths dropped on a window into response files and everything
+/// else, from what the files hold ([`qn_engine::classify_dropped_paths`]).
+#[tauri::command]
+pub(crate) async fn classify_dropped_paths(
+    paths: Vec<String>,
+) -> Result<qn_engine::DroppedPaths, String> {
+    let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    blocking(move || qn_engine::classify_dropped_paths(&srcs)).await
 }
 
 #[tauri::command]
@@ -52,9 +81,23 @@ pub(crate) async fn import_response_files(
     hub: tauri::State<'_, Arc<ShellHub>>,
     paths: Vec<String>,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let responses = hub.shared.responses.clone();
     let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    blocking(move || responses.import_paths(&srcs)).await?
+    change_responses(&hub, move |shared| shared.responses.import_paths(&srcs)).await
+}
+
+/// Imports files and folders as temporary epochs: in memory until QuakeNeko
+/// quits, never written to the response library. The summary's
+/// `temporary_last_import` has the counts.
+#[tauri::command]
+pub(crate) async fn import_temporary_response_files(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    paths: Vec<String>,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    let srcs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    change_responses(&hub, move |shared| {
+        shared.temporary_responses.import_paths(&srcs)
+    })
+    .await
 }
 
 /// Picks files (or folders) and imports them; `None` when nothing was picked.
@@ -62,7 +105,7 @@ async fn pick_and_import(
     hub: &ShellHub,
     folders: bool,
 ) -> Result<Option<qn_engine::ResponseInventorySummary>, String> {
-    let responses = hub.shared.responses.clone();
+    let shared = Arc::clone(&hub.shared);
     blocking(move || {
         let dialog = rfd::FileDialog::new();
         let picked = if folders {
@@ -75,7 +118,10 @@ async fn pick_and_import(
                 .pick_files()
         };
         match picked {
-            Some(paths) if !paths.is_empty() => responses.import_paths(&paths).map(Some),
+            Some(paths) if !paths.is_empty() => {
+                shared.responses.import_paths(&paths)?;
+                Ok(Some(shared.responses_summary()))
+            }
             _ => Ok(None),
         }
     })
@@ -108,6 +154,20 @@ pub(crate) async fn query_responses(
     blocking(move || responses.query(&q, cap)).await?
 }
 
+/// [`query_responses`] over the temporary epochs; every row says
+/// `temporary`.
+#[tauri::command]
+pub(crate) async fn query_temporary_responses(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    filter: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<qn_engine::ResponseEpochEntry>, String> {
+    let responses = hub.shared.temporary_responses.clone();
+    let q = filter.unwrap_or_default();
+    let cap = limit.unwrap_or(100);
+    blocking(move || responses.query(&q, cap)).await?
+}
+
 #[tauri::command]
 pub(crate) async fn delete_response_epoch(
     hub: tauri::State<'_, Arc<ShellHub>>,
@@ -117,14 +177,80 @@ pub(crate) async fn delete_response_epoch(
     cha: String,
     start_ms: i64,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let responses = hub.shared.responses.clone();
-    blocking(move || responses.delete_epoch(&net, &sta, &loc, &cha, start_ms)).await?
+    change_responses(&hub, move |shared| {
+        shared
+            .responses
+            .delete_epoch(&net, &sta, &loc, &cha, start_ms)
+    })
+    .await
+}
+
+/// Removes one temporary epoch; no saved epoch is touched.
+#[tauri::command]
+pub(crate) async fn delete_temporary_response_epoch(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    net: String,
+    sta: String,
+    loc: String,
+    cha: String,
+    start_ms: i64,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    change_responses(&hub, move |shared| {
+        shared
+            .temporary_responses
+            .delete_epoch(&net, &sta, &loc, &cha, start_ms)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn clear_responses(
     hub: tauri::State<'_, Arc<ShellHub>>,
 ) -> Result<qn_engine::ResponseInventorySummary, String> {
-    let responses = hub.shared.responses.clone();
-    blocking(move || responses.clear()).await?
+    change_responses(&hub, |shared| shared.responses.clear()).await
+}
+
+/// Removes every temporary epoch; no saved epoch is touched.
+#[tauri::command]
+pub(crate) async fn clear_temporary_responses(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    change_responses(&hub, |shared| shared.temporary_responses.clear()).await
+}
+
+/// Saves one temporary epoch into the response library as an imported one
+/// (the same key replaces), then removes it from the temporary epochs.
+#[tauri::command]
+pub(crate) async fn save_temporary_response_epoch(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    net: String,
+    sta: String,
+    loc: String,
+    cha: String,
+    start_ms: i64,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    change_responses(&hub, move |shared| {
+        shared.temporary_responses.promote_epoch_into(
+            &shared.responses,
+            &net,
+            &sta,
+            &loc,
+            &cha,
+            start_ms,
+        )
+    })
+    .await
+}
+
+/// Saves every temporary epoch into the response library.
+#[tauri::command]
+pub(crate) async fn save_temporary_responses(
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<qn_engine::ResponseInventorySummary, String> {
+    change_responses(&hub, |shared| {
+        shared
+            .temporary_responses
+            .promote_all_into(&shared.responses)
+    })
+    .await
 }

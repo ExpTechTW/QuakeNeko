@@ -5,6 +5,7 @@ import {
   ConfirmDeleteAuto,
   ConfirmDiscard,
 } from "./ConfirmModals.tsx"
+import { ResponseImportModal } from "./ResponseImportModal.tsx"
 import { SettingsModal } from "./SettingsModal.tsx"
 import { ShareReportModal } from "./ShareReportModal.tsx"
 
@@ -36,6 +37,11 @@ export function Modals() {
           t1={modal.t1}
           onClose={actions.closeModal}
         />
+      )
+    case "response_import":
+      // Keyed by the files, so a queued drop gets a fresh dialog.
+      return (
+        <ResponseImportModal key={modal.paths.join("\n")} paths={modal.paths} />
       )
   }
 }

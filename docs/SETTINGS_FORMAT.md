@@ -415,6 +415,9 @@ The instrument response epochs in the local response database.
 **What is exported:**
 - only `origin: "user"` rows, unless the user ticks "include downloaded responses";
 - `fdsn` rows can always be downloaded again.
+- Temporary epochs (response files dropped on a review desk and kept "for now") live
+  only in memory until QuakeNeko quits: they are never in the response database, so
+  they are never exported. Saving one turns it into a `user` row.
 
 **merge:** per (`nslc`, `start`), the file's epoch replaces the local one; other local
 epochs are kept.

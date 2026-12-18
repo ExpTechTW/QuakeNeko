@@ -10,6 +10,13 @@
 //! - Each row carries its `origin`: `user` for an imported file, `fdsn` for
 //!   an epoch downloaded with `level=response`. A download never replaces
 //!   an epoch already stored; an import replaces whatever it collides with.
+//! - The **temporary** epochs are a second view of the same shape over a
+//!   private in-memory store ([`ResponseStore::open_temporary`]): what the
+//!   user chose to use only until QuakeNeko quits. Nothing about it touches
+//!   the settings file. Lookups prefer it at the same channel match
+//!   ([`lookup_in_stores`]); saving copies its rows into the saved store
+//!   ([`ResponseStore::promote_all_into`]). Its writes mark the same table
+//!   name in its own store, so the desktop shell hears of them the same way.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -22,9 +29,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ChannelKey, ResponseEpochEntry, ResponseEpochSpan, ResponseImportStats,
-    ResponseInventorySummary, ResponseLookup, collect_files_with_labels, epoch_to_ms,
-    horizontal_alias, now_unix_s, parse_response_file, parse_stationxml_responses,
+    ChannelKey, ResponseEpochEntry, ResponseEpochSpan, ResponseHit, ResponseImportStats,
+    ResponseInventorySummary, ResponseLookup, ResponseMatch, collect_files_with_labels,
+    epoch_to_ms, horizontal_alias, now_unix_s, parse_response_file, parse_stationxml_responses,
 };
 
 /// The store table the epochs live in.
@@ -175,18 +182,69 @@ fn row_count(conn: &Connection) -> Result<usize, rusqlite::Error> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
-/// The response epochs in the settings store. Cheap to clone: every clone
-/// shares the store and the last import's counts.
+/// Every column of the rows [`EpochRow::from_epoch`] writes, in its order.
+const SELECT_ROWS_SQL: &str = "SELECT net, sta, loc, cha, start_ms, end_ms, start_s, end_s, \
+        format, source_file, stage_count, sensitivity, input_units, epoch_json \
+     FROM response_epochs";
+
+/// The rows of one key (`Some`), or every row.
+fn read_rows(
+    conn: &Connection,
+    key: Option<&(ChannelKey, i64)>,
+) -> Result<Vec<EpochRow>, rusqlite::Error> {
+    let map = |row: &rusqlite::Row<'_>| {
+        Ok(EpochRow {
+            net: row.get(0)?,
+            sta: row.get(1)?,
+            loc: row.get(2)?,
+            cha: row.get(3)?,
+            start_ms: row.get(4)?,
+            end_ms: row.get(5)?,
+            start_s: row.get(6)?,
+            end_s: row.get(7)?,
+            format: row.get(8)?,
+            source_file: row.get(9)?,
+            stage_count: row.get(10)?,
+            sensitivity: row.get(11)?,
+            input_units: row.get(12)?,
+            epoch_json: row.get(13)?,
+        })
+    };
+    match key {
+        Some((key, start_ms)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{SELECT_ROWS_SQL} \
+                 WHERE net = ?1 AND sta = ?2 AND loc = ?3 AND cha = ?4 AND start_ms = ?5"
+            ))?;
+            let rows =
+                stmt.query_map(params![key.net, key.sta, key.loc, key.cha, start_ms], map)?;
+            rows.collect()
+        }
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "{SELECT_ROWS_SQL} ORDER BY net, sta, loc, cha, start_ms"
+            ))?;
+            let rows = stmt.query_map([], map)?;
+            rows.collect()
+        }
+    }
+}
+
+/// The response epochs in the settings store, or the temporary ones
+/// ([`Self::open_temporary`]). Cheap to clone: every clone shares the store
+/// and the last import's counts.
 #[derive(Clone)]
 pub struct ResponseStore {
     store: Store,
     last_import: Arc<Mutex<Option<ResponseImportStats>>>,
+    temporary: bool,
 }
 
 impl std::fmt::Debug for ResponseStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResponseStore")
             .field("store", &self.store)
+            .field("temporary", &self.temporary)
             .finish_non_exhaustive()
     }
 }
@@ -197,6 +255,7 @@ impl ResponseStore {
         ResponseStore {
             store,
             last_import: Arc::new(Mutex::new(None)),
+            temporary: false,
         }
     }
 
@@ -205,6 +264,21 @@ impl ResponseStore {
         Store::in_memory()
             .map(ResponseStore::new)
             .map_err(|e| format!("open memory store: {e}"))
+    }
+
+    /// The temporary epochs: a view over a new private in-memory store,
+    /// gone with the last clone. Its query rows say `temporary`. The
+    /// desktop shell makes one per process ([`crate::SharedState`]).
+    pub fn open_temporary() -> Result<ResponseStore, StoreError> {
+        Ok(ResponseStore {
+            temporary: true,
+            ..ResponseStore::new(Store::in_memory()?)
+        })
+    }
+
+    /// True for the temporary epochs ([`Self::open_temporary`]).
+    pub fn is_temporary(&self) -> bool {
+        self.temporary
     }
 
     /// The store underneath.
@@ -359,10 +433,21 @@ impl ResponseStore {
     /// Looks up the active response epoch for `(nslc, epoch_s)`, with the
     /// location and horizontal-component fallbacks.
     pub fn lookup(&self, nslc: &Nslc, epoch_s: f64) -> ResponseLookup {
+        self.lookup_with_match(nslc, epoch_s).0
+    }
+
+    /// [`Self::lookup`], with how the channel of what it found matched: the
+    /// step of the fallbacks that answered, for a matched epoch and for
+    /// spans out of range alike; `None` for [`ResponseLookup::NotFound`].
+    pub fn lookup_with_match(
+        &self,
+        nslc: &Nslc,
+        epoch_s: f64,
+    ) -> (ResponseLookup, Option<ResponseMatch>) {
         let key = ChannelKey::from_nslc(nslc);
         self.store
             .read(|conn| Ok::<_, StoreError>(lookup_in(conn, &key, epoch_s)))
-            .unwrap_or(ResponseLookup::NotFound)
+            .unwrap_or((ResponseLookup::NotFound, None))
     }
 
     /// Searches stored response epochs by free-text tokens (network, station,
@@ -414,6 +499,7 @@ impl ResponseStore {
                             stage_count: usize::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
                             sensitivity: row.get(10)?,
                             input_units: row.get(11)?,
+                            temporary: self.temporary,
                         })
                     })?;
                 Ok::<_, StoreError>(rows.collect::<Result<Vec<_>, _>>()?)
@@ -451,26 +537,101 @@ impl ResponseStore {
         Ok(self.summary())
     }
 
+    /// Copies the epoch `(net, sta, loc, cha, start_ms)` of this store into
+    /// `saved` as a `user` row, replacing a saved epoch with the same key as
+    /// an import does, then removes it here: saving a temporary epoch. The
+    /// parsed row is copied, so the file it came from is not needed. Returns
+    /// the epochs moved (0 when the key is not here).
+    pub fn promote_epoch_into(
+        &self,
+        saved: &ResponseStore,
+        net: &str,
+        sta: &str,
+        loc: &str,
+        cha: &str,
+        start_ms: i64,
+    ) -> Result<usize, String> {
+        let key = (ChannelKey::from_parts(net, sta, loc, cha), start_ms);
+        self.promote_into(saved, Some(&key))
+    }
+
+    /// [`Self::promote_epoch_into`] for every epoch of this store: saving
+    /// all temporary epochs. This store is left empty unless an epoch was
+    /// replaced here meanwhile.
+    pub fn promote_all_into(&self, saved: &ResponseStore) -> Result<usize, String> {
+        self.promote_into(saved, None)
+    }
+
+    fn promote_into(
+        &self,
+        saved: &ResponseStore,
+        key: Option<&(ChannelKey, i64)>,
+    ) -> Result<usize, String> {
+        if Arc::ptr_eq(&self.last_import, &saved.last_import) {
+            return Err("save responses: the source and the target are one store".into());
+        }
+        let rows = self
+            .store
+            .read(|conn| read_rows(conn, key).map_err(StoreError::from))
+            .map_err(|e| format!("read response epochs: {e}"))?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_s();
+        saved
+            .write_table(None, |tx| {
+                for row in &rows {
+                    write_row(tx, row, ResponseOrigin::User, true, now)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("save response epochs: {e}"))?;
+        // Only the rows copied: one replaced here meanwhile stays.
+        self.write_table(None, |tx| {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM response_epochs \
+                 WHERE net = ?1 AND sta = ?2 AND loc = ?3 AND cha = ?4 AND start_ms = ?5 \
+                   AND epoch_json = ?6",
+            )?;
+            for row in &rows {
+                stmt.execute(params![
+                    row.net,
+                    row.sta,
+                    row.loc,
+                    row.cha,
+                    row.start_ms,
+                    row.epoch_json
+                ])?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("remove saved temporary epochs: {e}"))?;
+        Ok(rows.len())
+    }
+
     /// Aggregate counts for Settings and the analysis window.
     pub fn summary(&self) -> ResponseInventorySummary {
         self.summary_with_revision().0
     }
 
     /// [`Self::summary`] and the store revision it was read at, from one
-    /// snapshot: what the `responses` notice carries.
+    /// snapshot: what the `responses` notice carries. The last import's
+    /// counts are read once the snapshot is open: a write sets them before
+    /// it commits, so a summary at a write's revision always has them.
     pub fn summary_with_revision(&self) -> (ResponseInventorySummary, u64) {
         let mut out = ResponseInventorySummary {
             db_path: self
                 .store
                 .path()
                 .map_or_else(|| ":memory:".to_owned(), |p| p.display().to_string()),
-            last_import: self.last_import().clone(),
             ..Default::default()
         };
         let revision = self
             .store
             .read(|conn| {
                 let snapshot = conn.unchecked_transaction()?;
+                let revision = qn_store::read_revision(&snapshot)?;
+                out.last_import = self.last_import().clone();
                 let (epochs, channels, stations) = snapshot.query_row(
                     "SELECT COUNT(*), \
                             COUNT(DISTINCT net || '.' || sta || '.' || loc || '.' || cha), \
@@ -493,19 +654,24 @@ impl ResponseStore {
                 out.formats = stmt
                     .query_map([], |r| r.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?;
-                drop(stmt);
-                qn_store::read_revision(&snapshot)
+                Ok::<_, StoreError>(revision)
             })
             .unwrap_or(0);
         (out, revision)
     }
 }
 
-/// The lookup with its fallbacks, on one connection.
-fn lookup_in(conn: &Connection, key: &ChannelKey, epoch_s: f64) -> ResponseLookup {
-    let try_with_loc_fallback = |k: &ChannelKey| -> Option<ResponseLookup> {
+/// The lookup with its fallbacks, on one connection, and the step of the
+/// fallbacks that answered.
+fn lookup_in(
+    conn: &Connection,
+    key: &ChannelKey,
+    epoch_s: f64,
+) -> (ResponseLookup, Option<ResponseMatch>) {
+    // What was found, and whether at another location code.
+    let try_with_loc_fallback = |k: &ChannelKey| -> Option<(ResponseLookup, bool)> {
         if let Some(found) = lookup_for_key(conn, k, epoch_s) {
-            return Some(found);
+            return Some((found, false));
         }
         // Loc fallback when waveform has "" or "00": prefer "00" if waveform is ""
         // and "00" exists, otherwise use the sole distinct loc in the DB.
@@ -531,15 +697,20 @@ fn lookup_in(conn: &Connection, key: &ChannelKey, epoch_s: f64) -> ResponseLooku
             if let Some(loc) = picked_loc {
                 let fallback = ChannelKey { loc, ..k.clone() };
                 if let Some(found) = lookup_for_key(conn, &fallback, epoch_s) {
-                    return Some(found);
+                    return Some((found, true));
                 }
             }
         }
         None
     };
 
-    if let Some(found) = try_with_loc_fallback(key) {
-        return found;
+    if let Some((found, moved)) = try_with_loc_fallback(key) {
+        let level = if moved {
+            ResponseMatch::Location
+        } else {
+            ResponseMatch::Exact
+        };
+        return (found, Some(level));
     }
 
     // Horizontal component alias fallback (N <-> 1, E <-> 2) for sensors whose
@@ -550,12 +721,83 @@ fn lookup_in(conn: &Connection, key: &ChannelKey, epoch_s: f64) -> ResponseLooku
             cha: alt_cha,
             ..key.clone()
         };
-        if let Some(found) = try_with_loc_fallback(&alt) {
-            return found;
+        if let Some((found, moved)) = try_with_loc_fallback(&alt) {
+            let level = if moved {
+                ResponseMatch::AliasLocation
+            } else {
+                ResponseMatch::Alias
+            };
+            return (found, Some(level));
         }
     }
 
-    ResponseLookup::NotFound
+    (ResponseLookup::NotFound, None)
+}
+
+/// Looks `nslc` up at `epoch_s` in the `temporary` and the `saved` epochs,
+/// either store optional. A matched epoch beats spans out of range. Of two
+/// matched epochs, the closer channel match wins (an exact one beats any
+/// fallback), and at the same match the temporary one does. Without a
+/// match, the spans of both stores, the temporary ones first. With no
+/// temporary epochs this is the saved store's own lookup.
+pub fn lookup_in_stores(
+    temporary: Option<&ResponseStore>,
+    saved: Option<&ResponseStore>,
+    nslc: &Nslc,
+    epoch_s: f64,
+) -> ResponseHit {
+    let none = || (ResponseLookup::NotFound, None);
+    let (temp, temp_level) = temporary.map_or_else(none, |s| s.lookup_with_match(nslc, epoch_s));
+    let (kept, kept_level) = saved.map_or_else(none, |s| s.lookup_with_match(nslc, epoch_s));
+    let hit = |lookup, level, temporary| ResponseHit {
+        lookup,
+        level,
+        temporary,
+    };
+    match (temp, kept) {
+        (ResponseLookup::Matched(t), ResponseLookup::Matched(k)) => {
+            if temp_level <= kept_level {
+                hit(ResponseLookup::Matched(t), temp_level, true)
+            } else {
+                hit(ResponseLookup::Matched(k), kept_level, false)
+            }
+        }
+        (ResponseLookup::Matched(t), _) => hit(ResponseLookup::Matched(t), temp_level, true),
+        (_, ResponseLookup::Matched(k)) => hit(ResponseLookup::Matched(k), kept_level, false),
+        (ResponseLookup::OutOfRange(mut spans), ResponseLookup::OutOfRange(more)) => {
+            spans.extend(more);
+            hit(ResponseLookup::OutOfRange(spans), None, false)
+        }
+        (ResponseLookup::OutOfRange(spans), ResponseLookup::NotFound)
+        | (ResponseLookup::NotFound, ResponseLookup::OutOfRange(spans)) => {
+            hit(ResponseLookup::OutOfRange(spans), None, false)
+        }
+        (ResponseLookup::NotFound, ResponseLookup::NotFound) => {
+            hit(ResponseLookup::NotFound, None, false)
+        }
+    }
+}
+
+/// The summary of `saved` with the counts of `temporary` (when given), and
+/// the revision a `responses` notice carries: the sum of both stores'
+/// revisions. Each store's revision grows with each of its writes, so the
+/// sum does with a write to either; a summary read after another one's
+/// writes never carries a smaller revision than it, and two that carry the
+/// same one read the same writes.
+pub fn combined_summary_with_revision(
+    saved: &ResponseStore,
+    temporary: Option<&ResponseStore>,
+) -> (ResponseInventorySummary, u64) {
+    let (mut summary, revision) = saved.summary_with_revision();
+    let Some(temporary) = temporary else {
+        return (summary, revision);
+    };
+    let (temp, temp_revision) = temporary.summary_with_revision();
+    summary.temporary_station_count = temp.station_count;
+    summary.temporary_channel_count = temp.channel_count;
+    summary.temporary_epoch_count = temp.epoch_count;
+    summary.temporary_last_import = temp.last_import;
+    (summary, revision.saturating_add(temp_revision))
 }
 
 fn lookup_for_key(conn: &Connection, key: &ChannelKey, epoch_s: f64) -> Option<ResponseLookup> {
@@ -604,30 +846,61 @@ fn lookup_for_key(conn: &Connection, key: &ChannelKey, epoch_s: f64) -> Option<R
 
 // ------------------------------------------------------------ the static
 
-static INSTALLED: OnceLock<RwLock<Option<ResponseStore>>> = OnceLock::new();
+/// The stores the free functions below use.
+#[derive(Default)]
+struct Installed {
+    saved: Option<ResponseStore>,
+    temporary: Option<ResponseStore>,
+}
+
+static INSTALLED: OnceLock<RwLock<Installed>> = OnceLock::new();
 
 /// Held by unit tests that install a store, so they do not swap it under
 /// each other.
 #[cfg(test)]
 pub(crate) static INSTALL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn slot() -> &'static RwLock<Option<ResponseStore>> {
-    INSTALLED.get_or_init(|| RwLock::new(None))
+fn slot() -> &'static RwLock<Installed> {
+    INSTALLED.get_or_init(|| RwLock::new(Installed::default()))
 }
 
-/// Makes `responses` the store the free functions below use. The desktop
-/// shell installs [`crate::SharedState::responses`] once at setup, so every
-/// engine of the process looks up and caches into the one table
-/// (docs/STATE.md 3.2). Installing again replaces it.
+/// Makes `responses` the saved store the free functions below use. The
+/// desktop shell installs [`crate::SharedState::responses`] once at setup
+/// ([`crate::SharedState::install_responses`]), so every engine of the
+/// process looks up and caches into the one table (docs/STATE.md 3.2).
+/// Installing again replaces it and uninstalls the temporary store, which
+/// belonged with the previous one: install that again after this.
 pub fn install_responses(responses: ResponseStore) {
-    *slot().write().unwrap_or_else(PoisonError::into_inner) = Some(responses);
+    *slot().write().unwrap_or_else(PoisonError::into_inner) = Installed {
+        saved: Some(responses),
+        temporary: None,
+    };
 }
 
-/// The store [`install_responses`] installed, if any.
+/// Makes `temporary` the temporary store the free functions below use,
+/// beside the saved one [`install_responses`] installed.
+pub fn install_temporary_responses(temporary: ResponseStore) {
+    slot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .temporary = Some(temporary);
+}
+
+/// The saved store [`install_responses`] installed, if any.
 pub fn installed_responses() -> Option<ResponseStore> {
     slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .saved
+        .clone()
+}
+
+/// The temporary store [`install_temporary_responses`] installed, if any.
+pub fn installed_temporary_responses() -> Option<ResponseStore> {
+    slot()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .temporary
         .clone()
 }
 
@@ -635,20 +908,47 @@ fn installed_or_err() -> Result<ResponseStore, String> {
     installed_responses().ok_or_else(|| "response store is not initialized".to_string())
 }
 
+fn installed_temporary_or_err() -> Result<ResponseStore, String> {
+    installed_temporary_responses()
+        .ok_or_else(|| "temporary response store is not initialized".to_string())
+}
+
 /// Imports files and/or directories into the installed store as `user`
-/// epochs, replacing stored epochs with the same key.
+/// epochs, replacing stored epochs with the same key. Returns
+/// [`responses_summary`].
 pub fn import_response_paths(paths: &[PathBuf]) -> Result<ResponseInventorySummary, String> {
-    installed_or_err()?.import_paths(paths)
+    installed_or_err()?.import_paths(paths)?;
+    Ok(responses_summary())
 }
 
-/// Looks up the active response epoch for `(nslc, epoch_s)`.
+/// Imports files and/or directories as temporary epochs: kept in memory
+/// until the process ends, never written to the saved store. Returns
+/// [`responses_summary`], whose `temporary_last_import` has the counts.
+pub fn import_temporary_response_paths(
+    paths: &[PathBuf],
+) -> Result<ResponseInventorySummary, String> {
+    installed_temporary_or_err()?.import_paths(paths)?;
+    Ok(responses_summary())
+}
+
+/// Looks up the active response epoch for `(nslc, epoch_s)` in the
+/// installed stores ([`lookup_in_stores`]).
 pub fn lookup_response(nslc: &Nslc, epoch_s: f64) -> ResponseLookup {
-    installed_responses()
-        .map(|s| s.lookup(nslc, epoch_s))
-        .unwrap_or(ResponseLookup::NotFound)
+    lookup_response_hit(nslc, epoch_s).lookup
 }
 
-/// True when the store holds an epoch of `nslc` in force at `epoch_s`.
+/// [`lookup_response`], with how its channel matched and whether the epoch
+/// is a temporary one.
+pub fn lookup_response_hit(nslc: &Nslc, epoch_s: f64) -> ResponseHit {
+    let (saved, temporary) = {
+        let installed = slot().read().unwrap_or_else(PoisonError::into_inner);
+        (installed.saved.clone(), installed.temporary.clone())
+    };
+    lookup_in_stores(temporary.as_ref(), saved.as_ref(), nslc, epoch_s)
+}
+
+/// True when the installed stores hold an epoch of `nslc` in force at
+/// `epoch_s`, temporary or saved.
 pub fn has_response_at(nslc: &Nslc, epoch_s: f64) -> bool {
     matches!(lookup_response(nslc, epoch_s), ResponseLookup::Matched(_))
 }
@@ -667,14 +967,20 @@ pub fn import_stationxml_str(xml: &str, source_label: &str) -> Result<usize, Str
     store.insert_epochs(epochs, ResponseOrigin::Fdsn)
 }
 
-/// The summary of the installed store; empty without one.
+/// The summary of the installed saved store with the counts of the
+/// temporary one ([`combined_summary_with_revision`]); empty without a
+/// saved store.
 pub fn responses_summary() -> ResponseInventorySummary {
-    installed_responses()
-        .map(|s| s.summary())
+    let (saved, temporary) = {
+        let installed = slot().read().unwrap_or_else(PoisonError::into_inner);
+        (installed.saved.clone(), installed.temporary.clone())
+    };
+    saved
+        .map(|s| combined_summary_with_revision(&s, temporary.as_ref()).0)
         .unwrap_or_default()
 }
 
-/// Searches the installed store.
+/// Searches the installed saved store.
 pub fn query_responses(filter: &str, limit: usize) -> Result<Vec<ResponseEpochEntry>, String> {
     match installed_responses() {
         Some(s) => s.query(filter, limit),
@@ -682,7 +988,19 @@ pub fn query_responses(filter: &str, limit: usize) -> Result<Vec<ResponseEpochEn
     }
 }
 
-/// Deletes one epoch from the installed store.
+/// Searches the installed temporary store, as [`query_responses`] does the
+/// saved one; every row says `temporary`.
+pub fn query_temporary_responses(
+    filter: &str,
+    limit: usize,
+) -> Result<Vec<ResponseEpochEntry>, String> {
+    match installed_temporary_responses() {
+        Some(s) => s.query(filter, limit),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Deletes one epoch from the installed saved store.
 pub fn delete_response_epoch(
     net: &str,
     sta: &str,
@@ -690,10 +1008,53 @@ pub fn delete_response_epoch(
     cha: &str,
     start_ms: i64,
 ) -> Result<ResponseInventorySummary, String> {
-    installed_or_err()?.delete_epoch(net, sta, loc, cha, start_ms)
+    installed_or_err()?.delete_epoch(net, sta, loc, cha, start_ms)?;
+    Ok(responses_summary())
 }
 
-/// Removes every epoch from the installed store.
+/// Deletes one temporary epoch; the saved store is not touched.
+pub fn delete_temporary_response_epoch(
+    net: &str,
+    sta: &str,
+    loc: &str,
+    cha: &str,
+    start_ms: i64,
+) -> Result<ResponseInventorySummary, String> {
+    installed_temporary_or_err()?.delete_epoch(net, sta, loc, cha, start_ms)?;
+    Ok(responses_summary())
+}
+
+/// Removes every epoch from the installed saved store; the temporary ones
+/// stay.
 pub fn clear_responses() -> Result<ResponseInventorySummary, String> {
-    installed_or_err()?.clear()
+    installed_or_err()?.clear()?;
+    Ok(responses_summary())
+}
+
+/// Removes every temporary epoch; the saved store is not touched.
+pub fn clear_temporary_responses() -> Result<ResponseInventorySummary, String> {
+    installed_temporary_or_err()?.clear()?;
+    Ok(responses_summary())
+}
+
+/// Saves one temporary epoch into the saved store
+/// ([`ResponseStore::promote_epoch_into`]).
+pub fn save_temporary_response_epoch(
+    net: &str,
+    sta: &str,
+    loc: &str,
+    cha: &str,
+    start_ms: i64,
+) -> Result<ResponseInventorySummary, String> {
+    let saved = installed_or_err()?;
+    installed_temporary_or_err()?.promote_epoch_into(&saved, net, sta, loc, cha, start_ms)?;
+    Ok(responses_summary())
+}
+
+/// Saves every temporary epoch into the saved store
+/// ([`ResponseStore::promote_all_into`]).
+pub fn save_temporary_responses() -> Result<ResponseInventorySummary, String> {
+    let saved = installed_or_err()?;
+    installed_temporary_or_err()?.promote_all_into(&saved)?;
+    Ok(responses_summary())
 }

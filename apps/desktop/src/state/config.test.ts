@@ -344,6 +344,10 @@ function summary(epochs: number): ResponseInventorySummary {
     epoch_count: epochs,
     formats: epochs > 0 ? ["stationxml"] : [],
     last_import: null,
+    temporary_station_count: 0,
+    temporary_channel_count: 0,
+    temporary_epoch_count: 0,
+    temporary_last_import: null,
   }
 }
 
@@ -361,6 +365,7 @@ function epoch(sta: string): ResponseEpochEntry {
     stage_count: 1,
     sensitivity: 4.2e8,
     input_units: "M/S",
+    temporary: false,
   }
 }
 

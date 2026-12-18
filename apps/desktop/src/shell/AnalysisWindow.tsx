@@ -398,6 +398,14 @@ export function AnalysisWindow({
                     stations: String(respSummary.station_count),
                     epochs: String(respSummary.epoch_count),
                   })}
+                  {respSummary.temporary_epoch_count > 0 ? (
+                    <span data-analysis-temporary-counts className="text-accent">
+                      {" · "}
+                      {fill(t("responses.temporary_counts"), {
+                        epochs: String(respSummary.temporary_epoch_count),
+                      })}
+                    </span>
+                  ) : null}
                 </span>
               ) : null}
             </div>
@@ -1081,15 +1089,25 @@ export function AnalysisWindow({
                         <span className="font-semibold text-foreground">
                           {c.axis} · {c.nslc}
                         </span>
-                        <span
-                          className={cn(
-                            "rounded-[2px] border px-1.5 py-px text-micro",
-                            c.calibrated
-                              ? "border-ok/50 bg-ok/10 text-foreground"
-                              : "border-warn/50 bg-warn/10 text-foreground"
-                          )}
-                        >
-                          {c.status}
+                        <span className="inline-flex items-center gap-1">
+                          {c.temporary_response ? (
+                            <span
+                              data-analysis-temporary-response
+                              className="rounded-[2px] border border-accent/50 bg-accent/10 px-1.5 py-px font-sans text-micro text-foreground"
+                            >
+                              {t("responses.temporary_response")}
+                            </span>
+                          ) : null}
+                          <span
+                            className={cn(
+                              "rounded-[2px] border px-1.5 py-px text-micro",
+                              c.calibrated
+                                ? "border-ok/50 bg-ok/10 text-foreground"
+                                : "border-warn/50 bg-warn/10 text-foreground"
+                            )}
+                          >
+                            {c.status}
+                          </span>
                         </span>
                       </div>
                       {c.note ? (

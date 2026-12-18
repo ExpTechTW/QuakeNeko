@@ -3411,6 +3411,7 @@ fn pins_survive_restart() {
             SharedState::open_store(&dir).expect("open the settings"),
             ClockSpec::System,
         )
+        .expect("shared state")
     };
 
     // First run: the store holds a pin from an earlier session, and the

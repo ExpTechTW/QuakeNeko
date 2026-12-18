@@ -9,7 +9,7 @@ use qn_dsp::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::responses::{ResponseEpochSpan, ResponseLookup, lookup_response};
+use crate::responses::{ResponseEpochSpan, ResponseLookup, lookup_response_hit};
 use crate::store::ChannelStore;
 
 /// GDMS `calibrate.py` pre-calibrated MiniSEED scale (`10,000 counts = 1 gal`).
@@ -48,6 +48,9 @@ pub struct ComponentCalibrationInfo {
     pub water_level_db: f64,
     pub available_epochs: Vec<ResponseEpochSpan>,
     pub note: String,
+    /// The epoch applied is a temporary one: kept until QuakeNeko quits,
+    /// never written to the response library.
+    pub temporary_response: bool,
 }
 
 /// Full report returned to the Analysis window.
@@ -244,6 +247,7 @@ fn calibrate_component(
                 water_level_db: DEFAULT_WATER_LEVEL_DB,
                 available_epochs: Vec::new(),
                 note: "Pre-calibrated GDMS counts (÷ 10,000 -> gal)".into(),
+                temporary_response: false,
             },
         ),
         CalibrationMode::Auto => {
@@ -267,11 +271,14 @@ fn calibrate_component(
                         water_level_db: DEFAULT_WATER_LEVEL_DB,
                         available_epochs: Vec::new(),
                         note: "Pre-calibrated acceleration in gal (no deconvolution needed)".into(),
+                        temporary_response: false,
                     },
                 );
             }
             let dur = raw.len() as f64 / fs;
-            let (epoch, is_fdsn, out_of_range_spans) = match lookup_response(nslc, t_mid) {
+            let hit = lookup_response_hit(nslc, t_mid);
+            let temporary_response = hit.temporary;
+            let (epoch, is_fdsn, out_of_range_spans) = match hit.lookup {
                 ResponseLookup::Matched(ep) => (Some(ep), false, Vec::new()),
                 ResponseLookup::OutOfRange(spans) => {
                     if let Some(ep) = fdsn_paz_for(stations, nslc) {
@@ -311,6 +318,7 @@ fn calibrate_component(
                             note: format!(
                                 "Trace shorter than {MIN_DECONV_DURATION_S:.0} s ({dur:.1} s)"
                             ),
+                            temporary_response,
                         },
                     );
                 }
@@ -342,6 +350,7 @@ fn calibrate_component(
                                 water_level_db: DEFAULT_WATER_LEVEL_DB,
                                 available_epochs: out_of_range_spans,
                                 note: String::new(),
+                                temporary_response,
                             },
                         )
                     }
@@ -363,6 +372,7 @@ fn calibrate_component(
                             water_level_db: DEFAULT_WATER_LEVEL_DB,
                             available_epochs: out_of_range_spans,
                             note: err.to_string(),
+                            temporary_response,
                         },
                     ),
                 }
@@ -385,6 +395,7 @@ fn calibrate_component(
                         water_level_db: DEFAULT_WATER_LEVEL_DB,
                         available_epochs: out_of_range_spans,
                         note: "Response file found, but none covers this waveform timestamp".into(),
+                        temporary_response: false,
                     },
                 )
             } else {
@@ -406,6 +417,7 @@ fn calibrate_component(
                         water_level_db: DEFAULT_WATER_LEVEL_DB,
                         available_epochs: Vec::new(),
                         note: "No matching response found in SQLite store or FDSN".into(),
+                        temporary_response: false,
                     },
                 )
             }
@@ -537,6 +549,7 @@ pub fn analyze_channel_from_store(
         water_level_db: DEFAULT_WATER_LEVEL_DB,
         available_epochs: Vec::new(),
         note: String::new(),
+        temporary_response: false,
     };
 
     let (ns_gal, info_ns) = match aligned_ns {
@@ -615,4 +628,68 @@ pub fn analyze_channel_from_store(
         components,
         analysis,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::PoisonError;
+
+    use super::*;
+    use crate::responses::{
+        INSTALL_TEST_LOCK, ResponseOrigin, ResponseStore, install_responses,
+        install_temporary_responses, parse_stationxml_responses,
+    };
+
+    /// One `QZ.TEMP..HHZ` epoch from 2020 on with sensitivity `value`.
+    fn epoch_xml(value: f64) -> String {
+        format!(
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="QZ"><Station code="TEMP">
+    <Channel code="HHZ" locationCode="" startDate="2020-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>{value}</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S**2</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+        )
+    }
+
+    /// A temporary epoch calibrates before a saved one of the same channel,
+    /// and the component says it was a temporary one; without it the saved
+    /// one calibrates again.
+    #[test]
+    fn a_temporary_response_calibrates_first_and_is_marked() {
+        let _guard = INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let saved = ResponseStore::open_in_memory().unwrap();
+        let temporary = ResponseStore::open_temporary().unwrap();
+        install_responses(saved.clone());
+        install_temporary_responses(temporary.clone());
+        let parsed = |value, label| parse_stationxml_responses(&epoch_xml(value), label).unwrap();
+        saved
+            .insert_epochs(parsed(1000.0, "saved.xml"), ResponseOrigin::User)
+            .unwrap();
+        temporary
+            .insert_epochs(parsed(2000.0, "temp.xml"), ResponseOrigin::User)
+            .unwrap();
+
+        let nslc = Nslc::new("QZ", "TEMP", "", "HHZ");
+        let fs = 100.0;
+        let raw: Vec<f64> = (0..6000).map(|i| (f64::from(i) * 0.05).sin()).collect();
+        let t_mid = 1_700_000_000.0;
+        let calibrate =
+            || calibrate_component("UD", &nslc, &raw, fs, t_mid, CalibrationMode::Auto, &[]).1;
+
+        let info = calibrate();
+        assert!(info.temporary_response, "{info:?}");
+        assert_eq!(info.source_file, "temp.xml");
+        assert_eq!(info.sensitivity, Some(2000.0));
+
+        temporary.clear().unwrap();
+        let info = calibrate();
+        assert!(!info.temporary_response, "{info:?}");
+        assert_eq!(info.source_file, "saved.xml");
+        assert_eq!(info.sensitivity, Some(1000.0));
+    }
 }

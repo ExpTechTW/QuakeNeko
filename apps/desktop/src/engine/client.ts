@@ -368,6 +368,8 @@ export interface ChannelResponseDetails {
     source_file: string
     format: string
   }[]
+  /** `matched_db` from a temporary epoch. */
+  temporary: boolean
 }
 
 export interface ChannelEventPickInfo {
@@ -1384,11 +1386,39 @@ function mockEpochEntry(doc: unknown): ResponseEpochEntry {
     stage_count: num(d.stage_count) ?? 0,
     sensitivity: num(d.sensitivity),
     input_units: text(d.input_units),
+    temporary: false,
   }
 }
 
 function epochKey(e: ResponseEpochEntry): string {
   return `${e.net}.${e.sta}.${e.loc}.${e.cha}@${e.start_ms}`
+}
+
+/** The epochs of `list` whose codes, source or format hold every token. */
+function queryMockEpochs(
+  list: ResponseEpochEntry[],
+  filter: string,
+  limit: number
+): ResponseEpochEntry[] {
+  const tokens = filter
+    .split(/\s+/)
+    .map((t) => t.trim().toUpperCase())
+    .filter((t) => t.length > 0)
+  const rows = list.filter((e) => {
+    const text =
+      `${e.net}.${e.sta}.${e.loc}.${e.cha} ${e.source_file} ${e.format}`.toUpperCase()
+    return tokens.every((t) => text.includes(t))
+  })
+  return rows.slice(0, Math.min(Math.max(limit, 1), 500))
+}
+
+/**
+ * The mock's stand-in for reading a dropped file: a name a response file
+ * has (`RESP.*`, `*.resp`, `*.xml`) is one.
+ */
+function mockIsResponseFile(path: string): boolean {
+  const name = path.split(/[\\/]/).pop() ?? ""
+  return /^RESP\./i.test(name) || /\.(resp|xml)$/i.test(name)
 }
 
 /** A keyed section's items, by key, as JSON text. */
@@ -1886,6 +1916,10 @@ export interface ResponseImportStats {
   errors: string[]
 }
 
+/**
+ * The saved response epochs' summary. The `temporary_*` fields count the
+ * temporary epochs: kept until QuakeNeko quits, never written to disk.
+ */
 export interface ResponseInventorySummary {
   db_path: string
   station_count: number
@@ -1893,6 +1927,19 @@ export interface ResponseInventorySummary {
   epoch_count: number
   formats: string[]
   last_import: ResponseImportStats | null
+  temporary_station_count: number
+  temporary_channel_count: number
+  temporary_epoch_count: number
+  /** Counts from the most recent temporary import. */
+  temporary_last_import: ResponseImportStats | null
+}
+
+/** Dropped paths split by what the files hold (`classify_dropped_paths`). */
+export interface DroppedPaths {
+  /** Response files, also those found in dropped folders. */
+  responses: string[]
+  /** Everything else, for the waveform import. */
+  others: string[]
 }
 
 export interface ResponseEpochEntry {
@@ -1908,6 +1955,8 @@ export interface ResponseEpochEntry {
   stage_count: number
   sensitivity: number | null
   input_units: string
+  /** A temporary epoch: kept until QuakeNeko quits. */
+  temporary: boolean
 }
 
 export interface ResponseEpochSpan {
@@ -1933,6 +1982,8 @@ export interface ComponentCalibrationInfo {
   water_level_db: number
   available_epochs: ResponseEpochSpan[]
   note: string
+  /** The epoch applied is a temporary one. */
+  temporary_response: boolean
 }
 
 export interface AxisPeaks {
@@ -2174,6 +2225,34 @@ export interface EngineClient {
     startMs: number
   ): Promise<ResponseInventorySummary>
   clearResponses(): Promise<ResponseInventorySummary>
+  /** Splits dropped paths into response files and everything else. */
+  classifyDroppedPaths(paths: string[]): Promise<DroppedPaths>
+  /** Imports files as temporary epochs: until QuakeNeko quits, never saved. */
+  importTemporaryResponseFiles(
+    paths: string[]
+  ): Promise<ResponseInventorySummary>
+  queryTemporaryResponses(
+    filter?: string,
+    limit?: number
+  ): Promise<ResponseEpochEntry[]>
+  deleteTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary>
+  clearTemporaryResponses(): Promise<ResponseInventorySummary>
+  /** Moves one temporary epoch into the response library. */
+  saveTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary>
+  /** Moves every temporary epoch into the response library. */
+  saveTemporaryResponses(): Promise<ResponseInventorySummary>
   openManualWindow(opts?: ManualWindowOptions): Promise<void>
   probeHistoryRegion(
     params: HistoryRegionProbeParams
@@ -2398,6 +2477,63 @@ export class TauriEngine implements EngineClient {
     return invoke("clear_responses")
   }
 
+  classifyDroppedPaths(paths: string[]): Promise<DroppedPaths> {
+    return invoke("classify_dropped_paths", { paths })
+  }
+
+  importTemporaryResponseFiles(
+    paths: string[]
+  ): Promise<ResponseInventorySummary> {
+    return invoke("import_temporary_response_files", { paths })
+  }
+
+  queryTemporaryResponses(
+    filter?: string,
+    limit?: number
+  ): Promise<ResponseEpochEntry[]> {
+    return invoke("query_temporary_responses", { filter, limit })
+  }
+
+  deleteTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    return invoke("delete_temporary_response_epoch", {
+      net,
+      sta,
+      loc,
+      cha,
+      startMs,
+    })
+  }
+
+  clearTemporaryResponses(): Promise<ResponseInventorySummary> {
+    return invoke("clear_temporary_responses")
+  }
+
+  saveTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    return invoke("save_temporary_response_epoch", {
+      net,
+      sta,
+      loc,
+      cha,
+      startMs,
+    })
+  }
+
+  saveTemporaryResponses(): Promise<ResponseInventorySummary> {
+    return invoke("save_temporary_responses")
+  }
+
   async openManualWindow(opts?: ManualWindowOptions): Promise<void> {
     await invoke("open_manual_window", {
       tab: opts?.tab ?? null,
@@ -2519,6 +2655,9 @@ export class MockEngine implements EngineClient {
   private responseEpochs: ResponseEpochEntry[] = []
   private responsesRevision = 0
   private lastResponseImport: ResponseImportStats | null = null
+  /** The mock's temporary response epochs (the in-memory store). */
+  private temporaryEpochs: ResponseEpochEntry[] = []
+  private lastTemporaryImport: ResponseImportStats | null = null
   /** The in-memory settings store behind `config()`. */
   private configView: ConfigView = defaultConfigView()
   private configWorkspace: Record<string, unknown> = {}
@@ -3391,15 +3530,21 @@ export class MockEngine implements EngineClient {
   /** The summary of the mock's response epochs, as the store computes it. */
   private responsesSummary(): ResponseInventorySummary {
     const epochs = this.responseEpochs
+    const temporary = this.temporaryEpochs
     const channel = (e: ResponseEpochEntry) =>
       `${e.net}.${e.sta}.${e.loc}.${e.cha}`
+    const station = (e: ResponseEpochEntry) => `${e.net}.${e.sta}`
     return {
       db_path: ":memory:",
-      station_count: new Set(epochs.map((e) => `${e.net}.${e.sta}`)).size,
+      station_count: new Set(epochs.map(station)).size,
       channel_count: new Set(epochs.map(channel)).size,
       epoch_count: epochs.length,
       formats: [...new Set(epochs.map((e) => e.format))].sort(),
       last_import: this.lastResponseImport,
+      temporary_station_count: new Set(temporary.map(station)).size,
+      temporary_channel_count: new Set(temporary.map(channel)).size,
+      temporary_epoch_count: temporary.length,
+      temporary_last_import: this.lastTemporaryImport,
     }
   }
 
@@ -3473,16 +3618,7 @@ export class MockEngine implements EngineClient {
   }
 
   queryResponses(filter = "", limit = 100): Promise<ResponseEpochEntry[]> {
-    const tokens = filter
-      .split(/\s+/)
-      .map((t) => t.trim().toUpperCase())
-      .filter((t) => t.length > 0)
-    const rows = this.responseEpochs.filter((e) => {
-      const text =
-        `${e.net}.${e.sta}.${e.loc}.${e.cha} ${e.source_file} ${e.format}`.toUpperCase()
-      return tokens.every((t) => text.includes(t))
-    })
-    return Promise.resolve(rows.slice(0, Math.min(Math.max(limit, 1), 500)))
+    return Promise.resolve(queryMockEpochs(this.responseEpochs, filter, limit))
   }
 
   deleteResponseEpoch(
@@ -3509,6 +3645,115 @@ export class MockEngine implements EngineClient {
     this.responseEpochs = []
     this.lastResponseImport = null
     return Promise.resolve(this.commitResponses())
+  }
+
+  classifyDroppedPaths(paths: string[]): Promise<DroppedPaths> {
+    const clean = paths.filter((p) => p.trim().length > 0)
+    return Promise.resolve({
+      responses: clean.filter(mockIsResponseFile),
+      others: clean.filter((p) => !mockIsResponseFile(p)),
+    })
+  }
+
+  /**
+   * Stores `epochs` as temporary ones, as a temporary import of `files`
+   * files would, replacing those with the same channel and start, and
+   * announces the new summary (tests).
+   */
+  addTemporaryResponseEpochs(
+    epochs: ResponseEpochEntry[],
+    files = 1
+  ): ResponseInventorySummary {
+    let added = 0
+    let replaced = 0
+    for (const epoch of epochs) {
+      const entry = { ...epoch, temporary: true }
+      const at = this.temporaryEpochs.findIndex(
+        (e) => epochKey(e) === epochKey(entry)
+      )
+      if (at >= 0) {
+        this.temporaryEpochs[at] = entry
+        replaced += 1
+      } else {
+        this.temporaryEpochs.push(entry)
+        added += 1
+      }
+    }
+    this.lastTemporaryImport = {
+      files_scanned: files,
+      added,
+      replaced,
+      errors: [],
+    }
+    return this.commitResponses()
+  }
+
+  /** The mock parses nothing: an import scans the files and adds no epoch. */
+  importTemporaryResponseFiles(
+    paths: string[]
+  ): Promise<ResponseInventorySummary> {
+    return Promise.resolve(this.addTemporaryResponseEpochs([], paths.length))
+  }
+
+  queryTemporaryResponses(
+    filter = "",
+    limit = 100
+  ): Promise<ResponseEpochEntry[]> {
+    return Promise.resolve(queryMockEpochs(this.temporaryEpochs, filter, limit))
+  }
+
+  deleteTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    const key = `${net}.${sta}.${loc}.${cha}@${startMs}`
+    this.temporaryEpochs = this.temporaryEpochs.filter(
+      (e) => epochKey(e) !== key
+    )
+    return Promise.resolve(this.commitResponses())
+  }
+
+  clearTemporaryResponses(): Promise<ResponseInventorySummary> {
+    this.temporaryEpochs = []
+    this.lastTemporaryImport = null
+    return Promise.resolve(this.commitResponses())
+  }
+
+  /** Moves the temporary epochs `which` picks into the saved ones. */
+  private saveTemporary(
+    which: (e: ResponseEpochEntry) => boolean
+  ): ResponseInventorySummary {
+    for (const epoch of this.temporaryEpochs.filter(which)) {
+      const entry = { ...epoch, temporary: false }
+      const at = this.responseEpochs.findIndex(
+        (e) => epochKey(e) === epochKey(entry)
+      )
+      if (at >= 0) {
+        this.responseEpochs[at] = entry
+      } else {
+        this.responseEpochs.push(entry)
+      }
+    }
+    this.temporaryEpochs = this.temporaryEpochs.filter((e) => !which(e))
+    return this.commitResponses()
+  }
+
+  saveTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    const key = `${net}.${sta}.${loc}.${cha}@${startMs}`
+    return Promise.resolve(this.saveTemporary((e) => epochKey(e) === key))
+  }
+
+  saveTemporaryResponses(): Promise<ResponseInventorySummary> {
+    return Promise.resolve(this.saveTemporary(() => true))
   }
 
   openManualWindow(opts?: ManualWindowOptions): Promise<void> {

@@ -117,7 +117,7 @@ fn open_shared_state_with(
             if store.is_read_only() {
                 log::warn!("settings: the store comes from a newer QuakeNeko and is read-only");
             }
-            Ok(SharedState::new(store, clock))
+            SharedState::new(store, clock).map_err(|err| format!("settings store: {err}"))
         }
         Err(err) => {
             log::warn!(
@@ -208,8 +208,9 @@ pub fn run() {
             let events_dir = events_dir(app, mode);
             let shared =
                 open_shared_state(mode, app_data_dir.as_deref()).map_err(std::io::Error::other)?;
-            // Before any engine starts, so every one looks up the same epochs.
-            qn_engine::install_responses(shared.responses.clone());
+            // Before any engine starts, so every one looks up the same epochs,
+            // saved and temporary.
+            shared.install_responses();
             if let Some(peeked) = &startup_gpu.store
                 && shared.store.path().is_some_and(|opened| opened != peeked)
             {
@@ -427,6 +428,13 @@ pub fn run() {
             commands::responses::query_responses,
             commands::responses::delete_response_epoch,
             commands::responses::clear_responses,
+            commands::responses::classify_dropped_paths,
+            commands::responses::import_temporary_response_files,
+            commands::responses::query_temporary_responses,
+            commands::responses::delete_temporary_response_epoch,
+            commands::responses::clear_temporary_responses,
+            commands::responses::save_temporary_response_epoch,
+            commands::responses::save_temporary_responses,
             commands::windows::open_manual_window,
             commands::history::probe_history_region,
             commands::history::search_global_stations,

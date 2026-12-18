@@ -753,6 +753,7 @@ function responseEpoch(sta: string): ResponseEpochEntry {
     stage_count: 1,
     sensitivity: 4.2e8,
     input_units: "M/S",
+    temporary: false,
   }
 }
 

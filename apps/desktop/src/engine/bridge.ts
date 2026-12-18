@@ -8,6 +8,7 @@ import type {
   ConfigCommand,
   ConfigView,
   DataSourceConfig,
+  DroppedPaths,
   EngineClient,
   EngineNotice,
   EventCommand,
@@ -331,6 +332,75 @@ export class BridgeEngine implements EngineClient {
 
   async clearResponses(): Promise<ResponseInventorySummary> {
     const value = await this.request("clear_responses", {})
+    return value as ResponseInventorySummary
+  }
+
+  async classifyDroppedPaths(paths: string[]): Promise<DroppedPaths> {
+    const value = await this.request("classify_dropped_paths", { paths })
+    return value as DroppedPaths
+  }
+
+  async importTemporaryResponseFiles(
+    paths: string[]
+  ): Promise<ResponseInventorySummary> {
+    const value = await this.request("import_temporary_response_files", {
+      paths,
+    })
+    return value as ResponseInventorySummary
+  }
+
+  async queryTemporaryResponses(
+    filter?: string,
+    limit?: number
+  ): Promise<ResponseEpochEntry[]> {
+    const value = await this.request("query_temporary_responses", {
+      filter,
+      limit,
+    })
+    return value as ResponseEpochEntry[]
+  }
+
+  async deleteTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    const value = await this.request("delete_temporary_response_epoch", {
+      net,
+      sta,
+      loc,
+      cha,
+      startMs,
+    })
+    return value as ResponseInventorySummary
+  }
+
+  async clearTemporaryResponses(): Promise<ResponseInventorySummary> {
+    const value = await this.request("clear_temporary_responses", {})
+    return value as ResponseInventorySummary
+  }
+
+  async saveTemporaryResponseEpoch(
+    net: string,
+    sta: string,
+    loc: string,
+    cha: string,
+    startMs: number
+  ): Promise<ResponseInventorySummary> {
+    const value = await this.request("save_temporary_response_epoch", {
+      net,
+      sta,
+      loc,
+      cha,
+      startMs,
+    })
+    return value as ResponseInventorySummary
+  }
+
+  async saveTemporaryResponses(): Promise<ResponseInventorySummary> {
+    const value = await this.request("save_temporary_responses", {})
     return value as ResponseInventorySummary
   }
 

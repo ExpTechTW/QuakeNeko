@@ -63,12 +63,17 @@ pub use qn_report::Theme as ReportTheme;
 /// The settings database, as [`SharedState::store`] holds it.
 pub use qn_store::{Store, StoreChange, StoreError, peek};
 pub use responses::{
-    RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE, ResponseEpochEntry,
-    ResponseEpochSpan, ResponseImportStats, ResponseInventorySummary, ResponseLookup,
-    ResponseOrigin, ResponseStore, ResponsesCodec, clear_responses, delete_response_epoch,
-    has_response_at, import_response_paths, import_stationxml_str, install_responses,
-    installed_responses, lookup_response, parse_stationxml_responses, query_responses,
-    responses_summary,
+    DroppedPaths, RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE,
+    ResponseEpochEntry, ResponseEpochSpan, ResponseHit, ResponseImportStats,
+    ResponseInventorySummary, ResponseLookup, ResponseMatch, ResponseOrigin, ResponseStore,
+    ResponsesCodec, classify_dropped_paths, clear_responses, clear_temporary_responses,
+    combined_summary_with_revision, delete_response_epoch, delete_temporary_response_epoch,
+    has_response_at, import_response_paths, import_stationxml_str, import_temporary_response_paths,
+    install_responses, install_temporary_responses, installed_responses,
+    installed_temporary_responses, is_response_file, looks_like_response, lookup_in_stores,
+    lookup_response, lookup_response_hit, parse_stationxml_responses, query_responses,
+    query_temporary_responses, responses_summary, save_temporary_response_epoch,
+    save_temporary_responses,
 };
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
 pub use spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};

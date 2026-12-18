@@ -50,8 +50,9 @@ pub(crate) fn run() -> Result<(), String> {
         Some(cache),
         Some(bridge_events_dir()),
     )?);
-    // Its engine looks responses up in that memory store too.
-    qn_engine::install_responses(shell.shared.responses.clone());
+    // Its engine looks responses up in that memory store too, and in the
+    // temporary one.
+    shell.shared.install_responses();
     spawn_forwarder(&shell);
     attach_shared(&shell);
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| err.to_string())?;
@@ -348,30 +349,77 @@ fn dispatch(
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "get_responses_summary" | "import_response_files" => {
-            serde_json::to_value(shell.shared.responses.summary()).map_err(|e| e.to_string())
+            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
         }
         "pick_and_import_response_files" | "pick_and_import_response_folders" => Ok(Value::Null),
-        "query_responses" => {
+        "classify_dropped_paths" => {
+            let paths: Vec<PathBuf> = argument(args, "paths")?;
+            serde_json::to_value(qn_engine::classify_dropped_paths(&paths))
+                .map_err(|e| e.to_string())
+        }
+        "import_temporary_response_files" => {
+            let paths: Vec<PathBuf> = argument(args, "paths")?;
+            shell.shared.temporary_responses.import_paths(&paths)?;
+            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
+        }
+        "query_responses" | "query_temporary_responses" => {
             let filter: String = optional::<String>(args, "filter")?.unwrap_or_default();
             let limit: usize = optional::<usize>(args, "limit")?.unwrap_or(100);
-            let rows = shell.shared.responses.query(&filter, limit)?;
+            let store = if cmd == "query_responses" {
+                &shell.shared.responses
+            } else {
+                &shell.shared.temporary_responses
+            };
+            let rows = store.query(&filter, limit)?;
             serde_json::to_value(rows).map_err(|e| e.to_string())
         }
-        "delete_response_epoch" => {
+        "delete_response_epoch"
+        | "delete_temporary_response_epoch"
+        | "save_temporary_response_epoch" => {
             let net: String = argument(args, "net")?;
             let sta: String = argument(args, "sta")?;
             let loc: String = argument(args, "loc")?;
             let cha: String = argument(args, "cha")?;
             let start_ms: i64 = argument(args, "startMs")?;
-            let summary = shell
-                .shared
-                .responses
-                .delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
-            serde_json::to_value(summary).map_err(|e| e.to_string())
+            let shared = &shell.shared;
+            match cmd {
+                "delete_response_epoch" => {
+                    shared
+                        .responses
+                        .delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
+                }
+                "delete_temporary_response_epoch" => {
+                    shared
+                        .temporary_responses
+                        .delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
+                }
+                _ => {
+                    shared.temporary_responses.promote_epoch_into(
+                        &shared.responses,
+                        &net,
+                        &sta,
+                        &loc,
+                        &cha,
+                        start_ms,
+                    )?;
+                }
+            }
+            serde_json::to_value(shared.responses_summary()).map_err(|e| e.to_string())
         }
         "clear_responses" => {
-            let summary = shell.shared.responses.clear()?;
-            serde_json::to_value(summary).map_err(|e| e.to_string())
+            shell.shared.responses.clear()?;
+            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
+        }
+        "clear_temporary_responses" => {
+            shell.shared.temporary_responses.clear()?;
+            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
+        }
+        "save_temporary_responses" => {
+            let shared = &shell.shared;
+            shared
+                .temporary_responses
+                .promote_all_into(&shared.responses)?;
+            serde_json::to_value(shared.responses_summary()).map_err(|e| e.to_string())
         }
         "open_manual_window" => {
             Err("open_manual_window is only available in the desktop app".into())
@@ -623,6 +671,89 @@ mod tests {
             Ok(json!(1))
         );
         assert!(import(json!({})).is_err());
+        shell.shutdown();
+    }
+
+    /// The temporary response commands reach the shared temporary store as
+    /// the app's do: classify a drop, import for now, query, save one,
+    /// delete one, save all and clear, each answering both stores' summary.
+    #[test]
+    fn temporary_response_commands_reach_the_temporary_store() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let backups = BackupTokens::new();
+        let call = |cmd: &str, args: Value| dispatch(&shell, &backups, cmd, &args);
+        let dir = std::env::temp_dir().join(format!(
+            "qn-bridge-temp-responses-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let xml = |sta: &str| {
+            format!(
+                r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XQ"><Station code="{sta}">
+    <Channel code="HHZ" locationCode="" startDate="2020-01-01T00:00:00Z">
+      <Response><InstrumentSensitivity><Value>4.2E8</Value><Frequency>1.0</Frequency>
+        <InputUnits><Name>M/S</Name></InputUnits></InstrumentSensitivity></Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+            )
+        };
+        let mut paths = Vec::new();
+        for sta in ["QBA", "QBB", "QBC"] {
+            let path = dir.join(format!("{sta}.xml"));
+            std::fs::write(&path, xml(sta)).expect("write");
+            paths.push(path.display().to_string());
+        }
+        let wave = dir.join("wave.mseed");
+        std::fs::write(&wave, b"000001D QBA  00HHZXQ\x00\x01").expect("write");
+
+        let split = call(
+            "classify_dropped_paths",
+            json!({"paths": [paths[0].clone(), wave.display().to_string()]}),
+        )
+        .expect("classify");
+        assert_eq!(split["responses"], json!([paths[0].clone()]));
+        assert_eq!(split["others"], json!([wave.display().to_string()]));
+
+        let summary =
+            call("import_temporary_response_files", json!({"paths": paths})).expect("import");
+        assert_eq!(summary["temporary_epoch_count"], json!(3));
+        assert_eq!(summary["epoch_count"], json!(0));
+        assert_eq!(summary["temporary_last_import"]["added"], json!(3));
+        let rows = call("query_temporary_responses", json!({"filter": "QBA"})).expect("query");
+        assert_eq!(rows[0]["temporary"], json!(true));
+        let key = |sta: &str, start_ms: &Value| json!({"net": "XQ", "sta": sta, "loc": "", "cha": "HHZ", "startMs": start_ms});
+        let start_ms = rows[0]["start_ms"].clone();
+        let summary =
+            call("save_temporary_response_epoch", key("QBA", &start_ms)).expect("save one");
+        assert_eq!(summary["epoch_count"], json!(1));
+        assert_eq!(summary["temporary_epoch_count"], json!(2));
+        let saved = call("query_responses", json!({})).expect("query");
+        assert_eq!(saved[0]["sta"], json!("QBA"));
+        assert_eq!(saved[0]["temporary"], json!(false));
+        let summary =
+            call("delete_temporary_response_epoch", key("QBB", &start_ms)).expect("delete");
+        assert_eq!(summary["temporary_epoch_count"], json!(1));
+        let summary = call("save_temporary_responses", json!({})).expect("save all");
+        assert_eq!(summary["epoch_count"], json!(2));
+        assert_eq!(summary["temporary_epoch_count"], json!(0));
+        call(
+            "import_temporary_response_files",
+            json!({"paths": [paths[1].clone()]}),
+        )
+        .expect("import");
+        let summary = call("clear_temporary_responses", json!({})).expect("clear");
+        assert_eq!(summary["temporary_epoch_count"], json!(0));
+        assert_eq!(summary["epoch_count"], json!(2), "the saved epochs stay");
+        assert_eq!(
+            call("get_responses_summary", json!({})).expect("summary"),
+            summary
+        );
+        assert!(call("save_temporary_response_epoch", json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
         shell.shutdown();
     }
 

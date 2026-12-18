@@ -505,6 +505,9 @@ pub struct ChannelResponseDetails {
     pub poles_count: usize,
     pub normalization_a0: Option<f64>,
     pub available_epochs: Vec<crate::responses::ResponseEpochSpan>,
+    /// `matched_db` from a temporary epoch: kept until QuakeNeko quits,
+    /// never written to the response library.
+    pub temporary: bool,
 }
 
 /// One pick on this station in the current workspace event.
