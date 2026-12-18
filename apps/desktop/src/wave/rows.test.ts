@@ -494,6 +494,37 @@ it("classifies live and manual row indicator states", () => {
       false
     )
   ).toEqual({ noData: false, hasGaps: true })
+  // A triggered record inside a wider window: before its first sample and
+  // after its last are outside the record, not gaps.
+  expect(
+    rowCoverageFlags(
+      {
+        coverage: [
+          { state: "empty", t0: 0, t1: 40 },
+          { state: "held", t0: 40, t1: 400 },
+          { state: "unknown", t0: 400, t1: 510 },
+        ],
+        count: 36000,
+        rate: 100,
+      },
+      false
+    )
+  ).toEqual({ noData: false, hasGaps: false })
+  expect(
+    rowCoverageFlags(
+      {
+        coverage: [
+          { state: "empty", t0: 0, t1: 40 },
+          { state: "held", t0: 40, t1: 200 },
+          { state: "loading", t0: 200, t1: 260 },
+          { state: "held", t0: 260, t1: 400 },
+        ],
+        count: 30000,
+        rate: 100,
+      },
+      false
+    )
+  ).toEqual({ noData: false, hasGaps: true })
   expect(
     rowCoverageFlags(
       {

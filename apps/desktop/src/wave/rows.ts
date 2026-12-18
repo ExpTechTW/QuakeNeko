@@ -585,27 +585,44 @@ export function channelHasComplete3c(
   return false
 }
 
-/** Summarizes whether a rendered frame row has no data or gaps/incomplete coverage. */
+/**
+ * Summarizes whether a rendered frame row has no data or gaps/incomplete
+ * coverage. A gap is missing data between two held spans, or a fetch that
+ * failed or is still loading. What lies before the first held sample or
+ * after the last one is outside the record, not a gap: triggered records
+ * (JMA strong-motion CSV, event files) start and end at their own times.
+ */
 export function rowCoverageFlags(
   row: Pick<Row, "coverage" | "count" | "rate">,
   readFailed: boolean
 ): { noData: boolean; hasGaps: boolean } {
-  const heldCount = row.coverage.filter((s) => s.state === "held").length
+  const held = row.coverage.filter((s) => s.state === "held")
   const noData =
     readFailed ||
     (row.coverage.length > 0
-      ? heldCount === 0 && row.count === 0
+      ? held.length === 0 && row.count === 0
       : row.count === 0 && (!Number.isFinite(row.rate) || row.rate <= 0))
   if (noData) {
     return { noData: true, hasGaps: false }
   }
+  const first = held.length > 0 ? Math.min(...held.map((s) => s.t0)) : NaN
+  const last = held.length > 0 ? Math.max(...held.map((s) => s.t1)) : NaN
+  const spans = [...held].sort((a, b) => a.t0 - b.t0)
+  const sampleS =
+    Number.isFinite(row.rate) && row.rate > 0 ? 1.5 / row.rate : 0.05
+  const split = spans.some(
+    (s, i) => i > 0 && s.t0 - (spans[i - 1]?.t1 ?? s.t0) > sampleS
+  )
   const hasGaps =
-    heldCount > 1 ||
+    split ||
     row.coverage.some(
       (s) =>
         s.state === "failed" ||
         s.state === "loading" ||
-        ((s.state === "empty" || s.state === "unknown") && s.t1 - s.t0 > 5)
+        ((s.state === "empty" || s.state === "unknown") &&
+          s.t1 - s.t0 > 5 &&
+          s.t0 >= first &&
+          s.t1 <= last)
     )
   return { noData: false, hasGaps }
 }
