@@ -257,7 +257,7 @@ export interface WorkspaceEvent {
   lon: number | null
   depth_km: number | null
   /** ML when measured, else the preferred magnitude. */
-  magnitude: { value: number; type: string } | null
+  magnitude: HeadlineMagnitude | null
   quality: string | null
   n_picks: number
   n_stations: number
@@ -278,6 +278,33 @@ export interface MessageView {
   args: Record<string, string>
 }
 
+/**
+ * Why a magnitude is only a lower bound: the Brune spectral Mw reached 6.0
+ * (`spectral_saturation`), the fitted Mw corner frequency is at most twice
+ * the lowest usable frequency (`corner_below_band`), the 3 s P-window Pd
+ * saturates at Mpd 6.0 (`pd_saturation`), Wood-Anderson ML / ML* saturate
+ * at 6.5 (`ml_saturation`).
+ */
+export type MagnitudeBoundReason =
+  | "spectral_saturation"
+  | "corner_below_band"
+  | "pd_saturation"
+  | "ml_saturation"
+
+/**
+ * An event's one magnitude (ML when measured, else the preferred one), as
+ * the event list, the monitor and the role chip show it.
+ */
+export interface HeadlineMagnitude {
+  value: number
+  type: string
+  /**
+   * The method saturates here: the true magnitude may be larger (`≥6.6`).
+   * Always sent by the engine; absent (false) in older payloads.
+   */
+  lower_bound?: boolean
+}
+
 export interface FocalPlaneView {
   strike: number
   dip: number
@@ -286,6 +313,11 @@ export interface FocalPlaneView {
 
 export interface MagnitudeDiagnosticView {
   mag_type: string
+  /**
+   * `no_response`, `too_few_stations`, … ; `out_of_range` (detail: the
+   * distance limit, `≤150 km`), `saturated` (Md only; detail `above_limit`
+   * or `record_limited`).
+   */
   reason: string
   detail?: string | null
   n_valid: number
@@ -603,6 +635,18 @@ export interface EventView {
     n_used: number
     /** Deduplicated `NET.STA` codes of stations used in this magnitude. */
     stations?: string[]
+    /**
+     * The value is a lower bound: the method saturates, the true magnitude
+     * may be larger. Always sent by the engine; absent in older payloads.
+     */
+    lower_bound?: boolean
+    /**
+     * ML / ML* only: the epicentre is outside the region the scale was
+     * calibrated on (Taiwan), so the value is indicative only.
+     */
+    out_of_region?: boolean
+    /** Why `lower_bound` is set; null (or absent) otherwise. */
+    bound_reason?: MagnitudeBoundReason | null
   }[]
   /** Diagnostics explaining why uncomputed magnitudes could not be determined. */
   magnitude_diagnostics?: MagnitudeDiagnosticView[]
@@ -1929,7 +1973,7 @@ export interface AutoEventItem {
     quality: string | null
   }
   /** ML when measured, else the preferred magnitude. */
-  magnitude: { value: number; type: string } | null
+  magnitude: HeadlineMagnitude | null
   picks: number
   stations: number
   /** A place name when the engine has one; the page falls back to lat/lon. */
@@ -4702,7 +4746,11 @@ export function currentEventItem(
     depth_km: located ? origin.depth_km : null,
     magnitude:
       chosen?.value != null
-        ? { value: chosen.value, type: chosen.mag_type }
+        ? {
+            value: chosen.value,
+            type: chosen.mag_type,
+            lower_bound: chosen.lower_bound === true,
+          }
         : null,
     quality: located && origin.quality !== "" ? origin.quality : null,
     n_picks: view.picks.length,
@@ -4966,6 +5014,7 @@ function summaryDetail(item: WorkspaceEvent): EventDetail {
             value: item.magnitude.value,
             uncertainty: null,
             n_used: 0,
+            lower_bound: item.magnitude.lower_bound === true,
           },
         ]
       : [],

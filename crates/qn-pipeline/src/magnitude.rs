@@ -10,8 +10,50 @@ use std::borrow::Cow;
 
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
-pub use qn_magnitude::MagnitudeDiagnostic;
+pub use qn_magnitude::{BoundReason, MagnitudeDiagnostic, MagnitudeQualifier};
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
+
+use crate::assoc::AssocConfig;
+
+/// Whether an epicentre lies in the region the Taiwan ML scales (Shin 1993,
+/// Guan 2020) were calibrated for: the Taiwan box of the association grid
+/// ([`AssocConfig::default`], 21–26.5° N, 118.5–124.5° E), edges included.
+/// Outside it ML and ML* are only indicative.
+pub fn in_calibration_region(lat: f64, lon: f64) -> bool {
+    let b = AssocConfig::default();
+    (b.lat_min..=b.lat_max).contains(&lat) && (b.lon_min..=b.lon_max).contains(&lon)
+}
+
+/// The flags of `magnitudes` that can be told from their values alone
+/// ([`qn_magnitude::qualify_value`]): for magnitudes whose measurements are
+/// gone (read from a file, or from the monitor). `epicentre` (lat, lon)
+/// decides the region note (none without one). Flagged magnitudes only.
+pub fn value_qualifiers(
+    magnitudes: &[Magnitude],
+    epicentre: Option<(f64, f64)>,
+    cfg: &MagnitudeConfig,
+) -> Vec<MagnitudeQualifier> {
+    let in_region = epicentre.is_none_or(|(lat, lon)| in_calibration_region(lat, lon));
+    magnitudes
+        .iter()
+        .map(|m| qn_magnitude::qualify_value(m.mag_type, m.value, cfg, in_region))
+        .filter(MagnitudeQualifier::is_flagged)
+        .collect()
+}
+
+/// What [`compute_magnitudes_full`] measured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MagnitudeOutcome {
+    /// The network magnitudes that could be determined.
+    pub magnitudes: Vec<Magnitude>,
+    /// Why each configured magnitude that is missing is missing.
+    pub diagnostics: Vec<MagnitudeDiagnostic>,
+    /// The saturation and region flags of `magnitudes` (flagged ones only;
+    /// [`MagnitudeReport::qualifiers`]).
+    pub qualifiers: Vec<MagnitudeQualifier>,
+    /// The CMT solution, when `Mw*` succeeded.
+    pub cmt: Option<CmtSolution>,
+}
 
 /// Filters out traces with a basic waveform QC fault (per-channel or when all
 /// vertical channels on a station have one): `traces` themselves when none
@@ -126,8 +168,9 @@ pub(crate) fn magnitudes_of_clean(
 }
 
 /// Computes every configured magnitude, diagnostics for any magnitude that
-/// could not be determined, and optional CMT (`Mw*`), automatically excluding
-/// stations that fail basic waveform QC.
+/// could not be determined, their saturation and region flags (the region
+/// from the event's epicentre, [`in_calibration_region`]), and optional CMT
+/// (`Mw*`), automatically excluding stations that fail basic waveform QC.
 pub fn compute_magnitudes_full(
     event: &Event,
     stations: &[Station],
@@ -136,11 +179,7 @@ pub fn compute_magnitudes_full(
     others: &[Hypocenter],
     cfg: &MagnitudeConfig,
     gf_store: Option<&GfStore>,
-) -> (
-    Vec<Magnitude>,
-    Vec<MagnitudeDiagnostic>,
-    Option<CmtSolution>,
-) {
+) -> MagnitudeOutcome {
     let clean = qc_clean_traces(traces);
     let input = MagnitudeInput {
         event,
@@ -151,8 +190,16 @@ pub fn compute_magnitudes_full(
     };
     let report = qn_magnitude::compute_report_with_cmt(&input, cfg, gf_store);
     let diagnostics = report.diagnostics(cfg, gf_store.is_some(), !clean.is_empty());
-    let cmt = report.cmt_solution();
-    (report.magnitudes(), diagnostics, cmt)
+    let in_region = event
+        .origin
+        .as_ref()
+        .is_none_or(|o| in_calibration_region(o.hypo.lat, o.hypo.lon));
+    MagnitudeOutcome {
+        magnitudes: report.magnitudes(),
+        diagnostics,
+        qualifiers: report.qualifiers(cfg, in_region),
+        cmt: report.cmt_solution(),
+    }
 }
 
 #[cfg(test)]
@@ -249,17 +296,20 @@ mod tests {
         assert_eq!(other_hypocenters(&c, [&a]).len(), 1);
     }
 
-    /// A synthetic Wood-Anderson-sized S burst on both horizontals of three
-    /// stations gives an ML; without an origin, nothing.
-    #[test]
-    fn ml_from_synthetic_records() {
+    /// A Wood-Anderson-sized S burst on both horizontals of three stations
+    /// 0.1–0.3° east of an event at `lat`, `lon0`.
+    fn synthetic_records(lat: f64, lon0: f64) -> (Event, Vec<Station>, Vec<Trace>) {
         let t0 = 1_000_000.0;
-        let mut e = ev(t0, 23.5);
+        let mut e = ev(t0, lat);
+        if let Some(o) = e.origin.as_mut() {
+            o.hypo.lon = lon0;
+        }
         let mut stations = Vec::new();
         let mut traces = Vec::new();
-        for (k, lon) in [121.1, 121.2, 121.3].iter().enumerate() {
+        for (k, dlon) in [0.1, 0.2, 0.3].iter().enumerate() {
+            let lon = lon0 + dlon;
             let sta = format!("S{k}");
-            let mut st = Station::new("TW", &sta, 23.5, *lon, 0.0);
+            let mut st = Station::new("TW", &sta, lat, lon, 0.0);
             for cha in ["HHZ", "HHN", "HHE"] {
                 st.channels.push(ChannelInfo {
                     cha: cha.into(),
@@ -268,7 +318,7 @@ mod tests {
                     units: ResponseUnits::Velocity,
                     ..Default::default()
                 });
-                let d = qn_core::geo::distance_km(23.5, 121.0, 23.5, *lon);
+                let d = qn_core::geo::distance_km(lat, lon0, lat, lon);
                 let ts = d.hypot(10.0) / 3.5;
                 let data: Vec<f32> = (0..12000)
                     .map(|i| {
@@ -296,12 +346,24 @@ mod tests {
             ));
             stations.push(st);
         }
-        let cfg = MagnitudeConfig {
+        (e, stations, traces)
+    }
+
+    fn ml_only() -> MagnitudeConfig {
+        MagnitudeConfig {
             mw: None,
             mpd: None,
             md: None,
             ..MagnitudeConfig::default()
-        };
+        }
+    }
+
+    /// A synthetic Wood-Anderson-sized S burst on both horizontals of three
+    /// stations gives an ML; without an origin, nothing.
+    #[test]
+    fn ml_from_synthetic_records() {
+        let (e, stations, traces) = synthetic_records(23.5, 121.0);
+        let cfg = ml_only();
         let mags = compute_magnitudes(&e, &stations, &traces, None, &[], &cfg);
         let ml = mags
             .iter()
@@ -315,5 +377,85 @@ mod tests {
         assert!(
             compute_magnitudes(&Event::default(), &stations, &traces, None, &[], &cfg).is_empty()
         );
+    }
+
+    /// The full outcome carries the same magnitudes as
+    /// [`compute_magnitudes`], and flags ML and ML* out of region for an
+    /// epicentre off Hokkaido (the 2026-12-18 M7.1); none in Taiwan.
+    #[test]
+    fn full_outcome_flags_taiwan_scales_outside_taiwan() {
+        let cfg = ml_only();
+        let (e, stations, traces) = synthetic_records(23.5, 121.0);
+        let full = compute_magnitudes_full(&e, &stations, &traces, None, &[], &cfg, None);
+        assert_eq!(
+            full.magnitudes,
+            compute_magnitudes(&e, &stations, &traces, None, &[], &cfg)
+        );
+        assert!(!full.magnitudes.is_empty());
+        assert!(full.qualifiers.is_empty(), "{:?}", full.qualifiers);
+        let (e, stations, traces) = synthetic_records(43.56, 146.49);
+        let full = compute_magnitudes_full(&e, &stations, &traces, None, &[], &cfg, None);
+        let types: Vec<&str> = full
+            .qualifiers
+            .iter()
+            .map(|q| q.mag_type.as_str())
+            .collect();
+        assert_eq!(types, ["ML", "ML*"]);
+        assert!(
+            full.qualifiers
+                .iter()
+                .all(|q| q.out_of_region && !q.lower_bound)
+        );
+        // The same flags from the values alone.
+        assert_eq!(
+            value_qualifiers(&full.magnitudes, Some((43.56, 146.49)), &cfg),
+            full.qualifiers
+        );
+        assert!(value_qualifiers(&full.magnitudes, None, &cfg).is_empty());
+    }
+
+    /// The Taiwan box of the association grid, edges included.
+    #[test]
+    fn calibration_region_is_the_taiwan_box() {
+        assert!(in_calibration_region(23.5, 121.0));
+        assert!(in_calibration_region(21.0, 118.5));
+        assert!(in_calibration_region(26.5, 124.5));
+        assert!(!in_calibration_region(43.56, 146.49));
+        assert!(!in_calibration_region(22.0, 124.6));
+        assert!(!in_calibration_region(20.9, 121.0));
+        assert!(!in_calibration_region(f64::NAN, 121.0));
+    }
+
+    /// Value rules: Mpd 6.30 and Mw 6.58 are lower bounds, Md and Mw* carry
+    /// none; nothing is flagged below the limits.
+    #[test]
+    fn value_qualifiers_flag_saturated_values() {
+        let cfg = MagnitudeConfig::default();
+        let mag = |t: MagType, v: f64| Magnitude {
+            mag_type: t,
+            value: v,
+            uncertainty: f64::NAN,
+            station_magnitudes: vec![],
+        };
+        let mags = [
+            mag(MagType::Mw, 6.58),
+            mag(MagType::Mpd, 6.30),
+            mag(MagType::Md, 4.4),
+            mag(MagType::MwStar, 7.0),
+            mag(MagType::ML, 4.0),
+        ];
+        let q = value_qualifiers(&mags, Some((23.5, 121.0)), &cfg);
+        let got: Vec<(&str, Option<BoundReason>)> = q
+            .iter()
+            .map(|q| (q.mag_type.as_str(), q.bound_reason))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Mw", Some(BoundReason::SpectralSaturation)),
+                ("Mpd", Some(BoundReason::PdSaturation))
+            ]
+        );
+        assert!(value_qualifiers(&mags[2..], Some((23.5, 121.0)), &cfg).is_empty());
     }
 }

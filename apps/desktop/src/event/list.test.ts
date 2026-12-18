@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest"
 
 import type { PickItem, WorkspaceEvent } from "@/engine/client.ts"
+import { translate } from "@/i18n/index.ts"
 import {
   dirtyNumbers,
   eventChips,
   eventFocusWindow,
   eventListRows,
   locatedEventRows,
+  magnitudeRowTitle,
   unassociatedRows,
 } from "./list.ts"
+
+const tw = (key: string) => translate("zh-TW", key)
 
 function item(extra: Partial<WorkspaceEvent> = {}): WorkspaceEvent {
   return {
@@ -129,10 +133,55 @@ describe("eventListRows", () => {
       time: null,
       magnitude: "—",
       magnitudeTitle: null,
+      magnitudeLowerBound: false,
       depth: "—",
       quality: "—",
       chips: ["unlocated"],
     })
+    expect(magnitudeRowTitle(row!, tw)).toBeNull()
+  })
+
+  it("glues ≥ to a lower-bound magnitude and says why in the tooltip", () => {
+    const [bound, plain, legacy] = eventListRows({
+      current_id: "e1",
+      events: [
+        item({
+          id: "e1",
+          number: 1,
+          located: true,
+          magnitude: { value: 6.58, type: "Mw", lower_bound: true },
+        }),
+        item({
+          id: "e2",
+          number: 2,
+          located: true,
+          magnitude: { value: 6.58, type: "Mw", lower_bound: false },
+        }),
+        // An older payload without the flag.
+        item({
+          id: "e3",
+          number: 3,
+          located: true,
+          magnitude: { value: 6.58, type: "Mw" },
+        }),
+      ],
+    })
+    expect(bound).toMatchObject({
+      magnitude: "Mw ≥6.6",
+      magnitudeTitle: "Mw ≥6.58",
+      magnitudeLowerBound: true,
+    })
+    expect(magnitudeRowTitle(bound!, tw)).toBe(
+      "Mw ≥6.58\n下限值：此規模在大地震時會飽和，實際規模可能更大"
+    )
+    for (const row of [plain, legacy]) {
+      expect(row).toMatchObject({
+        magnitude: "Mw 6.6",
+        magnitudeTitle: "Mw 6.58",
+        magnitudeLowerBound: false,
+      })
+      expect(magnitudeRowTitle(row!, tw)).toBe("Mw 6.58")
+    }
   })
 })
 

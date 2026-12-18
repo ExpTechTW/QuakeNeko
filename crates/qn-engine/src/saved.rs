@@ -4,7 +4,10 @@
 //! top-level object, `session`, holding what the event file format has no
 //! place for: the catalogue reference, the event it was reviewed from
 //! (`source`, `{"kind": "auto", "id": …}`), the scope, the theoretical
-//! arrivals and the stale flags. Readers of the plain format ignore it, and
+//! arrivals, the stale flags and the magnitudes' saturation and region flags
+//! (`magnitude_qualifiers`, `[{"mag_type": "Mw", "lower_bound": true,
+//! "bound_reason": "spectral_saturation", "out_of_region": false}]`; the
+//! magnitudes themselves stay numbers). Readers of the plain format ignore it, and
 //! files without it (written by `qn-pipeline` directly) still open.
 //!
 //! Files are named `YYYYMMDDTHHMMSSZ_<id>.json`. Only a plain file name inside
@@ -19,6 +22,7 @@ use serde_json::Value;
 
 use crate::event::{EventSource, Reference, SavedState, Scope};
 use crate::frame::ArrivalMark;
+use qn_pipeline::magnitude::MagnitudeQualifier;
 
 /// Top-level key of the extra object in a saved event.
 const SESSION_KEY: &str = "session";
@@ -99,6 +103,10 @@ struct SessionFile {
     origin_stale: bool,
     #[serde(default)]
     magnitudes_stale: bool,
+    /// Read on its own ([`qualifiers_of`]): flags that do not parse are no
+    /// flags, not a broken session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    magnitude_qualifiers: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +143,10 @@ pub fn encode(event: &Event, state: &SavedState) -> Result<String, String> {
         fallback_1d: state.fallback_1d,
         origin_stale: state.origin_stale,
         magnitudes_stale: state.magnitudes_stale,
+        magnitude_qualifiers: (!state.magnitude_qualifiers.is_empty())
+            .then(|| serde_json::to_value(&state.magnitude_qualifiers))
+            .transpose()
+            .map_err(|err| err.to_string())?,
     };
     let Value::Object(map) = &mut doc else {
         return Err("event document is not an object".into());
@@ -178,8 +190,17 @@ pub fn decode(text: &str) -> Result<(Event, SavedState), String> {
         fallback_1d: session.fallback_1d,
         origin_stale: session.origin_stale,
         magnitudes_stale: session.magnitudes_stale,
+        magnitude_qualifiers: qualifiers_of(session.magnitude_qualifiers),
     };
     Ok((event, state))
+}
+
+/// The `magnitude_qualifiers` of a session: empty when absent or not a list
+/// of flags this build reads.
+fn qualifiers_of(value: Option<Value>) -> Vec<MagnitudeQualifier> {
+    value
+        .and_then(|value| serde_json::from_value::<Vec<MagnitudeQualifier>>(value).ok())
+        .unwrap_or_default()
 }
 
 /// The `source` of a session: `None` when absent, or when it is not a
@@ -435,6 +456,11 @@ mod tests {
             fallback_1d: true,
             origin_stale: true,
             magnitudes_stale: false,
+            magnitude_qualifiers: vec![MagnitudeQualifier::new(
+                MagType::Mw,
+                Some(qn_pipeline::magnitude::BoundReason::CornerBelowBand),
+                false,
+            )],
         }
     }
 
@@ -456,6 +482,27 @@ mod tests {
         assert_eq!(back.origin.as_ref().unwrap().hypo.time, 1_000.0);
         assert!(back.origin.as_ref().unwrap().rms.is_nan());
         assert_eq!(saved, state());
+        // The flags are their own field; the magnitudes stay numbers.
+        assert_eq!(
+            doc["session"]["magnitude_qualifiers"],
+            serde_json::json!([{
+                "mag_type": "Mw",
+                "lower_bound": true,
+                "bound_reason": "corner_below_band",
+                "out_of_region": false
+            }])
+        );
+        assert!(doc["events"][0]["magnitudes"][0]["value"].is_number());
+        // None are not written; flags that do not parse are none.
+        let bare = SavedState {
+            magnitude_qualifiers: Vec::new(),
+            ..state()
+        };
+        let text = encode(&event, &bare).unwrap();
+        let mut doc: Value = serde_json::from_str(&text).unwrap();
+        assert!(doc["session"].get("magnitude_qualifiers").is_none());
+        doc["session"]["magnitude_qualifiers"] = serde_json::json!("lower");
+        assert_eq!(decode(&doc.to_string()).unwrap().1, bare);
         // The plain reader still reads it.
         let plain = qn_pipeline::event_json::event_from_json(&text).unwrap();
         assert_eq!(plain.picks, event.picks);

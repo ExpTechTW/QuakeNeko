@@ -9,71 +9,18 @@ import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Beachball } from "./Beachball.tsx"
 import { StaleBanner } from "./controls.tsx"
 import { fixed, preferredMagnitude } from "./format.ts"
-import { staleBanners, type Translate } from "./panel.ts"
+import {
+  magnitudeDiagnosticText,
+  magnitudeNotes,
+  magnitudeOutOfRegion,
+  magnitudeValueText,
+  magnitudeValueTip,
+  staleBanners,
+  type Translate,
+} from "./panel.ts"
 
 const CANONICAL_MAG_TYPES = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md"] as const
 const CMT_COMP_LABELS = ["N", "E", "Z"] as const
-
-function diagnosticReason(
-  diag: MagnitudeDiagnosticView | undefined,
-  t: Translate
-): string {
-  if (!diag) {
-    return t("event.mag_reason_unavailable")
-  }
-  switch (diag.reason) {
-    case "no_origin":
-      return t("event.cmt_reason_no_origin")
-    case "no_response":
-      return t("event.mag_reason_no_response")
-    case "missing_horizontal":
-      return t("event.mag_reason_missing_horizontal")
-    case "missing_broadband_3c":
-    case "no_broadband":
-      return t("event.mag_reason_missing_broadband_3c")
-    case "no_p_picks":
-      return t("event.mag_reason_no_p_picks")
-    case "insufficient_waveform":
-    case "insufficient_window":
-      return t("event.mag_reason_insufficient_waveform")
-    case "out_of_range":
-      return diag.detail
-        ? fill(t("event.cmt_reason_out_of_range_detail"), {
-            range: diag.detail,
-          })
-        : t("event.cmt_reason_out_of_range")
-    case "clipped":
-      return t("event.mag_reason_clipped")
-    case "low_snr":
-      return diag.detail
-        ? fill(t("event.cmt_reason_low_snr_detail"), {
-            band: diag.detail,
-            n: String(diag.n_valid),
-            min: String(diag.min_stations),
-          })
-        : t("event.mag_reason_low_snr")
-    case "no_gf":
-      return t("event.mag_reason_no_gf")
-    case "quality_failed":
-    case "inversion_failed":
-      return t("event.mag_reason_quality_failed")
-    case "mag_disagreement":
-      return diag.detail
-        ? fill(t("event.cmt_reason_mag_disagreement_detail"), {
-            detail: diag.detail,
-          })
-        : t("event.cmt_reason_mag_disagreement")
-    case "no_waveforms":
-      return t("event.mag_reason_no_waveforms")
-    case "too_few_stations":
-      return fill(t("event.mag_reason_too_few_stations"), {
-        n: String(diag.n_valid),
-        min: String(diag.min_stations),
-      })
-    default:
-      return t("event.mag_reason_unavailable")
-  }
-}
 
 function cmtUnavailableReason(event: EventView, t: Translate): string {
   if (!event.origin) {
@@ -83,7 +30,7 @@ function cmtUnavailableReason(event: EventView, t: Translate): string {
     (d) => d.mag_type === "Mw*"
   )
   if (diag) {
-    return diagnosticReason(diag, t)
+    return magnitudeDiagnosticText(diag, t)
   }
   return t("event.cmt_reason_not_run")
 }
@@ -132,6 +79,7 @@ export function MagnitudeCard({
 
   const hasMd = magByType.has("Md")
   const missingResponse = diagnostics.some((d) => d.reason === "no_response")
+  const notes = magnitudeNotes(event.magnitudes)
 
   return (
     <section className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5">
@@ -184,9 +132,7 @@ export function MagnitudeCard({
                   )}
                 >
                   <td className="truncate">{magnitude.mag_type}</td>
-                  <td className="truncate text-right">
-                    {fixed(magnitude.value, 2)}
-                  </td>
+                  <MagnitudeValue magnitude={magnitude} t={t} />
                   <td className="truncate text-right text-muted-foreground">
                     {fixed(magnitude.uncertainty, 2)}
                   </td>
@@ -196,7 +142,7 @@ export function MagnitudeCard({
                 </tr>
               )
             }
-            const reason = diagnosticReason(diagByType.get(magType), t)
+            const reason = magnitudeDiagnosticText(diagByType.get(magType), t)
             return (
               <tr
                 key={magType}
@@ -228,9 +174,7 @@ export function MagnitudeCard({
                 )}
               >
                 <td className="truncate">{magnitude.mag_type}</td>
-                <td className="truncate text-right">
-                  {fixed(magnitude.value, 2)}
-                </td>
+                <MagnitudeValue magnitude={magnitude} t={t} />
                 <td className="truncate text-right text-muted-foreground">
                   {fixed(magnitude.uncertainty, 2)}
                 </td>
@@ -242,12 +186,54 @@ export function MagnitudeCard({
           })}
         </tbody>
       </table>
+      {notes.lowerBound ? (
+        <p
+          data-magnitude-note="lower-bound"
+          className="text-micro leading-snug text-muted-foreground"
+        >
+          {t("event.mag_lower_bound_note")}
+        </p>
+      ) : null}
+      {notes.outOfRegion ? (
+        <p
+          data-magnitude-note="out-of-region"
+          className="text-micro leading-snug text-warn"
+        >
+          {t("event.mag_out_of_region")}
+        </p>
+      ) : null}
       {hasMd && missingResponse ? (
         <p className="text-micro leading-snug text-muted-foreground">
           {t("event.mag_md_note")}
         </p>
       ) : null}
     </section>
+  )
+}
+
+/**
+ * A magnitude's value cell, two decimals: `≥6.58` for a lower bound, its
+ * tooltip saying why; an ML / ML* outside its calibration region is marked
+ * and says so.
+ */
+function MagnitudeValue({
+  magnitude,
+  t,
+}: {
+  magnitude: EventView["magnitudes"][number]
+  t: Translate
+}) {
+  const tip = magnitudeValueTip(magnitude, t)
+  const outOfRegion = magnitudeOutOfRegion(magnitude)
+  return (
+    <td
+      data-lower-bound={magnitude.lower_bound === true ? "true" : undefined}
+      data-out-of-region={outOfRegion ? "true" : undefined}
+      title={tip ?? undefined}
+      className={cn("truncate text-right", outOfRegion && "text-warn")}
+    >
+      {magnitudeValueText(magnitude)}
+    </td>
   )
 }
 

@@ -1,5 +1,6 @@
 import type {
   EventView,
+  HeadlineMagnitude,
   HistoryView,
   MseedLoadedView,
 } from "@/engine/client.ts"
@@ -33,19 +34,30 @@ export function windowNumber(label: string | null): number | null {
 /**
  * The current event's magnitude: its row's (ML when measured, else the
  * preferred one), else the preferred of its magnitudes; null without one.
+ * `lower_bound`: the method saturates, the true magnitude may be larger.
  */
 export function currentMagnitude(
   event: Pick<EventView, "events" | "current_id" | "magnitudes"> | null
-): { value: number; type: string } | null {
+): Required<HeadlineMagnitude> | null {
   if (event === null) {
     return null
   }
   const row = event.events.find((item) => item.id === event.current_id)
   if (row?.magnitude && Number.isFinite(row.magnitude.value)) {
-    return row.magnitude
+    return {
+      value: row.magnitude.value,
+      type: row.magnitude.type,
+      lower_bound: row.magnitude.lower_bound === true,
+    }
   }
   const preferred = preferredMagnitude(event.magnitudes)
-  return preferred ? { value: preferred.value, type: preferred.mag_type } : null
+  return preferred
+    ? {
+        value: preferred.value,
+        type: preferred.mag_type,
+        lower_bound: preferred.lower_bound === true,
+      }
+    : null
 }
 
 /** The desk has edits not saved: the current event or any other one. */
@@ -60,8 +72,10 @@ export function deskDirty(
 export interface RoleChipView {
   /** `審閱 #1`, or `審閱` when the window's number is unknown. */
   role: string
-  /** `ML 3.4`, or null without a magnitude. */
+  /** `ML 3.4` (`Mw ≥6.6` for a lower bound), or null without a magnitude. */
   magnitude: string | null
+  /** The magnitude shown is a lower bound: the method saturates. */
+  lowerBound: boolean
   /**
    * The magnitude is the catalogue reference's (a catalogue hand-off), not
    * one of the desk's events.
@@ -93,7 +107,7 @@ function shown(
 export function roleChipView(
   input: {
     number: number | null
-    magnitude: { value: number; type: string } | null
+    magnitude: HeadlineMagnitude | null
     /** The catalogue reference's magnitude, when the desk keeps one. */
     reference?: { value: number | null; type: string | null } | null
     dirty: boolean
@@ -106,12 +120,23 @@ export function roleChipView(
   const reference =
     own === null && shown(input.reference) ? input.reference : null
   const pick = own ?? reference
-  const magnitude = pick ? magnitudeLabel(pick.value, pick.type) : null
+  // The catalogue's magnitude carries no bound: only the desk's own can.
+  const lowerBound = own?.lower_bound === true
+  const magnitude = pick
+    ? magnitudeLabel(pick.value, pick.type, lowerBound)
+    : null
   const unsaved = input.dirty ? t("eventpanel.unsaved") : null
   const text = [role, magnitude, unsaved === null ? null : `● ${unsaved}`]
     .filter((part) => part !== null)
     .join(" ")
-  return { role, magnitude, fromReference: reference !== null, unsaved, text }
+  return {
+    role,
+    magnitude,
+    lowerBound,
+    fromReference: reference !== null,
+    unsaved,
+    text,
+  }
 }
 
 /**

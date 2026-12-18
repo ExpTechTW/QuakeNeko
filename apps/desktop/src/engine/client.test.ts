@@ -706,7 +706,13 @@ it("selects events and keeps each event's fields across the switch", async () =>
     quality: "C",
   })
   expect(view.magnitudes).toEqual([
-    { mag_type: "ML", value: 2.4, uncertainty: null, n_used: 0 },
+    {
+      mag_type: "ML",
+      value: 2.4,
+      uncertainty: null,
+      n_used: 0,
+      lower_bound: false,
+    },
   ])
   expect(view).toMatchObject({ dirty: true, path: "x.json", reference: null })
   expect(eventOf(view, "ev2")).toMatchObject({ located: true, dirty: true })

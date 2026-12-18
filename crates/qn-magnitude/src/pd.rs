@@ -14,6 +14,7 @@
 use crate::config::PdConfig;
 use crate::input::{Instrument3C, cut, finite_runs};
 use crate::network::{Combine, combine_values, median};
+use crate::qualifier::{BoundReason, MPD_LOWER_BOUND};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{Band, GroundMotion, butter, sosfilt};
 
@@ -105,6 +106,13 @@ pub struct PdResult {
 }
 
 impl PdResult {
+    /// [`BoundReason::PdSaturation`] when the event Mpd is at least
+    /// [`MPD_LOWER_BOUND`] (the 3 s P window saturates): it is only a lower
+    /// bound. `None` below it or without an Mpd.
+    pub fn bound_reason(&self) -> Option<BoundReason> {
+        (self.m.is_finite() && self.m >= MPD_LOWER_BOUND).then_some(BoundReason::PdSaturation)
+    }
+
     /// As a network [`Magnitude`] (uncertainty: SD of the used readings).
     pub fn to_magnitude(&self) -> Option<Magnitude> {
         self.m.is_finite().then(|| {
@@ -198,6 +206,11 @@ pub fn pd_one(
         .as_ref()
         .ok_or_else(|| format!("wave: {}Z missing", instr.band()))?;
     let seg = cut(&z.trace, from, to);
+    // Nothing of the record falls in the window: it starts after the P
+    // window (a triggered record) or ends before it.
+    if seg.is_empty() {
+        return Err("record does not cover P window".into());
+    }
     let segments = finite_runs(&seg.data);
     if segments != 1 {
         return Err(format!("{segments} segments (gaps)"));
@@ -262,8 +275,9 @@ pub fn pd_one(
     Ok(r)
 }
 
-/// gdms-eq `MeasurePd`: at each site within `max_r`, the first instrument
-/// whose P stands out (`snr >= min_snr`), then [`combine_pd`].
+/// gdms-eq `MeasurePd`: at each site within `max_r` (a site further away is
+/// skipped as `beyond N km`, hypocentral), the first instrument whose P
+/// stands out (`snr >= min_snr`), then [`combine_pd`].
 pub fn measure_pd(sites: &[PdSite<'_>], cfg: &PdConfig) -> PdResult {
     let cfg = cfg.with_defaults();
     let mut res = PdResult {
@@ -274,6 +288,8 @@ pub fn measure_pd(sites: &[PdSite<'_>], cfg: &PdConfig) -> PdResult {
     };
     for s in sites {
         if s.r_km > cfg.max_r {
+            res.skipped
+                .push(format!("{}: beyond {:.0} km", s.station, cfg.max_r));
             continue;
         }
         let mut why = Vec::new();
@@ -352,6 +368,71 @@ mod tests {
             let same = (r.m.is_nan() && f64::is_nan(want)) || (r.m - want).abs() < 1e-9;
             assert!(same && r.n == n, "{name}: {} from {}", r.m, r.n);
         }
+    }
+
+    fn vertical(start: f64) -> Instrument3C {
+        Instrument3C {
+            id: "A.10.HN".into(),
+            borehole: false,
+            z: Some(crate::input::Component {
+                trace: qn_core::Trace::new(
+                    qn_core::Nslc::new("TW", "A", "10", "HNZ"),
+                    start,
+                    100.0,
+                    vec![1.0; 6000],
+                ),
+                response: None,
+            }),
+            n: None,
+            e: None,
+        }
+    }
+
+    /// A triggered record that starts after the P window says so (it read
+    /// "0 segments (gaps)"), and so does one that starts inside it; a site
+    /// beyond `max_r` is skipped by distance.
+    #[test]
+    fn late_records_and_far_sites_say_why() {
+        fn site<'a>(sta: &str, instruments: &'a [Instrument3C], r_km: f64) -> PdSite<'a> {
+            PdSite {
+                station: StationId::new("TW", sta),
+                instruments,
+                r_km,
+                tp: 60.0,
+                ts: None,
+                until: None,
+                picked: true,
+            }
+        }
+        let cfg = PdConfig::default();
+        let late = [vertical(100.0)];
+        let inside = [vertical(59.0)];
+        let why = Err("record does not cover P window".to_string());
+        assert_eq!(pd_one(&site("A", &late, 50.0), &late[0], &cfg), why);
+        assert_eq!(pd_one(&site("A", &inside, 50.0), &inside[0], &cfg), why);
+        let r = measure_pd(&[site("A", &late, 50.0), site("B", &late, 151.0)], &cfg);
+        assert!(r.m.is_nan());
+        assert_eq!(
+            r.skipped,
+            [
+                "A.10.HN: record does not cover P window",
+                "TW.B: beyond 150 km"
+            ]
+        );
+    }
+
+    #[test]
+    fn mpd_from_six_is_a_lower_bound() {
+        let result = |m: f64| PdResult {
+            m,
+            n: 1,
+            stations: vec![reading(m)],
+            skipped: vec![],
+        };
+        assert_eq!(result(5.99).bound_reason(), None);
+        assert_eq!(result(6.0).bound_reason(), Some(BoundReason::PdSaturation));
+        assert_eq!(result(6.3).bound_reason(), Some(BoundReason::PdSaturation));
+        assert_eq!(result(f64::NAN).bound_reason(), None);
     }
 
     #[test]

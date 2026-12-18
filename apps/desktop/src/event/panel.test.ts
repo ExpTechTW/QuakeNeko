@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest"
 import {
   emptyEventView,
   type EventView,
+  type MagnitudeDiagnosticView,
   type PickItem,
 } from "@/engine/client.ts"
+import { translate } from "@/i18n/index.ts"
 import {
   arrivalRows,
   autoPickCommand,
@@ -13,7 +15,12 @@ import {
   headerChip,
   isFailure,
   isManual,
+  magnitudeDiagnosticText,
+  magnitudeNotes,
+  magnitudeOutOfRegion,
   magnitudeSummary,
+  magnitudeValueText,
+  magnitudeValueTip,
   messagePlace,
   modelChoices,
   modelLabel,
@@ -176,6 +183,178 @@ describe("section summaries", () => {
     ).toBe("ML 4.5")
     expect(magnitudeSummary([])).toBe("—")
     expect(magnitudeSummary([{ ...magnitude, value: null }])).toBe("—")
+    expect(
+      magnitudeSummary([
+        {
+          mag_type: "Mw",
+          value: 6.58,
+          uncertainty: null,
+          n_used: 9,
+          lower_bound: true,
+          out_of_region: false,
+          bound_reason: "spectral_saturation",
+        },
+      ])
+    ).toBe("Mw ≥6.6")
+  })
+})
+
+describe("magnitude table", () => {
+  const tw = (key: string) => translate("zh-TW", key)
+  const en = (key: string) => translate("en", key)
+  type Row = EventView["magnitudes"][number]
+  const row = (extra: Partial<Row>): Row => ({
+    mag_type: "Mw",
+    value: 6.58,
+    uncertainty: 0.1,
+    n_used: 9,
+    lower_bound: false,
+    out_of_region: false,
+    bound_reason: null,
+    ...extra,
+  })
+  const diag = (
+    mag_type: string,
+    reason: string,
+    detail: string | null = null
+  ): MagnitudeDiagnosticView => ({
+    mag_type,
+    reason,
+    detail,
+    n_valid: 0,
+    min_stations: 2,
+  })
+
+  it("writes a lower bound with ≥ glued to two decimals", () => {
+    expect(magnitudeValueText(row({ lower_bound: true }))).toBe("≥6.58")
+    expect(magnitudeValueText(row({}))).toBe("6.58")
+    // An older payload without the flag.
+    expect(magnitudeValueText({ value: 6.58 })).toBe("6.58")
+    expect(magnitudeValueText(row({ value: null, lower_bound: true }))).toBe(
+      "—"
+    )
+  })
+
+  it("explains a lower bound by its reason, in general without one", () => {
+    const tip = (extra: Partial<Row>) =>
+      magnitudeValueTip(row({ lower_bound: true, ...extra }), tw)
+    expect(tip({ bound_reason: "spectral_saturation" })).toBe(
+      "下限值：Brune 頻譜 Mw 在 6.0 以上會飽和"
+    )
+    expect(tip({ bound_reason: "corner_below_band" })).toBe(
+      tw("event.mag_bound_corner_below_band")
+    )
+    expect(tip({ mag_type: "Mpd", bound_reason: "pd_saturation" })).toBe(
+      "下限值：3 秒 P 波最大位移（Pd）在 Mpd 6.0 以上會飽和"
+    )
+    expect(tip({ mag_type: "ML", bound_reason: "ml_saturation" })).toBe(
+      tw("event.mag_bound_ml_saturation")
+    )
+    expect(tip({ bound_reason: null })).toBe(tw("event.mag_lower_bound"))
+    // A reason this page does not know yet still reads as a lower bound.
+    expect(
+      tip({ bound_reason: "future" as unknown as Row["bound_reason"] })
+    ).toBe(tw("event.mag_lower_bound"))
+    expect(magnitudeValueTip(row({}), tw)).toBeNull()
+  })
+
+  it("marks ML and ML* outside their calibration region, nothing else", () => {
+    expect(
+      magnitudeOutOfRegion(row({ mag_type: "ML", out_of_region: true }))
+    ).toBe(true)
+    expect(
+      magnitudeOutOfRegion(row({ mag_type: "ML*", out_of_region: true }))
+    ).toBe(true)
+    expect(
+      magnitudeOutOfRegion(row({ mag_type: "Mw", out_of_region: true }))
+    ).toBe(false)
+    expect(magnitudeOutOfRegion(row({ mag_type: "ML" }))).toBe(false)
+    expect(magnitudeOutOfRegion({ mag_type: "ML" })).toBe(false)
+    // Both lines when an ML is a lower bound outside its region.
+    expect(
+      magnitudeValueTip(
+        row({
+          mag_type: "ML",
+          lower_bound: true,
+          out_of_region: true,
+          bound_reason: "ml_saturation",
+        }),
+        en
+      )
+    ).toBe(
+      `${en("event.mag_bound_ml_saturation")}\n${en("event.mag_out_of_region")}`
+    )
+    expect(
+      magnitudeValueTip(row({ mag_type: "ML*", out_of_region: true }), tw)
+    ).toBe("震央位於台灣以外，ML 公式以台灣資料校正，ML／ML* 僅供參考。")
+  })
+
+  it("adds the notes under the table only for values it shows", () => {
+    expect(magnitudeNotes([])).toEqual({
+      lowerBound: false,
+      outOfRegion: false,
+    })
+    expect(
+      magnitudeNotes([
+        row({ lower_bound: true, bound_reason: "spectral_saturation" }),
+        row({ mag_type: "ML", value: 6.1, out_of_region: true }),
+      ])
+    ).toEqual({ lowerBound: true, outOfRegion: true })
+    expect(
+      magnitudeNotes([
+        row({ value: null, lower_bound: true }),
+        row({ mag_type: "ML", value: null, out_of_region: true }),
+        row({ mag_type: "Mpd", value: 5.1 }),
+      ])
+    ).toEqual({ lowerBound: false, outOfRegion: false })
+  })
+
+  it("names the formula's distance range, the Green's functions' for Mw*", () => {
+    for (const type of ["ML", "ML*", "Mw", "Mpd", "Md"]) {
+      expect(
+        magnitudeDiagnosticText(diag(type, "out_of_range", "≤150 km"), tw)
+      ).toBe("測站超出公式適用距離（需 ≤150 km）")
+      expect(magnitudeDiagnosticText(diag(type, "out_of_range"), en)).toBe(
+        "Stations beyond the formula's distance range"
+      )
+    }
+    expect(
+      magnitudeDiagnosticText(diag("Mpd", "out_of_range", "≤300 km"), en)
+    ).toBe("Stations beyond the formula's distance range (needs ≤300 km)")
+    expect(
+      magnitudeDiagnosticText(diag("Mw*", "out_of_range", "≤300 km"), tw)
+    ).toBe("寬頻測站不在適用距離內（需 ≤300 km）")
+    expect(magnitudeDiagnosticText(diag("Mw*", "out_of_range"), tw)).toBe(
+      tw("event.cmt_reason_out_of_range")
+    )
+  })
+
+  it("says why Md saturated, in general without a detail", () => {
+    expect(
+      magnitudeDiagnosticText(diag("Md", "saturated", "above_limit"), tw)
+    ).toBe("已飽和（Md 超過 4.5，不採用）")
+    expect(
+      magnitudeDiagnosticText(diag("Md", "saturated", "record_limited"), tw)
+    ).toBe("受記錄長度限制（尾波長於記錄，不採用）")
+    expect(magnitudeDiagnosticText(diag("Md", "saturated"), tw)).toBe(
+      "已飽和或受記錄長度限制"
+    )
+    expect(magnitudeDiagnosticText(diag("Md", "saturated", "other"), en)).toBe(
+      "Saturated or limited by record length"
+    )
+  })
+
+  it("keeps the other reasons, and says not computed without a diagnostic", () => {
+    expect(magnitudeDiagnosticText(undefined, tw)).toBe("未計算")
+    expect(magnitudeDiagnosticText(diag("ML", "no_response"), tw)).toBe(
+      "缺少儀器響應"
+    )
+    expect(magnitudeDiagnosticText(diag("ML", "too_few_stations"), tw)).toBe(
+      "合格站不足（0/2）"
+    )
+    expect(magnitudeDiagnosticText(diag("ML", "something_new"), en)).toBe(
+      "Not computed"
+    )
   })
 })
 

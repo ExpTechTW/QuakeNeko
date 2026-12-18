@@ -85,8 +85,10 @@ export type SummarySource = EventGroup
 /** What the summary card shows of the open event. */
 export interface EventSummary {
   source: SummarySource | null
-  /** `ML 3.4`, or an em dash. */
+  /** `ML 3.4` (`Mw ≥6.6` for a lower bound), or an em dash. */
   magnitude: string
+  /** The magnitude is a lower bound: the method saturates. */
+  magnitudeLowerBound: boolean
   /**
    * The status chip: `更新中 r3`, `定案` or `撤銷` for an automatic event,
    * `目錄` or `已存` for the others; null when unknown.
@@ -144,6 +146,7 @@ export function eventSummary(
     return {
       source,
       magnitude: magnitudeBadge(item),
+      magnitudeLowerBound: item.magnitude?.lower_bound === true,
       status: statusChip(item),
       autoStatus: item.status,
       time: finite(item.origin.time) ? item.origin.time : null,
@@ -162,7 +165,11 @@ export function eventSummary(
   const preferred = preferredMagnitude(view.magnitudes)
   const magnitude = preferred
     ? magnitudeBadge({
-        magnitude: { value: preferred.value, type: preferred.mag_type },
+        magnitude: {
+          value: preferred.value,
+          type: preferred.mag_type,
+          lower_bound: preferred.lower_bound === true,
+        },
       })
     : reference && finite(reference.magnitude)
       ? magnitudeBadge({
@@ -200,6 +207,7 @@ export function eventSummary(
   return {
     source,
     magnitude,
+    magnitudeLowerBound: preferred?.lower_bound === true,
     status,
     autoStatus: null,
     time,

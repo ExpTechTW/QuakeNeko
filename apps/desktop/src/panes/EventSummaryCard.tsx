@@ -125,6 +125,11 @@ export function EventSummaryCard({
           <span
             data-ui="label"
             data-summary-magnitude
+            title={
+              summary.magnitudeLowerBound
+                ? t("event.mag_lower_bound")
+                : undefined
+            }
             className="shrink-0 font-mono text-[15px] leading-none font-semibold tabular-nums"
           >
             {summary.magnitude}

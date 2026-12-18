@@ -19,7 +19,10 @@
 //!    window, each candidate judged by its likelihood ratio
 //!    (`docs/ASSOCIATION.md`; the candidates are logged at debug on
 //!    `qn_engine::auto`). Each accepted solution is a new event (not
-//!    edited), with its verdict ([`WsEvent::detection`]).
+//!    edited), with its verdict ([`WsEvent::detection`]). When a solution's
+//!    grid node lies on the grid's edge (an offshore source beyond the
+//!    stations' box), the grid widens on that side and the search runs
+//!    again ([`GRID_WIDEN_ROUNDS`], [`GRID_WIDEN_CAP_DEG`]).
 //!
 //! Steps 3 and 4 share one evidence: the scope's waveforms give each
 //! station's coverage and Pd noise and each P pick's Pd, the window's picks
@@ -36,13 +39,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, StationId, Trace};
 use qn_magnitude::{GfStore, MagnitudeConfig};
-use qn_pipeline::assoc::{AssocStation, assoc_stations};
+use qn_pipeline::assoc::{AssocConfig, AssocStation, assoc_stations};
 use qn_pipeline::likelihood::EvidenceSource;
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
 use qn_pipeline::magnitude::{compute_magnitudes_full, other_hypocenters};
 use qn_pipeline::models::ResolvedModel;
 use qn_pipeline::stations::StationIndex;
-use qn_pipeline::workflow::{AutoLocateConfig, associate_and_judge, rescan_matches};
+use qn_pipeline::workflow::{AssocOutcome, AutoLocateConfig, associate_and_judge, rescan_matches};
 
 use crate::event::{AutoSummary, file_safe_id, origin_unreliable};
 use crate::frame::ArrivalMark;
@@ -122,6 +125,123 @@ fn grid_config(
         cfg.assoc.lon_max = b.lon_max.max(around.lon_max);
     }
     cfg
+}
+
+/// How many times the association grid may widen toward a source beyond
+/// it ([`associate_widening`]).
+pub const GRID_WIDEN_ROUNDS: usize = 3;
+/// How far beyond [`grid_config`]'s box the grid may widen on any side,
+/// degrees: 5° (about 550 km) keeps the far side within the 1-D tables'
+/// 900 km reach of the stations that pulled it there.
+pub const GRID_WIDEN_CAP_DEG: f64 = 5.0;
+
+/// Sides of the association box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Sides {
+    south: bool,
+    north: bool,
+    west: bool,
+    east: bool,
+}
+
+impl Sides {
+    fn any(self) -> bool {
+        self.south || self.north || self.west || self.east
+    }
+}
+
+/// The sides of `assoc`'s grid that a solution's grid node lies on (its
+/// first or last row or column): those of the accepted solutions, and of
+/// the ones rejected only because the locator took them outside the box.
+/// The search found its best node at the edge: the source lies beyond.
+fn edge_sides(out: &AssocOutcome, assoc: &AssocConfig) -> Sides {
+    let c = assoc.effective();
+    let half = c.step / 2.0;
+    let mut sides = Sides::default();
+    for j in &out.judged {
+        let beyond_only = !j.inside && j.gate && j.rescans && j.score.accepted;
+        if !(j.accepted || beyond_only) {
+            continue;
+        }
+        let n = &j.node;
+        sides.south |= n.lat < c.lat_min + half;
+        sides.north |= n.lat + c.step > c.lat_max + 1e-9;
+        sides.west |= n.lon < c.lon_min + half;
+        sides.east |= n.lon + c.step > c.lon_max + 1e-9;
+    }
+    sides
+}
+
+/// `assoc` widened on `sides` by its own extent (latitude for south and
+/// north, longitude for west and east), no further than
+/// [`GRID_WIDEN_CAP_DEG`] beyond `first` nor past the poles.
+fn widen(assoc: &AssocConfig, sides: Sides, first: &AssocConfig) -> AssocConfig {
+    let mut c = assoc.clone();
+    let step = assoc.effective().step;
+    let d_lat = (assoc.lat_max - assoc.lat_min).max(step);
+    let d_lon = (assoc.lon_max - assoc.lon_min).max(step);
+    let cap = GRID_WIDEN_CAP_DEG;
+    if sides.south {
+        c.lat_min = (assoc.lat_min - d_lat).max(first.lat_min - cap).max(-90.0);
+    }
+    if sides.north {
+        c.lat_max = (assoc.lat_max + d_lat).min(first.lat_max + cap).min(90.0);
+    }
+    if sides.west {
+        c.lon_min = (assoc.lon_min - d_lon).max(first.lon_min - cap);
+    }
+    if sides.east {
+        c.lon_max = (assoc.lon_max + d_lon).min(first.lon_max + cap);
+    }
+    c
+}
+
+/// [`associate_and_judge`] on `cfg`'s grid, widened toward a source beyond
+/// it: while a solution's grid node lies on the edge ([`edge_sides`]), the
+/// grid widens on those sides ([`widen`]) and the search runs again, at
+/// most [`GRID_WIDEN_ROUNDS`] times. A wider search is kept when it
+/// accepts at least as many events (a wider prior is a stricter Occam
+/// factor: a marginal event is not traded for it); one that fails (a grid
+/// too large) or is cancelled keeps the last. The first search's error is
+/// returned.
+fn associate_widening(
+    picks: &[Pick],
+    ctx: &AutoContext,
+    evidence: &EvidenceSource,
+    cfg: &AutoLocateConfig,
+) -> Result<(AssocOutcome, AutoLocateConfig), String> {
+    let run = |cfg: &AutoLocateConfig| {
+        associate_and_judge(picks, ctx.stations, ctx.model, cfg, None, Some(evidence))
+            .map_err(|err| err.to_string())
+    };
+    let mut out = run(cfg)?;
+    let mut cfg = cfg.clone();
+    let first = cfg.assoc.clone();
+    for _ in 0..GRID_WIDEN_ROUNDS {
+        let sides = edge_sides(&out, &cfg.assoc);
+        if !sides.any() || ctx.cancelled() {
+            break;
+        }
+        let mut wider = cfg.clone();
+        wider.assoc = widen(&cfg.assoc, sides, &first);
+        if wider.assoc == cfg.assoc {
+            break;
+        }
+        let a = &wider.assoc;
+        log::debug!(
+            target: "qn_engine::auto",
+            "association grid widened to {:.2}–{:.2} N, {:.2}–{:.2} E ({sides:?})",
+            a.lat_min, a.lat_max, a.lon_min, a.lon_max
+        );
+        match run(&wider) {
+            Ok(next) if next.events.len() >= out.events.len() => {
+                out = next;
+                cfg = wider;
+            }
+            _ => break,
+        }
+    }
+    Ok((out, cfg))
 }
 
 /// The distance from (`lat`, `lon`) to the nearest point of `box_`'s
@@ -383,15 +503,7 @@ fn associate(
         Vec::new()
     } else {
         let cfg = grid_config(&free_picks, ctx.stations, ctx.locate);
-        let out = associate_and_judge(
-            &free_picks,
-            ctx.stations,
-            ctx.model,
-            &cfg,
-            None,
-            Some(evidence),
-        )
-        .map_err(|err| err.to_string())?;
+        let (out, _) = associate_widening(&free_picks, ctx, evidence, &cfg)?;
         for judgement in &out.judged {
             log::debug!(target: "qn_engine::auto", "auto-pick candidate {}", judgement.summary());
         }
@@ -557,7 +669,7 @@ fn measure_magnitudes(
         };
         let others = other_hypocenters(&event, &located);
         let model: &dyn TravelTimeModel = ctx.model;
-        let (magnitudes, diagnostics, cmt) = compute_magnitudes_full(
+        let outcome = compute_magnitudes_full(
             &event,
             ctx.stations.stations(),
             ctx.traces,
@@ -567,9 +679,10 @@ fn measure_magnitudes(
             ctx.gf_store,
         );
         if let Some(entry) = ws.event_mut(id) {
-            entry.magnitudes = magnitudes;
-            entry.magnitude_diagnostics = diagnostics;
-            entry.cmt = cmt;
+            entry.magnitudes = outcome.magnitudes;
+            entry.magnitude_diagnostics = outcome.diagnostics;
+            entry.magnitude_qualifiers = outcome.qualifiers;
+            entry.cmt = outcome.cmt;
             entry.magnitudes_stale = false;
         }
         progress("magnitudes", as_u32(k + 1), total);
@@ -1331,6 +1444,191 @@ mod tests {
         let want = qn_core::geo::distance_km(24.0, 125.5, 24.0, 124.5);
         assert!((east - want).abs() < 1e-9 && east > 95.0 && east < 110.0);
         assert!(km_outside_box(b, 26.8, 128.3) > GRID_STATION_REACH_KM);
+    }
+
+    /// Ten stations in northern Japan, 42.5–44.5° N, 141.5–144° E: a
+    /// network away from Taiwan, its grid the stations' box plus 1°.
+    const NORTH: [(&str, f64, f64); 10] = [
+        ("A", 42.5, 141.5),
+        ("B", 43.0, 141.8),
+        ("C", 43.6, 141.6),
+        ("D", 44.2, 142.0),
+        ("E", 44.5, 142.6),
+        ("F", 43.2, 142.5),
+        ("G", 42.8, 143.2),
+        ("H", 43.8, 143.3),
+        ("I", 43.3, 144.0),
+        ("J", 42.9, 143.9),
+    ];
+
+    fn north() -> Setup {
+        Setup {
+            stations: StationIndex::new(
+                NORTH
+                    .iter()
+                    .map(|&(sta, lat, lon)| Station::new("TW", sta, lat, lon, 0.0)),
+            ),
+            ..Setup::new()
+        }
+    }
+
+    /// The north network's picks of `quake` (P and S at every station), in
+    /// a workspace, through [`associate_widening`] on [`grid_config`]'s grid.
+    fn widened(setup: &Setup, quake: &Hypocenter) -> (AssocOutcome, AutoLocateConfig, AssocConfig) {
+        let names: Vec<&str> = NORTH.iter().map(|s| s.0).collect();
+        let picks = setup.quake(quake, &names);
+        let mut ws = Workspace::new();
+        for pick in &picks {
+            ws.add_pick(pick.clone(), None);
+        }
+        let ctx = setup.context(None);
+        let window = AutoWindow {
+            t0: quake.time - 100.0,
+            t1: quake.time + 500.0,
+            channels: Vec::new(),
+        };
+        let evidence = window_evidence(&ws, &window, &ctx);
+        let cfg = grid_config(&picks, &setup.stations, &setup.locate);
+        let (out, wide) = associate_widening(&picks, &ctx, &evidence, &cfg).expect("associate");
+        (out, wide, cfg.assoc)
+    }
+
+    /// A source 1.5° east of the stations' grid (an offshore earthquake
+    /// seen from one side): the search finds its best node on the east
+    /// edge, widens the grid there and locates it within 20 km. The first
+    /// box rejected it: the locator took it outside.
+    #[test]
+    fn an_offshore_source_beyond_the_grid_widens_it_on_that_side() {
+        let setup = north();
+        let first = grid_config(
+            &setup.quake(&FIRST, &["A", "E", "I"]),
+            &setup.stations,
+            &setup.locate,
+        )
+        .assoc;
+        assert!((first.lon_max - 145.0).abs() < 1e-9, "{first:?}");
+        let quake = Hypocenter {
+            time: 1_000.0,
+            lat: 43.4,
+            lon: 146.5,
+            depth_km: 30.0,
+        };
+        let (out, wide, first) = widened(&setup, &quake);
+        assert_eq!(wide.assoc.lat_min, first.lat_min);
+        assert_eq!(wide.assoc.lat_max, first.lat_max);
+        assert_eq!(wide.assoc.lon_min, first.lon_min);
+        assert!(wide.assoc.lon_max > quake.lon + 0.5, "{:?}", wide.assoc);
+        assert!(wide.assoc.lon_max <= first.lon_max + GRID_WIDEN_CAP_DEG + 1e-9);
+        assert_eq!(
+            out.events.len(),
+            1,
+            "{:#?}",
+            out.judged.iter().map(|j| j.summary()).collect::<Vec<_>>()
+        );
+        let h = out.events[0].origin.as_ref().unwrap().hypo;
+        let off = qn_core::geo::distance_km(h.lat, h.lon, quake.lat, quake.lon);
+        assert!(off < 20.0, "{off:.1} km off: {h:?}");
+        assert!((h.time - quake.time).abs() < 2.0, "{h:?}");
+        // Through the whole auto-pick step: one event there.
+        let names: Vec<&str> = NORTH.iter().map(|s| s.0).collect();
+        let mut ws = Workspace::new();
+        let window = AutoWindow {
+            t0: 900.0,
+            t1: 1_600.0,
+            channels: Vec::new(),
+        };
+        let summary = integrate(
+            &mut ws,
+            setup.quake(&quake, &names),
+            &window,
+            &setup.context(None),
+            &mut |_, _, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary.created.len(), 1);
+        let h = ws
+            .event(&summary.created[0])
+            .unwrap()
+            .origin
+            .as_ref()
+            .unwrap()
+            .hypo;
+        let off = qn_core::geo::distance_km(h.lat, h.lon, quake.lat, quake.lon);
+        assert!(off < 20.0, "{off:.1} km off: {h:?}");
+    }
+
+    /// A source among the stations, and Taiwan's earthquakes in Taiwan's
+    /// box, leave the grid as it is.
+    #[test]
+    fn an_inland_source_keeps_the_grid() {
+        let setup = north();
+        let quake = Hypocenter {
+            time: 1_000.0,
+            lat: 43.4,
+            lon: 142.8,
+            depth_km: 15.0,
+        };
+        let (out, wide, first) = widened(&setup, &quake);
+        assert_eq!(wide.assoc, first);
+        assert_eq!(out.events.len(), 1);
+        assert_near(out.events[0].origin.as_ref().unwrap(), &quake);
+        let taiwan = Setup::new();
+        let picks = taiwan.quake(&FIRST, &all());
+        let mut ws = Workspace::new();
+        for pick in &picks {
+            ws.add_pick(pick.clone(), None);
+        }
+        let ctx = taiwan.context(None);
+        let evidence = window_evidence(&ws, &window(), &ctx);
+        let cfg = grid_config(&picks, &taiwan.stations, &taiwan.locate);
+        let (out, wide) = associate_widening(&picks, &ctx, &evidence, &cfg).unwrap();
+        assert_eq!(wide.assoc, cfg.assoc);
+        assert_eq!(wide.assoc, taiwan.locate.assoc, "Taiwan's box");
+        assert_eq!(out.events.len(), 1);
+        assert_near(out.events[0].origin.as_ref().unwrap(), &FIRST);
+    }
+
+    /// Widening adds the box's own extent on the sides asked for, at most
+    /// [`GRID_WIDEN_CAP_DEG`] beyond the first box and not past the pole.
+    #[test]
+    fn widening_adds_the_extent_up_to_the_cap() {
+        let first = AssocConfig {
+            lat_min: 41.5,
+            lat_max: 45.5,
+            lon_min: 140.5,
+            lon_max: 145.0,
+            ..AssocConfig::default()
+        };
+        let east = Sides {
+            east: true,
+            ..Sides::default()
+        };
+        let once = widen(&first, east, &first);
+        assert_eq!(
+            (once.lat_min, once.lat_max, once.lon_min),
+            (41.5, 45.5, 140.5)
+        );
+        assert!((once.lon_max - 149.5).abs() < 1e-9);
+        let twice = widen(&once, east, &first);
+        assert!((twice.lon_max - 150.0).abs() < 1e-9, "capped at 5°");
+        assert_eq!(widen(&twice, east, &first), twice);
+        let all = Sides {
+            south: true,
+            north: true,
+            west: true,
+            east: false,
+        };
+        let polar = AssocConfig {
+            lat_min: 80.0,
+            lat_max: 88.0,
+            ..first.clone()
+        };
+        let w = widen(&polar, all, &polar);
+        assert_eq!(w.lat_max, 90.0);
+        assert_eq!(w.lat_min, 75.0);
+        assert!((w.lon_min - 136.0).abs() < 1e-9);
+        assert!(!Sides::default().any() && all.any());
     }
 
     #[test]

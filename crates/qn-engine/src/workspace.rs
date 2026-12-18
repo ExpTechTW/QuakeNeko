@@ -18,7 +18,8 @@ use qn_core::{
     CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase,
     Pick, PickSource, Polarity, StationId,
 };
-use qn_pipeline::magnitude::MagnitudeDiagnostic;
+use qn_magnitude::{MagnitudeConfig, qualify_value};
+use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeQualifier, in_calibration_region};
 
 use crate::event::{EditResult, EventSource, Reference};
 use crate::frame::ArrivalMark;
@@ -49,6 +50,9 @@ pub struct WsEvent {
     pub origin: Option<Origin>,
     pub magnitudes: Vec<Magnitude>,
     pub magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
+    /// The saturation and region flags measured with `magnitudes` (flagged
+    /// ones only); [`Self::magnitude_flags`] adds what the values tell.
+    pub magnitude_qualifiers: Vec<MagnitudeQualifier>,
     pub cmt: Option<CmtSolution>,
     /// The automatic association's verdict, when auto-pick made it.
     pub detection: Option<Detection>,
@@ -90,6 +94,37 @@ impl WsEvent {
             && self.source.is_none()
             && self.path.is_none()
             && !self.edited
+    }
+
+    /// Whether `mag` is a lower bound or out of its calibration region: the
+    /// flags measured with it ([`Self::magnitude_qualifiers`]) plus those
+    /// its value and the epicentre tell ([`qualify_value`] on the default
+    /// configuration the app measures with; [`in_calibration_region`]), so
+    /// magnitudes read from a file or the monitor are flagged too.
+    pub fn magnitude_flags(&self, mag: &Magnitude) -> MagnitudeQualifier {
+        let in_region = self
+            .origin
+            .as_ref()
+            .is_none_or(|o| in_calibration_region(o.hypo.lat, o.hypo.lon));
+        let by_value = qualify_value(
+            mag.mag_type,
+            mag.value,
+            &MagnitudeConfig::default(),
+            in_region,
+        );
+        let kind = mag.mag_type.to_string();
+        match self
+            .magnitude_qualifiers
+            .iter()
+            .find(|q| q.mag_type == kind)
+        {
+            Some(measured) => {
+                let mut flags = measured.clone();
+                flags.merge(&by_value);
+                flags
+            }
+            None => by_value,
+        }
     }
 
     /// ML when measured, else the preferred magnitude; finite values only.
@@ -699,6 +734,54 @@ mod tests {
         assert_eq!(event.summary_magnitude().map(|m| m.value), Some(4.1));
         event.magnitudes.clear();
         assert!(event.summary_magnitude().is_none());
+    }
+
+    /// Measured flags are kept (a corner below the band cannot be told from
+    /// the value); value rules and the region add theirs.
+    #[test]
+    fn magnitude_flags_merge_measured_and_value_rules() {
+        use qn_pipeline::magnitude::BoundReason;
+        let mag = |mag_type: MagType, value: f64| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::new(),
+        };
+        let mut event = WsEvent {
+            origin: Some(origin_at(0.0)),
+            magnitudes: vec![
+                mag(MagType::Mw, 5.9),
+                mag(MagType::Mpd, 6.3),
+                mag(MagType::ML, 4.0),
+            ],
+            magnitude_qualifiers: vec![MagnitudeQualifier::new(
+                MagType::Mw,
+                Some(BoundReason::CornerBelowBand),
+                false,
+            )],
+            ..WsEvent::default()
+        };
+        let flags = |e: &WsEvent, k: usize| e.magnitude_flags(&e.magnitudes[k]);
+        assert_eq!(
+            flags(&event, 0).bound_reason,
+            Some(BoundReason::CornerBelowBand)
+        );
+        assert_eq!(
+            flags(&event, 1).bound_reason,
+            Some(BoundReason::PdSaturation)
+        );
+        assert!(!flags(&event, 2).is_flagged(), "Taiwan ML 4.0");
+        if let Some(o) = event.origin.as_mut() {
+            o.hypo.lat = 43.56;
+            o.hypo.lon = 146.49;
+        }
+        let ml = flags(&event, 2);
+        assert!(ml.out_of_region && !ml.lower_bound);
+        event.origin = None;
+        assert!(
+            !flags(&event, 2).is_flagged(),
+            "no epicentre, no region note"
+        );
     }
 
     #[test]

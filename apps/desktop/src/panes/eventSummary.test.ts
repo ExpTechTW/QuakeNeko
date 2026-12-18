@@ -172,6 +172,7 @@ it("an automatic event reads its row: magnitude, status, place and counts", () =
   expect(summary).toEqual({
     source: "auto",
     magnitude: "ML 3.4",
+    magnitudeLowerBound: false,
     status: { key: "monitor.status_open", args: { revision: "3" } },
     autoStatus: "open",
     time: AT,
@@ -212,6 +213,7 @@ it("an automatic event whose row is not listed reads the event view", () => {
   expect(eventSummary(view, [auto("a")])).toEqual({
     source: "auto",
     magnitude: "ML 3.6",
+    magnitudeLowerBound: false,
     status: null,
     autoStatus: null,
     time: AT + 1,
@@ -228,6 +230,7 @@ it("a catalogue earthquake reads its reference until it is located", () => {
   expect(loaded).toEqual({
     source: "catalog",
     magnitude: "mb 4.2",
+    magnitudeLowerBound: false,
     status: { key: "events.catalog", args: {} },
     autoStatus: null,
     time: AT - 60,

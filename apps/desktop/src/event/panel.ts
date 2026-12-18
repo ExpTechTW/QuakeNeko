@@ -1,11 +1,13 @@
 import type {
   EventCommand,
   EventView,
+  MagnitudeBoundReason,
+  MagnitudeDiagnosticView,
   MessageView,
   TimeWindow,
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { magnitudeLabel } from "@/monitor/format.ts"
+import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import { toNslc, windowEdges } from "@/state/workspace.ts"
 import {
   componentLetter,
@@ -139,10 +141,173 @@ export function originSummary(
   return origin.quality === "" ? line : `${line} · ${origin.quality}`
 }
 
-/** `ML 4.5` (the preferred magnitude), or an em dash. */
+/**
+ * `ML 4.5` (the preferred magnitude; `Mw ≥6.6` for a lower bound), or an
+ * em dash.
+ */
 export function magnitudeSummary(magnitudes: EventView["magnitudes"]): string {
   const chosen = preferredMagnitude(magnitudes)
-  return chosen ? magnitudeLabel(chosen.value, chosen.mag_type) : DASH
+  return chosen
+    ? magnitudeLabel(chosen.value, chosen.mag_type, chosen.lower_bound === true)
+    : DASH
+}
+
+type MagnitudeRow = EventView["magnitudes"][number]
+
+/** The scales calibrated on Taiwan data; only they are ever out of region. */
+const REGIONAL_TYPES: readonly string[] = ["ML", "ML*"]
+
+/** A lower bound's tooltip by why it is one. */
+const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
+  spectral_saturation: "event.mag_bound_spectral_saturation",
+  corner_below_band: "event.mag_bound_corner_below_band",
+  pd_saturation: "event.mag_bound_pd_saturation",
+  ml_saturation: "event.mag_bound_ml_saturation",
+}
+
+/** A magnitude table value, two decimals: `6.58`, `≥6.58` for a lower bound. */
+export function magnitudeValueText(
+  mag: Pick<MagnitudeRow, "value" | "lower_bound">
+): string {
+  const text = fixed(mag.value, 2)
+  return mag.lower_bound === true && text !== DASH
+    ? `${LOWER_BOUND}${text}`
+    : text
+}
+
+/** An ML / ML* value whose epicentre is outside the scale's region. */
+export function magnitudeOutOfRegion(
+  mag: Pick<MagnitudeRow, "mag_type" | "out_of_region">
+): boolean {
+  return mag.out_of_region === true && REGIONAL_TYPES.includes(mag.mag_type)
+}
+
+/**
+ * A magnitude value's tooltip: why it is a lower bound (by `bound_reason`,
+ * else in general), that it is outside its calibration region; null when
+ * neither.
+ */
+export function magnitudeValueTip(
+  mag: Pick<
+    MagnitudeRow,
+    "mag_type" | "lower_bound" | "out_of_region" | "bound_reason"
+  >,
+  t: Translate
+): string | null {
+  const lines: string[] = []
+  if (mag.lower_bound === true) {
+    const reason = mag.bound_reason ?? null
+    const key =
+      reason !== null && Object.hasOwn(BOUND_REASON_KEY, reason)
+        ? BOUND_REASON_KEY[reason]
+        : "event.mag_lower_bound"
+    lines.push(t(key))
+  }
+  if (magnitudeOutOfRegion(mag)) {
+    lines.push(t("event.mag_out_of_region"))
+  }
+  return lines.length > 0 ? lines.join("\n") : null
+}
+
+/**
+ * The notes under the magnitude table: a value shown is a lower bound
+ * (`lowerBound`), an ML / ML* value shown is outside its calibration region
+ * (`outOfRegion`).
+ */
+export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
+  lowerBound: boolean
+  outOfRegion: boolean
+} {
+  const shown = magnitudes.filter(
+    (mag) => mag.value !== null && Number.isFinite(mag.value)
+  )
+  return {
+    lowerBound: shown.some((mag) => mag.lower_bound === true),
+    outOfRegion: shown.some(magnitudeOutOfRegion),
+  }
+}
+
+/**
+ * Why a magnitude was not determined, from the engine's diagnostic for its
+ * type. `out_of_range` names the formula's distance range, except for Mw*
+ * where it is the broadband Green's-function store's; `saturated` (Md) says
+ * whether Md passed 4.5 or the coda outlasted the records.
+ */
+export function magnitudeDiagnosticText(
+  diag: MagnitudeDiagnosticView | undefined,
+  t: Translate
+): string {
+  if (!diag) {
+    return t("event.mag_reason_unavailable")
+  }
+  switch (diag.reason) {
+    case "no_origin":
+      return t("event.cmt_reason_no_origin")
+    case "no_response":
+      return t("event.mag_reason_no_response")
+    case "missing_horizontal":
+      return t("event.mag_reason_missing_horizontal")
+    case "missing_broadband_3c":
+    case "no_broadband":
+      return t("event.mag_reason_missing_broadband_3c")
+    case "no_p_picks":
+      return t("event.mag_reason_no_p_picks")
+    case "insufficient_waveform":
+    case "insufficient_window":
+      return t("event.mag_reason_insufficient_waveform")
+    case "out_of_range":
+      if (diag.mag_type === "Mw*") {
+        return diag.detail
+          ? fill(t("event.cmt_reason_out_of_range_detail"), {
+              range: diag.detail,
+            })
+          : t("event.cmt_reason_out_of_range")
+      }
+      return diag.detail
+        ? fill(t("event.mag_reason_out_of_range_detail"), {
+            range: diag.detail,
+          })
+        : t("event.mag_reason_out_of_range")
+    case "saturated":
+      switch (diag.detail) {
+        case "above_limit":
+          return t("event.mag_reason_saturated_above_limit")
+        case "record_limited":
+          return t("event.mag_reason_saturated_record_limited")
+        default:
+          return t("event.mag_reason_saturated")
+      }
+    case "clipped":
+      return t("event.mag_reason_clipped")
+    case "low_snr":
+      return diag.detail
+        ? fill(t("event.cmt_reason_low_snr_detail"), {
+            band: diag.detail,
+            n: String(diag.n_valid),
+            min: String(diag.min_stations),
+          })
+        : t("event.mag_reason_low_snr")
+    case "no_gf":
+      return t("event.mag_reason_no_gf")
+    case "quality_failed":
+    case "inversion_failed":
+      return t("event.mag_reason_quality_failed")
+    case "mag_disagreement":
+      return diag.detail
+        ? fill(t("event.cmt_reason_mag_disagreement_detail"), {
+            detail: diag.detail,
+          })
+        : t("event.cmt_reason_mag_disagreement")
+    case "no_waveforms":
+      return t("event.mag_reason_no_waveforms")
+    case "too_few_stations":
+      return fill(t("event.mag_reason_too_few_stations"), {
+        n: String(diag.n_valid),
+        min: String(diag.min_stations),
+      })
+    default:
+      return t("event.mag_reason_unavailable")
+  }
 }
 
 /** Which out-of-date banners to show. A banner needs a result to be stale. */

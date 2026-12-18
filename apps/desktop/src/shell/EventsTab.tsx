@@ -28,7 +28,11 @@ import type {
   SavedEvent,
 } from "@/engine/client.ts"
 import { fixed, localStamp } from "@/event/format.ts"
-import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
+import {
+  eventFocusWindow,
+  locatedEventRows,
+  magnitudeRowTitle,
+} from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
@@ -362,7 +366,10 @@ function DetectedSection() {
                   >
                     {row.label}
                   </span>
-                  <span className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center rounded-[2px] bg-panel px-1 font-semibold">
+                  <span
+                    title={magnitudeRowTitle(row, t) ?? undefined}
+                    className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center rounded-[2px] bg-panel px-1 font-semibold"
+                  >
                     {row.magnitude}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-muted-foreground">
@@ -643,7 +650,14 @@ function AutoRow({
           )}
         />
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono whitespace-nowrap">
+          <span
+            title={
+              item.magnitude?.lower_bound === true
+                ? t("event.mag_lower_bound")
+                : undefined
+            }
+            className="inline-flex h-[calc(var(--list-row)-8px)] shrink-0 items-center justify-center rounded-[2px] bg-raised px-1 font-mono whitespace-nowrap"
+          >
             {magnitudeBadge(item)}
           </span>
           <span className="min-w-0 flex-1 truncate font-mono text-ui-sm whitespace-nowrap text-muted-foreground">

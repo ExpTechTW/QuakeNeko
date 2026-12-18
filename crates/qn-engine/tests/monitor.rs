@@ -449,7 +449,10 @@ fn replaying_the_m5_makes_one_final_event_its_file_and_one_alert() {
         ]
     );
     assert_eq!(entry["status"], "final");
-    assert_eq!(sorted_keys(&entry["magnitude"]), ["type", "value"]);
+    assert_eq!(
+        sorted_keys(&entry["magnitude"]),
+        ["lower_bound", "type", "value"]
+    );
     assert_eq!(
         sorted_keys(&entry["origin"]),
         ["depth_km", "lat", "lon", "quality", "rms", "time"]

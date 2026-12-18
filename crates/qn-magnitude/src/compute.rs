@@ -10,6 +10,7 @@ use crate::md::{MdResult, MdSite, measure_md};
 use crate::ml::{MlResult, MlSite, measure_ml, rescale};
 use crate::mw::{MwResult, MwSite, measure_mw};
 use crate::pd::{PdResult, PdSite, measure_pd};
+use crate::qualifier::MagnitudeQualifier;
 use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTimeModel};
 use qn_core::{
     CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Phase, Station, StationId, Trace,
@@ -24,7 +25,12 @@ use serde::{Deserialize, Serialize};
 pub struct MagnitudeDiagnostic {
     /// Magnitude type (`"ML"`, `"ML*"`, `"Mw"`, `"Mw*"`, `"Mpd"`, `"Md"`).
     pub mag_type: String,
-    /// Structured reason key for UI localization.
+    /// Structured reason key for UI localization: `no_waveforms`,
+    /// `no_response`, `missing_horizontal`, `clipped`,
+    /// `insufficient_waveform`, `low_snr`, `out_of_range` (every station
+    /// beyond the formula's distance; detail `≤150 km`), `too_few_stations`,
+    /// `no_p_picks`, `saturated` (Md withheld; detail `above_limit` or
+    /// `record_limited`), and `Mw*`'s own.
     pub reason: String,
     /// Optional extra detail (e.g. frequency band, distance range, or `Mw*` discrepancy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +41,17 @@ pub struct MagnitudeDiagnostic {
     pub min_stations: usize,
 }
 
+/// The `out_of_range` diagnostic's detail: the distance limit, `≤150 km`.
+fn range_detail(reason: &str, limit_km: f64) -> Option<String> {
+    (reason == "out_of_range").then(|| format!("≤{limit_km:.0} km"))
+}
+
+/// The diagnostic code of the commonest kind among `skipped` (each
+/// `"ID: reason"`; only the reason is read): `no_response`,
+/// `missing_horizontal`, `clipped`, `insufficient_waveform`, `low_snr`, or
+/// `out_of_range` for sites `beyond N km` (the least preferred on a tie).
+/// `no_waveforms` without traces, `empty_default` without skips, else
+/// `too_few_stations`.
 fn classify_skip_reason(skipped: &[String], has_traces: bool, empty_default: &str) -> String {
     if !has_traces {
         return "no_waveforms".into();
@@ -42,14 +59,19 @@ fn classify_skip_reason(skipped: &[String], has_traces: bool, empty_default: &st
     if skipped.is_empty() {
         return empty_default.into();
     }
+    let mut out_of_range = 0usize;
     let mut no_resp = 0usize;
     let mut missing_h = 0usize;
     let mut clipped = 0usize;
     let mut waveform = 0usize;
     let mut low_snr = 0usize;
     for s in skipped {
-        let lower = s.to_ascii_lowercase();
-        if lower.contains("no resp") || lower.contains("resp input unit") {
+        // Station and instrument codes could read as a reason ("…GAPS…").
+        let reason = s.split_once(": ").map_or(s.as_str(), |(_, r)| r);
+        let lower = reason.to_ascii_lowercase();
+        if lower.starts_with("beyond ") {
+            out_of_range += 1;
+        } else if lower.contains("no resp") || lower.contains("resp input unit") {
             no_resp += 1;
         } else if lower.contains("missing")
             && (lower.contains("n ") || lower.contains("e ") || lower.contains("wave:"))
@@ -63,17 +85,18 @@ fn classify_skip_reason(skipped: &[String], has_traces: bool, empty_default: &st
             || lower.contains("no noise window")
             || lower.contains("next event")
             || lower.contains("p window")
+            || lower.contains("coda longer")
         {
             waveform += 1;
         } else if lower.contains("snr")
             || lower.contains("band above noise")
             || lower.contains("no signal")
-            || lower.contains("no coda duration")
         {
             low_snr += 1;
         }
     }
     let best = [
+        (out_of_range, "out_of_range"),
         (no_resp, "no_response"),
         (missing_h, "missing_horizontal"),
         (clipped, "clipped"),
@@ -146,6 +169,43 @@ impl MagnitudeReport {
         .collect()
     }
 
+    /// The saturation and region flags of the magnitudes
+    /// [`Self::magnitudes`] reports, those with any flag only:
+    /// [`MlResult::bound_reason`] for ML and ML* (each on its own value) and
+    /// `out_of_region` on a Taiwan scale ([`crate::MlScale::is_taiwan`]) when
+    /// `in_region` is false; [`MwResult::bound_reason`];
+    /// [`PdResult::bound_reason`]. `in_region`: whether the epicentre lies in
+    /// the region the Taiwan scales were calibrated for.
+    pub fn qualifiers(&self, cfg: &MagnitudeConfig, in_region: bool) -> Vec<MagnitudeQualifier> {
+        let taiwan = |scale: Option<crate::MlScale>| scale.is_some_and(|s| s.is_taiwan());
+        let ml_cfg = cfg.ml.as_ref();
+        let ml = |r: &Option<MlResult>, t: MagType, scale: Option<crate::MlScale>| {
+            r.as_ref()
+                .filter(|r| r.ml.is_finite())
+                .map(|r| MagnitudeQualifier::new(t, r.bound_reason(), !in_region && taiwan(scale)))
+        };
+        [
+            ml(&self.ml, MagType::ML, ml_cfg.map(|c| c.scale)),
+            ml(
+                &self.ml_star,
+                MagType::MlStar,
+                ml_cfg.and_then(|c| c.star_scale),
+            ),
+            self.mw
+                .as_ref()
+                .filter(|r| r.mw.is_finite())
+                .map(|r| MagnitudeQualifier::new(MagType::Mw, r.bound_reason(), false)),
+            self.mpd
+                .as_ref()
+                .filter(|r| r.m.is_finite())
+                .map(|r| MagnitudeQualifier::new(MagType::Mpd, r.bound_reason(), false)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(MagnitudeQualifier::is_flagged)
+        .collect()
+    }
+
     /// The CMT focal mechanism / centroid solution, when `Mw*` succeeded.
     pub fn cmt_solution(&self) -> Option<CmtSolution> {
         self.cmt.as_ref().map(CmtResult::to_solution)
@@ -162,6 +222,7 @@ impl MagnitudeReport {
         let mut out = Vec::new();
         let ml_reason = if let Some(ml_cfg) = &cfg.ml {
             let ml_min = ml_cfg.min_stations.max(1);
+            let ml_limit = ml_cfg.with_defaults().max_dist_km;
             let ml_ok = self
                 .ml
                 .as_ref()
@@ -176,7 +237,7 @@ impl MagnitudeReport {
                 out.push(MagnitudeDiagnostic {
                     mag_type: "ML".into(),
                     reason: r.clone(),
-                    detail: None,
+                    detail: range_detail(&r, ml_limit),
                     n_valid,
                     min_stations: ml_min,
                 });
@@ -204,8 +265,8 @@ impl MagnitudeReport {
                 });
                 out.push(MagnitudeDiagnostic {
                     mag_type: "ML*".into(),
+                    detail: range_detail(&r, ml_limit),
                     reason: r,
-                    detail: None,
                     n_valid,
                     min_stations: min_s,
                 });
@@ -226,7 +287,7 @@ impl MagnitudeReport {
                 out.push(MagnitudeDiagnostic {
                     mag_type: "Mw".into(),
                     reason: r.clone(),
-                    detail: None,
+                    detail: range_detail(&r, mw_cfg.with_defaults().max_r),
                     n_valid,
                     min_stations: mw_min,
                 });
@@ -297,8 +358,8 @@ impl MagnitudeReport {
                 let r = classify_skip_reason(skipped, has_traces, empty_default);
                 out.push(MagnitudeDiagnostic {
                     mag_type: "Mpd".into(),
+                    detail: range_detail(&r, pd_cfg.with_defaults().max_r),
                     reason: r,
-                    detail: None,
                     n_valid,
                     min_stations: pd_min,
                 });
@@ -307,7 +368,17 @@ impl MagnitudeReport {
 
         if let Some(md_cfg) = &cfg.md {
             let md_min = md_cfg.min_stations.max(1);
-            if self.md.as_ref().and_then(MdResult::to_magnitude).is_none() {
+            let withheld = self.md.as_ref().and_then(|r| r.withheld.map(|w| (r.n, w)));
+            if let Some((n_valid, w)) = withheld {
+                // Measured, but saturated or cut short by the records.
+                out.push(MagnitudeDiagnostic {
+                    mag_type: "Md".into(),
+                    reason: "saturated".into(),
+                    detail: Some(w.code().into()),
+                    n_valid,
+                    min_stations: md_min,
+                });
+            } else if self.md.as_ref().and_then(MdResult::to_magnitude).is_none() {
                 let (n_valid, skipped) = self
                     .md
                     .as_ref()
@@ -315,8 +386,8 @@ impl MagnitudeReport {
                 let r = classify_skip_reason(skipped, has_traces, "too_few_stations");
                 out.push(MagnitudeDiagnostic {
                     mag_type: "Md".into(),
+                    detail: range_detail(&r, md_cfg.max_dist_km),
                     reason: r,
-                    detail: None,
                     n_valid,
                     min_stations: md_min,
                 });
@@ -579,7 +650,267 @@ pub fn compute_report_with_cmt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::md::{CodaFailure, MdWithheld};
+    use crate::mw::MwStation;
+    use crate::qualifier::BoundReason;
     use qn_core::{ChannelInfo, Nslc, Origin, Pick, ResponseUnits};
+
+    fn classify(skipped: &[&str]) -> String {
+        let skipped: Vec<String> = skipped.iter().map(|s| s.to_string()).collect();
+        classify_skip_reason(&skipped, true, "too_few_stations")
+    }
+
+    /// Only the reason after `ID: ` is read; a station named like a reason
+    /// does not count as one.
+    #[test]
+    fn skip_reasons_classify_the_reason_part() {
+        assert_eq!(classify(&["TW.GAPS: SNR 1.2"]), "low_snr");
+        assert_eq!(classify(&["CLIPPED.10.HH: no RESP epoch"]), "no_response");
+        assert_eq!(classify(&["A.10.HH: clipped"]), "clipped");
+        assert_eq!(
+            classify(&["A.10.HH: wave: HHN missing"]),
+            "missing_horizontal"
+        );
+        assert_eq!(classify(&["A.10.HH: band above noise 2 bins"]), "low_snr");
+        assert_eq!(classify(&["TW.A: something else"]), "too_few_stations");
+        assert_eq!(
+            classify_skip_reason(&[], true, "no_p_picks"),
+            "no_p_picks".to_string()
+        );
+        assert_eq!(
+            classify_skip_reason(&["TW.A: SNR 1.0".to_string()], false, "x"),
+            "no_waveforms".to_string()
+        );
+    }
+
+    /// Short and cut records are insufficient waveform, whichever
+    /// magnitude says it: Md's coda reasons, Mpd's late record.
+    #[test]
+    fn short_records_are_insufficient_waveform() {
+        for why in [
+            CodaFailure::NoNoiseWindow.reason(),
+            CodaFailure::CodaNotEnded.reason(),
+            CodaFailure::Gaps.reason(),
+            CodaFailure::TooLong.reason(),
+            "record does not cover P window",
+            "record does not cover noise and signal windows",
+            "2 segments (gaps)",
+            "next event arrives with S",
+            "P window 0.5 s",
+        ] {
+            assert_eq!(
+                classify(&[&format!("TW.A: {why}")]),
+                "insufficient_waveform",
+                "{why}"
+            );
+        }
+        assert_eq!(
+            classify(&[&format!("TW.A: {}", CodaFailure::NoSignal.reason())]),
+            "low_snr"
+        );
+    }
+
+    /// `beyond N km` is out of range; on a tie it gives way to any other
+    /// reason (the stations in range say more).
+    #[test]
+    fn far_stations_are_out_of_range() {
+        assert_eq!(
+            classify(&[
+                "TW.A: beyond 150 km",
+                "TW.B: beyond 150 km",
+                "B.10.HH: SNR 1.0"
+            ]),
+            "out_of_range"
+        );
+        assert_eq!(
+            classify(&["TW.A: beyond 150 km", "B.10.HH: SNR 1.0"]),
+            "low_snr"
+        );
+        assert_eq!(
+            range_detail("out_of_range", 150.0).as_deref(),
+            Some("≤150 km")
+        );
+        assert_eq!(range_detail("low_snr", 150.0), None);
+    }
+
+    /// Stations 400 km away: every magnitude says out of range, with its
+    /// own limit (ML and Md epicentral 300 km, Mw and Mpd hypocentral 150).
+    #[test]
+    fn diagnostics_give_the_distance_limit() {
+        let t0 = 1_700_000_000.0;
+        let mut ev = Event {
+            origin: Some(Origin {
+                hypo: Hypocenter {
+                    time: t0,
+                    lat: 23.8,
+                    lon: 121.0,
+                    depth_km: 12.0,
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut stations = Vec::new();
+        let mut traces = Vec::new();
+        for (k, lat) in [27.4, 27.5, 27.6].iter().enumerate() {
+            let sta = format!("FAR{k}");
+            let mut st = Station::new("TW", &sta, *lat, 121.0, 0.0);
+            for cha in ["HHZ", "HHN", "HHE"] {
+                st.channels.push(ChannelInfo {
+                    cha: cha.into(),
+                    rate: 100.0,
+                    sensitivity: Some(1.0e9),
+                    units: ResponseUnits::default(),
+                    ..Default::default()
+                });
+                traces.push(Trace::new(
+                    Nslc::new("TW", &sta, "", cha),
+                    t0 - 30.0,
+                    100.0,
+                    vec![0.0; 30_000],
+                ));
+            }
+            ev.picks.push(Pick::manual(
+                Nslc::new("TW", &sta, "", "HHZ"),
+                Phase::P,
+                t0 + 60.0,
+            ));
+            stations.push(st);
+        }
+        let cfg = MagnitudeConfig::default();
+        let input = MagnitudeInput {
+            event: &ev,
+            stations: &stations,
+            traces: &traces,
+            travel_times: None,
+            later_events: &[],
+        };
+        let report = compute_report(&input, &cfg);
+        let diags = report.diagnostics(&cfg, false, true);
+        let by_type = |t: &str| {
+            diags
+                .iter()
+                .find(|d| d.mag_type == t)
+                .map(|d| (d.reason.as_str(), d.detail.as_deref()))
+        };
+        assert_eq!(by_type("ML"), Some(("out_of_range", Some("≤300 km"))));
+        assert_eq!(by_type("ML*"), Some(("out_of_range", Some("≤300 km"))));
+        assert_eq!(by_type("Mw"), Some(("out_of_range", Some("≤150 km"))));
+        assert_eq!(by_type("Mpd"), Some(("out_of_range", Some("≤150 km"))));
+        assert_eq!(by_type("Md"), Some(("out_of_range", Some("≤300 km"))));
+    }
+
+    fn report_of(ml: f64, ml_star: f64, mw: (f64, f64, f64), mpd: f64) -> MagnitudeReport {
+        let result = |v: f64| MlResult {
+            ml: v,
+            sd: f64::NAN,
+            n: 2,
+            stations: vec![],
+            skipped: vec![],
+        };
+        MagnitudeReport {
+            ml: Some(result(ml)),
+            ml_star: Some(result(ml_star)),
+            mw: Some(MwResult {
+                mw: mw.0,
+                mw_spectral: mw.1,
+                m0: f64::NAN,
+                fc: mw.2,
+                n: 1,
+                stations: vec![MwStation {
+                    station: StationId::new("TW", "A"),
+                    instrument: "A.10.HN".into(),
+                    r_km: 120.0,
+                    omega0: 1e-3,
+                    t_star: 0.1,
+                    mw: mw.0,
+                    f_lo: 0.32,
+                    f_hi: 5.0,
+                }],
+                skipped: vec![],
+            }),
+            mpd: Some(PdResult {
+                m: mpd,
+                n: 3,
+                stations: vec![],
+                skipped: vec![],
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The flags of the 2026-12-18 M7.1 Hokkaido event as the app measured
+    /// it (Mw 6.58 from a spectral 6.22, corner 0.397 Hz; Mpd 6.30), with an
+    /// ML of 6.7 and ML* of 6.2 added: every one is a lower bound but ML*,
+    /// and outside Taiwan both ML scales are out of region.
+    #[test]
+    fn qualifiers_flag_saturated_and_out_of_region_magnitudes() {
+        let cfg = MagnitudeConfig::default();
+        let report = report_of(6.7, 6.2, (6.58, 6.22, 0.397), 6.3);
+        let q = report.qualifiers(&cfg, false);
+        let by = |t: &str| q.iter().find(|q| q.mag_type == t).cloned();
+        let ml = by("ML").unwrap();
+        assert!(ml.lower_bound && ml.out_of_region);
+        assert_eq!(ml.bound_reason, Some(BoundReason::MlSaturation));
+        let star = by("ML*").unwrap();
+        assert!(!star.lower_bound && star.out_of_region);
+        assert_eq!(
+            by("Mw").unwrap().bound_reason,
+            Some(BoundReason::SpectralSaturation)
+        );
+        assert_eq!(
+            by("Mpd").unwrap().bound_reason,
+            Some(BoundReason::PdSaturation)
+        );
+        assert!(by("Mpd").unwrap().lower_bound && !by("Mpd").unwrap().out_of_region);
+        // Inside Taiwan the unflagged ML* is left out.
+        let q = report.qualifiers(&cfg, true);
+        let types: Vec<&str> = q.iter().map(|q| q.mag_type.as_str()).collect();
+        assert_eq!(types, ["ML", "Mw", "Mpd"]);
+        assert!(q.iter().all(|q| !q.out_of_region));
+        // A small Taiwan event has no flags; a missing magnitude none either.
+        let small = report_of(3.0, 3.1, (3.2, 3.2, 4.35), f64::NAN);
+        assert!(small.qualifiers(&cfg, true).is_empty());
+        let q = small.qualifiers(&cfg, false);
+        let types: Vec<&str> = q.iter().map(|q| q.mag_type.as_str()).collect();
+        assert_eq!(types, ["ML", "ML*"]);
+    }
+
+    /// A withheld Md is diagnosed as saturated with the reason's code, not
+    /// as missing stations.
+    #[test]
+    fn withheld_md_is_diagnosed_as_saturated() {
+        let cfg = MagnitudeConfig::default();
+        for (w, code) in [
+            (MdWithheld::AboveLimit { md: 4.8 }, "above_limit"),
+            (
+                MdWithheld::RecordLimited {
+                    limited: 2,
+                    measured: 2,
+                },
+                "record_limited",
+            ),
+        ] {
+            let report = MagnitudeReport {
+                md: Some(MdResult {
+                    md: f64::NAN,
+                    sd: f64::NAN,
+                    n: 2,
+                    stations: vec![],
+                    skipped: vec![],
+                    record_limited: 2,
+                    withheld: Some(w),
+                }),
+                ..Default::default()
+            };
+            assert!(report.magnitudes().is_empty());
+            let d = report.diagnostics(&cfg, false, true);
+            let md = d.iter().find(|d| d.mag_type == "Md").unwrap();
+            assert_eq!(md.reason, "saturated");
+            assert_eq!(md.detail.as_deref(), Some(code));
+            assert_eq!(md.n_valid, 2);
+        }
+    }
 
     #[test]
     fn diagnostics_explain_missing_responses_and_gf() {

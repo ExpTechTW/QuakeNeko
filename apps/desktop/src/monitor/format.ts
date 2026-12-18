@@ -85,27 +85,38 @@ export function windowText(
   return `${clockText(t0, offsetSeconds)}–${clockText(t1, offsetSeconds)}`
 }
 
+/** `≥`, glued to the number of a lower-bound magnitude (`Mw ≥6.6`). */
+export const LOWER_BOUND = "\u2265"
+
 /**
  * The one way the page writes a magnitude (monitor wall, event lists,
  * catalogue rows, map tips, event cards): type, a space, one decimal
- * (`ML 3.4`, `Mw 3.0`, `mb 4.2`). A blank type is `M`; a value that rounds
- * to zero is `0.0`, never `-0.0`. An em dash when there is no finite value.
+ * (`ML 3.4`, `Mw 3.0`, `mb 4.2`). A lower bound (`lowerBound`: the method
+ * saturates, the true magnitude may be larger) has `≥` glued to the number
+ * (`Mw ≥6.6`). A blank type is `M`; a value that rounds to zero is `0.0`,
+ * never `-0.0`. An em dash when there is no finite value.
  */
 export function magnitudeLabel(
   value: number | null | undefined,
-  type: string | null | undefined
+  type: string | null | undefined,
+  lowerBound = false
 ): string {
   if (!finite(value)) {
     return DASH
   }
   const text = value.toFixed(1)
   const kind = type?.trim() || "M"
-  return `${kind} ${text === "-0.0" ? "0.0" : text}`
+  const bound = lowerBound ? LOWER_BOUND : ""
+  return `${kind} ${bound}${text === "-0.0" ? "0.0" : text}`
 }
 
-/** `ML 3.4`, or an em dash when the event has no magnitude. */
+/** `ML 3.4` (`Mw ≥6.6` for a lower bound), or an em dash without one. */
 export function magnitudeBadge(item: Pick<AutoEventItem, "magnitude">): string {
-  return magnitudeLabel(item.magnitude?.value, item.magnitude?.type)
+  return magnitudeLabel(
+    item.magnitude?.value,
+    item.magnitude?.type,
+    item.magnitude?.lower_bound === true
+  )
 }
 
 /** `23.85°N 121.60°E` (south and west as such), or an em dash. */

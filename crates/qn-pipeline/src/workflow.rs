@@ -254,6 +254,9 @@ pub fn rescan_matches(
 /// A located candidate and the likelihood's verdict on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Judgement {
+    /// The grid node the location started from (the associator's
+    /// candidate: node position, origin time).
+    pub node: Hypocenter,
     /// The last location.
     pub origin: Origin,
     /// The picks it was located from (and scored with).
@@ -644,6 +647,7 @@ impl<'a> Run<'a> {
             lon: cand.lon,
             depth_km: cand.depth,
         };
+        let node = start;
         let mut origin = None;
         let mut rescans = true;
         for pass in 0..=rc.passes {
@@ -689,6 +693,7 @@ impl<'a> Run<'a> {
         let inside = inside_prior(&o.hypo, &cfg.assoc);
         let accepted = rescans && gate && inside && sc.accepted;
         let judgement = Judgement {
+            node,
             origin: o.clone(),
             picks: ev_picks.clone(),
             score: sc,

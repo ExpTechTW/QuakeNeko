@@ -7,7 +7,11 @@ import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, RowSpec } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { localStamp } from "@/event/format.ts"
-import { eventFocusWindow, locatedEventRows } from "@/event/list.ts"
+import {
+  eventFocusWindow,
+  locatedEventRows,
+  magnitudeRowTitle,
+} from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import { magnitudeLabel } from "@/monitor/format.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
@@ -417,7 +421,8 @@ function MultiEventStrip({ event }: { event: EventView }) {
             event.events.find((item) => item.id === row.id)?.magnitude ?? null
           const magnitudeText = magnitudeLabel(
             magnitude?.value,
-            magnitude?.type
+            magnitude?.type,
+            magnitude?.lower_bound === true
           )
           return (
             <button
@@ -428,7 +433,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
               data-strip-event={row.id}
               data-current={row.current ? "true" : "false"}
               disabled={locked}
-              title={row.magnitudeTitle ?? timeText}
+              title={magnitudeRowTitle(row, t) ?? timeText}
               className={cn(
                 "inline-flex h-[calc(var(--control-h)+2px)] shrink-0 items-center gap-1.5 rounded-[3px] border px-2 font-mono text-ui-sm tabular-nums transition-colors disabled:opacity-50",
                 row.current

@@ -6,16 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use qn_core::{
-    CmtSolution, Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Station, StationId, Trace,
-};
+use qn_core::{Epoch, Event, Hypocenter, Nslc, Origin, Station, StationId, Trace};
 use qn_locate::LocateConfig;
 use qn_magnitude::MagnitudeConfig;
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
-use qn_pipeline::magnitude::{MagnitudeDiagnostic, compute_magnitudes_full};
+use qn_pipeline::magnitude::{MagnitudeOutcome, compute_magnitudes_full};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
@@ -118,20 +116,14 @@ pub(super) enum AnalysisResult {
     Cancelled,
     Pick(Result<AutoOutcome, MessageView>),
     Locate(Result<Box<Located>, MessageView>),
-    Magnitudes {
-        magnitudes: Vec<Magnitude>,
-        diagnostics: Vec<MagnitudeDiagnostic>,
-        cmt: Option<CmtSolution>,
-    },
+    Magnitudes(MagnitudeOutcome),
 }
 
 pub(super) struct Located {
     origin: Origin,
     arrivals: Vec<(String, ArrivalMark)>,
     fallback_1d: bool,
-    magnitudes: Vec<Magnitude>,
-    diagnostics: Vec<MagnitudeDiagnostic>,
-    cmt: Option<CmtSolution>,
+    magnitudes: MagnitudeOutcome,
 }
 
 impl Actor {
@@ -455,8 +447,6 @@ impl Actor {
                     located.arrivals,
                     located.fallback_1d,
                     located.magnitudes,
-                    located.diagnostics,
-                    located.cmt,
                 );
                 self.viewports.note_event();
                 self.emit_event();
@@ -465,13 +455,8 @@ impl Actor {
             AnalysisResult::Locate(Err(message)) => {
                 self.fail(message);
             }
-            AnalysisResult::Magnitudes {
-                magnitudes,
-                diagnostics,
-                cmt,
-            } => {
-                self.session
-                    .set_magnitudes_and_cmt_for(&target, magnitudes, diagnostics, cmt);
+            AnalysisResult::Magnitudes(outcome) => {
+                self.session.set_magnitudes_and_cmt_for(&target, outcome);
                 if !missing.is_empty() {
                     self.session.note(missing_message(&missing));
                 }
@@ -947,7 +932,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     )
                 })
                 .collect();
-            let (magnitudes, diagnostics, cmt) = if !job.traces.is_empty() && !head.cancelled() {
+            let magnitudes = if !job.traces.is_empty() && !head.cancelled() {
                 let mut located_event = job.event;
                 located_event.origin = Some(origin.clone());
                 let mut mag_stations = job.stations;
@@ -965,7 +950,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     gf_store.as_deref(),
                 )
             } else {
-                (Vec::new(), Vec::new(), None)
+                MagnitudeOutcome::default()
             };
             if stopped(tx, head) {
                 return;
@@ -978,8 +963,6 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     arrivals,
                     fallback_1d: job.fallback_1d,
                     magnitudes,
-                    diagnostics,
-                    cmt,
                 }))),
             );
         }
@@ -997,7 +980,7 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         enrich_stations_from_response_db(&mut stations, origin.hypo.time);
     }
     let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
-    let (magnitudes, diagnostics, cmt) = compute_magnitudes_full(
+    let outcome = compute_magnitudes_full(
         &job.event,
         &stations,
         &job.traces,
@@ -1009,15 +992,7 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
     if stopped(tx, head) {
         return;
     }
-    finish(
-        tx,
-        head.id,
-        AnalysisResult::Magnitudes {
-            magnitudes,
-            diagnostics,
-            cmt,
-        },
-    );
+    finish(tx, head.id, AnalysisResult::Magnitudes(outcome));
 }
 
 fn as_u32(n: usize) -> u32 {
@@ -1109,7 +1084,7 @@ mod tests {
                         AnalysisResult::Locate(Err(message)) => {
                             format!("locate failed {}", message.key)
                         }
-                        AnalysisResult::Magnitudes { .. } => "magnitudes".into(),
+                        AnalysisResult::Magnitudes(_) => "magnitudes".into(),
                     };
                     (kind, id)
                 }
@@ -1137,14 +1112,7 @@ mod tests {
         assert_eq!(stage(&actor), Some(("locating".into(), 1, 2)), "cancelled");
         actor.on_analysis_row(7, "TW.NACB", RowUpdate::Started);
         assert!(!actor.progress_dirty, "a cancelled job's row");
-        actor.on_analysis_done(
-            7,
-            AnalysisResult::Magnitudes {
-                magnitudes: Vec::new(),
-                diagnostics: Vec::new(),
-                cmt: None,
-            },
-        );
+        actor.on_analysis_done(7, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
         assert!(actor.active.is_none());
         assert_eq!(stage(&actor), None);
         assert_eq!(message(&actor).as_deref(), Some("event.cancelled"));

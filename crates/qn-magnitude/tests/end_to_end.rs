@@ -441,7 +441,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
         ..Default::default()
     };
     let cases: [(&str, MagnitudeInput, &MagnitudeConfig, u64); 6] = [
-        ("model", input, &cfg, 0xd851_e41b_023c_fd60),
+        ("model", input, &cfg, 0x801b_7253_903f_3929),
         (
             "no_model",
             MagnitudeInput {
@@ -449,7 +449,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
                 ..input
             },
             &cfg,
-            0x2fcc_9dba_fb77_c52b,
+            0xfb4c_916b_adfa_afda,
         ),
         (
             "cut_short",
@@ -458,10 +458,10 @@ fn reports_are_bit_identical_to_the_snapshot() {
                 ..input
             },
             &cfg,
-            0x1aef_8598_041a_d362,
+            0x6ddf_90f1_10e4_cd15,
         ),
-        ("star", input, &star, 0xdf49_3348_b451_66fc),
-        ("elevated", elevated, &cfg, 0xa3af_b87f_872d_e769),
+        ("star", input, &star, 0xab59_854c_5697_fb1d),
+        ("elevated", elevated, &cfg, 0xd0d7_0f1b_5da1_2566),
         (
             "elevated_no_model",
             MagnitudeInput {
@@ -469,7 +469,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
                 ..elevated
             },
             &star,
-            0x812c_8751_a186_0889,
+            0x7f4a_a89f_80af_7fb6,
         ),
     ];
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("report_bits");

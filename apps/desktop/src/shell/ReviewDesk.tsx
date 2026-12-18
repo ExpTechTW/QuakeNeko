@@ -155,11 +155,17 @@ export function ReviewRoleChip() {
   const type = useSessionSelector(
     (state) => currentMagnitude(state.event)?.type ?? null
   )
+  const lowerBound = useSessionSelector(
+    (state) => currentMagnitude(state.event)?.lower_bound ?? false
+  )
   const dirty = useSessionSelector((state) => deskDirty(state.event))
   const view = roleChipView(
     {
       number: windowNumber(label),
-      magnitude: value !== null && type !== null ? { value, type } : null,
+      magnitude:
+        value !== null && type !== null
+          ? { value, type, lower_bound: lowerBound }
+          : null,
       reference: reference
         ? { value: reference.magnitude, type: reference.mag_type }
         : null,
@@ -180,7 +186,11 @@ export function ReviewRoleChip() {
         <span
           data-role-magnitude={view.fromReference ? "reference" : "event"}
           title={
-            view.fromReference ? t("review.shell.role_reference") : undefined
+            view.fromReference
+              ? t("review.shell.role_reference")
+              : view.lowerBound
+                ? t("event.mag_lower_bound")
+                : undefined
           }
           className="font-mono"
         >

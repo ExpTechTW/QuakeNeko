@@ -1,0 +1,239 @@
+//! Whether a reported magnitude is only a lower bound, or was measured
+//! outside the region its formula was calibrated for.
+//!
+//! Every magnitude here saturates for large earthquakes:
+//!
+//! - **ML / ML\***: the Wood-Anderson peak (0.8 s instrument) stops growing
+//!   with the source above about 6.5 ([`ML_LOWER_BOUND`]). Shin (1993) and
+//!   Guan et al. (2020) are fitted to Taiwan's records: outside Taiwan they
+//!   are indicative only.
+//! - **Mpd**: the 3 s P window misses most of a larger rupture; gdms-eq
+//!   notes it "starts to saturate above 6" (the 2025 Dapu M6.4 read 6.26),
+//!   hence [`MPD_LOWER_BOUND`].
+//! - **Mw** (Brune spectral fit): a S window of at most 20 s and a 0.2 Hz
+//!   floor cannot see the plateau of an event whose corner frequency lies
+//!   below the band, so the plateau is read off the ω² fall-off: a spectral
+//!   Mw at or above [`MW_SPECTRAL_LOWER_BOUND`], or a fitted corner within
+//!   [`MW_CORNER_BAND_FACTOR`] of the lowest frequency fitted, is a lower
+//!   bound. (The large-event correction lifts the value; it was calibrated
+//!   on Taiwan events up to about 6.5, not on larger ones.)
+//! - **Md** is withheld outright instead ([`crate::md::MD_MAX`]).
+//!
+//! The measured results carry the rules ([`crate::MlResult::bound_reason`],
+//! [`crate::PdResult::bound_reason`], [`crate::MwResult::bound_reason`]);
+//! [`qualify_value`] applies those that need only the value, for magnitudes
+//! whose measurements are gone (an event read from a file, the monitor).
+
+use qn_core::MagType;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{MagnitudeConfig, MwConfig};
+use crate::mw::large_event_corrected;
+
+/// ML and ML* at or above this are lower bounds (Wood-Anderson saturation).
+pub const ML_LOWER_BOUND: f64 = 6.5;
+/// Mpd at or above this is a lower bound (the 3 s P window saturates).
+pub const MPD_LOWER_BOUND: f64 = 6.0;
+/// A spectral Mw (before the large-event correction) at or above this is a
+/// lower bound: its corner frequency lies below the 0.2 Hz band floor.
+pub const MW_SPECTRAL_LOWER_BOUND: f64 = 6.0;
+/// A fitted corner frequency at or below this many times the lowest
+/// frequency fitted makes Mw a lower bound: the plateau is not in the band.
+pub const MW_CORNER_BAND_FACTOR: f64 = 2.0;
+
+/// Why a magnitude is a lower bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundReason {
+    /// Mw: the spectral value is at least [`MW_SPECTRAL_LOWER_BOUND`].
+    SpectralSaturation,
+    /// Mw: the fitted corner frequency is at most [`MW_CORNER_BAND_FACTOR`]
+    /// × the lowest frequency fitted.
+    CornerBelowBand,
+    /// Mpd: at least [`MPD_LOWER_BOUND`].
+    PdSaturation,
+    /// ML / ML*: at least [`ML_LOWER_BOUND`].
+    MlSaturation,
+}
+
+impl BoundReason {
+    /// The `snake_case` name the views and files carry.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SpectralSaturation => "spectral_saturation",
+            Self::CornerBelowBand => "corner_below_band",
+            Self::PdSaturation => "pd_saturation",
+            Self::MlSaturation => "ml_saturation",
+        }
+    }
+}
+
+/// How far a reported magnitude can be taken: a lower bound, and/or outside
+/// the region its formula was calibrated for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MagnitudeQualifier {
+    /// `ML`, `ML*`, `Mw`, `Mpd` (as [`MagType`]'s `Display`).
+    pub mag_type: String,
+    /// The method saturates at this value: the magnitude is at least this.
+    #[serde(default)]
+    pub lower_bound: bool,
+    /// Why it is a lower bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_reason: Option<BoundReason>,
+    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan.
+    #[serde(default)]
+    pub out_of_region: bool,
+}
+
+impl MagnitudeQualifier {
+    /// A qualifier for `mag_type` with a lower bound for `reason` (when
+    /// `Some`) and the region flag.
+    pub fn new(mag_type: MagType, reason: Option<BoundReason>, out_of_region: bool) -> Self {
+        Self {
+            mag_type: mag_type.to_string(),
+            lower_bound: reason.is_some(),
+            bound_reason: reason,
+            out_of_region,
+        }
+    }
+
+    /// Whether it says anything (a lower bound or out of region).
+    pub fn is_flagged(&self) -> bool {
+        self.lower_bound || self.out_of_region
+    }
+
+    /// Adds `other`'s flags (for the same magnitude type): each flag set in
+    /// either is set; the reason is this one's, else `other`'s.
+    pub fn merge(&mut self, other: &Self) {
+        self.lower_bound |= other.lower_bound;
+        self.out_of_region |= other.out_of_region;
+        if self.bound_reason.is_none() {
+            self.bound_reason = other.bound_reason;
+        }
+    }
+}
+
+/// The value a final (large-event corrected) Mw has when its spectral value
+/// is [`MW_SPECTRAL_LOWER_BOUND`] under `cfg`: the lower-bound threshold
+/// for an Mw whose spectral value is no longer known.
+pub fn mw_lower_bound_value(cfg: &MwConfig) -> f64 {
+    large_event_corrected(MW_SPECTRAL_LOWER_BOUND, &cfg.with_defaults())
+}
+
+/// The rules that need only the value, under `cfg` (its ML scales and Mw
+/// correction): ML / ML* at or above [`ML_LOWER_BOUND`], and out of region
+/// on a Taiwan scale when `in_region` is false; Mpd at or above
+/// [`MPD_LOWER_BOUND`]; Mw at or above [`mw_lower_bound_value`]. Other types,
+/// non-finite values and unconfigured magnitudes get no flags.
+pub fn qualify_value(
+    mag_type: MagType,
+    value: f64,
+    cfg: &MagnitudeConfig,
+    in_region: bool,
+) -> MagnitudeQualifier {
+    if !value.is_finite() {
+        return MagnitudeQualifier::new(mag_type, None, false);
+    }
+    let at_least = |limit: f64, reason: BoundReason| (value >= limit).then_some(reason);
+    let (reason, out_of_region) = match mag_type {
+        MagType::ML | MagType::MlStar => {
+            let scale = cfg.ml.as_ref().and_then(|c| {
+                if mag_type == MagType::ML {
+                    Some(c.scale)
+                } else {
+                    c.star_scale
+                }
+            });
+            (
+                at_least(ML_LOWER_BOUND, BoundReason::MlSaturation),
+                !in_region && scale.is_some_and(|s| s.is_taiwan()),
+            )
+        }
+        MagType::Mpd => (at_least(MPD_LOWER_BOUND, BoundReason::PdSaturation), false),
+        MagType::Mw => {
+            let mw = cfg.mw.clone().unwrap_or_default();
+            (
+                at_least(mw_lower_bound_value(&mw), BoundReason::SpectralSaturation),
+                false,
+            )
+        }
+        _ => (None, false),
+    };
+    MagnitudeQualifier::new(mag_type, reason, out_of_region)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scale::MlScale;
+
+    #[test]
+    fn value_rules() {
+        let cfg = MagnitudeConfig::default();
+        let q = |t: MagType, v: f64, inside: bool| qualify_value(t, v, &cfg, inside);
+        assert!(!q(MagType::ML, 6.49, true).is_flagged());
+        let ml = q(MagType::ML, 6.5, true);
+        assert!(ml.lower_bound && !ml.out_of_region);
+        assert_eq!(ml.bound_reason, Some(BoundReason::MlSaturation));
+        assert_eq!(ml.mag_type, "ML");
+        let star = q(MagType::MlStar, 3.0, false);
+        assert!(!star.lower_bound && star.out_of_region);
+        assert_eq!(star.mag_type, "ML*");
+        assert!(q(MagType::Mpd, 6.0, true).lower_bound);
+        assert!(!q(MagType::Mpd, 5.99, true).lower_bound);
+        assert!(!q(MagType::Mpd, 7.0, false).out_of_region);
+        // Spectral 6.0 → 6.0 + 0.278 × 1.1 after the large-event correction.
+        let edge = 6.0 + 0.278 * (6.0 - 4.9);
+        assert!((mw_lower_bound_value(&MwConfig::default()) - edge).abs() < 1e-12);
+        assert!(!q(MagType::Mw, edge - 1e-9, true).lower_bound);
+        let mw = q(MagType::Mw, 6.58, true);
+        assert_eq!(mw.bound_reason, Some(BoundReason::SpectralSaturation));
+        assert!(!q(MagType::MwStar, 7.5, false).is_flagged());
+        assert!(!q(MagType::Md, 6.0, false).is_flagged());
+        assert!(!q(MagType::ML, f64::NAN, false).is_flagged());
+    }
+
+    /// The region note follows the configured scale: none for global ML
+    /// scales, none when ML is not configured.
+    #[test]
+    fn region_follows_the_scale() {
+        let mut cfg = MagnitudeConfig::default();
+        if let Some(ml) = cfg.ml.as_mut() {
+            ml.scale = MlScale::HuttonBoore1987;
+            ml.star_scale = None;
+        }
+        assert!(!qualify_value(MagType::ML, 4.0, &cfg, false).out_of_region);
+        assert!(!qualify_value(MagType::MlStar, 4.0, &cfg, false).out_of_region);
+        cfg.ml = None;
+        assert!(!qualify_value(MagType::ML, 4.0, &cfg, false).out_of_region);
+    }
+
+    #[test]
+    fn merge_and_codes() {
+        let mut a = MagnitudeQualifier::new(MagType::Mw, None, false);
+        let b = MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::CornerBelowBand), false);
+        a.merge(&b);
+        assert!(a.lower_bound);
+        assert_eq!(a.bound_reason, Some(BoundReason::CornerBelowBand));
+        let mut c =
+            MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::SpectralSaturation), false);
+        c.merge(&b);
+        assert_eq!(c.bound_reason, Some(BoundReason::SpectralSaturation));
+        for (r, code) in [
+            (BoundReason::SpectralSaturation, "spectral_saturation"),
+            (BoundReason::CornerBelowBand, "corner_below_band"),
+            (BoundReason::PdSaturation, "pd_saturation"),
+            (BoundReason::MlSaturation, "ml_saturation"),
+        ] {
+            assert_eq!(r.code(), code);
+            assert_eq!(serde_json::to_value(r).unwrap(), code);
+        }
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["bound_reason"], "spectral_saturation");
+        assert_eq!(json["lower_bound"], true);
+        let back: MagnitudeQualifier = serde_json::from_value(json).unwrap();
+        assert_eq!(back, c);
+        let bare: MagnitudeQualifier = serde_json::from_str(r#"{"mag_type":"ML"}"#).unwrap();
+        assert!(!bare.is_flagged());
+    }
+}

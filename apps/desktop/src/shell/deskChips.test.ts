@@ -48,11 +48,42 @@ describe("currentMagnitude and deskDirty", () => {
   )
 
   it("takes the current event's ML, else its preferred magnitude", () => {
-    expect(currentMagnitude(located)).toEqual({ value: 3.42, type: "ML" })
+    const ml = { value: 3.42, type: "ML", lower_bound: false }
+    expect(currentMagnitude(located)).toEqual(ml)
     const noRow = { ...located, events: [] }
-    expect(currentMagnitude(noRow)).toEqual({ value: 3.42, type: "ML" })
+    expect(currentMagnitude(noRow)).toEqual(ml)
     expect(currentMagnitude(withCurrentEvent(emptyEventView()))).toBeNull()
     expect(currentMagnitude(null)).toBeNull()
+  })
+
+  it("carries a lower bound from the row, else from the preferred magnitude", () => {
+    const saturated = withCurrentEvent(
+      emptyEventView({
+        magnitudes: [
+          {
+            mag_type: "Mw",
+            value: 6.58,
+            uncertainty: null,
+            n_used: 9,
+            lower_bound: true,
+            out_of_region: false,
+            bound_reason: "spectral_saturation",
+          },
+        ],
+      })
+    )
+    const bound = { value: 6.58, type: "Mw", lower_bound: true }
+    expect(saturated.events[0]?.magnitude).toEqual(bound)
+    expect(currentMagnitude(saturated)).toEqual(bound)
+    expect(currentMagnitude({ ...saturated, events: [] })).toEqual(bound)
+    // An older payload leaves the flag out: not a lower bound.
+    const legacy = {
+      ...saturated,
+      events: [
+        { ...saturated.events[0]!, magnitude: { value: 6.58, type: "Mw" } },
+      ],
+    }
+    expect(currentMagnitude(legacy)?.lower_bound).toBe(false)
   })
 
   it("is dirty when the current event or any other one is", () => {
@@ -160,6 +191,42 @@ describe("roleChipView", () => {
         tw
       ).fromReference
     ).toBe(false)
+  })
+
+  it("glues ≥ to a lower-bound magnitude, never to the catalogue's", () => {
+    const view = roleChipView(
+      {
+        number: 1,
+        magnitude: { value: 6.58, type: "Mw", lower_bound: true },
+        dirty: false,
+      },
+      tw
+    )
+    expect(view.magnitude).toBe("Mw ≥6.6")
+    expect(view.text).toBe("審閱 #1 Mw ≥6.6")
+    expect(view.lowerBound).toBe(true)
+    const own = roleChipView(
+      {
+        number: 1,
+        magnitude: { value: 6.58, type: "Mw", lower_bound: false },
+        dirty: false,
+      },
+      en
+    )
+    expect([own.magnitude, own.lowerBound]).toEqual(["Mw 6.6", false])
+    const reference = roleChipView(
+      {
+        number: 1,
+        magnitude: null,
+        reference: { value: 7.1, type: "mww" },
+        dirty: false,
+      },
+      en
+    )
+    expect([reference.magnitude, reference.lowerBound]).toEqual([
+      "mww 7.1",
+      false,
+    ])
   })
 })
 

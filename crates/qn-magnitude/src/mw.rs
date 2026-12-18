@@ -14,6 +14,7 @@
 use crate::config::MwConfig;
 use crate::input::{Instrument3C, cut, finite_runs, index_of};
 use crate::network::median;
+use crate::qualifier::{BoundReason, MW_CORNER_BAND_FACTOR, MW_SPECTRAL_LOWER_BOUND};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{GroundMotion, amplitude_spectrum};
 use std::f64::consts::{LOG10_E, PI};
@@ -119,6 +120,34 @@ impl MwResult {
             stations: vec![],
             skipped: vec![],
         }
+    }
+
+    /// Why this Mw is only a lower bound, if it is: its spectral value
+    /// (before the large-event correction; the value itself when there is
+    /// none) is at least [`MW_SPECTRAL_LOWER_BOUND`], or the shared corner
+    /// frequency is at most [`MW_CORNER_BAND_FACTOR`] × the lowest frequency
+    /// any station was fitted from — the plateau lies below the band. `None`
+    /// without an Mw.
+    pub fn bound_reason(&self) -> Option<BoundReason> {
+        if !self.mw.is_finite() {
+            return None;
+        }
+        let spectral = if self.mw_spectral.is_finite() {
+            self.mw_spectral
+        } else {
+            self.mw
+        };
+        if spectral >= MW_SPECTRAL_LOWER_BOUND {
+            return Some(BoundReason::SpectralSaturation);
+        }
+        let f_lo = self
+            .stations
+            .iter()
+            .map(|s| s.f_lo)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        (f_lo.is_finite() && self.fc.is_finite() && self.fc <= MW_CORNER_BAND_FACTOR * f_lo)
+            .then_some(BoundReason::CornerBelowBand)
     }
 
     /// As a network [`Magnitude`] (uncertainty: SD of the station Mw).
@@ -285,6 +314,16 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
     res
 }
 
+/// gdms-eq's large-event correction of a spectral Mw: above `large_knee`,
+/// `large_slope` more per unit; unchanged at or below it.
+pub fn large_event_corrected(mw: f64, cfg: &MwConfig) -> f64 {
+    if mw > cfg.large_knee {
+        mw + cfg.large_slope * (mw - cfg.large_knee)
+    } else {
+        mw
+    }
+}
+
 /// gdms-eq `Measure`'s large-event correction: keeps the spectral Mw in
 /// `mw_spectral` and, above `large_knee`, raises Mw by `large_slope` per unit
 /// (a 20 s window and a 0.2 Hz floor cut into large events' plateaus).
@@ -294,7 +333,7 @@ pub fn apply_large_event_correction(res: &mut MwResult, cfg: &MwConfig) {
     }
     res.mw_spectral = res.mw;
     if res.mw > cfg.large_knee {
-        res.mw += cfg.large_slope * (res.mw - cfg.large_knee);
+        res.mw = large_event_corrected(res.mw, cfg);
         res.m0 = 10f64.powf(1.5 * res.mw + 9.1);
     }
 }
@@ -445,7 +484,8 @@ pub fn station_spectrum(
 }
 
 /// gdms-eq `moment.Measure`: the first usable spectrum at each site within
-/// `max_r`; fewer than `min_stations` give no Mw; then [`fit_event`] with
+/// `max_r` (a site further away is skipped as `beyond N km`, hypocentral);
+/// fewer than `min_stations` give no Mw; then [`fit_event`] with
 /// `cfg.beta_km_s()` and [`apply_large_event_correction`].
 pub fn measure_mw(sites: &[MwSite<'_>], cfg: &MwConfig) -> MwResult {
     let cfg = cfg.with_defaults();
@@ -453,6 +493,7 @@ pub fn measure_mw(sites: &[MwSite<'_>], cfg: &MwConfig) -> MwResult {
     let mut skipped = Vec::new();
     for s in sites {
         if s.r_km > cfg.max_r {
+            skipped.push(format!("{}: beyond {:.0} km", s.station, cfg.max_r));
             continue;
         }
         let mut why = Vec::new();
@@ -493,6 +534,77 @@ mod tests {
             lf += 0.1;
         }
         (f, a)
+    }
+
+    fn result(mw: f64, mw_spectral: f64, fc: f64, f_lo: &[f64]) -> MwResult {
+        MwResult {
+            mw,
+            mw_spectral,
+            m0: f64::NAN,
+            fc,
+            n: f_lo.len(),
+            stations: f_lo
+                .iter()
+                .map(|&f_lo| MwStation {
+                    station: StationId::new("TW", "A"),
+                    instrument: "A.10.HH".into(),
+                    r_km: 50.0,
+                    omega0: 1e-6,
+                    t_star: 0.05,
+                    mw,
+                    f_lo,
+                    f_hi: 10.0,
+                })
+                .collect(),
+            skipped: vec![],
+        }
+    }
+
+    /// The spectral value (before the large-event correction) at 6 or
+    /// above, or a corner within twice the lowest fitted frequency, makes Mw
+    /// a lower bound. The 2026-12-18 M7.1 Hokkaido event read Mw 6.58 from
+    /// a spectral 6.22 with its corner at 0.397 Hz, 0.32 Hz the lowest band.
+    #[test]
+    fn saturated_or_band_limited_mw_is_a_lower_bound() {
+        let r = result(6.58, 6.22, 0.397, &[0.4, 0.32]);
+        assert_eq!(r.bound_reason(), Some(BoundReason::SpectralSaturation));
+        let r = result(5.9, 5.8, 0.6, &[0.4, 0.32]);
+        assert_eq!(r.bound_reason(), Some(BoundReason::CornerBelowBand));
+        let r = result(5.9, 5.8, 0.65, &[0.4, 0.32]);
+        assert_eq!(r.bound_reason(), None);
+        // Without the spectral value, the value itself.
+        let r = result(6.0, f64::NAN, 3.0, &[0.4]);
+        assert_eq!(r.bound_reason(), Some(BoundReason::SpectralSaturation));
+        let r = result(3.2, 3.2, 4.35, &[0.32, 0.63]);
+        assert_eq!(r.bound_reason(), None);
+        assert_eq!(result(f64::NAN, 6.5, 0.1, &[0.4]).bound_reason(), None);
+        // Stations without a usable band do not count.
+        let r = result(4.0, 4.0, 0.5, &[f64::NAN, 0.0]);
+        assert_eq!(r.bound_reason(), None);
+    }
+
+    /// The large-event correction above 4.9 (gdms-eq: +0.278 per unit).
+    #[test]
+    fn large_event_correction_lifts_from_four_point_nine() {
+        let cfg = MwConfig::default().with_defaults();
+        assert_eq!(large_event_corrected(4.0, &cfg), 4.0);
+        assert!((large_event_corrected(6.0, &cfg) - (6.0 + 0.278 * 1.1)).abs() < 1e-12);
+    }
+
+    /// A site beyond `max_r` (hypocentral) is skipped by distance.
+    #[test]
+    fn far_sites_are_skipped_by_distance() {
+        let site = MwSite {
+            station: StationId::new("TW", "FAR"),
+            instruments: &[],
+            r_km: 150.5,
+            tp: 60.0,
+            ts: 90.0,
+            until: None,
+        };
+        let r = measure_mw(&[site], &MwConfig::default());
+        assert!(r.mw.is_nan());
+        assert_eq!(r.skipped, ["TW.FAR: beyond 150 km"]);
     }
 
     #[test]

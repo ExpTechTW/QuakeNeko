@@ -16,7 +16,7 @@ use qn_core::{
     CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource,
     Polarity, Station, StationId,
 };
-use qn_pipeline::magnitude::MagnitudeDiagnostic;
+use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeOutcome, MagnitudeQualifier};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::ArrivalMark;
@@ -496,6 +496,9 @@ pub struct EventMagnitude {
     pub value: f64,
     #[serde(rename = "type")]
     pub mag_type: String,
+    /// The method saturates: the magnitude is at least `value`
+    /// ([`WsEvent::magnitude_flags`]).
+    pub lower_bound: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -542,6 +545,14 @@ pub struct MagnitudeView {
     /// Deduplicated `NET.STA` codes of stations whose amplitude/duration was used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stations: Vec<String>,
+    /// The method saturates: the magnitude is at least `value`
+    /// ([`WsEvent::magnitude_flags`]).
+    pub lower_bound: bool,
+    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan.
+    pub out_of_region: bool,
+    /// Why `lower_bound` is set (`spectral_saturation`, `corner_below_band`,
+    /// `pd_saturation`, `ml_saturation`); `None` otherwise.
+    pub bound_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -693,6 +704,8 @@ pub struct SavedState {
     pub fallback_1d: bool,
     pub origin_stale: bool,
     pub magnitudes_stale: bool,
+    /// The saturation and region flags measured with the magnitudes.
+    pub magnitude_qualifiers: Vec<MagnitudeQualifier>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -776,6 +789,18 @@ impl EventSession {
         self.ws.current().auto_id.as_deref()
     }
 
+    /// The flags of the current event's magnitudes that have any
+    /// ([`WsEvent::magnitude_flags`]), for the exports.
+    pub fn magnitude_flags(&self) -> Vec<MagnitudeQualifier> {
+        let current = self.ws.current();
+        current
+            .magnitudes
+            .iter()
+            .map(|mag| current.magnitude_flags(mag))
+            .filter(MagnitudeQualifier::is_flagged)
+            .collect()
+    }
+
     /// What a save writes beside the current event.
     pub fn saved_state(&self) -> SavedState {
         let current = self.ws.current();
@@ -787,6 +812,7 @@ impl EventSession {
             fallback_1d: current.fallback_1d,
             origin_stale: current.origin_stale,
             magnitudes_stale: current.magnitudes_stale,
+            magnitude_qualifiers: current.magnitude_qualifiers.clone(),
         }
     }
 
@@ -869,6 +895,11 @@ impl EventSession {
             fallback_1d: state.fallback_1d,
             origin_stale: state.origin_stale && located,
             magnitudes_stale: state.magnitudes_stale && measured,
+            magnitude_qualifiers: if measured {
+                state.magnitude_qualifiers
+            } else {
+                Vec::new()
+            },
             origin: event.origin,
             magnitudes: event.magnitudes,
             cmt: event.cmt,
@@ -1308,24 +1339,24 @@ impl EventSession {
     /// Applies a new location together with any magnitudes/CMT computed in the
     /// same locate pass. If no magnitudes could be computed (e.g. no waveforms
     /// available), preserves any prior stale flag and never clobbers `fallback_1d`.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_origin_and_magnitudes_for(
         &mut self,
         target: &str,
         origin: Origin,
         arrivals: Vec<(String, ArrivalMark)>,
         fallback_1d: bool,
-        magnitudes: Vec<Magnitude>,
-        magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
-        cmt: Option<CmtSolution>,
+        outcome: MagnitudeOutcome,
     ) {
         self.set_origin_for(target, origin, arrivals, fallback_1d);
-        if (!magnitudes.is_empty() || !magnitude_diagnostics.is_empty() || cmt.is_some())
+        if (!outcome.magnitudes.is_empty()
+            || !outcome.diagnostics.is_empty()
+            || outcome.cmt.is_some())
             && let Some(event) = self.ws.event_mut(target)
         {
-            event.magnitudes = magnitudes;
-            event.magnitude_diagnostics = magnitude_diagnostics;
-            event.cmt = cmt;
+            event.magnitudes = outcome.magnitudes;
+            event.magnitude_diagnostics = outcome.diagnostics;
+            event.magnitude_qualifiers = outcome.qualifiers;
+            event.cmt = outcome.cmt;
             event.magnitudes_stale = false;
         }
     }
@@ -1343,28 +1374,31 @@ impl EventSession {
 
     /// New magnitudes of event `target`. Clears its `magnitudes_stale`.
     pub fn set_magnitudes_for(&mut self, target: &str, magnitudes: Vec<Magnitude>) {
-        self.set_magnitudes_and_cmt_for(target, magnitudes, Vec::new(), None);
+        self.set_magnitudes_and_cmt_for(
+            target,
+            MagnitudeOutcome {
+                magnitudes,
+                ..MagnitudeOutcome::default()
+            },
+        );
     }
 
-    pub fn set_magnitudes_and_cmt_for(
-        &mut self,
-        target: &str,
-        magnitudes: Vec<Magnitude>,
-        magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
-        cmt: Option<CmtSolution>,
-    ) {
+    /// Everything a magnitude job measured for event `target`: magnitudes,
+    /// diagnostics, flags and CMT. Clears its `magnitudes_stale`.
+    pub fn set_magnitudes_and_cmt_for(&mut self, target: &str, outcome: MagnitudeOutcome) {
         self.magnitudes_waiting = false;
         self.pending = None;
         self.progress = None;
-        if magnitudes.is_empty() {
+        if outcome.magnitudes.is_empty() {
             self.message = Some(MessageView::new("event.no_magnitude"));
         } else {
             self.message = None;
         }
         if let Some(event) = self.ws.event_mut(target) {
-            event.magnitudes = magnitudes;
-            event.magnitude_diagnostics = magnitude_diagnostics;
-            event.cmt = cmt;
+            event.magnitudes = outcome.magnitudes;
+            event.magnitude_diagnostics = outcome.diagnostics;
+            event.magnitude_qualifiers = outcome.qualifiers;
+            event.cmt = outcome.cmt;
             event.magnitudes_stale = false;
             event.dirty = true;
         }
@@ -1425,12 +1459,16 @@ impl EventSession {
                         .collect();
                     stations.sort();
                     stations.dedup();
+                    let flags = current.magnitude_flags(mag);
                     MagnitudeView {
                         mag_type: mag.mag_type.to_string(),
                         value: finite(mag.value),
                         uncertainty: finite(mag.uncertainty),
                         n_used: mag.n_used(),
                         stations,
+                        lower_bound: flags.lower_bound,
+                        out_of_region: flags.out_of_region,
+                        bound_reason: flags.bound_reason.map(|r| r.code().to_string()),
                     }
                 })
                 .collect(),
@@ -1685,6 +1723,7 @@ fn workspace_event(event: &WsEvent, number: usize, picks: &[&WsPick]) -> Workspa
         magnitude: event.summary_magnitude().map(|mag| EventMagnitude {
             value: mag.value,
             mag_type: mag.mag_type.to_string(),
+            lower_bound: event.magnitude_flags(mag).lower_bound,
         }),
         quality: origin
             .map(|o| letter(o.quality))
@@ -2801,6 +2840,7 @@ mod tests {
                 fallback_1d: true,
                 origin_stale: true,
                 magnitudes_stale: true,
+                magnitude_qualifiers: Vec::new(),
             },
             "x.json".into(),
         );
@@ -3139,7 +3179,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             auto["magnitude"],
-            serde_json::json!({"value": 2.5, "type": "ML"})
+            serde_json::json!({"value": 2.5, "type": "ML", "lower_bound": false})
         );
         assert_eq!(value["current_id"], auto["id"]);
         assert_eq!(value["unassociated"], 0);
@@ -3373,9 +3413,10 @@ mod tests {
             origin.clone(),
             Vec::new(),
             false,
-            vec![mag],
-            Vec::new(),
-            None,
+            MagnitudeOutcome {
+                magnitudes: vec![mag],
+                ..MagnitudeOutcome::default()
+            },
         );
         let view = session.view();
         assert!(view.origin.is_some());
@@ -3389,14 +3430,92 @@ mod tests {
             origin,
             Vec::new(),
             true,
-            Vec::new(),
-            Vec::new(),
-            None,
+            MagnitudeOutcome::default(),
         );
         let after = session.view();
         assert!(after.fallback_1d);
         assert!(after.magnitudes_stale);
         assert_eq!(after.magnitudes.len(), 1);
+    }
+
+    /// The 2026-12-18 M7.1 off Hokkaido as the app measured it: Mw 6.58
+    /// and Mpd 6.30 are lower bounds in the magnitude table, the event list
+    /// and the JSON; an ML there is out of region; a save carries the
+    /// measured flags and an open restores them.
+    #[test]
+    fn magnitude_views_carry_lower_bounds_and_the_region() {
+        use qn_core::MagType;
+        use qn_pipeline::magnitude::BoundReason;
+        let mut session = EventSession::default();
+        let target = session.current_id().to_string();
+        let mut origin = Origin::default();
+        origin.hypo.lat = 43.5647;
+        origin.hypo.lon = 146.4911;
+        origin.hypo.depth_km = 51.5;
+        let mag = |mag_type: MagType, value: f64| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.3,
+            station_magnitudes: Vec::new(),
+        };
+        let measured =
+            MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::SpectralSaturation), false);
+        session.set_origin_and_magnitudes_for(
+            &target,
+            origin,
+            Vec::new(),
+            false,
+            MagnitudeOutcome {
+                magnitudes: vec![
+                    mag(MagType::Mw, 6.58),
+                    mag(MagType::Mpd, 6.30),
+                    mag(MagType::ML, 5.2),
+                ],
+                qualifiers: vec![measured.clone()],
+                ..MagnitudeOutcome::default()
+            },
+        );
+        let view = session.view();
+        let row = |t: &str| view.magnitudes.iter().find(|m| m.mag_type == t).unwrap();
+        assert!(row("Mw").lower_bound && !row("Mw").out_of_region);
+        assert_eq!(
+            row("Mw").bound_reason.as_deref(),
+            Some("spectral_saturation")
+        );
+        assert_eq!(row("Mpd").bound_reason.as_deref(), Some("pd_saturation"));
+        assert!(!row("ML").lower_bound && row("ML").out_of_region);
+        assert_eq!(row("ML").bound_reason, None);
+        // The list shows ML (measured) and it is not a lower bound; Mw alone is.
+        let listed = view.events[0].magnitude.clone().unwrap();
+        assert_eq!(
+            (listed.mag_type.as_str(), listed.lower_bound),
+            ("ML", false)
+        );
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["magnitudes"][0]["lower_bound"], true);
+        assert_eq!(json["magnitudes"][0]["bound_reason"], "spectral_saturation");
+        assert_eq!(json["magnitudes"][2]["out_of_region"], true);
+        assert_eq!(json["events"][0]["magnitude"]["lower_bound"], false);
+        let flagged: Vec<String> = session
+            .magnitude_flags()
+            .iter()
+            .map(|q| q.mag_type.clone())
+            .collect();
+        assert_eq!(
+            flagged,
+            ["Mw", "Mpd", "ML"],
+            "every flagged one, for exports"
+        );
+        let state = session.saved_state();
+        assert_eq!(state.magnitude_qualifiers, vec![measured.clone()]);
+        let event = session.event();
+        let mut opened = EventSession::default();
+        opened.add_opened(event, state, "hokkaido.json".into());
+        assert_eq!(opened.saved_state().magnitude_qualifiers, vec![measured]);
+        let mut mw_only = EventSession::default();
+        mw_only.set_magnitudes(vec![mag(MagType::Mw, 6.58)]);
+        let listed = mw_only.view().events[0].magnitude.clone().unwrap();
+        assert_eq!((listed.mag_type.as_str(), listed.lower_bound), ("Mw", true));
     }
 
     /// What the frames would draw from the cache, primed before a call.
@@ -3511,9 +3630,10 @@ mod tests {
                 located(0.3),
                 arrival(10.4),
                 false,
-                vec![magnitude(3.0)],
-                Vec::new(),
-                None,
+                MagnitudeOutcome {
+                    magnitudes: vec![magnitude(3.0)],
+                    ..MagnitudeOutcome::default()
+                },
             );
         });
         overlay_step(s, "set_magnitudes", |s| {
@@ -3523,7 +3643,7 @@ mod tests {
             s.set_magnitudes_for(&current, vec![magnitude(3.2)]);
         });
         overlay_step(s, "set_magnitudes_and_cmt_for", |s| {
-            s.set_magnitudes_and_cmt_for(&current, Vec::new(), Vec::new(), None);
+            s.set_magnitudes_and_cmt_for(&current, MagnitudeOutcome::default());
         });
         overlay_step(s, "mark_loading", |s| {
             s.mark_loading();

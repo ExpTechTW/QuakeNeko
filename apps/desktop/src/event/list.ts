@@ -1,5 +1,5 @@
 import type { EventView, WorkspaceEvent } from "@/engine/client.ts"
-import { magnitudeLabel } from "@/monitor/format.ts"
+import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import { componentLetter, fixed, stationCode } from "./format.ts"
 
 /**
@@ -19,10 +19,12 @@ export interface EventListRow {
   time: number | null
   lat: number | null
   lon: number | null
-  /** `M4.6` (ML when measured), or an em dash. */
+  /** `ML 4.6` (ML when measured; `Mw ≥6.6` for a lower bound), or an em dash. */
   magnitude: string
-  /** `ML 4.62` for the tooltip, or null. */
+  /** `ML 4.62` (`Mw ≥6.58`) for the tooltip, or null. */
   magnitudeTitle: string | null
+  /** The magnitude is a lower bound: the method saturates. */
+  magnitudeLowerBound: boolean
   /** `14 km`, or an em dash. */
   depth: string
   /** HYPO71 quality A–D, or an em dash. */
@@ -108,6 +110,7 @@ export function eventListRows(
         magnitude !== null && Number.isFinite(magnitude.value)
           ? magnitude.value
           : null
+      const lowerBound = value !== null && magnitude?.lower_bound === true
       return {
         id: item.id,
         label: `#${item.number}`,
@@ -115,11 +118,12 @@ export function eventListRows(
         time: item.time,
         lat: item.lat !== null && Number.isFinite(item.lat) ? item.lat : null,
         lon: item.lon !== null && Number.isFinite(item.lon) ? item.lon : null,
-        magnitude: magnitudeLabel(value, magnitude?.type),
+        magnitude: magnitudeLabel(value, magnitude?.type, lowerBound),
         magnitudeTitle:
           value === null || magnitude === null
             ? null
-            : `${magnitude.type} ${value.toFixed(2)}`,
+            : `${magnitude.type} ${lowerBound ? LOWER_BOUND : ""}${value.toFixed(2)}`,
+        magnitudeLowerBound: lowerBound,
         depth:
           item.depth_km !== null && Number.isFinite(item.depth_km)
             ? `${fixed(item.depth_km, 0)} km`
@@ -134,6 +138,22 @@ export function eventListRows(
         dirty: item.dirty,
       }
     })
+}
+
+/**
+ * A row's magnitude tooltip: `Mw ≥6.58`, and for a lower bound a line saying
+ * the method saturates; null without a magnitude.
+ */
+export function magnitudeRowTitle(
+  row: Pick<EventListRow, "magnitudeTitle" | "magnitudeLowerBound">,
+  t: (key: string) => string
+): string | null {
+  if (row.magnitudeTitle === null) {
+    return null
+  }
+  return row.magnitudeLowerBound
+    ? `${row.magnitudeTitle}\n${t("event.mag_lower_bound")}`
+    : row.magnitudeTitle
 }
 
 /**

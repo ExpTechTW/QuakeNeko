@@ -71,6 +71,19 @@ pub struct MagnitudeInput {
     pub uncertainty: Option<f64>,
     pub stations: Option<usize>,
     pub preferred: bool,
+    /// The method saturates: drawn as `≥6.6`.
+    #[serde(default)]
+    pub lower_bound: bool,
+}
+
+/// A magnitude as the report draws it: one decimal, `≥` before a lower
+/// bound.
+fn magnitude_text(value: f64, lower_bound: bool) -> String {
+    if lower_bound {
+        format!("≥{value:.1}")
+    } else {
+        format!("{value:.1}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -137,6 +150,9 @@ pub struct LocationReportInput {
     pub preferred_mag_value: Option<f64>,
     pub preferred_mag_err: Option<f64>,
     pub preferred_mag_stations: Option<usize>,
+    /// The preferred magnitude is a lower bound (the method saturates).
+    #[serde(default)]
+    pub preferred_mag_lower_bound: bool,
     pub magnitudes: Vec<MagnitudeInput>,
     pub cmt: Option<CmtInput>,
     pub stations: Vec<StationPinInput>,
@@ -1361,7 +1377,7 @@ fn draw_hero_magnitude(
     );
 
     let val_str = match input.preferred_mag_value {
-        Some(v) if v.is_finite() => format!("{v:.1}"),
+        Some(v) if v.is_finite() => magnitude_text(v, input.preferred_mag_lower_bound),
         _ => "—".to_string(),
     };
     fonts.draw(
@@ -1374,6 +1390,9 @@ fn draw_hero_magnitude(
     );
 
     let mut note_parts: Vec<String> = Vec::new();
+    if input.preferred_mag_lower_bound && input.preferred_mag_value.is_some() {
+        note_parts.push("飽和下限".to_string());
+    }
     if let Some(err) = input.preferred_mag_err
         && err.is_finite()
         && err > 0.0
@@ -1713,7 +1732,7 @@ fn draw_mag_chip(
     );
     fonts.draw_mid(
         pixmap,
-        &format!("{:.1}", m.value),
+        &magnitude_text(m.value, m.lower_bound),
         x + w - 9.0,
         y + h * 0.5,
         Align::Right,
@@ -2410,6 +2429,7 @@ mod tests {
             preferred_mag_value: Some(5.2),
             preferred_mag_err: Some(0.16),
             preferred_mag_stations: Some(6),
+            preferred_mag_lower_bound: false,
             magnitudes: vec![
                 MagnitudeInput {
                     label: "ML".into(),
@@ -2417,6 +2437,7 @@ mod tests {
                     uncertainty: Some(0.16),
                     stations: Some(6),
                     preferred: true,
+                    lower_bound: false,
                 },
                 MagnitudeInput {
                     label: "ML*".into(),
@@ -2424,6 +2445,7 @@ mod tests {
                     uncertainty: Some(0.19),
                     stations: Some(6),
                     preferred: false,
+                    lower_bound: false,
                 },
                 MagnitudeInput {
                     label: "Mw".into(),
@@ -2431,6 +2453,7 @@ mod tests {
                     uncertainty: Some(0.12),
                     stations: Some(5),
                     preferred: false,
+                    lower_bound: false,
                 },
                 MagnitudeInput {
                     label: "Mw*".into(),
@@ -2438,6 +2461,7 @@ mod tests {
                     uncertainty: None,
                     stations: Some(5),
                     preferred: false,
+                    lower_bound: false,
                 },
                 MagnitudeInput {
                     label: "Mpd".into(),
@@ -2445,6 +2469,7 @@ mod tests {
                     uncertainty: None,
                     stations: Some(5),
                     preferred: false,
+                    lower_bound: false,
                 },
                 MagnitudeInput {
                     label: "Md".into(),
@@ -2452,6 +2477,7 @@ mod tests {
                     uncertainty: None,
                     stations: Some(4),
                     preferred: false,
+                    lower_bound: false,
                 },
             ],
             cmt: Some({
@@ -2647,6 +2673,20 @@ mod tests {
             ],
             app_version: "26w50f".into(),
         }
+    }
+
+    /// A lower bound reads `≥6.6`, a value `6.6`; both render.
+    #[test]
+    fn lower_bounds_are_drawn_with_a_sign() {
+        assert_eq!(magnitude_text(6.58, true), "≥6.6");
+        assert_eq!(magnitude_text(6.58, false), "6.6");
+        let mut report = sample_report();
+        report.preferred_mag_label = Some("Mw".into());
+        report.preferred_mag_value = Some(6.58);
+        report.preferred_mag_lower_bound = true;
+        report.magnitudes[2].lower_bound = true;
+        let png = render_location_report(&report, Theme::Dark, &test_fonts()).expect("render");
+        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
     }
 
     #[test]

@@ -38,6 +38,7 @@ import { clockMs, localStamp } from "./format.ts"
 import {
   eventFocusWindow,
   eventListRows,
+  magnitudeRowTitle,
   unassociatedRows,
   type EventChip,
   type EventListRow,
@@ -442,7 +443,7 @@ function EventRow({
                 ? "text-muted-foreground"
                 : "bg-panel text-foreground"
             )}
-            title={row.magnitudeTitle ?? undefined}
+            title={magnitudeRowTitle(row, t) ?? undefined}
           >
             {row.magnitude}
           </span>

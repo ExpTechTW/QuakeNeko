@@ -35,6 +35,16 @@ pub fn strs(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Splits a skip list into the stations beyond the distance cut-off
+/// (`"{sta}: beyond N km"`) and the rest. gdms-eq drops out-of-range stations
+/// without a word, so only the rest is compared with its skip lists.
+pub fn split_beyond(skipped: &[String]) -> (Vec<String>, Vec<String>) {
+    skipped.iter().cloned().partition(|s| {
+        s.split_once(": ")
+            .is_some_and(|(_, why)| why.starts_with("beyond "))
+    })
+}
+
 /// `|a − b| <= tol · max(|b|, 1)`, with NaN = NaN and ∞ = ∞.
 pub fn close(a: f64, b: f64, tol: f64) -> bool {
     (a.is_nan() && b.is_nan()) || a == b || (a - b).abs() <= tol * b.abs().max(1.0)

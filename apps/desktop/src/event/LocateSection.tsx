@@ -7,7 +7,7 @@ import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { magnitudeLabel } from "@/monitor/format.ts"
+import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import { useSection } from "@/state/config.ts"
 import { usePrefsActions } from "@/state/prefs.ts"
 import { useActions } from "@/state/provider.tsx"
@@ -210,7 +210,9 @@ export function OriginHeroCard({
       originTime(origin.time, offsetSeconds),
       `${latText(origin.lat)} ${lonText(origin.lon)}`,
       fill(t("eventpanel.depth"), { km: fixed(origin.depth_km, 1) }),
-      ...(mag ? [magnitudeLabel(mag.value, mag.mag_type)] : []),
+      ...(mag
+        ? [magnitudeLabel(mag.value, mag.mag_type, mag.lower_bound === true)]
+        : []),
       `RMS ${quantity(origin.rms, 3, " s")}`,
       fill(t("eventpanel.copy_phases"), {
         p: String(origin.n_p),
@@ -238,11 +240,18 @@ export function OriginHeroCard({
       {/* Top row: Magnitude + Quality + Quick actions */}
       <div className="flex min-w-0 items-center gap-1.5">
         {mag ? (
-          <div className="flex items-baseline gap-1 font-mono tabular-nums">
+          <div
+            data-lower-bound={mag.lower_bound === true ? "true" : undefined}
+            title={
+              mag.lower_bound === true ? t("event.mag_lower_bound") : undefined
+            }
+            className="flex items-baseline gap-1 font-mono tabular-nums"
+          >
             <span className="text-ui-sm font-medium text-muted-foreground">
               {mag.mag_type}
             </span>
             <span className="text-[18px] leading-none font-semibold text-foreground">
+              {mag.lower_bound === true ? LOWER_BOUND : ""}
               {mag.value.toFixed(1)}
             </span>
           </div>

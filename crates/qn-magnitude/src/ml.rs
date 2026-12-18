@@ -14,6 +14,7 @@
 use crate::config::{HorizontalCombination, MlConfig};
 use crate::input::{Instrument3C, cut, finite_runs, index_of, peak_abs};
 use crate::network::{Combine, combine_values, spread};
+use crate::qualifier::{BoundReason, ML_LOWER_BOUND};
 use crate::scale::MlScale;
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{WoodAnderson, wood_anderson_mm};
@@ -132,6 +133,14 @@ pub struct MlResult {
 }
 
 impl MlResult {
+    /// [`BoundReason::MlSaturation`] when the event ML (on whichever scale
+    /// this result is) is at least [`ML_LOWER_BOUND`]: the Wood-Anderson
+    /// peak saturates, so it is only a lower bound. `None` below it or
+    /// without an ML.
+    pub fn bound_reason(&self) -> Option<BoundReason> {
+        (self.ml.is_finite() && self.ml >= ML_LOWER_BOUND).then_some(BoundReason::MlSaturation)
+    }
+
     /// As a network [`Magnitude`] (`None` when there is no ML).
     pub fn to_magnitude(&self) -> Option<Magnitude> {
         self.to_magnitude_as(MagType::ML)
@@ -295,7 +304,8 @@ fn ml_one(
 
 /// gdms-eq `Measure`: at each site within `max_dist_km`, every instrument in
 /// the scale's own band before any falls back to the next; the first
-/// reading wins. Then [`combine_ml`]; `NaN` below `min_stations`.
+/// reading wins. Then [`combine_ml`]; `NaN` below `min_stations`. A site
+/// further away is skipped as `beyond N km` (epicentral).
 pub fn measure_ml(sites: &[MlSite<'_>], depth_km: f64, lat: f64, cfg: &MlConfig) -> MlResult {
     let cfg = cfg.with_defaults();
     let mut out = Vec::new();
@@ -303,6 +313,7 @@ pub fn measure_ml(sites: &[MlSite<'_>], depth_km: f64, lat: f64, cfg: &MlConfig)
     let last = cfg.pre_filts.len() - 1;
     for s in sites {
         if s.delta_km > cfg.max_dist_km {
+            skipped.push(format!("{}: beyond {:.0} km", s.station, cfg.max_dist_km));
             continue;
         }
         let mut why: Vec<String> = Vec::new();
@@ -376,6 +387,40 @@ mod tests {
             ml: 9.0,
             used: true,
         }
+    }
+
+    #[test]
+    fn ml_from_six_and_a_half_is_a_lower_bound() {
+        let result = |ml: f64| MlResult {
+            ml,
+            sd: f64::NAN,
+            n: 1,
+            stations: vec![],
+            skipped: vec![],
+        };
+        assert_eq!(result(6.49).bound_reason(), None);
+        assert_eq!(result(6.5).bound_reason(), Some(BoundReason::MlSaturation));
+        assert_eq!(result(7.1).bound_reason(), Some(BoundReason::MlSaturation));
+        assert_eq!(result(f64::NAN).bound_reason(), None);
+    }
+
+    /// A site beyond `max_dist_km` (epicentral) is skipped by distance.
+    #[test]
+    fn far_sites_are_skipped_by_distance() {
+        let site = MlSite {
+            station: StationId::new("TW", "FAR"),
+            lat: 24.0,
+            lon: 121.0,
+            delta_km: 301.0,
+            r_km: 301.5,
+            tp: 60.0,
+            ts: 90.0,
+            until: None,
+            instruments: &[],
+        };
+        let r = measure_ml(&[site], 10.0, 24.0, &MlConfig::default());
+        assert!(r.ml.is_nan());
+        assert_eq!(r.skipped, ["TW.FAR: beyond 300 km"]);
     }
 
     /// gdms-eq magnitude_test.go TestRescale.

@@ -6,12 +6,15 @@ const MINUS = "\u2212"
 
 const MAGNITUDE_ORDER = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md"]
 
-/** ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, otherwise the first finite one. */
-export function preferredMagnitude(
-  magnitudes: { mag_type: string; value: number | null }[]
-): { mag_type: string; value: number } | null {
+/**
+ * ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, otherwise the first finite
+ * one. The row itself comes back, so its flags (`lower_bound`) come along.
+ */
+export function preferredMagnitude<
+  M extends { mag_type: string; value: number | null },
+>(magnitudes: readonly M[]): (M & { value: number }) | null {
   const finite = magnitudes.filter(
-    (mag): mag is { mag_type: string; value: number } =>
+    (mag): mag is M & { value: number } =>
       mag.value !== null && Number.isFinite(mag.value)
   )
   for (const type of MAGNITUDE_ORDER) {

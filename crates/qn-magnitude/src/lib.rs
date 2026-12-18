@@ -14,6 +14,11 @@
 //! - **Md**: HYPO71/Swarm duration magnitude with configurable coefficients
 //!   and an automatic coda duration ([`measure_md`]).
 //!
+//! All of them saturate for large earthquakes: [`qualifier`] says when a
+//! value is only a lower bound (ML/ML* ≥ 6.5, Mpd ≥ 6.0, a spectral Mw ≥ 6.0
+//! or a corner below the band) or outside Taiwan's calibration, and an Md
+//! above 4.5 or cut short by its records is withheld ([`MdWithheld`]).
+//!
 //! [`compute_report`] runs them for a located event as gdms-eq's pipeline
 //! does; [`combine_values`] combines station magnitudes by a [`Combine`]
 //! rule. Inputs are raw counts with scalar sensitivities
@@ -29,6 +34,7 @@ pub mod ml;
 pub mod mw;
 pub mod network;
 pub mod pd;
+pub mod qualifier;
 pub mod scale;
 
 pub use cmt::{
@@ -43,14 +49,21 @@ pub use compute::{
 pub use config::{HorizontalCombination, MagnitudeConfig, MdConfig, MlConfig, MwConfig, PdConfig};
 pub use error::MagnitudeError;
 pub use input::{ChannelResponse, Component, Instrument3C, cut, group_instruments};
-pub use md::{MdCoefficients, MdReading, MdResult, MdSite, coda_duration, measure_md};
+pub use md::{
+    CodaFailure, MD_MAX, MdCoefficients, MdReading, MdResult, MdSite, MdWithheld, coda_duration,
+    measure_md,
+};
 pub use ml::{MlResult, MlSite, StationMl, combine_ml, measure_ml, measure_ml_one, rescale};
 pub use mw::{
     DisplacementSpectrum, MwResult, MwSite, MwStation, StationFit, apply_large_event_correction,
-    fit_event, measure_mw, spreading, station_spectrum,
+    fit_event, large_event_corrected, measure_mw, spreading, station_spectrum,
 };
 pub use network::{Combine, combine_values, median, spread};
 pub use pd::{
     MPD_A, MPD_B, MPD_C, PdReading, PdResult, PdSite, combine_pd, measure_pd, mpd_of, pd_one,
+};
+pub use qualifier::{
+    BoundReason, ML_LOWER_BOUND, MPD_LOWER_BOUND, MW_CORNER_BAND_FACTOR, MW_SPECTRAL_LOWER_BOUND,
+    MagnitudeQualifier, mw_lower_bound_value, qualify_value,
 };
 pub use scale::{MlScale, guan2020, hutton_boore1987, iaspei, shin1993};

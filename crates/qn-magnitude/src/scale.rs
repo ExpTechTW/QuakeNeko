@@ -71,6 +71,12 @@ pub enum MlScale {
 }
 
 impl MlScale {
+    /// Fitted to Taiwan's records ([`shin1993`], [`guan2020`]): outside
+    /// Taiwan its magnitudes are indicative only.
+    pub fn is_taiwan(&self) -> bool {
+        matches!(self, Self::Shin1993 | Self::Guan2020)
+    }
+
     /// `−log A0` for Wood-Anderson amplitudes in mm. For [`MlScale::Iaspei`]
     /// this assumes the IASPEI magnification 2080 (`iaspei(r) + log10(1e6/2080)`);
     /// [`MlScale::ml`] handles any magnification.

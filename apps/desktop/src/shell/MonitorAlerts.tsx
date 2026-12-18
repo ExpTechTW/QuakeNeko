@@ -203,7 +203,15 @@ export function AlertBanner() {
         data-alert-text
         className="min-w-0 flex-1 truncate"
       >
-        <span data-alert-title className="font-semibold">
+        <span
+          data-alert-title
+          title={
+            item.magnitude?.lower_bound === true
+              ? t("event.mag_lower_bound")
+              : undefined
+          }
+          className="font-semibold"
+        >
           {alertTitle(item, text)}
         </span>{" "}
         <span data-alert-place>{placeText(item)}</span>{" "}

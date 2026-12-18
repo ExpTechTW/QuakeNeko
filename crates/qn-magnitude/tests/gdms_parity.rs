@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{close, fixture, num, nums, sites, station_instruments, strs};
+use common::{close, fixture, num, nums, sites, split_beyond, station_instruments, strs};
 use qn_core::StationId;
 use qn_magnitude::*;
 
@@ -123,7 +123,9 @@ fn ml_event_and_ml_star() {
     let (depth, lat) = (num(&fx["origin"]["depth"]), 23.5);
     let r = measure_ml(&s.ml, depth, lat, &cfg);
     check_ml(&r, &fx["ml"], "ML");
-    assert_eq!(r.skipped, strs(&fx["ml"]["skipped"]));
+    let (beyond, rest) = split_beyond(&r.skipped);
+    assert_eq!(rest, strs(&fx["ml"]["skipped"]));
+    assert_eq!(beyond, ["TW.FFF: beyond 300 km"]);
     let star = rescale(&r.stations, MlScale::Guan2020, depth, lat, &cfg);
     check_ml(&star, &fx["ml_star"], "ML*");
     eprintln!(
@@ -180,7 +182,9 @@ fn pd_per_instrument_and_event() {
         num(&w["m"])
     );
     assert_eq!(r.n as u64, w["n"].as_u64().unwrap());
-    assert_eq!(r.skipped, strs(&w["skipped"]));
+    let (beyond, rest) = split_beyond(&r.skipped);
+    assert_eq!(rest, strs(&w["skipped"]));
+    assert_eq!(beyond, ["TW.EEE: beyond 150 km", "TW.FFF: beyond 150 km"]);
     let ws = w["stations"].as_array().unwrap();
     assert_eq!(r.stations.len(), ws.len());
     for (g, w) in r.stations.iter().zip(ws) {
@@ -277,7 +281,9 @@ fn mw_spectra_fit_and_event() {
             assert!(close(a.f_lo, num(&b["f_lo"]), 1e-12) && close(a.f_hi, num(&b["f_hi"]), 1e-12));
         }
     }
-    assert_eq!(r.skipped, strs(&w["skipped"]));
+    let (beyond, rest) = split_beyond(&r.skipped);
+    assert_eq!(rest, strs(&w["skipped"]));
+    assert_eq!(beyond, ["TW.EEE: beyond 150 km", "TW.FFF: beyond 150 km"]);
     eprintln!("Mw {:.4} (Go {:.4}), fc {:.3}", r.mw, num(&w["mw"]), r.fc);
 }
 
@@ -455,7 +461,7 @@ fn site_measurements_are_bit_identical_to_the_snapshot() {
     let _ = std::fs::write(dir.join("gdms_sites.txt"), &text);
     let hash = fnv(&text);
     assert!(
-        [0x8477_bc61_d019_3f30, 0x5467_5295_4e49_9ac4].contains(&hash),
+        [0x0e6c_5643_aefd_5f6e, 0x1fe3_0294_35d3_ce1a].contains(&hash),
         "site measurements changed: {hash:#x}"
     );
 }

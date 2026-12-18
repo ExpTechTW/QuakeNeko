@@ -6,11 +6,14 @@
 //! Values QuakeNeko does not know (NaN) are left out. Resource identifiers
 //! are `smi:local/quakeneko/<event id>/…` (the event's position in the list
 //! when it has no id). Picks made by hand are `manual`, others `automatic`;
-//! an origin is `manual` when any of its picks is.
+//! an origin is `manual` when any of its picks is. A magnitude that is a
+//! lower bound or outside its calibration region
+//! ([`quakeml_qualified`]) keeps its value and gets a comment saying so.
 
 use std::fmt::Write as _;
 
 use qn_core::{Epoch, Event, MagType, Nslc, Onset, PickSource, Polarity, geo, time};
+use qn_magnitude::MagnitudeQualifier;
 
 /// `s` escaped for XML text and attributes (control characters other than
 /// tab and line breaks dropped).
@@ -90,7 +93,23 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
     }
 }
 
-fn write_event(out: &mut String, e: &Event, n: usize) {
+/// The comment of a flagged magnitude: `lower bound (spectral_saturation)`,
+/// `outside the calibration region`, or both joined by `; `.
+fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
+    let mut parts = Vec::new();
+    if q.lower_bound {
+        parts.push(match q.bound_reason {
+            Some(r) => format!("lower bound ({})", r.code()),
+            None => "lower bound".to_string(),
+        });
+    }
+    if q.out_of_region {
+        parts.push("outside the calibration region".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn write_event(out: &mut String, e: &Event, n: usize, qualifiers: &[MagnitudeQualifier]) {
     let id = if e.id.trim().is_empty() {
         format!("event-{n}")
     } else {
@@ -263,6 +282,14 @@ fn write_event(out: &mut String, e: &Event, n: usize) {
             simple(out, i2, "originID", format!("{base}/origin"));
         }
         simple(out, i2, "stationCount", m.n_used());
+        let kind = m.mag_type.to_string();
+        if let Some(text) = qualifiers
+            .iter()
+            .find(|q| q.mag_type == kind)
+            .and_then(qualifier_comment)
+        {
+            let _ = writeln!(out, "{i2}<comment><text>{}</text></comment>", esc(&text));
+        }
         let _ = writeln!(out, "{i1}</magnitude>");
     }
     for (k, m) in e.magnitudes.iter().enumerate() {
@@ -294,12 +321,20 @@ fn write_event(out: &mut String, e: &Event, n: usize) {
 
 /// The events as a QuakeML 1.2 document.
 pub fn quakeml(events: &[Event]) -> String {
+    let plain: Vec<(&Event, &[MagnitudeQualifier])> = events.iter().map(|e| (e, &[][..])).collect();
+    quakeml_qualified(&plain)
+}
+
+/// [`quakeml`] with each event's magnitude flags: a flagged magnitude gets
+/// a `<comment>` (`lower bound (pd_saturation)`, `outside the calibration
+/// region`); its `<mag>` stays the number.
+pub fn quakeml_qualified(events: &[(&Event, &[MagnitudeQualifier])]) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<q:quakeml xmlns:q=\"http://quakeml.org/xmlns/quakeml/1.2\" xmlns=\"http://quakeml.org/xmlns/bed/1.2\">\n");
     out.push_str(" <eventParameters publicID=\"smi:local/quakeneko/catalog\">\n");
-    for (n, e) in events.iter().enumerate() {
-        write_event(&mut out, e, n);
+    for (n, (e, qualifiers)) in events.iter().enumerate() {
+        write_event(&mut out, e, n, qualifiers);
     }
     out.push_str(" </eventParameters>\n</q:quakeml>\n");
     out
@@ -483,6 +518,41 @@ mod tests {
         assert!(x.contains("<comment><text>a &amp; b</text></comment>"));
         assert!(!x.contains("takeoffAngle"), "NaN left out");
         assert!(x.contains("<stationMagnitude publicID="));
+    }
+
+    /// A flagged magnitude keeps its number and gets a comment; others are
+    /// written as by [`quakeml`].
+    #[test]
+    fn flagged_magnitudes_get_a_comment() {
+        use qn_magnitude::BoundReason;
+        let e = event();
+        let flags = [
+            MagnitudeQualifier::new(MagType::ML, Some(BoundReason::MlSaturation), true),
+            MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::SpectralSaturation), false),
+        ];
+        let x = quakeml_qualified(&[(&e, &flags[..])]);
+        assert!(x.contains("<mag><value>5.2</value><uncertainty>0.2</uncertainty></mag>"));
+        assert!(x.contains(
+            "<stationCount>1</stationCount>\n      <comment><text>lower bound (ml_saturation); outside the calibration region</text></comment>\n    </magnitude>"
+        ));
+        assert_eq!(
+            x.matches("<comment>").count(),
+            2,
+            "the event's and the ML's"
+        );
+        assert_eq!(
+            quakeml_qualified(&[(&e, &[][..])]),
+            quakeml(std::slice::from_ref(&e))
+        );
+        let region = MagnitudeQualifier::new(MagType::ML, None, true);
+        assert_eq!(
+            qualifier_comment(&region).as_deref(),
+            Some("outside the calibration region")
+        );
+        assert_eq!(
+            qualifier_comment(&MagnitudeQualifier::new(MagType::ML, None, false)),
+            None
+        );
     }
 
     #[test]

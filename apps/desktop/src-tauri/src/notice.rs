@@ -835,6 +835,7 @@ pub(crate) mod tests {
             magnitude: Some(AutoMagnitude {
                 value: 5.1,
                 mag_type: "ML".into(),
+                lower_bound: false,
             }),
             picks: 34,
             stations: 23,
@@ -911,7 +912,10 @@ pub(crate) mod tests {
         assert_eq!(item["origin"]["quality"], "B");
         assert!(item["origin"]["depth_km"].is_null(), "NaN arrives as null");
         assert!(item["origin"]["rms"].is_null());
-        assert_eq!(item["magnitude"], json!({"value": 5.1, "type": "ML"}));
+        assert_eq!(
+            item["magnitude"],
+            json!({"value": 5.1, "type": "ML", "lower_bound": false})
+        );
         assert_eq!(item["picks"], 34);
         assert_eq!(item["stations"], 23);
         assert!(item["place"].is_null());

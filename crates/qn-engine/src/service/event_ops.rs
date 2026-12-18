@@ -497,7 +497,11 @@ impl Actor {
                     )
                     .map_err(|err| err.to_string())
                 } else {
-                    Ok(qn_pipeline::quakeml::quakeml(std::slice::from_ref(&event)))
+                    let flags = self.session.magnitude_flags();
+                    Ok(qn_pipeline::quakeml::quakeml_qualified(&[(
+                        &event,
+                        flags.as_slice(),
+                    )]))
                 };
                 text.and_then(|text| crate::saved::write_atomic(&path, &text))
                     .map(|()| path)

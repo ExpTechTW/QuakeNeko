@@ -287,6 +287,9 @@ pub struct AutoMagnitude {
     pub value: f64,
     #[serde(rename = "type")]
     pub mag_type: String,
+    /// The method saturates: the magnitude is at least `value`
+    /// ([`qn_magnitude::qualify_value`] on the monitor's configuration).
+    pub lower_bound: bool,
 }
 
 /// Live read-head scan progress emitted while the auto monitor picks.
@@ -580,6 +583,13 @@ fn auto_event_item(e: &AutoEvent, path: Option<&Path>) -> Option<AutoEventItem> 
         magnitude: alert_magnitude(&e.event).map(|(value, kind)| AutoMagnitude {
             value,
             mag_type: kind.to_string(),
+            lower_bound: qn_magnitude::qualify_value(
+                kind,
+                value,
+                &MagnitudeConfig::default(),
+                qn_pipeline::magnitude::in_calibration_region(o.hypo.lat, o.hypo.lon),
+            )
+            .lower_bound,
         }),
         picks: e.event.picks.len(),
         stations: stations.len(),
@@ -2469,6 +2479,21 @@ mod tests {
         assert_eq!(alert_magnitude(&e), Some((3.9, MagType::Mw)));
         e.magnitudes.clear();
         assert_eq!(alert_magnitude(&e), None);
+    }
+
+    /// The list's magnitude says when it is only a lower bound.
+    #[test]
+    fn item_magnitude_flags_a_saturated_value() {
+        let mut a = auto("x", T0, EventStatus::Open);
+        let item = auto_event_item(&a, None).unwrap();
+        let mag = item.magnitude.unwrap();
+        assert_eq!((mag.mag_type.as_str(), mag.lower_bound), ("ML", false));
+        a.event.magnitudes[1].value = 6.6;
+        let mag = auto_event_item(&a, None).unwrap().magnitude.unwrap();
+        assert_eq!((mag.value, mag.lower_bound), (6.6, true));
+        let v = serde_json::to_value(&mag).unwrap();
+        assert_eq!(v["lower_bound"], true);
+        assert_eq!(v["type"], "ML");
     }
 
     #[test]

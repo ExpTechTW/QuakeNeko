@@ -141,6 +141,29 @@ it("writes every magnitude as type, space, one decimal", () => {
   expect(alertTitle(item(), zhTW).startsWith(magnitudeBadge(item()))).toBe(true)
 })
 
+it("glues ≥ to the number of a lower-bound magnitude", () => {
+  expect(magnitudeLabel(6.58, "Mw", true)).toBe("Mw ≥6.6")
+  expect(magnitudeLabel(6.3, "Mpd", true)).toBe("Mpd ≥6.3")
+  expect(magnitudeLabel(6.58, "Mw", false)).toBe("Mw 6.6")
+  expect(magnitudeLabel(6.58, "Mw")).toBe("Mw 6.6")
+  expect(magnitudeLabel(6.6, null, true)).toBe("M ≥6.6")
+  expect(magnitudeLabel(-0.04, "ML", true)).toBe("ML ≥0.0")
+  // No value: an em dash, never a bare ≥.
+  expect(magnitudeLabel(null, "Mw", true)).toBe("—")
+  expect(magnitudeLabel(Number.NaN, "Mw", true)).toBe("—")
+  // The monitor's row badge and alert title carry the flag.
+  const saturated = item({
+    magnitude: { value: 6.58, type: "Mw", lower_bound: true },
+  })
+  expect(magnitudeBadge(saturated)).toBe("Mw ≥6.6")
+  expect(alertTitle(saturated, zhTW)).toBe("Mw ≥6.6 自動定位")
+  expect(
+    magnitudeBadge(
+      item({ magnitude: { value: 6.58, type: "Mw", lower_bound: false } })
+    )
+  ).toBe("Mw 6.6")
+})
+
 it("writes the alert title and body in the display zone", () => {
   expect(alertTitle(item(), zhTW)).toBe("ML 3.4 自動定位")
   expect(

@@ -85,6 +85,7 @@ impl Actor {
                 uncertainty: m.uncertainty.filter(|v| v.is_finite()),
                 stations: (m.n_used > 0).then_some(m.n_used),
                 preferred: preferred_idx == Some(idx),
+                lower_bound: m.lower_bound,
             })
             .collect();
 
@@ -210,6 +211,7 @@ impl Actor {
             preferred_mag_value: pref.and_then(|m| m.value),
             preferred_mag_err: pref.and_then(|m| m.uncertainty.filter(|v| v.is_finite())),
             preferred_mag_stations: pref.map(|m| m.n_used),
+            preferred_mag_lower_bound: pref.is_some_and(|m| m.lower_bound),
             magnitudes,
             cmt,
             stations,

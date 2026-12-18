@@ -153,8 +153,11 @@ fn monitor_cycles_are_bit_identical_to_the_snapshot() {
     type Scene = fn() -> String;
     // 2026-12-19: events carry a plane-wave fit (`Detection::plane_wave`);
     // with its four `, plane_wave: …` fields cut from the text the hash is
-    // the one before, 0x8dfc_ed86_f9fb_f19d.
-    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0x3e79_7118_666d_a805)];
+    // the one before, 0x8dfc_ed86_f9fb_f19d. Then judgements carry their
+    // grid node (`Judgement::node`), and the M5.0's Md 2.24, whose coda ran
+    // past the window, is withheld (`md::MD_MAX`, record-limited coda);
+    // nothing else changed.
+    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0x1770_1e75_d494_81d6)];
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("realtime_bits");
     let _ = std::fs::create_dir_all(&dir);
     let mut bad = Vec::new();

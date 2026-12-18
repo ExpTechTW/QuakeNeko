@@ -183,7 +183,13 @@ function eventSummary(
   }
   const parts: string[] = []
   if (magnitude) {
-    parts.push(magnitudeLabel(magnitude.value, magnitude.mag_type))
+    parts.push(
+      magnitudeLabel(
+        magnitude.value,
+        magnitude.mag_type,
+        magnitude.lower_bound === true
+      )
+    )
   }
   if (origin) {
     parts.push(
