@@ -60,6 +60,47 @@ export async function routeWindowDrop(
   }
 }
 
+/** What a drop on an analysis window needs. */
+export interface AnalysisDrop {
+  engine: Pick<EngineClient, "classifyDroppedPaths">
+  /**
+   * True when something else in the window owns the drop: its 儀器響應
+   * dialog (whose panel saves what is dropped on it), or a response
+   * question already open. Read when the drop comes.
+   */
+  owned: boolean
+  /** Asks how to use the response files. */
+  askResponses: (paths: string[]) => void
+  /** Nothing dropped was a response file, or the files could not be split. */
+  noResponses: () => void
+}
+
+/**
+ * A drop on an analysis window. The window shows one channel and loads no
+ * waveforms, so only the response files count: they are asked about, and
+ * when there are none the window says so.
+ */
+export async function routeAnalysisDrop(
+  paths: readonly string[],
+  drop: AnalysisDrop
+): Promise<void> {
+  const clean = paths.filter((path) => path.trim().length > 0)
+  if (drop.owned || clean.length === 0) {
+    return
+  }
+  let responses: string[]
+  try {
+    responses = (await drop.engine.classifyDroppedPaths(clean)).responses
+  } catch {
+    responses = []
+  }
+  if (responses.length > 0) {
+    drop.askResponses(responses)
+  } else {
+    drop.noResponses()
+  }
+}
+
 /**
  * Imports dropped response files as `use` says: temporary epochs, or saved
  * ones exactly as Settings › Responses imports them. Returns that import's

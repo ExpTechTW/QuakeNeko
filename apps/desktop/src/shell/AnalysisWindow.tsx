@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { isTauri } from "@tauri-apps/api/core"
+import { getCurrentWebview } from "@tauri-apps/api/webview"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ActivityIcon,
@@ -31,6 +32,7 @@ import {
   useResponsesSummary,
 } from "@/state/config.ts"
 import { noticeHub } from "@/state/hub.ts"
+import { routeAnalysisDrop } from "@/state/responseDrops.ts"
 import { cn } from "cn"
 import {
   AmplitudeBandCanvas,
@@ -42,6 +44,7 @@ import {
   type TierBand,
 } from "./AnalysisCharts.tsx"
 import { AnalysisShareModal } from "./AnalysisShareModal.tsx"
+import { ResponseImportDialog } from "./ResponseImportModal.tsx"
 import { ResponsesSettingsSection } from "./ResponsesSettings.tsx"
 
 /** CWA seismic intensity 0–7: the scale's published colours. */
@@ -154,6 +157,16 @@ export function AnalysisWindow({
   const [error, setError] = useState<string | null>(null)
   const [report, setReport] = useState<ChannelAnalysisReport | null>(null)
   const [responsesOpen, setResponsesOpen] = useState(false)
+  // Response files dropped on the window, waiting for 暫時使用 / 保存.
+  const [dropPaths, setDropPaths] = useState<string[] | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const [dropNone, setDropNone] = useState(false)
+  // Read when a drop comes: the 儀器響應 dialog's panel owns drops while it
+  // is open (it saves them), and an open question takes no second drop.
+  const dropOwned = useRef(false)
+  useEffect(() => {
+    dropOwned.current = responsesOpen || dropPaths !== null
+  }, [responsesOpen, dropPaths])
   const [shareOpen, setShareOpen] = useState(false)
   const [rsMode, setRsMode] = useState<"sv" | "sa">("sv")
   const [engTab, setEngTab] = useState<"lpgm" | "hvsr" | "husid">("lpgm")
@@ -200,6 +213,60 @@ export function AnalysisWindow({
   useEffect(() => {
     void runAnalysis()
   }, [runAnalysis])
+
+  // Files dropped anywhere on the window: response files ask 暫時使用 or
+  // 保存到響應庫 (the import then reruns the analysis through the responses
+  // summary below); anything else is not for this window, and it says so.
+  useEffect(() => {
+    // Native file drops exist only in the desktop app.
+    if (!isTauri()) {
+      return undefined
+    }
+    let unlisten: (() => void) | null = null
+    let disposed = false
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const kind = event.payload.type
+        if (kind === "enter" || kind === "over") {
+          setDragging(!dropOwned.current)
+          return
+        }
+        setDragging(false)
+        if (kind !== "drop") {
+          return
+        }
+        void routeAnalysisDrop(event.payload.paths, {
+          engine,
+          owned: dropOwned.current,
+          askResponses: (paths) => {
+            setDropNone(false)
+            setDropPaths(paths)
+          },
+          noResponses: () => setDropNone(true),
+        })
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [engine])
+
+  // The "not a response file" line goes after a few seconds.
+  useEffect(() => {
+    if (!dropNone) {
+      return undefined
+    }
+    const timer = window.setTimeout(() => setDropNone(false), 6000)
+    return () => window.clearTimeout(timer)
+  }, [dropNone])
 
   // A response import, delete or clear in any window (this one's 儀器響應
   // dialog included) changes the summary: the analysis runs again with it.
@@ -1138,7 +1205,7 @@ export function AnalysisWindow({
             <div className="flex flex-col items-center gap-3 rounded-[4px] border border-border/80 bg-background/50 px-4 py-5 text-center">
               <UploadIcon className="size-6 text-accent" />
               <p className="text-ui font-medium text-foreground">
-                {t("settings.responses_tab_hint")}
+                {t("analysis.missing_resp_drop_hint")}
               </p>
               <Button
                 type="button"
@@ -1166,6 +1233,37 @@ export function AnalysisWindow({
           engine={engine}
           t={t}
           onClose={() => setResponsesOpen(false)}
+        />
+      ) : null}
+
+      {dragging ? (
+        <div
+          data-analysis-drop-target
+          className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-[6px] border-2 border-dashed border-accent bg-accent/10"
+        >
+          <p className="flex items-center gap-2 rounded-[4px] border border-border bg-panel px-3 py-2 text-ui font-medium text-foreground">
+            <UploadIcon className="size-4 text-accent" />
+            {t("analysis.drop_release")}
+          </p>
+        </div>
+      ) : null}
+
+      {dropNone ? (
+        <p
+          role="status"
+          data-analysis-drop-none
+          className="absolute bottom-3 left-1/2 z-40 -translate-x-1/2 rounded-[4px] border border-warn/50 bg-panel px-3 py-1.5 text-ui-sm text-foreground"
+        >
+          {t("analysis.drop_no_response")}
+        </p>
+      ) : null}
+
+      {dropPaths !== null ? (
+        <ResponseImportDialog
+          paths={dropPaths}
+          engine={engine}
+          t={t}
+          onClose={() => setDropPaths(null)}
         />
       ) : null}
 

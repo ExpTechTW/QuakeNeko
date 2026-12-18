@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
 import { ClockIcon, DatabaseIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button.tsx"
+import { Button, buttonVariants } from "@/components/ui/button.tsx"
+import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import type { ResponseImportStats } from "@/engine/client.ts"
+import type { EngineClient, ResponseImportStats } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
 import {
@@ -21,75 +22,173 @@ interface Done {
   stats: ResponseImportStats | null
 }
 
+type ImportEngine = Pick<
+  EngineClient,
+  "importTemporaryResponseFiles" | "importResponseFiles"
+>
+
 /**
- * `要如何使用這些儀器響應？`: response files dropped on the review desk.
- * 暫時使用 (focused, Enter) keeps them until QuakeNeko quits, never in the
- * response library; 保存到響應庫 imports them as Settings › Responses does.
- * Esc or 取消 imports nothing. The dialog then shows the import's counts
- * and errors, as the Settings panel shows its last import.
+ * `要如何使用這些儀器響應？` on the review desk: response files dropped on
+ * the window. The workspace's modal slot holds it.
  */
 export function ResponseImportModal({ paths }: { paths: string[] }) {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
-  const first = useRef<HTMLButtonElement>(null)
-  const close = useRef<HTMLButtonElement>(null)
-  const [busy, setBusy] = useState<ResponseUse | null>(null)
+  const next = useRef<HTMLButtonElement>(null)
+  return (
+    <ModalShell
+      kind="response_import"
+      title={t("responses.use_title")}
+      initialFocus={next}
+    >
+      <ResponseImportBody
+        paths={paths}
+        engine={engine}
+        t={t}
+        onClose={() => actions.closeModal()}
+        nextRef={next}
+      />
+    </ModalShell>
+  )
+}
+
+/**
+ * The same question in a window without the workspace (the analysis
+ * window): its own dialog, closed through `onClose`.
+ */
+export function ResponseImportDialog({
+  paths,
+  engine,
+  t,
+  onClose,
+}: {
+  paths: string[]
+  engine: ImportEngine
+  t: (key: string) => string
+  onClose: () => void
+}) {
+  const next = useRef<HTMLButtonElement>(null)
+  return (
+    <Dialog
+      onOpenChange={(open) => {
+        if (!open) {
+          onClose()
+        }
+      }}
+      size="sm"
+      initialFocus={next}
+      data-overlay="modal"
+      data-modal="response_import"
+    >
+      <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
+        <DialogTitle>{t("responses.use_title")}</DialogTitle>
+        <DialogClose
+          data-ui="control"
+          aria-label={t("action.close")}
+          className={buttonVariants({ variant: "ghost", size: "xs" })}
+        >
+          {t("action.close")}
+        </DialogClose>
+      </div>
+      <ResponseImportBody
+        paths={paths}
+        engine={engine}
+        t={t}
+        onClose={onClose}
+        nextRef={next}
+      />
+    </Dialog>
+  )
+}
+
+/**
+ * The question's two steps. First the files and the choice: 暫時使用
+ * (selected at first) keeps them until QuakeNeko quits, never in the
+ * response library; 保存到響應庫 imports them as Settings › Responses does.
+ * 下一步 (focused, so Enter takes the selected choice) imports. There is no
+ * cancel button: the dialog's 關閉 imports nothing. Then the import's counts
+ * and errors, and 完成.
+ */
+export function ResponseImportBody({
+  paths,
+  engine,
+  t,
+  onClose,
+  nextRef,
+}: {
+  paths: string[]
+  engine: ImportEngine
+  t: (key: string) => string
+  onClose: () => void
+  nextRef: RefObject<HTMLButtonElement | null>
+}) {
+  const finish = useRef<HTMLButtonElement>(null)
+  const [use, setUse] = useState<ResponseUse>("temporary")
+  const [busy, setBusy] = useState(false)
   const [done, setDone] = useState<Done | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  // The result replaces the options: its close button takes the focus.
   useEffect(() => {
     if (done !== null) {
-      close.current?.focus()
+      finish.current?.focus()
     }
   }, [done])
 
-  const choose = (use: ResponseUse) => {
-    setBusy(use)
+  const run = () => {
+    setBusy(true)
     setError(null)
     void importDroppedResponses(engine, paths, use)
       .then((stats) => setDone({ use, stats }))
       .catch((err: unknown) =>
         setError(err instanceof Error ? err.message : String(err))
       )
-      .finally(() => setBusy(null))
+      .finally(() => setBusy(false))
   }
 
-  const option = (use: ResponseUse) => {
-    const Icon = use === "temporary" ? ClockIcon : DatabaseIcon
+  const option = (value: ResponseUse) => {
+    const Icon = value === "temporary" ? ClockIcon : DatabaseIcon
+    const selected = use === value
     return (
       <button
         type="button"
         tabIndex={0}
-        ref={use === "temporary" ? first : undefined}
-        data-response-use={use}
-        disabled={busy !== null}
-        onClick={() => choose(use)}
+        role="radio"
+        aria-checked={selected}
+        data-response-use={value}
+        disabled={busy}
+        onClick={() => setUse(value)}
         className={cn(
           "flex w-full items-start gap-2 rounded-[3px] border px-2.5 py-2 text-left transition-colors disabled:opacity-50",
-          use === "temporary"
-            ? "border-accent/60 bg-accent/10 hover:bg-accent/15"
+          selected
+            ? "border-accent/70 bg-accent/10"
             : "border-border bg-raised/40 hover:bg-raised/70",
           FOCUS_RING
         )}
       >
-        {busy === use ? (
-          <Spinner />
-        ) : (
-          <Icon className="mt-px size-3.5 shrink-0 text-accent" />
-        )}
+        <span
+          aria-hidden
+          className={cn(
+            "mt-0.5 flex size-3 shrink-0 items-center justify-center rounded-full border",
+            selected ? "border-accent" : "border-muted-foreground"
+          )}
+        >
+          {selected ? (
+            <span className="size-1.5 rounded-full bg-accent" />
+          ) : null}
+        </span>
         <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-ui font-medium text-foreground">
+          <span className="flex items-center gap-1.5 text-ui font-medium text-foreground">
+            <Icon className="size-3.5 shrink-0 text-accent" />
             {t(
-              use === "temporary"
+              value === "temporary"
                 ? "responses.use_temporary"
                 : "responses.use_saved"
             )}
           </span>
           <span className="text-ui-sm text-muted-foreground">
             {t(
-              use === "temporary"
+              value === "temporary"
                 ? "responses.use_temporary_hint"
                 : "responses.use_saved_hint"
             )}
@@ -100,11 +199,7 @@ export function ResponseImportModal({ paths }: { paths: string[] }) {
   }
 
   return (
-    <ModalShell
-      kind="response_import"
-      title={t("responses.use_title")}
-      initialFocus={first}
-    >
+    <>
       <p
         data-response-import-files
         className="text-ui-sm break-words text-muted-foreground"
@@ -116,7 +211,11 @@ export function ResponseImportModal({ paths }: { paths: string[] }) {
       </p>
       {done === null ? (
         <>
-          <div className="mt-3 flex flex-col gap-1.5">
+          <div
+            role="radiogroup"
+            aria-label={t("responses.use_title")}
+            className="mt-3 flex flex-col gap-1.5"
+          >
             {option("temporary")}
             {option("saved")}
           </div>
@@ -130,26 +229,24 @@ export function ResponseImportModal({ paths }: { paths: string[] }) {
           ) : null}
           <div className="mt-4 flex items-center justify-end gap-1">
             <Button
+              ref={nextRef}
               data-ui="control"
-              data-confirm="cancel"
+              data-response-import-next
               size="xs"
-              variant="ghost"
-              disabled={busy !== null}
-              onClick={() => actions.closeModal()}
+              variant="default"
+              disabled={busy}
+              onClick={run}
+              className="gap-1.5"
             >
-              {t("confirm.cancel")}
+              {busy ? <Spinner /> : null}
+              {t("action.next")}
             </Button>
           </div>
         </>
       ) : (
-        <ImportDone
-          done={done}
-          onClose={() => actions.closeModal()}
-          closeRef={close}
-          t={t}
-        />
+        <ImportDone done={done} onClose={onClose} finishRef={finish} t={t} />
       )}
-    </ModalShell>
+    </>
   )
 }
 
@@ -157,12 +254,12 @@ export function ResponseImportModal({ paths }: { paths: string[] }) {
 function ImportDone({
   done,
   onClose,
-  closeRef,
+  finishRef,
   t,
 }: {
   done: Done
   onClose: () => void
-  closeRef: RefObject<HTMLButtonElement | null>
+  finishRef: RefObject<HTMLButtonElement | null>
   t: (key: string) => string
 }) {
   const stats = done.stats
@@ -199,14 +296,14 @@ function ImportDone({
       ) : null}
       <div className="mt-4 flex items-center justify-end gap-1">
         <Button
-          ref={closeRef}
+          ref={finishRef}
           data-ui="control"
-          data-response-import-close
+          data-response-import-done
           size="xs"
           variant="default"
           onClick={onClose}
         >
-          {t("action.close")}
+          {t("action.done")}
         </Button>
       </div>
     </>

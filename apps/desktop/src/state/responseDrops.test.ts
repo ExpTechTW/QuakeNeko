@@ -8,12 +8,15 @@ import {
   type ResponseInventorySummary,
 } from "@/engine/client.ts"
 import { translate } from "@/i18n/index.ts"
+import { ResponseImportBody } from "@/shell/ResponseImportModal.tsx"
 import { TemporaryResponsesSection } from "@/shell/ResponsesSettings.tsx"
 import {
   droppedFilesLabel,
   fileName,
   importDroppedResponses,
+  routeAnalysisDrop,
   routeWindowDrop,
+  type AnalysisDrop,
   temporaryResponseActions,
   type TemporaryResponseActions,
   type WindowDrop,
@@ -135,6 +138,95 @@ describe("a drop on the review desk window", () => {
     engine.importMseedPaths.mockRejectedValueOnce(failure)
     await routeWindowDrop(["/w/a.mseed"], drop)
     await vi.waitFor(() => expect(report).toHaveBeenCalledWith(failure))
+  })
+})
+
+describe("a drop on an analysis window", () => {
+  function analysisDrop(overrides: Partial<AnalysisDrop> = {}) {
+    const mock = new MockEngine()
+    const engine = {
+      classifyDroppedPaths: vi.fn((paths: string[]) =>
+        mock.classifyDroppedPaths(paths)
+      ),
+    }
+    const askResponses = vi.fn<(paths: string[]) => void>()
+    const noResponses = vi.fn<() => void>()
+    const drop: AnalysisDrop = {
+      engine,
+      owned: false,
+      askResponses,
+      noResponses,
+      ...overrides,
+    }
+    return { drop, engine, askResponses, noResponses }
+  }
+
+  it("asks about the response files only", async () => {
+    const { drop, askResponses, noResponses } = analysisDrop()
+    await routeAnalysisDrop(["/d/TW.NACB.xml", "/d/wave.mseed"], drop)
+    expect(askResponses).toHaveBeenCalledWith(["/d/TW.NACB.xml"])
+    expect(noResponses).not.toHaveBeenCalled()
+  })
+
+  it("says so when nothing dropped is a response file", async () => {
+    const { drop, askResponses, noResponses } = analysisDrop()
+    await routeAnalysisDrop(["/d/wave.mseed"], drop)
+    expect(askResponses).not.toHaveBeenCalled()
+    expect(noResponses).toHaveBeenCalledOnce()
+  })
+
+  it("says so when the files cannot be split", async () => {
+    const { drop, askResponses, noResponses } = analysisDrop({
+      engine: {
+        classifyDroppedPaths: () => Promise.reject(new Error("io")),
+      },
+    })
+    await routeAnalysisDrop(["/d/TW.NACB.xml"], drop)
+    expect(askResponses).not.toHaveBeenCalled()
+    expect(noResponses).toHaveBeenCalledOnce()
+  })
+
+  it("does nothing while the 儀器響應 dialog or a question owns the drop", async () => {
+    const { drop, engine, askResponses, noResponses } = analysisDrop({
+      owned: true,
+    })
+    await routeAnalysisDrop(["/d/TW.NACB.xml"], drop)
+    expect(engine.classifyDroppedPaths).not.toHaveBeenCalled()
+    expect(askResponses).not.toHaveBeenCalled()
+    expect(noResponses).not.toHaveBeenCalled()
+  })
+
+  it("ignores blank paths and an empty drop", async () => {
+    const { drop, engine, noResponses } = analysisDrop()
+    await routeAnalysisDrop(["  ", ""], drop)
+    expect(engine.classifyDroppedPaths).not.toHaveBeenCalled()
+    expect(noResponses).not.toHaveBeenCalled()
+  })
+})
+
+describe("the response dialog's first step", () => {
+  const zh = (key: string) => translate("zh-TW", key)
+
+  it("offers both uses with 暫時使用 selected, then 下一步, and no 取消", () => {
+    const html = renderToString(
+      createElement(ResponseImportBody, {
+        paths: ["/d/TW.NACB.xml"],
+        engine: new MockEngine(),
+        t: zh,
+        onClose: () => {},
+        nextRef: { current: null },
+      })
+    )
+    expect(html).toContain('role="radiogroup"')
+    expect(html.match(/role="radio"/g)?.length).toBe(2)
+    expect(html).toMatch(
+      /aria-checked="true"[^>]*data-response-use="temporary"/
+    )
+    expect(html).toMatch(/aria-checked="false"[^>]*data-response-use="saved"/)
+    expect(html).toContain("data-response-import-next")
+    expect(html).toContain("下一步")
+    expect(html).not.toContain("取消")
+    expect(html).toContain("1 個響應檔：TW.NACB.xml")
   })
 })
 
