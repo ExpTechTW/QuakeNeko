@@ -28,16 +28,29 @@ pub(super) fn validate_http_base_url(url: &str) -> Result<(), String> {
 fn probe_paired_fdsn(
     url: &str,
     sample_streams: &[Nslc],
+    filter: &StreamFilter,
     timeout: Duration,
 ) -> Result<usize, String> {
     validate_http_base_url(url)?;
     let client = FdsnClient::new_with_timeout(url, timeout);
-    let query = station_query_for(&sample_streams[..sample_streams.len().min(12)])
-        .unwrap_or_else(tw_broadband_query);
-    client
-        .stations(&query)
-        .map(|stations| stations.len())
-        .map_err(|err| format!("FDSN ({url}): {err}"))
+    // The sample streams say what to ask for; without them the source's own
+    // filter does, and only a filterless source falls back to the Taiwan
+    // broadband default. Asking for `TW.*.*.BH?` of a source that serves one
+    // device (or another network) can only 404.
+    let queries = match station_query_for(&sample_streams[..sample_streams.len().min(12)]) {
+        Some(query) => vec![query],
+        None if !filter.is_empty() => filter.to_station_queries(),
+        None => vec![tw_broadband_query()],
+    };
+    // One station can answer more than one query; count it once.
+    let mut stations = BTreeSet::new();
+    for query in &queries {
+        let found = client
+            .stations(query)
+            .map_err(|err| format!("FDSN ({url}): {err}"))?;
+        stations.extend(found.into_iter().map(|station| station.id));
+    }
+    Ok(stations.len())
 }
 
 /// The result of a stream listing that matched `matched`, described by
@@ -49,11 +62,12 @@ fn matched_result(
     matched: &[Nslc],
     detail: String,
     paired_fdsn: Option<&str>,
+    filter: &StreamFilter,
     timeout: Duration,
 ) -> SourceTestResult {
     let stations: BTreeSet<StationId> = matched.iter().map(Nslc::station_id).collect();
     let counted = SourceTestResult::ok(protocol, endpoint, matched.len(), stations.len(), detail);
-    match paired_fdsn.map(|url| probe_paired_fdsn(url, matched, timeout)) {
+    match paired_fdsn.map(|url| probe_paired_fdsn(url, matched, filter, timeout)) {
         None => counted,
         Some(Ok(n)) => SourceTestResult {
             detail: format!("{} · FDSN OK ({n} stations)", counted.detail),
@@ -84,7 +98,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                 let Some(url) = src.effective_fdsn() else {
                     return SourceTestResult::fail(protocol, host, "FDSN URL is empty");
                 };
-                return match probe_paired_fdsn(url, &[], timeout) {
+                return match probe_paired_fdsn(url, &[], &filter, timeout) {
                     Ok(n) => {
                         SourceTestResult::ok(protocol, url, 0, n, format!("FDSN OK ({n} stations)"))
                     }
@@ -121,6 +135,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         &matched,
                         detail,
                         src.configured_fdsn(),
+                        &filter,
                         timeout,
                     )
                 }
@@ -189,6 +204,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         &matched,
                         detail,
                         src.effective_fdsn(),
+                        &filter,
                         timeout,
                     )
                 }
@@ -428,8 +444,8 @@ mod tests {
         );
     }
 
-    /// SeedLink off: only the paired FDSN is probed, with the TW broadband
-    /// query since there are no streams to ask for.
+    /// SeedLink off: only the paired FDSN is probed — with the filter's own
+    /// stations, or the TW broadband default when the source has no filter.
     #[test]
     fn fdsn_only_seedlink_source_probes_the_paired_fdsn() {
         let (url, log) = mock_http(200, STATION_TEXT);
@@ -448,6 +464,29 @@ mod tests {
         );
         assert_eq!(*log.lock().unwrap(), [target(&url, &tw_bh())]);
 
+        let (url, log) = mock_http(200, STATION_TEXT);
+        src.fdsn = url.clone();
+        src.filter = "ES.686D0.00.SN?".into();
+        let got = test_source_connection(&src, TIMEOUT);
+        assert_eq!(
+            got,
+            result(
+                true,
+                SourceProtocol::Seedlink,
+                &url,
+                (0, 2),
+                "FDSN OK (2 stations)"
+            )
+        );
+        let asked = StationQuery {
+            network: Some("ES".into()),
+            station: Some("686D0".into()),
+            location: Some("00".into()),
+            channel: Some("SN?".into()),
+            ..Default::default()
+        };
+        assert_eq!(*log.lock().unwrap(), [target(&url, &asked)]);
+
         let (url, _) = mock_http(500, "down");
         src.fdsn = url.clone();
         let got = test_source_connection(&src, TIMEOUT);
@@ -461,6 +500,27 @@ mod tests {
                 &format!("FDSN ({url}): HTTP 500: down")
             )
         );
+    }
+
+    /// One station can answer several filter patterns; it is counted once.
+    #[test]
+    fn fdsn_only_seedlink_source_counts_each_station_once_across_filter_queries() {
+        let (url, log) = mock_http(200, STATION_TEXT);
+        let mut src = source(SourceProtocol::Seedlink, "seedlink.invalid:18000", &url);
+        src.use_seedlink = false;
+        src.filter = "TW.*.*.BH?, XX.TAO1.00.EHZ".into();
+        let got = test_source_connection(&src, TIMEOUT);
+        assert_eq!(
+            got,
+            result(
+                true,
+                SourceProtocol::Seedlink,
+                &url,
+                (0, 2),
+                "FDSN OK (2 stations)"
+            )
+        );
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     /// `INFO STREAMS` counts data streams (not the log stream), and the
