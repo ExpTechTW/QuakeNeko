@@ -658,7 +658,11 @@ mod tests {
     "baseline_p95_10s": 273.8383560180664,
     "drift_iqr_ratio": 0.22526612789783462,
     "drift_p95_ratio": 0.33039092849143775,
-    "drift_10s_ratio": 0.1833581563663289
+    "drift_10s_ratio": 0.1833581563663289,
+    "lp_hf_db": null,
+    "ulp_lp_db": null,
+    "block_median_crossings": null,
+    "block_median_trend_r2": null
   },
   "response": {
     "status": "matched_db",

@@ -1,4 +1,4 @@
-import type { Station } from "@/engine/client.ts"
+import { isQcFault, type Station } from "@/engine/client.ts"
 import { liveChannelKey, toNslc } from "@/engine/nslc.ts"
 import type { StatusLevel } from "@/lib/status.ts"
 import {
@@ -11,12 +11,13 @@ import { instrumentsOf, stationId } from "./channels.ts"
 
 /**
  * Station health on the monitor wall's 測站 tab and on the map
- * (docs/UI_REDESIGN.md 3.1 and 4): the wave rows' eight channel states
+ * (docs/UI_REDESIGN.md 3.1 and 4): the wave rows' nine channel states
  * (`evaluateChannelStatus`), folded to the three status levels plus neutral
  * exactly as the wave labels fold them (`channelStatusLevel`), and drawn with
  * the same tokens (`STATUS_LEVEL_STYLE`): `ready` is ok (✓ `--ok`), `anomaly`
  * danger (✕ `--danger`), `no_data` neutral (– `--muted-foreground`), every
- * other state warn (⚠ `--warn`).
+ * other state warn (⚠ `--warn`), `teleseismic` (a healthy instrument
+ * recording a distant earthquake) among them.
  */
 export type HealthLevel = StatusLevel
 
@@ -80,10 +81,12 @@ export function stationHealth(
         const nslc = toNslc(key)
         return nslc !== null && live.has(liveChannelKey(nslc))
       })
-    const qcReason =
-      nslcs.map((key) => context.channelQc[key]).find(Boolean) ??
-      context.stationQc[sid] ??
-      null
+    // A fault on any channel (or the station) outranks teleseismic waves.
+    const reasons = [
+      ...nslcs.map((key) => context.channelQc[key]),
+      context.stationQc[sid],
+    ].filter((reason): reason is string => Boolean(reason))
+    const qcReason = reasons.find(isQcFault) ?? reasons[0] ?? null
     const result = evaluateChannelStatus({
       mode: "live",
       station,

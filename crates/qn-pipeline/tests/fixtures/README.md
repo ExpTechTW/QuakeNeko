@@ -145,3 +145,10 @@ picks and every station term), per accepted event and its
 Every `f64` enters as `to_bits`, so the comparison is exact. The text the
 hashes are of goes to `$CARGO_TARGET_TMPDIR/judge_bits/` on each run.
 Regenerate only for an intended change of the results.
+
+## `qc/` — teleseismic interference vs baseline drift (`src/qc.rs`)
+
+Four 180 s single-channel windows (54 KB) of raw counts that the drift rules
+flag: one Taiwan broadband during the 2026-12-18 M7.1's surface waves and
+three real drifts (CWA ELD and ECB, JMA JKA). Sources, spans and how they
+were cut are in `qc/README.md`.

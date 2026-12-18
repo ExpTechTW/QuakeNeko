@@ -8,7 +8,7 @@ import {
   type RefObject,
 } from "react"
 
-import type { RowKind } from "@/engine/client.ts"
+import { isQcFault, type RowKind } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { useEngine, useLocale } from "@/state/provider.tsx"
 import type { SelectMode } from "@/state/workspace.ts"
@@ -136,9 +136,11 @@ export const RowLabel = memo(function RowLabel({
     (open: boolean) => actions.current?.settingsOpenChange(nslc, open),
     [actions, nslc]
   )
+  // A fault is danger; teleseismic waves on a healthy instrument are warn.
+  const qcFault = isQcFault(qcReason)
   const qcTip = qcReason
     ? fill(t("wave.status_line"), {
-        status: t("wave.status_anomaly"),
+        status: t(qcFault ? "wave.status_anomaly" : "wave.status_teleseismic"),
         detail: t(`qc.reason_${qcReason}`),
       })
     : null
@@ -267,7 +269,7 @@ export const RowLabel = memo(function RowLabel({
               data-row-station
               className={cn(
                 "shrink-0 font-mono",
-                failed || qcReason ? "text-danger" : "text-foreground"
+                failed || qcFault ? "text-danger" : "text-foreground"
               )}
             >
               {parts.station}
@@ -284,7 +286,10 @@ export const RowLabel = memo(function RowLabel({
               <span
                 data-row-qc-badge
                 title={qcTip ?? undefined}
-                className="shrink-0 rounded-[2px] bg-danger/20 px-1 font-mono text-micro leading-tight font-semibold text-danger"
+                className={cn(
+                  "shrink-0 rounded-[2px] px-1 font-mono text-micro leading-tight font-semibold",
+                  qcFault ? "bg-danger/20 text-danger" : "bg-warn/20 text-warn"
+                )}
               >
                 QC
               </span>

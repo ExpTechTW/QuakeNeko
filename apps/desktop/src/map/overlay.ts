@@ -1,10 +1,11 @@
-import type {
-  AutoEventItem,
-  CatalogItem,
-  EventView,
-  MonitorCirclesView,
-  Station,
-  WorkspaceEvent,
+import {
+  isQcFault,
+  type AutoEventItem,
+  type CatalogItem,
+  type EventView,
+  type MonitorCirclesView,
+  type Station,
+  type WorkspaceEvent,
 } from "@/engine/client.ts"
 import { stationId, stationOf } from "@/engine/nslc.ts"
 import type { StatusLevel } from "@/lib/status.ts"
@@ -130,7 +131,8 @@ const STATUS_Z: Record<StationStatus, number> = {
  * filled while it has a wave row, ringed in its health (`health`, the
  * monitor wall's station health; neutral when unknown). `status` orders the
  * dots and colours their codes:
- * - `anomaly`: flagged by basic waveform QC and excluded (health danger).
+ * - `anomaly`: a basic waveform QC fault excluded it (health danger); a
+ *   station recording teleseismic waves is not excluded (health warn).
  * - `mag`: participated in the active event's magnitude (accent halo).
  * - `used`: participated in the active event's location (accent ring), or
  *   has a wave row when no event is active.
@@ -150,7 +152,9 @@ export function stationCollection(
       return []
     }
     const code = stationId(station)
-    const isAnomaly = Boolean(qcIssues?.[code])
+    // Only a fault excludes; teleseismic waves leave the station in use
+    // (its health ring says warn).
+    const isAnomaly = isQcFault(qcIssues?.[code])
     const isMag = !isAnomaly && magUsed.has(code)
     const isShown = shown.has(code)
     const isUsed =

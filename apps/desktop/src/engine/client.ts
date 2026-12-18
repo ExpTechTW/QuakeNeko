@@ -292,8 +292,25 @@ export interface MagnitudeDiagnosticView {
   min_stations: number
 }
 
-/** A channel's QC failure; each has its label `qc.reason_<reason>`. */
-export type QcReason = "dead_channel" | "clipped" | "baseline_drift"
+/**
+ * A channel's QC finding; each has its label `qc.reason_<reason>`. Every
+ * reason is a fault that excludes the channel except `teleseismic`: the
+ * instrument is healthy and recording a distant earthquake's long-period
+ * waves (`isQcFault`).
+ */
+export type QcReason =
+  | "dead_channel"
+  | "clipped"
+  | "baseline_drift"
+  | "teleseismic"
+
+/**
+ * Whether a QC reason (`QcReason`) is a fault that excludes the channel:
+ * every reason but `teleseismic`; no reason is none.
+ */
+export function isQcFault(reason: string | null | undefined): boolean {
+  return Boolean(reason) && reason !== "teleseismic"
+}
 
 export interface QcMetrics {
   issue: QcReason | null
@@ -316,6 +333,11 @@ export interface QcMetrics {
   drift_iqr_ratio: number | null
   drift_p95_ratio: number | null
   drift_10s_ratio: number | null
+  /** The teleseismic test's features; null unless a drift rule fired. */
+  lp_hf_db: number | null
+  ulp_lp_db: number | null
+  block_median_crossings: number | null
+  block_median_trend_r2: number | null
 }
 
 /** Where a channel's samples came from; each has its label `cd.mode_<mode>`. */

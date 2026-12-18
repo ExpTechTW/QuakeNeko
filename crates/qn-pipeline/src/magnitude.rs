@@ -13,12 +13,14 @@ use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
 pub use qn_magnitude::MagnitudeDiagnostic;
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
-/// Filters out traces that failed basic waveform QC (per-channel or when all
-/// vertical channels on a station fail): `traces` themselves when none did.
-/// A caller measuring several events on the same traces cleans them once
-/// and measures with [`report_of_clean`] / [`magnitudes_of_clean`].
+/// Filters out traces with a basic waveform QC fault (per-channel or when all
+/// vertical channels on a station have one): `traces` themselves when none
+/// did. A channel recording a distant earthquake's long-period waves
+/// ([`crate::qc::QcIssue::TeleseismicInterference`]) is healthy and still
+/// measures. A caller measuring several events on the same traces cleans
+/// them once and measures with [`report_of_clean`] / [`magnitudes_of_clean`].
 pub(crate) fn qc_clean_traces(traces: &[Trace]) -> Cow<'_, [Trace]> {
-    let bad = crate::qc::scan_qc(traces);
+    let bad = crate::qc::scan_fault_qc(traces);
     if bad.stations.is_empty() && bad.channels.is_empty() {
         return Cow::Borrowed(traces);
     }
@@ -52,8 +54,8 @@ pub fn other_hypocenters<'a>(
 /// windows (`None`: from the picks and a straight-ray 6 km/s model);
 /// `others` are the other located events' hypocentres.
 ///
-/// Stations failing basic waveform QC are excluded automatically before
-/// measurement.
+/// Stations with a basic waveform QC fault are excluded automatically
+/// before measurement.
 pub fn magnitude_report(
     event: &Event,
     stations: &[Station],
@@ -201,6 +203,39 @@ mod tests {
         let kept: Vec<String> = clean.iter().map(|t| t.nslc.to_string()).collect();
         assert_eq!(kept, ["TW.A..HHZ", "TW.B..HHZ"]);
         assert_eq!(clean[1], mixed[4]);
+    }
+
+    /// A channel recording a distant earthquake's long-period waves still
+    /// measures, alone or beside a dead vertical on its station; dead
+    /// channels are still dropped.
+    #[test]
+    fn qc_clean_traces_keep_teleseismic_channels() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qc/tw_yulb_bhz_teleseismic.mseed");
+        let tele = qn_mseed::read_traces(&std::fs::read(&path).unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            crate::qc::check_trace_qc(&tele),
+            Some(crate::qc::QcIssue::TeleseismicInterference)
+        );
+        let on = |sta: &str, loc: &str, data: Option<Vec<f32>>| Trace {
+            nslc: Nslc::new("TW", sta, loc, "BHZ"),
+            data: data.unwrap_or_else(|| tele.data.clone()),
+            ..tele.clone()
+        };
+        let dead = Some(vec![5.0; tele.data.len()]);
+        let traces = vec![
+            on("YULB", "", None),
+            on("MIX", "00", None),
+            on("MIX", "10", dead.clone()),
+            on("DEAD", "", dead),
+        ];
+        let clean = qc_clean_traces(&traces);
+        let kept: Vec<String> = clean.iter().map(|t| t.nslc.to_string()).collect();
+        assert_eq!(kept, ["TW.YULB..BHZ", "TW.MIX.00.BHZ"]);
+        let only_tele = vec![on("YULB", "", None)];
+        assert!(matches!(qc_clean_traces(&only_tele), Cow::Borrowed(_)));
     }
 
     #[test]

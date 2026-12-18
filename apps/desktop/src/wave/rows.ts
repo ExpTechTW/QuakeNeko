@@ -1,4 +1,9 @@
-import type { EventView, RowKind, Station } from "@/engine/client.ts"
+import {
+  isQcFault,
+  type EventView,
+  type RowKind,
+  type Station,
+} from "@/engine/client.ts"
 import type { Row } from "@/engine/frame.ts"
 import { normLoc } from "@/engine/nslc.ts"
 import { LIVE_CHANNEL_GRACE_S } from "@/engine/session.ts"
@@ -310,6 +315,7 @@ export function labelCaption(
 
 export type ChannelHealthStatus =
   | "anomaly"
+  | "teleseismic"
   | "no_location"
   | "no_data"
   | "incomplete_data"
@@ -320,6 +326,7 @@ export type ChannelHealthStatus =
 
 export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
   "anomaly",
+  "teleseismic",
   "no_location",
   "no_data",
   "incomplete_data",
@@ -331,7 +338,8 @@ export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
 
 /**
  * A channel state's status level (docs/UI_REDESIGN.md section 4): `ready` is
- * ok, `anomaly` danger, `no_data` neutral, every other state warn. The
+ * ok, `anomaly` danger, `no_data` neutral, every other state (`teleseismic`
+ * among them: a healthy instrument recording a distant earthquake) warn. The
  * monitor wall's station health (`src/shell/stationHealth.ts`) folds its
  * stations the same way.
  */
@@ -653,7 +661,7 @@ export interface ChannelStatusEvaluation {
 }
 
 /**
- * Unified 8-state channel readiness evaluator used identically in Auto (live)
+ * Unified 9-state channel readiness evaluator used identically in Auto (live)
  * and Manual (history/file) modes across both the waveform sidebar and the
  * Channel Details modal.
  */
@@ -663,7 +671,7 @@ export function evaluateChannelStatus(
   const issues: ChannelHealthStatus[] = []
   const qcReason = input.qcReason
   if (qcReason) {
-    issues.push("anomaly")
+    issues.push(isQcFault(qcReason) ? "anomaly" : "teleseismic")
   }
 
   const hasLocation =

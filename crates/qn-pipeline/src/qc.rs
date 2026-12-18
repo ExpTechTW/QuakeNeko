@@ -11,10 +11,17 @@
 //! - [`QcIssue::BaselineDrift`]: severe long-term baseline drift, mass
 //!   recentering ramps, or huge DC steps where the 2-second baseline wanders far
 //!   more than the local seismic/noise amplitude.
+//! - [`QcIssue::TeleseismicInterference`]: not a fault. A window the drift
+//!   rules flag whose wander is a distant large earthquake's long-period waves:
+//!   10–50 s energy far above the 1–8 Hz band, little energy at periods beyond
+//!   50 s, an oscillating (not ramping) 2-second baseline. Measured on the
+//!   2026-12-18 M7.1 east of Hokkaido at the Taiwan broadbands (≈30°) against
+//!   real drift on CWA and JMA channels (`tests/fixtures/qc/`).
 
 use std::collections::BTreeMap;
 
 use qn_core::{Nslc, StationId, Trace};
+use qn_dsp::{next_pow2, rfft};
 use serde::{Deserialize, Serialize};
 
 use crate::grouping::Instrument;
@@ -29,15 +36,22 @@ pub enum QcIssue {
     Clipped,
     /// Persistent long-period baseline drift, mass-recentering ramp, or huge DC step.
     BaselineDrift,
+    /// The instrument is healthy: it is recording a distant large
+    /// earthquake's long-period waves, which make the baseline swing like
+    /// drift. Not a fault ([`QcIssue::is_fault`]).
+    #[serde(rename = "teleseismic")]
+    TeleseismicInterference,
 }
 
 impl QcIssue {
-    /// Stable machine-readable code sent to the UI for localization.
+    /// Stable machine-readable code sent to the UI for localization (also
+    /// the serialized form).
     pub fn code(self) -> &'static str {
         match self {
             Self::DeadChannel => "dead_channel",
             Self::Clipped => "clipped",
             Self::BaselineDrift => "baseline_drift",
+            Self::TeleseismicInterference => "teleseismic",
         }
     }
 
@@ -47,7 +61,14 @@ impl QcIssue {
             Self::DeadChannel => "dead/flat channel",
             Self::Clipped => "rail clipped",
             Self::BaselineDrift => "baseline drift",
+            Self::TeleseismicInterference => "teleseismic interference",
         }
+    }
+
+    /// Whether the channel is broken and its data should be left out:
+    /// everything but [`QcIssue::TeleseismicInterference`].
+    pub fn is_fault(self) -> bool {
+        !matches!(self, Self::TeleseismicInterference)
     }
 }
 
@@ -94,6 +115,21 @@ pub struct QcMetrics {
     pub drift_p95_ratio: Option<f64>,
     /// Ratio `baseline_p95_10s / local_ac_2s`.
     pub drift_10s_ratio: Option<f64>,
+    /// Teleseismic test, computed only when a drift rule fires: 10·log10 of
+    /// the demeaned, Hann-tapered periodogram's power in 0.02–0.1 Hz (10–50 s)
+    /// over its power in 1–8 Hz (upper edge clamped to 0.45 × rate). `None`
+    /// when the rate leaves no 1 Hz band.
+    pub lp_hf_db: Option<f64>,
+    /// Teleseismic test: 10·log10 of the periodogram's power from one cycle
+    /// per window up to 0.02 Hz (periods beyond 50 s) over its power in
+    /// 0.02–0.1 Hz. `None` when the window is 50 s or shorter.
+    pub ulp_lp_db: Option<f64>,
+    /// Teleseismic test: times the time-ordered 2-second block medians cross
+    /// their median (an oscillation crosses often, a ramp or step rarely).
+    pub block_median_crossings: Option<u32>,
+    /// Teleseismic test: R² of the least-squares line through the
+    /// time-ordered 2-second block medians (a ramp is near 1).
+    pub block_median_trend_r2: Option<f64>,
 }
 
 /// Computes full quantitative QC diagnostics and verdict for a single trace.
@@ -174,6 +210,8 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
     // >= 15 two-second blocks exist, even if an earlier dead/clipped check fired).
     let block_len = (fs * 2.0).round().max(10.0) as usize;
     let n_blocks = n / block_len;
+    // The block medians in time order, for the teleseismic test.
+    let mut block_meds_in_time: Vec<f64> = Vec::new();
     if n_blocks >= 15 {
         let mut block_meds = Vec::with_capacity(n_blocks);
         let mut block_spans = Vec::with_capacity(n_blocks);
@@ -185,6 +223,7 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
             block_meds.push(m);
             block_spans.push(p90 - p10);
         }
+        block_meds_in_time.clone_from(&block_meds);
         block_meds.sort_by(f64::total_cmp);
         block_spans.sort_by(f64::total_cmp);
         let med_iqr = quantile_sorted(&block_meds, 0.75) - quantile_sorted(&block_meds, 0.25);
@@ -279,7 +318,12 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
             && med_iqr > 8.0 * local_ac_safe
             && med_p95_p05 > 15.0 * local_ac_safe
         {
-            out.issue = Some(QcIssue::BaselineDrift);
+            out.issue = Some(drift_or_teleseismic(
+                &mut out,
+                &finite,
+                mean,
+                &block_meds_in_time,
+            ));
             return out;
         }
 
@@ -296,12 +340,116 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
             && med10_p95_p05 >= 0.70 * med_p95_p05
             && med10_p95_p05 >= 0.25 * range
         {
-            out.issue = Some(QcIssue::BaselineDrift);
+            out.issue = Some(drift_or_teleseismic(
+                &mut out,
+                &finite,
+                mean,
+                &block_meds_in_time,
+            ));
             return out;
         }
     }
 
     out
+}
+
+/// [`QcIssue::TeleseismicInterference`] instead of [`QcIssue::BaselineDrift`]
+/// when the drifting window `finite` (mean `mean`, rate `out.sample_rate`,
+/// time-ordered 2-second block medians `block_meds`) is a distant
+/// earthquake's long-period wave train: `lp_hf_db >= 33`, `ulp_lp_db <= 6`,
+/// at least 6 median crossings and a trend R² of at most 0.15. Fills the
+/// four features in `out`.
+///
+/// Margins on the fixtures' source data (180 s windows the drift rules
+/// flagged): the Taiwan broadbands during the 2026-12-18 M7.1 (596 windows)
+/// had `lp_hf_db` 36.0–69.4, `ulp_lp_db` ≤ 4.3, ≥ 8 crossings, R² ≤ 0.064;
+/// every real-drift window (TW.ELD, TW.ECB, JP.JKA, and the drift tests'
+/// synthetic ramps) failed at least two of the four: `lp_hf_db` ≤ 29.4
+/// and, but for one local-earthquake window, `ulp_lp_db` ≥ 6.5.
+fn drift_or_teleseismic(
+    out: &mut QcMetrics,
+    finite: &[f64],
+    mean: f64,
+    block_meds: &[f64],
+) -> QcIssue {
+    let fs = out.sample_rate;
+    let n = finite.len();
+    let nfft = next_pow2(n);
+    let w = |i: usize| {
+        if n > 1 {
+            0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / (n - 1) as f64).cos())
+        } else {
+            1.0
+        }
+    };
+    let tapered: Vec<f64> = finite
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v - mean) * w(i))
+        .collect();
+    let power: Vec<f64> = rfft(&tapered, nfft).iter().map(|c| c.norm_sqr()).collect();
+    let df = fs / nfft as f64;
+    // Power in [lo, hi) Hz, and whether the band holds a bin.
+    let band = |lo: f64, hi: f64| -> (f64, bool) {
+        let mut sum = 0.0;
+        let mut any = false;
+        for (k, p) in power.iter().enumerate() {
+            let f = k as f64 * df;
+            if f >= lo && f < hi {
+                sum += p;
+                any = true;
+            }
+        }
+        (sum, any)
+    };
+    let db = |a: f64, b: f64| 10.0 * (a.max(f64::MIN_POSITIVE) / b.max(f64::MIN_POSITIVE)).log10();
+    let (e_ulp, has_ulp) = band(fs / n as f64, 0.02);
+    let (e_lp, _) = band(0.02, 0.1);
+    let (e_hf, has_hf) = band(1.0, 8.0_f64.min(0.45 * fs));
+    out.lp_hf_db = has_hf.then(|| db(e_lp, e_hf));
+    out.ulp_lp_db = has_ulp.then(|| db(e_ulp, e_lp));
+
+    let mut sorted = block_meds.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median = quantile_sorted(&sorted, 0.5);
+    let mut crossings = 0u32;
+    let mut prev = 0.0f64;
+    for &m in block_meds {
+        let d = m - median;
+        if d != 0.0 {
+            if prev != 0.0 && d.signum() != prev.signum() {
+                crossings += 1;
+            }
+            prev = d;
+        }
+    }
+    out.block_median_crossings = Some(crossings);
+    let nb = block_meds.len() as f64;
+    let mt = (nb - 1.0) / 2.0;
+    let my = block_meds.iter().sum::<f64>() / nb;
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (i, &m) in block_meds.iter().enumerate() {
+        let dt = i as f64 - mt;
+        sxy += dt * (m - my);
+        sxx += dt * dt;
+        syy += (m - my) * (m - my);
+    }
+    let r2 = if sxx > 0.0 && syy > 0.0 {
+        sxy * sxy / (sxx * syy)
+    } else {
+        0.0
+    };
+    out.block_median_trend_r2 = Some(r2);
+
+    let teleseismic = out.lp_hf_db.is_some_and(|v| v >= 33.0)
+        && out.ulp_lp_db.is_some_and(|v| v <= 6.0)
+        && crossings >= 6
+        && r2 <= 0.15;
+    if teleseismic {
+        QcIssue::TeleseismicInterference
+    } else {
+        QcIssue::BaselineDrift
+    }
 }
 
 /// Evaluates basic waveform QC on a single trace.
@@ -355,7 +503,9 @@ pub fn scan_channel_qc(traces: &[Trace]) -> BTreeMap<Nslc, QcIssue> {
 /// considers all vertical channels (or all channels if no vertical exists).
 /// A station is flagged ONLY when **every** considered channel fails QC, so a
 /// multi-instrument site (e.g. `HK.HKPS` with healthy `00.BHZ` alongside a
-/// malfunctioning `..HNZ`) is not poisoned by a single broken sensor.
+/// malfunctioning `..HNZ`) is not poisoned by a single broken sensor. When
+/// those channels mix faults and [`QcIssue::TeleseismicInterference`], the
+/// station reports the first fault.
 pub fn scan_station_qc(traces: &[Trace]) -> BTreeMap<StationId, QcIssue> {
     station_issues(&longest_per_channel(traces), |_, tr| check_trace_qc(tr))
 }
@@ -373,10 +523,24 @@ pub struct QcScan {
 /// [`scan_channel_qc`] and [`scan_station_qc`] together, checking each
 /// channel's longest valid trace once.
 pub fn scan_qc(traces: &[Trace]) -> QcScan {
+    scan_with(traces, Some)
+}
+
+/// [`scan_qc`] counting faults only ([`QcIssue::is_fault`]): the channels
+/// with a fault, and the stations whose every considered channel has one. A
+/// channel recording teleseismic waves counts as healthy, so it and its
+/// station stay in.
+pub fn scan_fault_qc(traces: &[Trace]) -> QcScan {
+    scan_with(traces, |issue| issue.is_fault().then_some(issue))
+}
+
+/// The scans over each channel's longest valid trace, each channel's issue
+/// passed through `keep` (`None`: counted as healthy).
+fn scan_with(traces: &[Trace], keep: impl Fn(QcIssue) -> Option<QcIssue>) -> QcScan {
     let best = longest_per_channel(traces);
     let issues: BTreeMap<&Nslc, Option<QcIssue>> = best
         .iter()
-        .map(|(&nslc, &tr)| (nslc, check_trace_qc(tr)))
+        .map(|(&nslc, &tr)| (nslc, check_trace_qc(tr).and_then(&keep)))
         .collect();
     let stations = station_issues(&best, |nslc, _| issues.get(nslc).copied().flatten());
     let channels = issues
@@ -387,7 +551,9 @@ pub fn scan_qc(traces: &[Trace]) -> QcScan {
 }
 
 /// [`scan_station_qc`]'s rule over the channels' longest traces `best`,
-/// each considered channel's issue from `issue_of`.
+/// each considered channel's issue from `issue_of`: the first fault of a
+/// station whose considered channels all have an issue, else its first
+/// issue.
 fn station_issues<'t>(
     best: &BTreeMap<&'t Nslc, &'t Trace>,
     mut issue_of: impl FnMut(&Nslc, &Trace) -> Option<QcIssue>,
@@ -404,6 +570,7 @@ fn station_issues<'t>(
         let has_vertical = chs.iter().any(|(_, tr)| tr.nslc.is_vertical());
         let mut considered = 0usize;
         let mut first_issue: Option<QcIssue> = None;
+        let mut first_fault: Option<QcIssue> = None;
         let mut any_healthy = false;
         for (nslc, tr) in chs {
             if has_vertical && !tr.nslc.is_vertical() {
@@ -412,8 +579,9 @@ fn station_issues<'t>(
             considered += 1;
             match issue_of(nslc, tr) {
                 Some(issue) => {
-                    if first_issue.is_none() {
-                        first_issue = Some(issue);
+                    first_issue.get_or_insert(issue);
+                    if issue.is_fault() {
+                        first_fault.get_or_insert(issue);
                     }
                 }
                 None => {
@@ -423,7 +591,7 @@ fn station_issues<'t>(
         }
         if considered > 0
             && !any_healthy
-            && let Some(issue) = first_issue
+            && let Some(issue) = first_fault.or(first_issue)
         {
             out.insert(sid, issue);
         }
@@ -818,6 +986,205 @@ mod tests {
             }
         );
         assert_eq!(scan_qc(&[]), QcScan::default());
+    }
+
+    /// The one trace of `tests/fixtures/qc/<name>.mseed`.
+    fn qc_fixture(name: &str) -> Trace {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qc")
+            .join(format!("{name}.mseed"));
+        let mut traces = qn_mseed::read_traces(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(traces.len(), 1, "{name}");
+        traces.remove(0)
+    }
+
+    /// The teleseismic features of `m`: `lp_hf_db`, `ulp_lp_db`, crossings, R².
+    fn tele_features(m: &QcMetrics) -> (f64, f64, u32, f64) {
+        (
+            m.lp_hf_db.unwrap(),
+            m.ulp_lp_db.unwrap(),
+            m.block_median_crossings.unwrap(),
+            m.block_median_trend_r2.unwrap(),
+        )
+    }
+
+    fn assert_features(name: &str, m: &QcMetrics, want: (f64, f64, u32, f64)) {
+        let got = tele_features(m);
+        assert!((got.0 - want.0).abs() < 1e-6, "{name} lp_hf_db {got:?}");
+        assert!((got.1 - want.1).abs() < 1e-6, "{name} ulp_lp_db {got:?}");
+        assert_eq!(got.2, want.2, "{name} crossings {got:?}");
+        assert!((got.3 - want.3).abs() < 1e-9, "{name} trend R² {got:?}");
+    }
+
+    /// TW.YULB..BHZ, 180 s ending 13:12:20 UTC on 2026-12-18 during the
+    /// M7.1 east of Hokkaido's surface waves (≈30°): the drift rules fire,
+    /// the window is a teleseismic wave train, and the channel is healthy.
+    #[test]
+    fn surface_wave_window_is_teleseismic_interference() {
+        let m = inspect_trace_qc(&qc_fixture("tw_yulb_bhz_teleseismic"));
+        assert_eq!(m.issue, Some(QcIssue::TeleseismicInterference));
+        assert!(
+            m.drift_p95_ratio.unwrap() > 15.0,
+            "the drift rule's own ratio"
+        );
+        assert_features(
+            "YULB",
+            &m,
+            (63.041_729_330, -19.748_468_831, 18, 0.005_478_694_223),
+        );
+        assert!(!m.issue.unwrap().is_fault());
+    }
+
+    /// Real drift stays drift: a chronically drifting broadband
+    /// (TW.ELD.10.HHE), an accelerometer's offset after a local M5's strong
+    /// motion (TW.ECB.10.HLE) and a horizontal's long-period wander before
+    /// the M7.1 (JP.JKA..BHE). Each fails at least two of the four tests,
+    /// the closest calls those whose baseline oscillates.
+    #[test]
+    fn real_drift_windows_stay_baseline_drift() {
+        for (name, want, failed) in [
+            (
+                "tw_eld_hhe_drift",
+                (16.996_652_389, 8.726_241_203, 8, 0.014_841_904_183),
+                2,
+            ),
+            (
+                "tw_ecb_hle_drift",
+                (-9.605_694_525, 7.804_683_707, 11, 0.655_906_238_407),
+                3,
+            ),
+            (
+                "jp_jka_bhe_drift",
+                (29.415_879_891, 12.452_629_072, 20, 0.018_983_878_070),
+                2,
+            ),
+        ] {
+            let m = inspect_trace_qc(&qc_fixture(name));
+            assert_eq!(m.issue, Some(QcIssue::BaselineDrift), "{name}");
+            assert_features(name, &m, want);
+            let (lp_hf, ulp_lp, crossings, r2) = tele_features(&m);
+            let fails = [lp_hf < 33.0, ulp_lp > 6.0, crossings < 6, r2 > 0.15]
+                .into_iter()
+                .filter(|&f| f)
+                .count();
+            assert_eq!(fails, failed, "{name}");
+        }
+    }
+
+    /// The teleseismic features are computed only where a drift rule fires;
+    /// the synthetic ramps of the drift tests are not teleseismic.
+    #[test]
+    fn teleseismic_features_only_when_drift_fires() {
+        let none = |m: &QcMetrics| {
+            m.lp_hf_db.is_none()
+                && m.ulp_lp_db.is_none()
+                && m.block_median_crossings.is_none()
+                && m.block_median_trend_r2.is_none()
+        };
+        let flat = inspect_trace_qc(&make_trace("FLAT", 100.0, vec![123.0; 6000]));
+        assert_eq!(flat.issue, Some(QcIssue::DeadChannel));
+        assert!(none(&flat));
+        let wave: Vec<f32> = (0..2400)
+            .map(|i| (50_000.0 * (std::f64::consts::TAU * i as f64 / 400.0).sin()) as f32)
+            .collect();
+        let healthy = inspect_trace_qc(&make_trace("TPUB", 20.0, wave));
+        assert_eq!(healthy.issue, None);
+        assert!(none(&healthy));
+        // A ramp with a tiny oscillation: drift, with the features filled.
+        let ramp: Vec<f32> = (0..12_000)
+            .map(|i| (i as f64 * 50.0 + (i as f64 * 0.37).sin() * 500.0) as f32)
+            .collect();
+        let m = inspect_trace_qc(&make_trace("RAMP", 100.0, ramp));
+        assert_eq!(m.issue, Some(QcIssue::BaselineDrift));
+        let (_, _, crossings, r2) = tele_features(&m);
+        assert!(crossings < 6 && r2 > 0.9, "{crossings} {r2}");
+    }
+
+    #[test]
+    fn only_teleseismic_interference_is_not_a_fault() {
+        for (issue, fault, code) in [
+            (QcIssue::DeadChannel, true, "dead_channel"),
+            (QcIssue::Clipped, true, "clipped"),
+            (QcIssue::BaselineDrift, true, "baseline_drift"),
+            (QcIssue::TeleseismicInterference, false, "teleseismic"),
+        ] {
+            assert_eq!(issue.is_fault(), fault, "{issue:?}");
+            assert_eq!(issue.code(), code);
+            // Serialized as its code, which the UI's `QcReason` lists.
+            assert_eq!(
+                serde_json::to_value(issue).unwrap(),
+                serde_json::json!(code)
+            );
+        }
+        assert_eq!(
+            QcIssue::TeleseismicInterference.label(),
+            "teleseismic interference"
+        );
+    }
+
+    /// A station whose verticals mix a fault and teleseismic waves reports
+    /// the fault; one with only teleseismic verticals reports that. The
+    /// fault scan keeps the teleseismic channels and their stations.
+    #[test]
+    fn stations_mixing_a_fault_and_teleseismic_report_the_fault() {
+        let tele = qc_fixture("tw_yulb_bhz_teleseismic");
+        let renamed = |sta: &str, loc: &str| Trace {
+            nslc: Nslc::new("TW", sta, loc, "BHZ"),
+            ..tele.clone()
+        };
+        let dead = |sta: &str, loc: &str| Trace {
+            nslc: Nslc::new("TW", sta, loc, "BHZ"),
+            data: vec![5.0; tele.data.len()],
+            ..tele.clone()
+        };
+        let traces = vec![
+            renamed("MIX", "00"),
+            dead("MIX", "10"),
+            renamed("TELE", ""),
+            dead("DEAD", ""),
+        ];
+        let sid = |sta: &str| StationId::new("TW", sta);
+        let n = |sta: &str, loc: &str| Nslc::new("TW", sta, loc, "BHZ");
+        let want_st: BTreeMap<StationId, QcIssue> = [
+            (sid("DEAD"), QcIssue::DeadChannel),
+            (sid("MIX"), QcIssue::DeadChannel),
+            (sid("TELE"), QcIssue::TeleseismicInterference),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(scan_station_qc(&traces), want_st);
+        let want_ch: BTreeMap<Nslc, QcIssue> = [
+            (n("DEAD", ""), QcIssue::DeadChannel),
+            (n("MIX", "00"), QcIssue::TeleseismicInterference),
+            (n("MIX", "10"), QcIssue::DeadChannel),
+            (n("TELE", ""), QcIssue::TeleseismicInterference),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(scan_channel_qc(&traces), want_ch);
+        assert_eq!(
+            scan_qc(&traces),
+            QcScan {
+                channels: want_ch,
+                stations: want_st,
+            }
+        );
+        // The reverse order of the mixed station's channels: still the fault.
+        let swapped = vec![dead("MIX", "00"), renamed("MIX", "10")];
+        assert_eq!(
+            scan_station_qc(&swapped).get(&sid("MIX")),
+            Some(&QcIssue::DeadChannel)
+        );
+        // Faults only: the dead channels and the station with no other vertical.
+        let faults = scan_fault_qc(&traces);
+        assert_eq!(
+            faults.channels.keys().cloned().collect::<Vec<_>>(),
+            [n("DEAD", ""), n("MIX", "10")]
+        );
+        assert_eq!(
+            faults.stations.keys().cloned().collect::<Vec<_>>(),
+            [sid("DEAD")]
+        );
     }
 
     #[test]

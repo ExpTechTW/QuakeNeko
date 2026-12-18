@@ -1267,9 +1267,12 @@ export function WaveStage({
                       latencyS: row.latencyS,
                     })
                   const formatIssueTip = (st: ChannelHealthStatus): string => {
-                    if (st === "anomaly" && statusEval.qcReason) {
+                    if (
+                      (st === "anomaly" || st === "teleseismic") &&
+                      statusEval.qcReason
+                    ) {
                       return fill(t("wave.status_note"), {
-                        status: t("wave.status_anomaly"),
+                        status: t(`wave.status_${st}`),
                         note: t(`qc.reason_${statusEval.qcReason}`),
                       })
                     }

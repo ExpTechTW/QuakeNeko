@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { Dialog, DialogTitle } from "@/components/ui/dialog.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import type { ChannelDetailsReport } from "@/engine/client.ts"
+import { isQcFault, type ChannelDetailsReport } from "@/engine/client.ts"
 import { clockMs, fixed, localStamp } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
@@ -156,11 +156,14 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
   }, [load])
 
   const qc = report?.qc ?? null
-  const qcBad =
+  const qcFlagged =
     report !== null &&
     report.qc_status !== "pass" &&
     report.qc_status !== "no_data"
-  const stationQcBad = report?.station_qc_issue != null
+  // Teleseismic waves on a healthy instrument are a warning, not a fault.
+  const qcTeleseismic = qcFlagged && !isQcFault(report.qc_status)
+  const qcBad = qcFlagged && !qcTeleseismic
+  const stationQcBad = isQcFault(report?.station_qc_issue)
   const respMatched =
     report?.response.status === "matched_db" ||
     report?.response.status === "matched_metadata"
@@ -216,8 +219,8 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
     if (!statusEval || !report) {
       return t(`wave.status_desc_${st}`)
     }
-    if (st === "anomaly" && statusEval.qcReason) {
-      return `${t(`qc.reason_${statusEval.qcReason}`)} — ${t("wave.status_desc_anomaly")}`
+    if ((st === "anomaly" || st === "teleseismic") && statusEval.qcReason) {
+      return `${t(`qc.reason_${statusEval.qcReason}`)} — ${t(`wave.status_desc_${st}`)}`
     }
     if (st === "incomplete_data") {
       return report.buffer.gaps > 0
@@ -560,6 +563,11 @@ export const ChannelDetailsModal = memo(function ChannelDetailsModal({
               badge={
                 qcBad ? (
                   <Badge tone="danger">
+                    <AlertTriangleIcon className="size-3" />
+                    {t(`qc.reason_${report.qc_status}`)}
+                  </Badge>
+                ) : qcTeleseismic ? (
+                  <Badge tone="warn">
                     <AlertTriangleIcon className="size-3" />
                     {t(`qc.reason_${report.qc_status}`)}
                   </Badge>

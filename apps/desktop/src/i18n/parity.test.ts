@@ -97,6 +97,7 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
       dead_channel: true,
       clipped: true,
       baseline_drift: true,
+      teleseismic: true,
     }),
   },
   {

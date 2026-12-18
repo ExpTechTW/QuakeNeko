@@ -255,6 +255,40 @@ it("fills stations that have a wave row and outlines the rest", () => {
   ]).toEqual(["TW.SSLB"])
 })
 
+it("a station recording teleseismic waves is not excluded", () => {
+  const collection = stationCollection(
+    [NACB, YHNB],
+    new Set(["TW.NACB", "TW.YHNB"]),
+    new Set(["TW.YHNB"]),
+    new Set(["TW.NACB", "TW.YHNB"]),
+    { "TW.NACB": "teleseismic", "TW.YHNB": "teleseismic" },
+    new Map([
+      ["TW.NACB", { level: "warn" as const }],
+      ["TW.YHNB", { level: "warn" as const }],
+    ])
+  )
+  expect(collection.features.map((f) => f.properties)).toEqual([
+    {
+      code: "TW.NACB",
+      shown: true,
+      health: "warn",
+      mag: false,
+      located: true,
+      anomaly: false,
+      status: "used",
+    },
+    {
+      code: "TW.YHNB",
+      shown: true,
+      health: "warn",
+      mag: true,
+      located: false,
+      anomaly: false,
+      status: "mag",
+    },
+  ])
+})
+
 it("toggles the vertical channel on click, else the first channel", () => {
   expect(stationClickChannels(NACB)).toEqual(["TW.NACB..BHZ"])
   expect(stationClickChannels(YHNB)).toEqual(["TW.YHNB..BH1"])

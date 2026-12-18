@@ -1,9 +1,12 @@
 import { expect, it } from "vitest"
 
-import type { EventView, Station } from "@/engine/client.ts"
+import { isQcFault, type EventView, type Station } from "@/engine/client.ts"
 import { LIVE_CHANNEL_GRACE_S } from "@/engine/session.ts"
 import type { WaveRow } from "@/state/workspace.ts"
 import {
+  CHANNEL_STATUS_META,
+  CHANNEL_STATUS_ORDER,
+  channelStatusLevel,
   commonKind,
   componentRank,
   distanceKm,
@@ -535,6 +538,74 @@ it("classifies live and manual row indicator states", () => {
       false
     )
   ).toEqual({ noData: true, hasGaps: false })
+})
+
+it("teleseismic QC is a warning ranked after anomaly, not an anomaly", () => {
+  expect(CHANNEL_STATUS_ORDER.slice(0, 3)).toEqual([
+    "anomaly",
+    "teleseismic",
+    "no_location",
+  ])
+  expect(channelStatusLevel("teleseismic")).toBe("warn")
+  expect(CHANNEL_STATUS_META.teleseismic.textClass).toBe("text-warn")
+  const tato: Station = {
+    id: { net: "IU", sta: "TATO" },
+    name: "Taipei",
+    lat: 24.97,
+    lon: 121.5,
+    channels: [
+      { loc: "00", cha: "BHZ", sensitivity: 6e8 },
+      { loc: "00", cha: "BH1", sensitivity: 6e8 },
+      { loc: "00", cha: "BH2", sensitivity: 6e8 },
+    ],
+  }
+  const input = {
+    mode: "live",
+    station: tato,
+    nslc: "IU.TATO.00.BHZ",
+    liveChannels: new Set([
+      "IU.TATO.00.BHZ",
+      "IU.TATO.00.BH1",
+      "IU.TATO.00.BH2",
+    ]),
+    qcReason: "teleseismic",
+    rate: 20,
+    noData: false,
+    hasGaps: false,
+    latencyS: 5,
+  }
+  // A healthy channel recording a distant earthquake.
+  expect(evaluateChannelStatus(input)).toMatchObject({
+    primary: "teleseismic",
+    issues: ["teleseismic"],
+    qcReason: "teleseismic",
+  })
+  // It comes before the other warnings, never alongside "anomaly".
+  const gappy = evaluateChannelStatus({
+    ...input,
+    hasGaps: true,
+    station: { ...tato, lat: Number.NaN },
+  })
+  expect(gappy.primary).toBe("teleseismic")
+  expect(gappy.issues).toEqual([
+    "teleseismic",
+    "no_location",
+    "incomplete_data",
+  ])
+  // Every other reason is a fault.
+  for (const reason of ["dead_channel", "clipped", "baseline_drift"]) {
+    expect(
+      evaluateChannelStatus({ ...input, qcReason: reason }).issues
+    ).toEqual(["anomaly"])
+  }
+  expect(evaluateChannelStatus({ ...input, qcReason: null }).primary).toBe(
+    "ready"
+  )
+  expect(
+    [null, undefined, "", "teleseismic", "dead_channel", "baseline_drift"].map(
+      isQcFault
+    )
+  ).toEqual([false, false, false, false, true, true])
 })
 
 it("a live row's data has stopped only past the live grace window", () => {

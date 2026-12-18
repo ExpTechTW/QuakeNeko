@@ -2,11 +2,12 @@ import { useImperativeHandle, useState, type RefObject } from "react"
 
 import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
-import type {
-  AutoEventItem,
-  CatalogItem,
-  Station,
-  WorkspaceEvent,
+import {
+  isQcFault,
+  type AutoEventItem,
+  type CatalogItem,
+  type Station,
+  type WorkspaceEvent,
 } from "@/engine/client.ts"
 import { fixed, localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
@@ -136,13 +137,21 @@ export function MapTip({
               <span className="text-muted-foreground"> {tip.name}</span>
             ) : null}
           </span>
-          {stationQc[tip.code] ? (
+          {isQcFault(stationQc[tip.code]) ? (
             <span className="text-ui-sm font-medium text-danger">
               {t("map.station_anomaly")}
               {" · "}
               {t(`qc.reason_${stationQc[tip.code]}`)}
             </span>
-          ) : magUsed.has(tip.code) ? (
+          ) : stationQc[tip.code] ? (
+            // Teleseismic waves: a healthy station, still used.
+            <span className="text-ui-sm font-medium text-warn">
+              {t("wave.status_teleseismic")}
+              {" · "}
+              {t(`qc.reason_${stationQc[tip.code]}`)}
+            </span>
+          ) : null}
+          {isQcFault(stationQc[tip.code]) ? null : magUsed.has(tip.code) ? (
             <span className="text-ui-sm font-medium text-accent">
               {t("map.station_mag_used")}
             </span>

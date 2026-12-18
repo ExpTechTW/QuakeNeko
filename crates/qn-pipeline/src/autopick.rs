@@ -232,7 +232,13 @@ pub fn auto_pick_with(
                 }
             };
             let rate_supported = inst.components.z.rate >= 20.0;
-            let one = if rate_supported && let Some(issue) = crate::qc::check_instrument_qc(inst) {
+            // A vertical recording a distant earthquake's long-period waves is
+            // healthy and is picked for now; picking during the surface-wave
+            // train is still being studied.
+            let one = if rate_supported
+                && let Some(issue) = crate::qc::check_instrument_qc(inst)
+                && issue.is_fault()
+            {
                 StationPicks {
                     station: inst.station.clone(),
                     instrument: inst.id(),
@@ -407,6 +413,54 @@ mod tests {
         let empty = auto_pick(&picker, &[], &AutoPickConfig::default());
         assert!(empty.picks.is_empty());
         assert!(!empty.cancelled);
+    }
+
+    /// A vertical with a QC fault is skipped; one recording a distant
+    /// earthquake's long-period waves is healthy and is picked.
+    #[test]
+    fn qc_skips_faults_but_not_teleseismic_verticals() {
+        let picker = phasenet();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/qc/tw_yulb_bhz_teleseismic.mseed"
+        );
+        let tele = qn_mseed::read_traces(&std::fs::read(path).expect("fixture"))
+            .expect("decode")
+            .remove(0);
+        assert_eq!(
+            crate::qc::check_trace_qc(&tele),
+            Some(crate::qc::QcIssue::TeleseismicInterference)
+        );
+        let vertical = |sta: &str, data: Vec<f32>| Instrument {
+            station: StationId::new("TW", sta),
+            location: String::new(),
+            band: "BH".into(),
+            components: ThreeComponent::new(
+                Trace {
+                    nslc: Nslc::new("TW", sta, "", "BHZ"),
+                    data,
+                    ..tele.clone()
+                },
+                None,
+                None,
+            ),
+            coverage: 1.0,
+        };
+        let insts = [
+            vertical("TELE", tele.data.clone()),
+            vertical("DEAD", vec![5.0; tele.data.len()]),
+        ];
+        let r = auto_pick(&picker, &insts, &AutoPickConfig::default());
+        let qc_excluded = |s: &StationPicks| {
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("QC excluded"))
+        };
+        assert!(!qc_excluded(&r.stations[0]), "{:?}", r.stations[0].error);
+        assert_eq!(
+            r.stations[1].error.as_deref(),
+            Some("QC excluded: dead/flat channel")
+        );
     }
 
     #[test]

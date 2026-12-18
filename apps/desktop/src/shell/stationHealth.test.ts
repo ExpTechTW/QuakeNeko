@@ -40,12 +40,13 @@ function context(extra: Partial<HealthContext> = {}): HealthContext {
 
 const live = (...keys: string[]) => new Set(keys)
 
-it("folds the eight channel states to three levels and neutral", () => {
+it("folds the nine channel states to three levels and neutral", () => {
   const levels = Object.fromEntries(
     CHANNEL_STATUS_ORDER.map((status) => [status, healthLevel(status)])
   )
   expect(levels).toEqual({
     anomaly: "danger",
+    teleseismic: "warn",
     no_location: "warn",
     no_data: "none",
     incomplete_data: "warn",
@@ -129,6 +130,33 @@ it("no live channel is no data; before any stats nothing is known about liveness
       })
     ).level
   ).toBe("ok")
+})
+
+it("teleseismic waves are warn; a fault beside them is danger", () => {
+  const nacb = station("NACB", BH)
+  expect(
+    stationHealth(nacb, context({ stationQc: { "TW.NACB": "teleseismic" } }))
+  ).toMatchObject({ level: "warn", status: "teleseismic" })
+  expect(
+    stationHealth(
+      nacb,
+      context({ channelQc: { "TW.NACB..BHZ": "teleseismic" } })
+    )
+  ).toMatchObject({ level: "warn", status: "teleseismic" })
+  // A fault on another channel, or on the station, outranks them.
+  const faults: Partial<HealthContext>[] = [
+    { channelQc: { "TW.NACB..BHZ": "teleseismic", "TW.NACB..BHN": "clipped" } },
+    {
+      channelQc: { "TW.NACB..BHZ": "teleseismic" },
+      stationQc: { "TW.NACB": "dead_channel" },
+    },
+  ]
+  for (const extra of faults) {
+    expect(stationHealth(nacb, context(extra))).toMatchObject({
+      level: "danger",
+      status: "anomaly",
+    })
+  }
 })
 
 it("a QC issue is danger; the station takes its best instrument", () => {
