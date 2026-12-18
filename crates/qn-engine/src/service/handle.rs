@@ -89,6 +89,9 @@ impl Engine {
 /// How long a round trip waits for the engine's reply, unless it says
 /// otherwise.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an intensity map request may read: every station of a long
+/// window, deconvolved.
+const INTENSITY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Why a round trip to the engine thread failed.
 enum AskError {
@@ -240,6 +243,24 @@ impl EngineHandle {
             Duration::from_secs(10),
             "channel inspection timed out",
         )
+    }
+
+    /// Reads the seismic intensity of every station with data in `[t0, t1]`
+    /// (`crate::intensity_map`), off the engine thread; the same window with
+    /// nothing changed answers from the cache. Fails with
+    /// [`crate::intensity_map::SUPERSEDED`] when a newer request replaced
+    /// this one, [`crate::intensity_map::WINDOW_TOO_LONG`] or
+    /// [`crate::intensity_map::INVALID_WINDOW`].
+    pub fn intensity_map(
+        &self,
+        t0: Epoch,
+        t1: Epoch,
+    ) -> Result<crate::intensity_map::IntensityMapView, String> {
+        self.ask_text(
+            |reply| Msg::IntensityMap { t0, t1, reply },
+            INTENSITY_TIMEOUT,
+            "intensity map timed out",
+        )?
     }
 
     pub fn shutdown(&self) {

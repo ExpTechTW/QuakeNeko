@@ -12,6 +12,7 @@ mod event;
 mod frame;
 mod helicorder;
 mod history;
+pub mod intensity_map;
 mod monitor;
 pub mod pyramid;
 pub mod responses;
@@ -50,6 +51,10 @@ pub use frame::{
 pub use helicorder::HelicorderSpec;
 pub use history::{
     HistoryAttempt, HistoryFallbackSource, HistoryOutcome, HistoryReport, HistoryStationReport,
+};
+pub use intensity_map::{
+    INVALID_WINDOW, IntensityMapView, IntensityStatus, MAX_INTENSITY_WINDOW_S, SUPERSEDED,
+    ScaleReading, StationIntensity, StationScales, WINDOW_TOO_LONG,
 };
 pub use monitor::{
     ArrivalCircleItem, AutoEventFileError, AutoEventItem, AutoMagnitude, AutoOrigin,

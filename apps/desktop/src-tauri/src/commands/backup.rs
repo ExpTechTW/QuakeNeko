@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(section(&preview, "sources")["diff"]["added"], json!(2));
         assert_eq!(
             section(&preview, "map")["diff"],
-            json!({"fields": ["base", "show_labels"]})
+            json!({"fields": ["base", "intensity_scale", "mode", "show_labels"]})
         );
 
         let applied = backup(

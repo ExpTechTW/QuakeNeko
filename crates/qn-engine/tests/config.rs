@@ -357,6 +357,9 @@ fn every_section_rule_is_checked() {
         ("map", json!({ "base": "streets", "show_labels": false }), vec![]),
         ("map", json!({ "base": "satellite" }), vec![(Val, "base")]),
         ("map", json!({ "show_labels": 0 }), vec![(Val, "show_labels")]),
+        ("map", json!({ "mode": "intensity", "intensity_scale": "lpgm" }), vec![]),
+        ("map", json!({ "mode": "shake" }), vec![(Val, "mode")]),
+        ("map", json!({ "intensity_scale": "MMI" }), vec![(Val, "intensity_scale")]),
         // app-validated: only the size
         ("keybindings", json!({ "overrides": { "wave.zoom_in": { "key": "=" }, "nope": 5 } }), vec![]),
         ("keybindings", json!({ "overrides": 5 }), vec![]),

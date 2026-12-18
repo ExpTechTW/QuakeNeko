@@ -117,6 +117,8 @@
       "schema": 1,
       "data": {
         "base": "standard",
+        "intensity_scale": "cwa",
+        "mode": "locate",
         "show_catalog": true,
         "show_circles": true,
         "show_labels": true

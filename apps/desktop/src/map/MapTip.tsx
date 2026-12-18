@@ -6,11 +6,14 @@ import {
   isQcFault,
   type AutoEventItem,
   type CatalogItem,
+  type IntensityScaleId,
   type Station,
+  type StationIntensity,
   type WorkspaceEvent,
 } from "@/engine/client.ts"
 import { fixed, localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
+import { formatSignificant } from "@/lib/significant.ts"
 import {
   magnitudeBadge,
   magnitudeLabel,
@@ -20,6 +23,7 @@ import {
 import type { StationHealth } from "@/shell/stationHealth.ts"
 import { useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
+import { scaleReading, SCALE_LABEL_KEYS } from "./intensity.ts"
 import { stationTip } from "./overlay.ts"
 
 export type Hit =
@@ -27,6 +31,8 @@ export type Hit =
   | { kind: "workspace"; id: string }
   | { kind: "auto"; id: string }
   | { kind: "catalog"; id: string }
+  /** A station's mark in the 震度 mode. */
+  | { kind: "intensity"; code: string }
 
 /** The feature under the pointer and the pointer's place on the map. */
 export interface Hover {
@@ -39,10 +45,10 @@ export interface Hover {
 export type SetHover = (hover: Hover | null) => void
 
 function sameHit(a: Hit, b: Hit): boolean {
-  if (a.kind === "station" && b.kind === "station") {
-    return a.code === b.code
+  if (a.kind === "station" || a.kind === "intensity") {
+    return b.kind === a.kind && b.code === a.code
   }
-  if (a.kind === "station" || b.kind === "station") {
+  if (b.kind === "station" || b.kind === "intensity") {
     return false
   }
   return a.kind === b.kind && a.id === b.id
@@ -74,6 +80,8 @@ export function MapTip({
   hasActiveEvent,
   currentId,
   locked,
+  intensity,
+  intensityScale,
 }: {
   hoverRef: RefObject<SetHover>
   containerRef: RefObject<HTMLDivElement | null>
@@ -89,6 +97,10 @@ export function MapTip({
   hasActiveEvent: boolean
   currentId: string | null
   locked: boolean
+  /** The 震度 mode's readings by station code; empty in 定位. */
+  intensity: ReadonlyMap<string, StationIntensity>
+  /** The scale the 震度 mode shows. */
+  intensityScale: IntensityScaleId
 }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
@@ -113,8 +125,13 @@ export function MapTip({
       : undefined
   const tip = hoverStation ? stationTip(hoverStation) : null
   const tipHealth = tip ? health.get(tip.code) : undefined
+  const hoverIntensity =
+    hover?.hit.kind === "intensity" ? intensity.get(hover.hit.code) : undefined
 
-  if (!hover || !(tip || hoverWorkspace || hoverQuake || hoverAuto)) {
+  if (
+    !hover ||
+    !(tip || hoverWorkspace || hoverQuake || hoverAuto || hoverIntensity)
+  ) {
     return null
   }
   return (
@@ -129,7 +146,9 @@ export function MapTip({
         containerRef.current?.clientHeight ?? 0
       )}
     >
-      {tip ? (
+      {hoverIntensity ? (
+        <IntensityTip station={hoverIntensity} scale={intensityScale} />
+      ) : tip ? (
         <>
           <span>
             <span className="font-mono">{tip.code}</span>
@@ -240,6 +259,57 @@ export function MapTip({
         </>
       ) : null}
     </div>
+  )
+}
+
+/**
+ * A station's reading in the 震度 mode: its code and name, the selected
+ * scale's continuous value and class, and the PGA and PGV it was read from.
+ */
+function IntensityTip({
+  station,
+  scale,
+}: {
+  station: StationIntensity
+  scale: IntensityScaleId
+}) {
+  const { t } = useLocale()
+  const reading = scaleReading(station, scale)
+  const scales = station.scales
+  const value = reading
+    ? scale === "lpgm"
+      ? fill(t("map.tip_sva"), { value: formatSignificant(reading.value) })
+      : fixed(reading.value, 1)
+    : null
+  return (
+    <>
+      <span>
+        <span className="font-mono">{station.station}</span>
+        {station.name ? (
+          <span className="text-muted-foreground"> {station.name}</span>
+        ) : null}
+      </span>
+      {reading && value !== null ? (
+        <span data-map-tip-intensity={reading.class} className="font-mono">
+          {fill(t("map.tip_intensity"), {
+            scale: t(SCALE_LABEL_KEYS[scale]),
+            class: reading.class,
+            value,
+          })}
+        </span>
+      ) : null}
+      {scales ? (
+        <span className="font-mono text-muted-foreground">
+          {fill(t("map.tip_peaks"), {
+            pga: formatSignificant(scales.pga_gal),
+            pgv: formatSignificant(scales.pgv_cm_s),
+          })}
+        </span>
+      ) : null}
+      <span className="font-mono text-ui-sm text-muted-foreground">
+        {station.instrument}
+      </span>
+    </>
   )
 }
 

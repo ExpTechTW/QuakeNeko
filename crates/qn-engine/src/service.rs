@@ -22,6 +22,7 @@ mod history_config;
 mod history_fetch;
 mod history_probe;
 mod history_progress;
+mod intensity_map;
 mod jobs;
 mod live_sources;
 mod monitor_config;
@@ -156,6 +157,12 @@ enum Msg {
         t0: Option<Epoch>,
         t1: Option<Epoch>,
         reply: Sender<ChannelDetailsReport>,
+    },
+    /// Every station's intensity over `[t0, t1]` (`crate::intensity_map`).
+    IntensityMap {
+        t0: Epoch,
+        t1: Epoch,
+        reply: Sender<Result<crate::intensity_map::IntensityMapView, String>>,
     },
 }
 
@@ -346,6 +353,8 @@ struct Actor {
     last_station_qc: Vec<StationQcIssue>,
     last_channel_qc: Vec<ChannelQcIssue>,
     last_qc_scan_now: Option<Epoch>,
+    /// The intensity map's worker and cache.
+    intensity: crate::intensity_map::IntensityRunner,
 }
 
 impl Actor {
@@ -437,6 +446,7 @@ impl Actor {
             last_station_qc: Vec::new(),
             last_channel_qc: Vec::new(),
             last_qc_scan_now: None,
+            intensity: crate::intensity_map::IntensityRunner::default(),
         }
     }
 
@@ -641,6 +651,7 @@ impl Actor {
             } => {
                 let _ = reply.send(self.inspect_channel_details(&nslc, t0, t1));
             }
+            Msg::IntensityMap { t0, t1, reply } => self.intensity_map(t0, t1, reply),
         }
     }
 
@@ -1012,6 +1023,7 @@ impl Actor {
 
     fn shutdown_threads(mut self, done_rx: Receiver<JobOut>) {
         self.stop_all_links();
+        self.intensity.shutdown();
         if let Some(job) = self.active.take() {
             job.cancel.store(true, Ordering::SeqCst);
         }
@@ -1084,6 +1096,7 @@ mod tests {
         source!("service/history_fetch.rs"),
         source!("service/history_probe.rs"),
         source!("service/history_progress.rs"),
+        source!("service/intensity_map.rs"),
         source!("service/jobs.rs"),
         source!("service/live_sources.rs"),
         source!("service/monitor_config.rs"),

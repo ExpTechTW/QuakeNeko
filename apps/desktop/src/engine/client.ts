@@ -691,6 +691,11 @@ export type EngineNotice =
   /** Stations & channels flagged by basic waveform QC. */
   | { type: "station_qc"; issues: StationQcIssue[]; channels?: ChannelQcIssue[] }
   /**
+   * How far the newest intensity map request (`intensityMap`) has got:
+   * `done` of `total` stations read. Not retained.
+   */
+  | { type: "intensity_progress"; id: number; done: number; total: number }
+  /**
    * The app-wide settings, retained: every window gets the latest at
    * subscribe and again after each change (docs/STATE.md 3.5).
    */
@@ -816,12 +821,20 @@ export interface ChannelPrefs {
   spectro_window_s?: number
 }
 
-/** The base map and its layers (format 4.10). */
+/** What the map shows: 定位 (stations, events, location) or 震度 (intensity). */
+export type MapMode = "locate" | "intensity"
+
+/** The scale the map's intensity mode draws (`map.intensity_scale`). */
+export type IntensityScaleId = "cwa" | "jma" | "lpgm" | "mmi" | "csis"
+
+/** The base map, its layers and the map mode (format 4.10). */
 export interface MapSettings {
   base: "standard" | "terrain" | "streets"
   show_catalog: boolean
   show_labels: boolean
   show_circles: boolean
+  mode: MapMode
+  intensity_scale: IntensityScaleId
 }
 
 /** What every window sees of the settings (docs/STATE.md 3.5). */
@@ -1249,6 +1262,8 @@ export function defaultConfigView(): ConfigView {
       show_catalog: true,
       show_labels: true,
       show_circles: true,
+      mode: "locate",
+      intensity_scale: "cwa",
     },
     keybindings: { overrides: {} },
     limits: {
@@ -2145,6 +2160,72 @@ export interface ChannelAnalysisReport {
   analysis: GroundMotionAnalysis | null
 }
 
+/** Why a station of the intensity map has no reading, or `ok` (`qn_engine::IntensityStatus`). */
+export type IntensityStatus = "ok" | "no_data" | "no_response" | "too_short"
+
+/** One scale's reading at a station (`qn_engine::ScaleReading`). */
+export interface ScaleReading {
+  /** CWA / JMA instrumental intensity, LPGM `Sva` (cm/s), MMI / CSIS intensity. */
+  value: number
+  /** `0`…`7` with `5-`…`6+` (CWA, JMA), `0`…`4` (LPGM), `I`…`XII` (MMI, CSIS). */
+  class: string
+  /** Index in the 10-step scale (CWA, JMA), the class (LPGM), level 1–12 (MMI, CSIS). */
+  level: number
+}
+
+/** Every scale's reading at one station (`qn_engine::StationScales`). */
+export interface StationScales {
+  cwa: ScaleReading
+  jma: ScaleReading
+  lpgm: ScaleReading
+  mmi: ScaleReading
+  /** Null when the sample rate is too low for the GB/T 17742 band-pass. */
+  csis: ScaleReading | null
+  /** CWA 2020 PGA, gal. */
+  pga_gal: number
+  /** CWA 2020 PGV, cm/s. */
+  pgv_cm_s: number
+}
+
+/** One station of the intensity map (`qn_engine::StationIntensity`). */
+export interface StationIntensity {
+  /** `NET.STA`. */
+  station: string
+  name: string
+  lat: number
+  lon: number
+  /** The instrument read, `NET.STA.LOC.` plus band and instrument (`TW.NACB..HN`). */
+  instrument: string
+  status: IntensityStatus
+  start: number
+  end: number
+  triaxial: boolean
+  /** Present when `status` is `ok`. */
+  scales: StationScales | null
+}
+
+/**
+ * Every station with data in `[t0, t1]` and a place, by code
+ * (`qn_engine::IntensityMapView`). A station without data is not listed.
+ */
+export interface IntensityMapView {
+  id: number
+  t0: number
+  t1: number
+  /** Stations listed. */
+  total: number
+  /** Of those, the stations read (`ok`). */
+  measured: number
+  /** Answered from the engine's cache. */
+  cached: boolean
+  stations: StationIntensity[]
+}
+
+/** The engine's answer to a request a newer one replaced. */
+export const INTENSITY_SUPERSEDED = "superseded"
+/** The engine's answer to a window longer than it reads (30 min). */
+export const INTENSITY_WINDOW_TOO_LONG = "window_too_long"
+
 export type ReportTheme = "dark" | "light"
 
 /** One station advertised by connected SeedLink servers (`INFO STREAMS`). */
@@ -2230,6 +2311,12 @@ export interface EngineClient {
     nslc: string,
     opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
   ): Promise<ChannelAnalysisReport>
+  /**
+   * Every station's seismic intensity over `[t0, t1]`, read off the engine
+   * thread; the same window with nothing changed answers from its cache.
+   * Rejects with `superseded` when a newer request replaced this one.
+   */
+  intensityMap(t0: number, t1: number): Promise<IntensityMapView>
   inspectChannel(
     nslc: string,
     opts?: { t0?: number; t1?: number }
@@ -2443,6 +2530,10 @@ export class TauriEngine implements EngineClient {
       t1: opts?.t1 ?? null,
       calibration: opts?.calibration ?? "auto",
     })
+  }
+
+  intensityMap(t0: number, t1: number): Promise<IntensityMapView> {
+    return invoke("intensity_map", { t0, t1 })
   }
 
   inspectChannel(
@@ -3540,6 +3631,25 @@ export class MockEngine implements EngineClient {
     _opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
   ): Promise<ChannelAnalysisReport> {
     return Promise.reject(new Error("analyzeChannel not available in fake engine"))
+  }
+
+  /** Every `intensityMap` window asked for, in order. */
+  readonly intensityRequests: { t0: number; t1: number }[] = []
+  /** The stations `intensityMap` answers with; tests fill it. */
+  intensityStations: StationIntensity[] = []
+
+  intensityMap(t0: number, t1: number): Promise<IntensityMapView> {
+    this.intensityRequests.push({ t0, t1 })
+    const stations = this.intensityStations
+    return Promise.resolve({
+      id: this.intensityRequests.length,
+      t0,
+      t1,
+      total: stations.length,
+      measured: stations.filter((s) => s.status === "ok").length,
+      cached: false,
+      stations,
+    })
   }
 
   inspectChannel(

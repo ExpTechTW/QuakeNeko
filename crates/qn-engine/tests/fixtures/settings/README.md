@@ -38,6 +38,12 @@ the `locate` section lost its `method` field: the `"method": "phasenet"`
 line was taken out of the `locate` data of both archives by hand (the gzip
 file unpacked and packed again as above). Nothing else changed.
 
+On 2026-12-18 the map got its intensity mode, so the `map` section of both
+archives got `intensity_scale` and `mode`, inserted by hand in key order:
+`"cwa"` and `"locate"` (the defaults) in `defaults-v1.json`, `"jma"` and
+`"intensity"` in `settings-v1-all.json.gz` (unpacked and packed again as
+above). Nothing else changed.
+
 To change a fixture, edit it by hand (for the gzip file: `gunzip`, edit,
 `gzip -n -9`) and keep it something the page or the writer could have
 produced.

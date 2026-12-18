@@ -152,6 +152,8 @@ const FIELDS = {
     ["showCatalog", "show_catalog"],
     ["showLabels", "show_labels"],
     ["showCircles", "show_circles"],
+    ["mode", "mode"],
+    ["intensityScale", "intensity_scale"],
   ],
   // The nested values (`filter`, `left`, `event_panel`, `heli`, `rows`,
   // `auto_seen`) already have snake_case or data keys. `top` is dead and not

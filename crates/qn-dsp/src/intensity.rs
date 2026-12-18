@@ -735,30 +735,31 @@ fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
     }
 }
 
-/// Runs the complete multi-country intensity & engineering ground-motion suite
-/// on baseline-corrected acceleration arrays in **`gal` (`cm/s²`)**.
-///
-/// For single-component channels, pass zeros for the missing axes and set
-/// `triaxial = false`.
-pub fn analyze_ground_motion(
-    ns_gal: &[f64],
-    ew_gal: &[f64],
-    ud_gal: &[f64],
-    sample_rate: f64,
-    triaxial: bool,
-) -> GroundMotionAnalysis {
+/// The three axes cut to their common length and demeaned: what every scale
+/// starts from.
+fn demeaned_axes(ns_gal: &[f64], ew_gal: &[f64], ud_gal: &[f64]) -> [Vec<f64>; 3] {
     let n = ns_gal.len().min(ew_gal.len()).min(ud_gal.len());
-    let dt = 1.0 / sample_rate;
-    let duration_s = n as f64 * dt;
-
     let mut raw_n = ns_gal[..n].to_vec();
     let mut raw_e = ew_gal[..n].to_vec();
     let mut raw_z = ud_gal[..n].to_vec();
     demean(&mut raw_n);
     demean(&mut raw_e);
     demean(&mut raw_z);
+    [raw_n, raw_e, raw_z]
+}
 
-    // 1. CWA causal path (10 Hz LPF when fs > 20 Hz + 0.075 Hz HPF drift removal).
+/// The CWA 2020 causal path: acceleration through a 10 Hz low-pass (when
+/// `fs > 20 Hz`), velocity and displacement integrated with a 0.075 Hz drift
+/// high-pass, and the scale read from their peaks. Axes are `[N, E, Z]`.
+struct CwaPath {
+    acc: [Vec<f64>; 3],
+    vel: [Vec<f64>; 3],
+    disp: [Vec<f64>; 3],
+    analysis: CwaAnalysis,
+}
+
+fn cwa_path(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], sample_rate: f64) -> CwaPath {
+    let dt = 1.0 / sample_rate;
     let lpf = if sample_rate > 20.5 {
         butter(4, Band::Lowpass(10.0), sample_rate).ok()
     } else {
@@ -766,18 +767,18 @@ pub fn analyze_ground_motion(
     };
     let drift = butter(4, Band::Highpass(0.075), sample_rate).ok();
 
-    let mut acc_n = raw_n.clone();
-    let mut acc_e = raw_e.clone();
-    let mut acc_z = raw_z.clone();
+    let mut acc_n = raw_n.to_vec();
+    let mut acc_e = raw_e.to_vec();
+    let mut acc_z = raw_z.to_vec();
     if let Some(sos) = &lpf {
         sosfilt(sos, &mut acc_n);
         sosfilt(sos, &mut acc_e);
         sosfilt(sos, &mut acc_z);
     }
 
-    let mut vel_n = cumulative_trapezoid(&raw_n, dt);
-    let mut vel_e = cumulative_trapezoid(&raw_e, dt);
-    let mut vel_z = cumulative_trapezoid(&raw_z, dt);
+    let mut vel_n = cumulative_trapezoid(raw_n, dt);
+    let mut vel_e = cumulative_trapezoid(raw_e, dt);
+    let mut vel_z = cumulative_trapezoid(raw_z, dt);
     if let Some(sos) = &drift {
         sosfilt(sos, &mut vel_n);
         sosfilt(sos, &mut vel_e);
@@ -793,14 +794,11 @@ pub fn analyze_ground_motion(
         sosfilt(sos, &mut disp_z);
     }
 
-    let acc_vec = vector_mag(&acc_n, &acc_e, &acc_z);
-    let vel_vec = vector_mag(&vel_n, &vel_e, &vel_z);
-
     let (cwa_max_acc, cwa_pga, pga_idx) = track_peaks(&acc_e, &acc_n, &acc_z);
     let (cwa_max_vel, cwa_pgv, pgv_idx) = track_peaks(&vel_e, &vel_n, &vel_z);
     let (cwa_max_disp, cwa_pgd, pgd_idx) = track_peaks(&disp_e, &disp_n, &disp_z);
 
-    let cwa = CwaAnalysis {
+    let analysis = CwaAnalysis {
         intensity: cwa_intensity(cwa_pga, cwa_pgv),
         class_label: cwa_class(cwa_pga, cwa_pgv).to_string(),
         pga_gal: cwa_pga,
@@ -814,9 +812,19 @@ pub fn analyze_ground_motion(
         max_disp: cwa_max_disp,
         uses_pgv: cwa_pga >= 80.0,
     };
+    CwaPath {
+        acc: [acc_n, acc_e, acc_z],
+        vel: [vel_n, vel_e, vel_z],
+        disp: [disp_n, disp_e, disp_z],
+        analysis,
+    }
+}
 
-    // 2. NIED / JMA raw PGA + zero-phase HPF PGV.
-    let (raw_max_acc, raw_pga, _) = track_peaks(&raw_e, &raw_n, &raw_z);
+/// NIED (K-NET / KiK-net): the unfiltered PGA and the PGV of a zero-phase
+/// high-passed, integrated velocity.
+fn nied_analysis(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], sample_rate: f64) -> NiedAnalysis {
+    let dt = 1.0 / sample_rate;
+    let (raw_max_acc, raw_pga, _) = track_peaks(raw_e, raw_n, raw_z);
     let hp_sos = nied_highpass_sos(sample_rate);
     let hp_integrate = |src: &[f64]| -> Vec<f64> {
         let mut tmp = src.to_vec();
@@ -825,20 +833,38 @@ pub fn analyze_ground_motion(
         }
         cumulative_trapezoid(&tmp, dt)
     };
-    let nied_vn = hp_integrate(&raw_n);
-    let nied_ve = hp_integrate(&raw_e);
-    let nied_vz = hp_integrate(&raw_z);
+    let nied_vn = hp_integrate(raw_n);
+    let nied_ve = hp_integrate(raw_e);
+    let nied_vz = hp_integrate(raw_z);
     let (nied_max_vel, nied_pgv, _) = track_peaks(&nied_ve, &nied_vn, &nied_vz);
 
-    let nied = NiedAnalysis {
+    NiedAnalysis {
         pga_gal: raw_pga,
         pgv_cm_s: nied_pgv,
         max_acc: raw_max_acc,
         max_vel: nied_max_vel,
-    };
+    }
+}
 
-    // 3. JMA seismic intensity & realtime intensity curve & official displacement.
-    let jma_vec = jma_filter_fft(&raw_n, &raw_e, &raw_z, sample_rate);
+/// JMA seismic intensity: the `FL·FH·FF` filtered vector acceleration, its
+/// 0.3 s cumulative threshold, and the official displacement filter.
+struct JmaPath {
+    /// The filtered vector acceleration (gal).
+    vector: Vec<f64>,
+    /// Samples in 0.3 s, the cumulative-duration threshold.
+    hold_samples: usize,
+    analysis: JmaAnalysis,
+}
+
+fn jma_path(
+    raw_n: &[f64],
+    raw_e: &[f64],
+    raw_z: &[f64],
+    sample_rate: f64,
+    nied: &NiedAnalysis,
+) -> JmaPath {
+    let dt = 1.0 / sample_rate;
+    let jma_vec = jma_filter_fft(raw_n, raw_e, raw_z, sample_rate);
     let hold_samples = (0.3 * sample_rate - 1e-9).ceil().max(1.0) as usize;
     let feature_acc = if jma_vec.len() >= hold_samples {
         let mut copy = jma_vec.clone();
@@ -853,12 +879,12 @@ pub fn analyze_ground_motion(
     }
     .max(0.0);
 
-    let jma_dn = jma_displacement_filter(&raw_n, dt);
-    let jma_de = jma_displacement_filter(&raw_e, dt);
-    let jma_dz = jma_displacement_filter(&raw_z, dt);
+    let jma_dn = jma_displacement_filter(raw_n, dt);
+    let jma_de = jma_displacement_filter(raw_e, dt);
+    let jma_dz = jma_displacement_filter(raw_z, dt);
     let (jma_max_disp, jma_pgd, _) = track_peaks(&jma_de, &jma_dn, &jma_dz);
 
-    let jma = JmaAnalysis {
+    let analysis = JmaAnalysis {
         intensity: jma_inten,
         class_label: jma_class(jma_inten).to_string(),
         feature_acc_gal: if feature_acc.is_finite() {
@@ -866,14 +892,103 @@ pub fn analyze_ground_motion(
         } else {
             0.0
         },
-        pga_gal: raw_pga,
-        pgv_cm_s: nied_pgv,
+        pga_gal: nied.pga_gal,
+        pgv_cm_s: nied.pgv_cm_s,
         pgd_cm: jma_pgd,
-        max_acc: raw_max_acc,
-        max_vel: nied_max_vel,
+        max_acc: nied.max_acc,
+        max_vel: nied.max_vel,
         max_disp: jma_max_disp,
     };
+    JmaPath {
+        vector: jma_vec,
+        hold_samples,
+        analysis,
+    }
+}
 
+/// The intensity scales alone: what a map of many stations needs, without
+/// the spectra, plots, durations and engineering metrics of
+/// [`analyze_ground_motion`]. Every value is the one `analyze_ground_motion`
+/// gives for the same input.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IntensitySummary {
+    pub sample_rate: f64,
+    pub duration_s: f64,
+    pub sample_count: usize,
+    pub cwa: CwaAnalysis,
+    pub jma: JmaAnalysis,
+    pub lpgm: LpgmAnalysis,
+    pub csis: CsisAnalysis,
+    pub nied: NiedAnalysis,
+    pub mmi: MmiAnalysis,
+}
+
+/// The CWA, JMA, JMA long-period, CSIS, NIED and MMI readings of
+/// baseline-corrected acceleration in **`gal` (`cm/s²`)**, through the same
+/// stages as [`analyze_ground_motion`]. Pass zeros for a missing axis.
+pub fn analyze_intensity(
+    ns_gal: &[f64],
+    ew_gal: &[f64],
+    ud_gal: &[f64],
+    sample_rate: f64,
+) -> IntensitySummary {
+    let [raw_n, raw_e, raw_z] = demeaned_axes(ns_gal, ew_gal, ud_gal);
+    let n = raw_n.len();
+    let cwa = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate).analysis;
+    let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let jma = jma_path(&raw_n, &raw_e, &raw_z, sample_rate, &nied).analysis;
+    let lpgm = compute_lpgm(&raw_n, &raw_e, sample_rate);
+    let csis = compute_csis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let mmi = analyze_mmi(nied.pga_gal, nied.pgv_cm_s);
+    IntensitySummary {
+        sample_rate,
+        duration_s: n as f64 / sample_rate,
+        sample_count: n,
+        cwa,
+        jma,
+        lpgm,
+        csis,
+        nied,
+        mmi,
+    }
+}
+
+/// Runs the complete multi-country intensity & engineering ground-motion suite
+/// on baseline-corrected acceleration arrays in **`gal` (`cm/s²`)**.
+///
+/// For single-component channels, pass zeros for the missing axes and set
+/// `triaxial = false`.
+pub fn analyze_ground_motion(
+    ns_gal: &[f64],
+    ew_gal: &[f64],
+    ud_gal: &[f64],
+    sample_rate: f64,
+    triaxial: bool,
+) -> GroundMotionAnalysis {
+    let [raw_n, raw_e, raw_z] = demeaned_axes(ns_gal, ew_gal, ud_gal);
+    let n = raw_n.len();
+    let dt = 1.0 / sample_rate;
+    let duration_s = n as f64 * dt;
+
+    // 1. CWA causal path (10 Hz LPF when fs > 20 Hz + 0.075 Hz HPF drift removal).
+    let CwaPath {
+        acc: [acc_n, acc_e, acc_z],
+        vel: [vel_n, vel_e, vel_z],
+        disp: [disp_n, disp_e, disp_z],
+        analysis: cwa,
+    } = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate);
+    let acc_vec = vector_mag(&acc_n, &acc_e, &acc_z);
+    let vel_vec = vector_mag(&vel_n, &vel_e, &vel_z);
+
+    // 2. NIED / JMA raw PGA + zero-phase HPF PGV.
+    let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
+
+    // 3. JMA seismic intensity & realtime intensity curve & official displacement.
+    let JmaPath {
+        vector: jma_vec,
+        hold_samples,
+        analysis: jma,
+    } = jma_path(&raw_n, &raw_e, &raw_z, sample_rate, &nied);
     // JMA realtime intensity curve (60 s sliding window, step adapted so <= 400 pts).
     let win_samples = (60.0 * sample_rate).round().max(1.0) as usize;
     let step_samples = ((0.2 * sample_rate).round().max(1.0) as usize)
@@ -942,7 +1057,7 @@ pub fn analyze_ground_motion(
     let csis = compute_csis(&raw_n, &raw_e, &raw_z, sample_rate);
 
     // 7. USGS MMI (Worden et al. 2012).
-    let mmi = analyze_mmi(raw_pga, nied_pgv);
+    let mmi = analyze_mmi(nied.pga_gal, nied.pgv_cm_s);
 
     // 8. Wideband acceleration (0.05 Hz 2nd-order HPF) for FAS, HVSR, and Response Spectra.
     let wb_sos = butter(2, Band::Highpass(0.05), sample_rate).ok();
@@ -1495,6 +1610,43 @@ mod tests {
         assert!((res.engineering.dominant_freq_hz.ns - 2.0).abs() < 0.5);
         assert_eq!(res.response_spectra.periods_s.len(), 96);
         assert_eq!(res.lpgm.periods_s.len(), 32);
+    }
+
+    /// `analyze_intensity` reads every scale exactly as
+    /// `analyze_ground_motion` does, from the same stages, single-component
+    /// input included.
+    #[test]
+    fn intensity_summary_is_bitwise_the_full_analysis() {
+        let fs = 100.0;
+        let n = 100 * 40;
+        let mut ns = vec![0.0; n];
+        let mut ew = vec![0.0; n];
+        let mut ud = vec![0.0; n];
+        for i in 500..2500 {
+            let t = (i - 500) as f64 / fs;
+            let env = (PI * t / 20.0).sin();
+            ns[i] = 35.0 * env * (2.0 * PI * 1.3 * t).sin() + 0.4;
+            ew[i] = 22.0 * env * (2.0 * PI * 0.7 * t).cos();
+            ud[i] = 9.0 * env * (2.0 * PI * 4.1 * t).sin() - 0.2;
+        }
+        let full = analyze_ground_motion(&ns, &ew, &ud, fs, true);
+        let lite = analyze_intensity(&ns, &ew, &ud, fs);
+        assert_eq!(lite.cwa, full.cwa);
+        assert_eq!(lite.jma, full.jma);
+        assert_eq!(lite.lpgm, full.lpgm);
+        assert_eq!(lite.csis, full.csis);
+        assert_eq!(lite.nied, full.nied);
+        assert_eq!(lite.mmi, full.mmi);
+        assert_eq!(lite.sample_count, full.sample_count);
+        assert_eq!(lite.duration_s, full.duration_s);
+        assert_eq!(lite.cwa.class_label, "4");
+
+        let zeros = vec![0.0; n];
+        let full = analyze_ground_motion(&zeros, &zeros, &ud, fs, false);
+        let lite = analyze_intensity(&zeros, &zeros, &ud, fs);
+        assert_eq!(lite.cwa, full.cwa);
+        assert_eq!(lite.jma, full.jma);
+        assert_eq!(lite.mmi, full.mmi);
     }
 
     /// The response-spectrum, LPGM and Fourier/HVSR stages as they were

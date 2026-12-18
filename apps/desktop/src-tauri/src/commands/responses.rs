@@ -25,6 +25,19 @@ pub(crate) async fn analyze_channel(
     blocking(move || shell.analyze_channel(nslc, t0, t1, mode)).await?
 }
 
+/// Every station's seismic intensity over `[t0, t1]`, for the map's 震度
+/// mode. A request replaced by a newer one fails with `superseded`.
+#[tauri::command]
+pub(crate) async fn intensity_map(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    t0: f64,
+    t1: f64,
+) -> Result<qn_engine::IntensityMapView, String> {
+    let shell = hub.shell_for(window.label())?;
+    blocking(move || shell.intensity_map(t0, t1)).await?
+}
+
 #[tauri::command]
 pub(crate) async fn inspect_channel(
     window: tauri::Window,

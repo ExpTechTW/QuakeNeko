@@ -102,7 +102,7 @@ fn band_of(cha: &str) -> &str {
 
 /// Extracts a continuous waveform vector over `[t0, t1]` from `store` for `nslc`,
 /// filling small internal gaps via linear interpolation and returning `(start, fs, samples)`.
-fn extract_continuous(
+pub(crate) fn extract_continuous(
     store: &ChannelStore,
     nslc: &Nslc,
     t0: Option<Epoch>,
@@ -425,6 +425,168 @@ fn calibrate_component(
     }
 }
 
+/// One component cut from the store: its channel, then `(start, fs, samples)`.
+pub(crate) type ExtractedComponent = (Nslc, (Epoch, f64, Vec<f64>));
+
+/// Up to three components aligned on their common overlap and calibrated to
+/// gal, as both the Channel Analysis window and the intensity map read them.
+pub(crate) struct CalibratedMotion {
+    pub fs: f64,
+    /// Start of the common overlap.
+    pub start: Epoch,
+    /// Samples per axis from `start`.
+    pub samples: usize,
+    /// N, E and Z are all present.
+    pub triaxial: bool,
+    /// `[NS, EW, UD]` in gal, zeros for an absent axis; counts for a
+    /// component that could not be calibrated.
+    pub gal: [Vec<f64>; 3],
+    /// `NS`, `EW`, `UD`, in that order.
+    pub components: Vec<ComponentCalibrationInfo>,
+    /// Every present component was deconvolved or is pre-calibrated.
+    pub calibrated: bool,
+}
+
+/// Aligns the present components of `raws` (`[NS, EW, UD]`) on their common
+/// overlap at the first present component's sample rate (a component at
+/// another rate is left out), then calibrates each to gal. Fails when none
+/// is present or they do not overlap; `label` names the instrument then.
+pub(crate) fn calibrate_motion(
+    raws: [Option<&ExtractedComponent>; 3],
+    stations: &[Station],
+    mode: CalibrationMode,
+    label: &str,
+) -> Result<CalibratedMotion, String> {
+    let present: Vec<&ExtractedComponent> = raws.iter().copied().flatten().collect();
+    let Some(first) = present.first() else {
+        return Err(format!("No buffered waveform data for {label}"));
+    };
+    let fs = first.1.1;
+    let common_start = present
+        .iter()
+        .map(|(_, (s, _, _))| *s)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let common_end = present
+        .iter()
+        .map(|(_, (s, r, v))| *s + v.len() as f64 / *r)
+        .fold(f64::INFINITY, f64::min);
+    if common_end <= common_start + 1.0 / fs {
+        return Err(format!("Components of {label} do not overlap in time"));
+    }
+    let common_n = ((common_end - common_start) * fs).floor().max(8.0) as usize;
+    let slice_aligned = |item: Option<&ExtractedComponent>| -> Option<(Nslc, Vec<f64>)> {
+        let (ch, (s, r, v)) = item?;
+        if (r - fs).abs() > 0.05 * fs {
+            return None;
+        }
+        let off = ((common_start - s) * fs).round().max(0.0) as usize;
+        if off + common_n > v.len() {
+            let take = v.len().saturating_sub(off);
+            let mut buf = vec![0.0; common_n];
+            buf[..take].copy_from_slice(&v[off..off + take]);
+            return Some((ch.clone(), buf));
+        }
+        Some((ch.clone(), v[off..off + common_n].to_vec()))
+    };
+    let [raw_ns, raw_ew, raw_ud] = raws;
+    let aligned_ns = slice_aligned(raw_ns);
+    let aligned_ew = slice_aligned(raw_ew);
+    let aligned_ud = slice_aligned(raw_ud);
+
+    let triaxial = aligned_ns.is_some() && aligned_ew.is_some() && aligned_ud.is_some();
+    let t_mid = 0.5 * (common_start + common_end);
+
+    let absent = |axis: &str| ComponentCalibrationInfo {
+        axis: axis.into(),
+        nslc: String::new(),
+        status: "absent".into(),
+        calibrated: true,
+        source_file: String::new(),
+        format: String::new(),
+        input_units: String::new(),
+        sensitivity: None,
+        stage_count: 0,
+        epoch_start: None,
+        epoch_end: None,
+        pre_filt: clamp_pre_filt(DEFAULT_PRE_FILT, fs),
+        water_level_db: DEFAULT_WATER_LEVEL_DB,
+        available_epochs: Vec::new(),
+        note: String::new(),
+        temporary_response: false,
+    };
+
+    let (ns_gal, info_ns) = match aligned_ns {
+        Some((ch, v)) => calibrate_component("NS", &ch, &v, fs, t_mid, mode, stations),
+        None => (vec![0.0; common_n], absent("NS")),
+    };
+    let (ew_gal, info_ew) = match aligned_ew {
+        Some((ch, v)) => calibrate_component("EW", &ch, &v, fs, t_mid, mode, stations),
+        None => (vec![0.0; common_n], absent("EW")),
+    };
+    let (ud_gal, info_ud) = match aligned_ud {
+        Some((ch, v)) => calibrate_component("UD", &ch, &v, fs, t_mid, mode, stations),
+        None => (vec![0.0; common_n], absent("UD")),
+    };
+
+    let components = vec![info_ns, info_ew, info_ud];
+    let present_comps: Vec<&ComponentCalibrationInfo> =
+        components.iter().filter(|c| c.status != "absent").collect();
+    let calibrated = !present_comps.is_empty() && present_comps.iter().all(|c| c.calibrated);
+    Ok(CalibratedMotion {
+        fs,
+        start: common_start,
+        samples: common_n,
+        triaxial,
+        gal: [ns_gal, ew_gal, ud_gal],
+        components,
+        calibrated,
+    })
+}
+
+/// A station's name and place: its metadata, else the offline global
+/// catalogue. A name equal to the station code is no name.
+pub(crate) struct StationPlace {
+    pub name: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+pub(crate) fn station_place(stations: &[Station], sid: &StationId) -> StationPlace {
+    let meta = stations.iter().find(|s| &s.id == sid);
+    let global = qn_net::lookup_global_station(sid);
+    let name = meta
+        .map(|s| s.name.clone())
+        .filter(|s| !s.is_empty() && s != &sid.sta)
+        .or_else(|| {
+            global
+                .as_ref()
+                .map(|g| g.name.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let (lat, lon) = match meta {
+        Some(s) if s.lat.is_finite() && s.lon.is_finite() => (Some(s.lat), Some(s.lon)),
+        _ => match global {
+            Some(g) if g.lat.is_finite() && g.lon.is_finite() => (Some(g.lat), Some(g.lon)),
+            _ => (None, None),
+        },
+    };
+    StationPlace { name, lat, lon }
+}
+
+/// Whether `nslc` can be calibrated to acceleration at `t_mid`, by the same
+/// sources [`calibrate_component`] tries in [`CalibrationMode::Auto`]: a
+/// pre-calibrated acceleration header, a response epoch in force, or FDSN
+/// poles and zeros.
+pub(crate) fn has_calibration(stations: &[Station], nslc: &Nslc, t_mid: Epoch) -> bool {
+    precalibrated_acc_sensitivity(stations, nslc).is_some()
+        || matches!(
+            lookup_response_hit(nslc, t_mid).lookup,
+            ResponseLookup::Matched(_)
+        )
+        || fdsn_paz_for(stations, nslc).is_some()
+}
+
 /// Runs the full ground-motion + multi-country seismic intensity analysis on `nslc`
 /// (and automatically joins its sibling N/E/Z components in `store` when present).
 pub fn analyze_channel_from_store(
@@ -477,98 +639,27 @@ pub fn analyze_channel_from_store(
         .as_ref()
         .and_then(|c| extract_continuous(store, c, t0, t1).map(|d| (c.clone(), d)));
 
-    type ExtractedComponent = (Nslc, (Epoch, f64, Vec<f64>));
-    let present: Vec<&ExtractedComponent> = [raw_ns.as_ref(), raw_ew.as_ref(), raw_ud.as_ref()]
-        .into_iter()
-        .flatten()
-        .collect();
-    if present.is_empty() {
+    let present = [raw_ns.as_ref(), raw_ew.as_ref(), raw_ud.as_ref()];
+    if present.iter().all(Option::is_none) {
         return Err(format!("No buffered waveform data for {nslc}"));
     }
-
-    // Align present components to their common overlap and verify consistent sample rate.
-    let fs = present[0].1.1;
-    let common_start = present
-        .iter()
-        .map(|(_, (s, _, _))| *s)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let common_end = present
-        .iter()
-        .map(|(_, (s, r, v))| *s + v.len() as f64 / *r)
-        .fold(f64::INFINITY, f64::min);
-    if common_end <= common_start + 1.0 / fs {
-        return Err(format!(
-            "Components of {}.{}.{}.{} do not overlap in time",
-            nslc.net, nslc.sta, nslc.loc, band
-        ));
-    }
-    let common_n = ((common_end - common_start) * fs).floor().max(8.0) as usize;
-    let slice_aligned = |item: Option<&ExtractedComponent>| -> Option<(Nslc, Vec<f64>)> {
-        let (ch, (s, r, v)) = item?;
-        if (r - fs).abs() > 0.05 * fs {
-            return None;
-        }
-        let off = ((common_start - s) * fs).round().max(0.0) as usize;
-        if off + common_n > v.len() {
-            let take = v.len().saturating_sub(off);
-            let mut buf = vec![0.0; common_n];
-            buf[..take].copy_from_slice(&v[off..off + take]);
-            return Some((ch.clone(), buf));
-        }
-        Some((ch.clone(), v[off..off + common_n].to_vec()))
-    };
-
-    let aligned_ns = slice_aligned(raw_ns.as_ref());
-    let aligned_ew = slice_aligned(raw_ew.as_ref());
-    let aligned_ud = slice_aligned(raw_ud.as_ref());
-
-    let triaxial = aligned_ns.is_some() && aligned_ew.is_some() && aligned_ud.is_some();
-    let t_mid = 0.5 * (common_start + common_end);
+    let label = format!("{}.{}.{}.{}", nslc.net, nslc.sta, nslc.loc, band);
+    let motion = calibrate_motion(present, stations, mode, &label)?;
+    let (fs, common_start, common_n) = (motion.fs, motion.start, motion.samples);
 
     let mut warnings = Vec::new();
-    if !triaxial {
+    if !motion.triaxial {
         warnings.push(
             "Single-component or partial-component analysis (3-component vector requires N/E/Z)"
                 .into(),
         );
     }
-
-    let absent = |axis: &str| ComponentCalibrationInfo {
-        axis: axis.into(),
-        nslc: String::new(),
-        status: "absent".into(),
-        calibrated: true,
-        source_file: String::new(),
-        format: String::new(),
-        input_units: String::new(),
-        sensitivity: None,
-        stage_count: 0,
-        epoch_start: None,
-        epoch_end: None,
-        pre_filt: clamp_pre_filt(DEFAULT_PRE_FILT, fs),
-        water_level_db: DEFAULT_WATER_LEVEL_DB,
-        available_epochs: Vec::new(),
-        note: String::new(),
-        temporary_response: false,
-    };
-
-    let (ns_gal, info_ns) = match aligned_ns {
-        Some((ch, v)) => calibrate_component("NS", &ch, &v, fs, t_mid, mode, stations),
-        None => (vec![0.0; common_n], absent("NS")),
-    };
-    let (ew_gal, info_ew) = match aligned_ew {
-        Some((ch, v)) => calibrate_component("EW", &ch, &v, fs, t_mid, mode, stations),
-        None => (vec![0.0; common_n], absent("EW")),
-    };
-    let (ud_gal, info_ud) = match aligned_ud {
-        Some((ch, v)) => calibrate_component("UD", &ch, &v, fs, t_mid, mode, stations),
-        None => (vec![0.0; common_n], absent("UD")),
-    };
-
-    let components = vec![info_ns, info_ew, info_ud];
-    let present_comps: Vec<&ComponentCalibrationInfo> =
-        components.iter().filter(|c| c.status != "absent").collect();
-    let calibrated = !present_comps.is_empty() && present_comps.iter().all(|c| c.calibrated);
+    let present_comps: Vec<&ComponentCalibrationInfo> = motion
+        .components
+        .iter()
+        .filter(|c| c.status != "absent")
+        .collect();
+    let calibrated = motion.calibrated;
     if !calibrated && mode == CalibrationMode::Auto {
         let out_of_range = present_comps.iter().any(|c| c.status == "out_of_range");
         if out_of_range {
@@ -583,33 +674,21 @@ pub fn analyze_channel_from_store(
     }
 
     let analysis = if calibrated {
+        let [ns_gal, ew_gal, ud_gal] = &motion.gal;
         Some(analyze_ground_motion(
-            &ns_gal, &ew_gal, &ud_gal, fs, triaxial,
+            ns_gal,
+            ew_gal,
+            ud_gal,
+            fs,
+            motion.triaxial,
         ))
     } else {
         None
     };
+    let components = motion.components;
 
-    let sid = StationId::new(&nslc.net, &nslc.sta);
-    let meta = stations.iter().find(|s| s.id == sid);
-    let global = qn_net::lookup_global_station(&sid);
-    let station_name = meta
-        .map(|s| s.name.clone())
-        .filter(|s| !s.is_empty() && s != &nslc.sta)
-        .or_else(|| {
-            global
-                .as_ref()
-                .map(|g| g.name.clone())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_default();
-    let (lat, lon) = match meta {
-        Some(s) if s.lat.is_finite() && s.lon.is_finite() => (Some(s.lat), Some(s.lon)),
-        _ => match global {
-            Some(g) if g.lat.is_finite() && g.lon.is_finite() => (Some(g.lat), Some(g.lon)),
-            _ => (None, None),
-        },
-    };
+    let place = station_place(stations, &StationId::new(&nslc.net, &nslc.sta));
+    let (station_name, lat, lon) = (place.name, place.lat, place.lon);
 
     Ok(ChannelAnalysisReport {
         requested_nslc: nslc.to_string(),

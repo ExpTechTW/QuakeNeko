@@ -552,6 +552,8 @@ test("目錄地震 and 測站代碼 toggle the overlays and are remembered", asy
   // 定位圓 (showCircles) is not touched and stays on.
   expect((await storedSettings(page)).map).toEqual({
     base: "standard",
+    intensity_scale: "cwa",
+    mode: "locate",
     show_catalog: false,
     show_circles: true,
     show_labels: false,

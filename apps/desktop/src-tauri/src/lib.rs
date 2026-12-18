@@ -420,6 +420,7 @@ pub fn run() {
             commands::windows::open_helicorder_window,
             commands::windows::open_analysis_window,
             commands::responses::analyze_channel,
+            commands::responses::intensity_map,
             commands::responses::inspect_channel,
             commands::responses::get_responses_summary,
             commands::responses::import_response_files,

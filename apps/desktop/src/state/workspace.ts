@@ -2,6 +2,8 @@ import {
   taiwanBhzRows,
   type AutoEventItem,
   type EventCommand,
+  type IntensityScaleId,
+  type MapMode,
   type RowKind,
   type TimeWindow,
   type WaveFilter,
@@ -156,6 +158,10 @@ export interface MapState {
   showLabels: boolean
   /** Draw gdms-eq P (solid) / S (dashed) arrival location circles on the map. */
   showCircles: boolean
+  /** 定位 or 震度. */
+  mode: MapMode
+  /** The scale the 震度 mode draws. */
+  intensityScale: IntensityScaleId
 }
 
 /** Which picks the wave rows draw (docs/DESIGN.md, "Workspace"). */

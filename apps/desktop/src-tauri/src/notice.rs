@@ -133,6 +133,12 @@ pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "issues": stations,
             "channels": channels,
         })),
+        EngineEvent::IntensityProgress { id, done, total } => Some(json!({
+            "type": "intensity_progress",
+            "id": id,
+            "done": done,
+            "total": total,
+        })),
     }
 }
 
@@ -902,6 +908,22 @@ pub(crate) mod tests {
         assert_eq!(alert["event"], list["items"][0]);
         publish_notice(&shell, alert);
         assert_eq!(lock(&shell.last_notice).as_deref(), Some(&list));
+
+        // Intensity map progress: stations read of the total, not retained.
+        let progress = notice_json(
+            &shell,
+            &EngineEvent::IntensityProgress {
+                id: 4,
+                done: 2,
+                total: 9,
+            },
+        )
+        .expect("intensity progress notice");
+        assert_eq!(
+            progress,
+            json!({"type": "intensity_progress", "id": 4, "done": 2, "total": 9})
+        );
+        assert!(shell.retained_notice("intensity_progress").is_none());
 
         // Live scan read-heads serialize cleanly and are transient (not retained).
         let scan = notice_json(

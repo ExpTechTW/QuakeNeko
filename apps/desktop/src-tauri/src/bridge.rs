@@ -348,6 +348,12 @@ fn dispatch(
             let report = shell.analyze_channel(nslc, t0, t1, mode)?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
+        "intensity_map" => {
+            let t0: f64 = argument(args, "t0")?;
+            let t1: f64 = argument(args, "t1")?;
+            let view = shell.intensity_map(t0, t1)?;
+            serde_json::to_value(view).map_err(|e| e.to_string())
+        }
         "get_responses_summary" | "import_response_files" => {
             serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
         }
@@ -671,6 +677,31 @@ mod tests {
             Ok(json!(1))
         );
         assert!(import(json!({})).is_err());
+        shell.shutdown();
+    }
+
+    /// `intensity_map` reaches the engine: an empty store lists no station,
+    /// and the engine's refusals come back as the error text.
+    #[test]
+    fn intensity_map_reaches_the_engine() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let backups = BackupTokens::new();
+        let call = |args: Value| dispatch(&shell, &backups, "intensity_map", &args);
+        let view = call(json!({"t0": 1.7e9, "t1": 1.7e9 + 60.0})).expect("a map");
+        assert_eq!(view["stations"], json!([]));
+        assert_eq!(
+            (view["total"].clone(), view["measured"].clone()),
+            (json!(0), json!(0))
+        );
+        assert_eq!(
+            call(json!({"t0": 1.7e9, "t1": 1.7e9 - 1.0})),
+            Err(qn_engine::INVALID_WINDOW.to_string())
+        );
+        assert_eq!(
+            call(json!({"t0": 1.7e9, "t1": 1.7e9 + 7200.0})),
+            Err(qn_engine::WINDOW_TOO_LONG.to_string())
+        );
+        assert!(call(json!({"t0": 1.7e9})).is_err());
         shell.shutdown();
     }
 

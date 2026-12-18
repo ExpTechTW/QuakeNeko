@@ -163,6 +163,14 @@ impl Shell {
         Ok(report)
     }
 
+    pub(crate) fn intensity_map(
+        &self,
+        t0: f64,
+        t1: f64,
+    ) -> Result<qn_engine::IntensityMapView, String> {
+        self.engine.intensity_map(t0, t1)
+    }
+
     pub(crate) fn inspect_channel(
         &self,
         nslc: String,

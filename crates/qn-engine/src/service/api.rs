@@ -632,6 +632,13 @@ pub enum EngineEvent {
         channels: Vec<ChannelQcIssue>,
     },
     Stats(LinkStats),
+    /// How far the newest intensity map request has got: `done` of `total`
+    /// stations read. A superseded request stops sending these.
+    IntensityProgress {
+        id: u64,
+        done: usize,
+        total: usize,
+    },
     /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
     /// are counted and folded into the next line.
     Problem {

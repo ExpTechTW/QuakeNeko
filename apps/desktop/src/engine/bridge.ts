@@ -17,6 +17,7 @@ import type {
   HistoryFetchTarget,
   HistoryRegionProbeParams,
   HistorySourceCatalog,
+  IntensityMapView,
   ManualWindowOptions,
   MonitorCommand,
   ReportTheme,
@@ -269,6 +270,11 @@ export class BridgeEngine implements EngineClient {
       calibration: opts?.calibration ?? "auto",
     })
     return value as ChannelAnalysisReport
+  }
+
+  async intensityMap(t0: number, t1: number): Promise<IntensityMapView> {
+    const value = await this.request("intensity_map", { t0, t1 })
+    return value as IntensityMapView
   }
 
   async inspectChannel(

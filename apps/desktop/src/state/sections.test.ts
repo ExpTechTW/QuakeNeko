@@ -22,6 +22,8 @@ const DEFAULT_MAP: MapState = {
   showCatalog: true,
   showLabels: true,
   showCircles: true,
+  mode: "locate",
+  intensityScale: "cwa",
 }
 
 const general: GeneralPrefs = {
@@ -161,6 +163,8 @@ it("gives the store's field names", () => {
     show_catalog: DEFAULT_MAP.showCatalog,
     show_labels: false,
     show_circles: DEFAULT_MAP.showCircles,
+    mode: "locate",
+    intensity_scale: "cwa",
   })
   expect(Object.keys(toSection("workspace", layout))).toEqual([
     "rows",

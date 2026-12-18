@@ -1721,7 +1721,35 @@ pub enum MapBase {
     Streets,
 }
 
-/// The base map and layer toggles (format 4.10).
+/// `map.mode`: what the map shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapMode {
+    /// Stations, events and the location's decorations (定位).
+    #[default]
+    Locate,
+    /// Each station's measured seismic intensity, nothing else (震度).
+    Intensity,
+}
+
+/// `map.intensity_scale`: the scale the intensity mode draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntensityScale {
+    /// Taiwan CWA 2020.
+    #[default]
+    Cwa,
+    /// JMA instrumental intensity.
+    Jma,
+    /// JMA long-period ground motion classes.
+    Lpgm,
+    /// Modified Mercalli (Worden et al. 2012).
+    Mmi,
+    /// China GB/T 17742-2020.
+    Csis,
+}
+
+/// The base map, layer toggles and map mode (format 4.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MapSettings {
@@ -1729,6 +1757,8 @@ pub struct MapSettings {
     pub show_catalog: bool,
     pub show_labels: bool,
     pub show_circles: bool,
+    pub mode: MapMode,
+    pub intensity_scale: IntensityScale,
 }
 
 impl Default for MapSettings {
@@ -1738,6 +1768,8 @@ impl Default for MapSettings {
             show_catalog: true,
             show_labels: true,
             show_circles: true,
+            mode: MapMode::Locate,
+            intensity_scale: IntensityScale::Cwa,
         }
     }
 }

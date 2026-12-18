@@ -318,13 +318,19 @@ Per-channel overrides of the display settings.
 ### 4.10 `map`
 
 ```json
-{ "base": "standard", "show_catalog": true, "show_labels": true, "show_circles": true }
+{ "base": "standard", "show_catalog": true, "show_labels": true, "show_circles": true,
+  "mode": "locate", "intensity_scale": "cwa" }
 ```
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
 | `base` | string | `"standard"` | `standard`, `terrain` or `streets` |
 | `show_catalog`, `show_labels`, `show_circles` | boolean | as `defaultWorkspace()` | |
+| `mode` | string | `"locate"` | `locate` (定位: stations, events, location decorations) or `intensity` (震度: each station's measured intensity only) |
+| `intensity_scale` | string | `"cwa"` | the scale the intensity mode draws: `cwa` (CWA 2020), `jma` (JMA instrumental intensity), `lpgm` (JMA long-period ground motion), `mmi` (Modified Mercalli) or `csis` (GB/T 17742-2020) |
+
+The intensity mode hides the locate layers but leaves `show_catalog`, `show_labels` and
+`show_circles` as they are: switching back to `locate` shows the map as it was.
 
 ### 4.11 `keybindings` (app-validated)
 
