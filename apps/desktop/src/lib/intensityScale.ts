@@ -5,8 +5,9 @@
  *
  * The 10-step scale (CWA 2020 and JMA share the steps 0, 1, 2, 3, 4, 5-, 5+,
  * 6-, 6+, 7) and the JMA long-period ground-motion classes use the TREM
- * palette (TREM-Lite `globals.css` / `constants.ts`). MMI and CSIS
- * (I–XII) use the USGS ShakeMap MMI colours.
+ * palette (TREM-Lite `globals.css` / `constants.ts`); the CWA pre-2020
+ * classes 0–7 borrow the 10-step colours. MMI and CSIS (I–XII) use the
+ * USGS ShakeMap MMI colours.
  */
 
 export interface ScaleStyle {
@@ -88,6 +89,28 @@ export function intensityStepIndex(label: string): number | null {
 /** The 10-step scale's colours for an engine label; unknown labels get step 0's. */
 export function intensityStepStyle(label: string): ScaleStyle {
   return STEP_STYLES[intensityStepIndex(label) ?? 0] as ScaleStyle
+}
+
+/**
+ * The 10-step label each CWA pre-2020 class (0–7) is coloured as: 5 is the
+ * new scale's 5-, 6 its 6- (the old 5 and 6 start where the new 5- and 6-
+ * do on PGA).
+ */
+export const CWA_OLD_STEPS: readonly IntensityStep[] = [
+  "0",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5-",
+  "6-",
+  "7",
+]
+
+/** CWA pre-2020 class 0–7 colours (rounded, clamped): the 10-step palette's. */
+export function cwaOldStyle(cls: number): ScaleStyle {
+  const i = Number.isFinite(cls) ? Math.min(7, Math.max(0, Math.round(cls))) : 0
+  return intensityStepStyle(CWA_OLD_STEPS[i] ?? "0")
 }
 
 /** JMA long-period ground-motion class 0–4 colours (clamped). */

@@ -327,7 +327,7 @@ Per-channel overrides of the display settings.
 | `base` | string | `"standard"` | `standard`, `terrain` or `streets` |
 | `show_catalog`, `show_labels`, `show_circles` | boolean | as `defaultWorkspace()` | |
 | `mode` | string | `"locate"` | `locate` (定位: stations, events, location decorations) or `intensity` (震度: each station's measured intensity only) |
-| `intensity_scale` | string | `"cwa"` | the scale the intensity mode draws: `cwa` (CWA 2020), `jma` (JMA instrumental intensity), `lpgm` (JMA long-period ground motion), `mmi` (Modified Mercalli) or `csis` (GB/T 17742-2020) |
+| `intensity_scale` | string | `"cwa"` | the scale the intensity mode draws: `cwa` (CWA 2020), `cwa_old` (CWA pre-2020, the PGA-only scale in force until 2019-12-31), `jma` (JMA instrumental intensity), `lpgm` (JMA long-period ground motion), `mmi` (Modified Mercalli) or `csis` (GB/T 17742-2020) |
 
 The intensity mode hides the locate layers but leaves `show_catalog`, `show_labels` and
 `show_circles` as they are: switching back to `locate` shows the map as it was.

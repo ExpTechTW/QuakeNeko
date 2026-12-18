@@ -128,13 +128,21 @@ mod tests {
         assert_eq!(strong.instrument, "JP.STRONG..HN");
         let scales = strong.scales.as_ref().expect("STRONG is read");
         assert_eq!(
-            (scales.cwa.class.as_str(), scales.jma.class.as_str()),
-            ("4", "4")
+            (
+                scales.cwa.class.as_str(),
+                scales.cwa_old.class.as_str(),
+                scales.jma.class.as_str()
+            ),
+            ("4", "4", "4")
         );
         let weak = view.stations[1].scales.as_ref().expect("WEAK is read");
         assert_eq!(
-            (weak.cwa.class.as_str(), weak.jma.class.as_str()),
-            ("1", "1")
+            (
+                weak.cwa.class.as_str(),
+                weak.cwa_old.class.as_str(),
+                weak.jma.class.as_str()
+            ),
+            ("1", "1", "1")
         );
         let last = events
             .try_iter()

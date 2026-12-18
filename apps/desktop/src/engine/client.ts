@@ -862,7 +862,8 @@ export interface ChannelPrefs {
 export type MapMode = "locate" | "intensity"
 
 /** The scale the map's intensity mode draws (`map.intensity_scale`). */
-export type IntensityScaleId = "cwa" | "jma" | "lpgm" | "mmi" | "csis"
+export type IntensityScaleId =
+  "cwa" | "cwa_old" | "jma" | "lpgm" | "mmi" | "csis"
 
 /** The base map, its layers and the map mode (format 4.10). */
 export interface MapSettings {
@@ -2121,6 +2122,14 @@ export interface GroundMotionAnalysis {
     max_disp: AxisPeaks
     uses_pgv: boolean
   }
+  /** Taiwan CWA pre-2020 (in force until 2019-12-31), from the CWA 2020 vector PGA. */
+  cwa_old: {
+    /** `2·log10(PGA) + 0.7`, at least 0: a reference value; the class is the PGA table's. */
+    intensity: number
+    /** `0`…`7`. */
+    class_label: string
+    pga_gal: number
+  }
   jma: {
     intensity: number
     class_label: string
@@ -2232,17 +2241,19 @@ export type IntensityStatus = "ok" | "no_data" | "no_response" | "too_short"
 
 /** One scale's reading at a station (`qn_engine::ScaleReading`). */
 export interface ScaleReading {
-  /** CWA / JMA instrumental intensity, LPGM `Sva` (cm/s), MMI / CSIS intensity. */
+  /** CWA / JMA instrumental intensity, the CWA pre-2020 reference value, LPGM `Sva` (cm/s), MMI / CSIS intensity. */
   value: number
-  /** `0`…`7` with `5-`…`6+` (CWA, JMA), `0`…`4` (LPGM), `I`…`XII` (MMI, CSIS). */
+  /** `0`…`7` with `5-`…`6+` (CWA, JMA), `0`…`7` (CWA pre-2020), `0`…`4` (LPGM), `I`…`XII` (MMI, CSIS). */
   class: string
-  /** Index in the 10-step scale (CWA, JMA), the class (LPGM), level 1–12 (MMI, CSIS). */
+  /** Index in the 10-step scale (CWA, JMA), the class (CWA pre-2020, LPGM), level 1–12 (MMI, CSIS). */
   level: number
 }
 
 /** Every scale's reading at one station (`qn_engine::StationScales`). */
 export interface StationScales {
   cwa: ScaleReading
+  /** CWA pre-2020 (in force until 2019-12-31): classes `0`…`7` from PGA. */
+  cwa_old: ScaleReading
   jma: ScaleReading
   lpgm: ScaleReading
   mmi: ScaleReading

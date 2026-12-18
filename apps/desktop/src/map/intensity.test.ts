@@ -1,3 +1,5 @@
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { expect, it } from "vitest"
 
 import type {
@@ -8,12 +10,16 @@ import type {
   StationScales,
 } from "@/engine/client.ts"
 import { MockEngine } from "@/engine/client.ts"
+import { translate } from "@/i18n/index.ts"
 import {
   BELOW_SCALE_STYLE,
+  cwaOldStyle,
   intensityStepStyle,
   lpgmClassStyle,
   romanLevelStyle,
 } from "@/lib/intensityScale.ts"
+import { LocaleContext } from "@/state/contexts.ts"
+import { IntensityLegend } from "./IntensityLegend.tsx"
 import {
   badgeLabel,
   INTENSITY_SCALES,
@@ -45,6 +51,7 @@ function reading(value: number, cls: string, level: number): ScaleReading {
 
 const QUIET: StationScales = {
   cwa: reading(0, "0", 0),
+  cwa_old: reading(0, "0", 0),
   jma: reading(0, "0", 0),
   lpgm: reading(0, "0", 0),
   mmi: reading(0.4, "I", 1),
@@ -107,6 +114,74 @@ it("draws a grey dot for a CWA or JMA reading above 0 but under step 1", () => {
     // A label the scale does not have: no mark.
     expect(intensityMark(reading(3, "5弱", 5), scale)).toBeNull()
   }
+})
+
+it("draws a ball for each CWA pre-2020 class 1–7, in the mapped TREM colours", () => {
+  const classes = [1, 2, 3, 4, 5, 6, 7]
+  expect(
+    classes.map((cls) =>
+      intensityMark(reading(cls - 0.2, String(cls), cls), "cwa_old")
+    )
+  ).toEqual(
+    classes.map((cls) => ({
+      kind: "ball",
+      label: String(cls),
+      style: cwaOldStyle(cls),
+      rank: cls,
+    }))
+  )
+  // 5 and 6 are coloured as the new scale's 5- and 6-; no sign on the badge.
+  expect(intensityMark(reading(4.9, "5", 5), "cwa_old")).toMatchObject({
+    label: "5",
+    style: intensityStepStyle("5-"),
+  })
+  expect(intensityMark(reading(5.5, "6", 6), "cwa_old")).toMatchObject({
+    label: "6",
+    style: intensityStepStyle("6-"),
+  })
+  expect(intensityMark(reading(6.9, "7", 7), "cwa_old")?.style).toEqual(
+    intensityStepStyle("7")
+  )
+})
+
+it("dots a CWA pre-2020 class 0 above 0 and hides what was not measured", () => {
+  expect(intensityMark(reading(0.3, "0", 0), "cwa_old")).toEqual({
+    kind: "dot",
+    style: BELOW_SCALE_STYLE,
+    rank: -1,
+  })
+  expect(intensityMark(reading(0, "0", 0), "cwa_old")).toBeNull()
+  expect(intensityMark(reading(Number.NaN, "3", 3), "cwa_old")).toBeNull()
+  expect(intensityMark(null, "cwa_old")).toBeNull()
+  // A label the old scale does not have: no mark.
+  expect(intensityMark(reading(5.2, "5-", 5), "cwa_old")).toBeNull()
+  expect(intensityMark(reading(7.2, "8", 8), "cwa_old")).toBeNull()
+  expect(
+    scaleReading(station("TW.NONE", null, "no_response"), "cwa_old")
+  ).toBeNull()
+  const view: IntensityMapView = {
+    id: 1,
+    t0: 0,
+    t1: 60,
+    total: 4,
+    measured: 3,
+    cached: false,
+    stations: [
+      station("TW.SIX", { ...QUIET, cwa_old: reading(5.6, "6", 6) }),
+      station("TW.DOT", { ...QUIET, cwa_old: reading(0.2, "0", 0) }),
+      station("TW.ZERO", QUIET),
+      station("TW.SHORT", null, "too_short"),
+    ],
+  }
+  expect(
+    intensityPoints(view, "cwa_old").map((point) => [
+      point.code,
+      point.mark.kind,
+    ])
+  ).toEqual([
+    ["TW.DOT", "dot"],
+    ["TW.SIX", "ball"],
+  ])
 })
 
 it("marks long-period classes 1–4 and dots class 0 with Sva above 0", () => {
@@ -212,6 +287,12 @@ it("lists each scale's felt steps for the legend, without level 0 or I", () => {
     "7",
   ])
   expect(labels("jma")).toEqual(labels("cwa"))
+  expect(labels("cwa_old")).toEqual(["1", "2", "3", "4", "5", "6", "7"])
+  expect(legendSteps("cwa_old").map((step) => step.style)).toEqual(
+    ["1", "2", "3", "4", "5-", "6-", "7"].map((step) =>
+      intensityStepStyle(step)
+    )
+  )
   expect(labels("lpgm")).toEqual(["1", "2", "3", "4"])
   expect(labels("mmi")).toEqual([
     "II",
@@ -231,11 +312,33 @@ it("lists each scale's felt steps for the legend, without level 0 or I", () => {
   expect(legendSteps("csis")[10]?.style).toEqual(romanLevelStyle(12))
   expect(INTENSITY_SCALES.map((scale) => SCALE_LABEL_KEYS[scale])).toEqual([
     "map.scale_cwa",
+    "map.scale_cwa_old",
     "map.scale_jma",
     "map.scale_lpgm",
     "map.scale_mmi",
     "map.scale_csis",
   ])
+})
+
+it("draws the CWA pre-2020 legend: classes 7 down to 1, then the grey dot", () => {
+  const t = (key: string) => translate("zh-TW", key)
+  const html = renderToStaticMarkup(
+    createElement(
+      LocaleContext.Provider,
+      { value: { locale: "zh-TW", setLocale: () => {}, t } },
+      createElement(IntensityLegend, { scale: "cwa_old" })
+    )
+  )
+  expect(html).toContain('data-intensity-legend="cwa_old"')
+  expect(html).toContain(t("map.scale_cwa_old"))
+  expect(
+    [...html.matchAll(/data-intensity-legend-step="([^"]+)"/g)].map((m) => m[1])
+  ).toEqual(["1", "2", "3", "4", "5", "6", "7"])
+  for (const cls of [1, 2, 3, 4, 5, 6, 7]) {
+    expect(html).toContain(`background-color:${cwaOldStyle(cls).bg}`)
+  }
+  expect(html).toContain(`background-color:${BELOW_SCALE_STYLE.bg}`)
+  expect(html).toContain("未達 1")
 })
 
 function locateOverlays(): MapOverlays {

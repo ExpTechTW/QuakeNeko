@@ -7,6 +7,7 @@ import type {
 import { localClock, localStamp, zoneLabel } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import {
+  cwaOldStyle,
   intensityStepStyle,
   lpgmClassStyle,
   romanLevelStyle,
@@ -159,7 +160,7 @@ export type ChartPanel =
   TriaxialPanel | AmplitudePanel | SpectrumPanel | HusidPanel | LpgmPanel
 
 export interface IntensityCardView {
-  id: "cwa" | "jma" | "lpgm" | "csis" | "mmi"
+  id: "cwa" | "cwa_old" | "jma" | "lpgm" | "csis" | "mmi"
   title: string
   badge: string
   /** The scale's colour; none for a scale with no value (drawn neutral). */
@@ -398,7 +399,7 @@ function peakRow(
   }
 }
 
-/** The intensity cards: CWA, JMA, LPGM, CSIS, MMI. */
+/** The intensity cards: CWA 2020, CWA pre-2020, JMA, LPGM, CSIS, MMI. */
 function intensityCards(
   a: GroundMotionAnalysis,
   t: (key: string) => string
@@ -413,6 +414,14 @@ function intensityCards(
       sub: a.cwa.uses_pgv
         ? `PGV ${formatSignificant(a.cwa.pgv_cm_s)} cm/s`
         : `PGA ${formatSignificant(a.cwa.pga_gal)} gal`,
+    },
+    {
+      id: "cwa_old",
+      title: t("analysis.scale_cwa_old"),
+      badge: a.cwa_old.class_label,
+      style: cwaOldStyle(Number(a.cwa_old.class_label)),
+      primary: floor1(a.cwa_old.intensity),
+      sub: `PGA ${formatSignificant(a.cwa_old.pga_gal)} gal`,
     },
     {
       id: "jma",

@@ -45,11 +45,12 @@ pub use filter::{
 };
 pub use gdms::ML_BAND_50HZ;
 pub use intensity::{
-    AxisPeaks, CWA_PGA_BOUNDS, CWA_PGV_BOUNDS, CsisAnalysis, CwaAnalysis, EngineeringMetrics,
-    FourierData, GroundMotionAnalysis, INTENSITY_LEVELS, IntensitySummary, JMA_LOWER_BOUNDS,
-    JmaAnalysis, LpgmAnalysis, MmiAnalysis, NiedAnalysis, PlotSeries, ResponseSpectraData,
-    ScalarSeries, TierDuration, analyze_ground_motion, analyze_intensity, cwa_class, cwa_intensity,
-    jma_class, lpgm_class,
+    AxisPeaks, CWA_OLD_PGA_BOUNDS, CWA_PGA_BOUNDS, CWA_PGV_BOUNDS, CsisAnalysis, CwaAnalysis,
+    CwaOldAnalysis, EngineeringMetrics, FourierData, GroundMotionAnalysis, INTENSITY_LEVELS,
+    IntensitySummary, JMA_LOWER_BOUNDS, JmaAnalysis, LpgmAnalysis, MmiAnalysis, NiedAnalysis,
+    PlotSeries, ResponseSpectraData, ScalarSeries, TierDuration, analyze_ground_motion,
+    analyze_intensity, cwa_class, cwa_intensity, cwa_old_analysis, cwa_old_class,
+    cwa_old_intensity, jma_class, lpgm_class,
 };
 pub use resample::resample;
 pub use response::{

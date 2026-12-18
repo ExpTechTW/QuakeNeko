@@ -161,8 +161,8 @@ layout and never persisted (`src/shell/HelicorderWindow.tsx`, `src/wave/Helicord
 
 **Analysis (`analysis-N`).** 進階地動與震度分析 for one channel, opened from the row and
 station menus with the row's time range. It calls `analyze_channel` on the opening window's
-engine (`src-tauri/src/commands/responses.rs`) and shows the report: intensity cards (CWA,
-JMA, LPGM, CSIS, MMI), PGA and PGV series, Fourier and response spectra (Sa, Sv), JMA
+engine (`src-tauri/src/commands/responses.rs`) and shows the report: intensity cards (CWA
+2020, CWA pre-2020, JMA, LPGM, CSIS, MMI), PGA and PGV series, Fourier and response spectra (Sa, Sv), JMA
 real-time intensity, engineering tabs (LPGM, HVSR, Husid), the instrument-response table with
 the calibration mode (auto or GDMS) and a share image. Its 儀器響應 button (toolbar, and the
 missing-response page) opens Settings' 儀器響應 section in a dialog, the same component and

@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use qn_core::{Epoch, Nslc, Station, StationId};
-use qn_dsp::{INTENSITY_LEVELS, IntensitySummary, MIN_DECONV_DURATION_S, analyze_intensity};
+use qn_dsp::{
+    INTENSITY_LEVELS, IntensitySummary, MIN_DECONV_DURATION_S, analyze_intensity, cwa_old_class,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -71,14 +73,17 @@ pub enum IntensityStatus {
 /// One scale's reading at a station.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ScaleReading {
-    /// The continuous value: CWA / JMA instrumental intensity, JMA
-    /// long-period `Sva` (cm/s), MMI / CSIS intensity.
+    /// The continuous value: CWA / JMA instrumental intensity, the CWA
+    /// pre-2020 reference value, JMA long-period `Sva` (cm/s), MMI / CSIS
+    /// intensity.
     pub value: f64,
     /// The class as the scale writes it: `0`…`7` with `5-`, `5+`, `6-`, `6+`
-    /// (CWA, JMA), `0`…`4` (LPGM), `I`…`XII` (MMI, CSIS).
+    /// (CWA, JMA), `0`…`7` (CWA pre-2020), `0`…`4` (LPGM), `I`…`XII` (MMI,
+    /// CSIS).
     pub class: String,
     /// The class's place on its scale: the index in `INTENSITY_LEVELS`
-    /// (CWA, JMA), the class (LPGM), the level 1–12 (MMI, CSIS).
+    /// (CWA, JMA), the class (CWA pre-2020, LPGM), the level 1–12 (MMI,
+    /// CSIS).
     pub level: u8,
 }
 
@@ -86,6 +91,8 @@ pub struct ScaleReading {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StationScales {
     pub cwa: ScaleReading,
+    /// CWA pre-2020 (in force until 2019-12-31): classes `0`…`7` from PGA.
+    pub cwa_old: ScaleReading,
     pub jma: ScaleReading,
     pub lpgm: ScaleReading,
     pub mmi: ScaleReading,
@@ -433,6 +440,11 @@ fn scales_of(summary: &IntensitySummary) -> StationScales {
             value: summary.cwa.intensity,
             class: summary.cwa.class_label.clone(),
             level: step_level(&summary.cwa.class_label),
+        },
+        cwa_old: ScaleReading {
+            value: summary.cwa_old.intensity,
+            class: summary.cwa_old.class_label.clone(),
+            level: cwa_old_class(summary.cwa_old.pga_gal),
         },
         jma: ScaleReading {
             value: summary.jma.intensity,
@@ -853,8 +865,10 @@ mod tests {
     }
 
     /// A 1 Hz sine of known PGA reads the CWA and JMA classes its amplitude
-    /// gives: 40 gal is CWA 4 (25–80 gal) and JMA 4 (2·log10 40 + 0.94 ≈
-    /// 4.1); 1.5 gal is CWA 1 (0.8–2.5 gal) and JMA 1 (≈ 1.3).
+    /// gives: 40 gal is CWA 4 (25–80 gal, both the 2020 and the pre-2020
+    /// table) and JMA 4 (2·log10 40 + 0.94 ≈ 4.1); 1.5 gal is CWA 1
+    /// (0.8–2.5 gal) and JMA 1 (≈ 1.3); 300 gal is pre-2020 class 6
+    /// (250–400 gal).
     #[test]
     fn a_known_pga_reads_its_cwa_and_jma_classes() {
         let strong = StationId::new("JP", "STRONG");
@@ -868,6 +882,12 @@ mod tests {
         let scales = read.scales.expect("strong is read");
         assert_eq!(scales.cwa.class, "4");
         assert_eq!(scales.cwa.level, 4);
+        assert_eq!(scales.cwa_old.class, "4");
+        assert_eq!(scales.cwa_old.level, 4);
+        assert_eq!(
+            scales.cwa_old.value.to_bits(),
+            qn_dsp::cwa_old_intensity(scales.pga_gal).to_bits()
+        );
         assert_eq!(scales.jma.class, "4");
         assert!((scales.pga_gal - 40.0).abs() < 2.0, "{}", scales.pga_gal);
         assert!(scales.jma.value > 3.5 && scales.jma.value < 4.5);
@@ -877,10 +897,25 @@ mod tests {
         let read = read_station(&sine_input(weak, 1.5), &stations);
         let scales = read.scales.expect("weak is read");
         assert_eq!(scales.cwa.class, "1");
+        assert_eq!(scales.cwa_old.class, "1");
+        assert_eq!(scales.cwa_old.level, 1);
         assert_eq!(scales.jma.class, "1");
         assert_eq!(scales.lpgm.level, 0);
         // Worden et al. (2012): 1.78 + 1.55·log10 1.5 ≈ 2.05.
         assert_eq!(scales.mmi.class, "II");
+
+        let stations = vec![gal_station("JP", "SHAKEN", 35.0, 139.0)];
+        let read = read_station(
+            &sine_input(StationId::new("JP", "SHAKEN"), 300.0),
+            &stations,
+        );
+        let scales = read.scales.expect("shaken is read");
+        assert_eq!(scales.cwa_old.class, "6");
+        assert_eq!(scales.cwa_old.level, 6);
+        let json = serde_json::to_value(&scales.cwa_old).expect("serialises");
+        assert_eq!(json["class"], "6");
+        assert_eq!(json["level"], 6);
+        assert!(json["value"].is_number());
     }
 
     #[test]

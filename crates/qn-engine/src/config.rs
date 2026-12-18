@@ -1739,6 +1739,8 @@ pub enum IntensityScale {
     /// Taiwan CWA 2020.
     #[default]
     Cwa,
+    /// Taiwan CWA pre-2020 (in force until 2019-12-31), PGA only.
+    CwaOld,
     /// JMA instrumental intensity.
     Jma,
     /// JMA long-period ground motion classes.

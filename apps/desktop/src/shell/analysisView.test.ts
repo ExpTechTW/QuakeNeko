@@ -12,8 +12,9 @@ import type {
   GroundMotionAnalysis,
 } from "@/engine/client.ts"
 import { localClock, localStamp } from "@/event/format.ts"
-import { translate } from "@/i18n/index.ts"
+import { LOCALES, translate } from "@/i18n/index.ts"
 import {
+  cwaOldStyle,
   INTENSITY_STEPS,
   intensityStepStyle,
   lpgmClassStyle,
@@ -87,6 +88,11 @@ function fixtureAnalysis(
       max_vel: peaks(0.81234, 0.7, 0.3),
       max_disp: peaks(0.0512, 0.04, 0.0009391),
       uses_pgv: false,
+    },
+    cwa_old: {
+      intensity: 2.883,
+      class_label: "3",
+      pga_gal: 12.3456,
     },
     jma: {
       intensity: 2.98,
@@ -314,6 +320,7 @@ describe("the analysis view model", () => {
     const byId = Object.fromEntries(v.cards.map((c) => [c.id, c]))
     expect(v.cards.map((c) => c.id)).toEqual([
       "cwa",
+      "cwa_old",
       "jma",
       "lpgm",
       "csis",
@@ -323,6 +330,13 @@ describe("the analysis view model", () => {
       badge: "3",
       style: intensityStepStyle("3"),
       primary: "3.4",
+      sub: "PGA 12.35 gal",
+    })
+    expect(byId.cwa_old).toMatchObject({
+      title: t("analysis.scale_cwa_old"),
+      badge: "3",
+      style: cwaOldStyle(3),
+      primary: "2.8",
       sub: "PGA 12.35 gal",
     })
     expect(byId.jma).toMatchObject({
@@ -351,12 +365,21 @@ describe("the analysis view model", () => {
     const strong = fixtureAnalysis()
     strong.cwa = { ...strong.cwa, uses_pgv: true, class_label: "5-" }
     strong.csis = { ...strong.csis, available: false }
+    strong.cwa_old = { intensity: 5.654, class_label: "6", pga_gal: 301.23 }
     const s = view({}, strong)
     expect(s.cards[0]).toMatchObject({
       style: intensityStepStyle("5-"),
       sub: "PGV 0.8123 cm/s",
     })
-    expect(s.cards[3]).toMatchObject({
+    // The old scale stays on PGA: class 6 in the new scale's 6- colour.
+    expect(s.cards[1]).toMatchObject({
+      id: "cwa_old",
+      badge: "6",
+      style: intensityStepStyle("6-"),
+      primary: "5.6",
+      sub: "PGA 301.2 gal",
+    })
+    expect(s.cards[4]).toMatchObject({
       badge: "—",
       style: null,
       primary: t("analysis.rate_too_low"),
@@ -596,6 +619,39 @@ function recordingContext() {
   return { ctx: ctx as unknown as CanvasRenderingContext2D, texts, fills }
 }
 
+/**
+ * A context that measures text by its font size: a CJK character is one em
+ * wide, any other three fifths of one (a little wider than the monospace
+ * fonts the picture uses), so text cut to fit here fits the real fonts.
+ */
+function measuringContext() {
+  const texts: string[] = []
+  const state: Record<string | symbol, unknown> = {
+    font: "10px sans-serif",
+    measureText: (s: string) => {
+      const px = Number(/(\d+(?:\.\d+)?)px/.exec(String(state.font))?.[1] ?? 10)
+      let width = 0
+      for (const ch of s) {
+        width += (ch.codePointAt(0) ?? 0) >= 0x2e80 ? px : px * 0.62
+      }
+      return { width }
+    },
+    fillText: (s: string) => {
+      texts.push(s)
+    },
+  }
+  const ctx = new Proxy(state, {
+    get(target, key) {
+      return key in target ? target[key] : () => undefined
+    },
+    set(target, key, value) {
+      target[key] = value
+      return true
+    },
+  })
+  return { ctx: ctx as unknown as CanvasRenderingContext2D, texts }
+}
+
 function drawn(v: AnalysisView) {
   const rec = recordingContext()
   drawAnalysisShare(rec.ctx, v, analysisPalette("dark"))
@@ -691,6 +747,32 @@ describe("the share image and the window draw the same model", () => {
       v.header.watermark,
     ]) {
       expect(texts).toContain(s)
+    }
+  })
+
+  it("fits the six intensity cards in one row, no card text cut, in every language", () => {
+    const worst = fixtureAnalysis()
+    worst.csis = { ...worst.csis, available: false }
+    worst.cwa = { ...worst.cwa, uses_pgv: true, pgv_cm_s: 123.456 }
+    worst.lpgm = { ...worst.lpgm, max_sva_cm_s: 1234.5, class_level: 4 }
+    worst.mmi = { ...worst.mmi, from_pga: 10, from_pgv: 10, roman: "VIII" }
+    for (const locale of LOCALES) {
+      for (const analysis of [fixtureAnalysis(), worst]) {
+        const v = buildAnalysisView(
+          fixtureReport(analysis),
+          analysis,
+          DEFAULT_ANALYSIS_UI,
+          { t: (key) => translate(locale, key), offsetSeconds: OFFSET }
+        )
+        expect(v.cards).toHaveLength(6)
+        const rec = measuringContext()
+        drawAnalysisShare(rec.ctx, v, analysisPalette("light"))
+        for (const c of v.cards) {
+          for (const s of [c.title, c.badge, c.primary, c.sub]) {
+            expect(rec.texts, `${locale} ${c.id}: ${s}`).toContain(s)
+          }
+        }
+      }
     }
   })
 

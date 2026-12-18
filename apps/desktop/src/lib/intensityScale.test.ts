@@ -2,6 +2,8 @@ import { expect, it } from "vitest"
 
 import {
   BELOW_SCALE_STYLE,
+  CWA_OLD_STEPS,
+  cwaOldStyle,
   INTENSITY_STEPS,
   intensityStepIndex,
   intensityStepStyle,
@@ -39,5 +41,22 @@ it("clamps long-period classes and roman levels", () => {
 
 it("keeps the below-scale dot apart from every step", () => {
   const fills = INTENSITY_STEPS.map((s) => intensityStepStyle(s).bg)
+  expect(fills).not.toContain(BELOW_SCALE_STYLE.bg)
+})
+
+it("colours the CWA pre-2020 classes 0–7 from the ten-step palette", () => {
+  expect([0, 1, 2, 3, 4, 5, 6, 7].map(cwaOldStyle)).toEqual(
+    ["0", "1", "2", "3", "4", "5-", "6-", "7"].map(intensityStepStyle)
+  )
+  expect(CWA_OLD_STEPS).toHaveLength(8)
+  expect(cwaOldStyle(5).bg).toBe("#ff9600")
+  expect(cwaOldStyle(6).bg).toBe("#ff0000")
+  // Rounded and clamped like the other scales' helpers.
+  expect(cwaOldStyle(4.6)).toEqual(cwaOldStyle(5))
+  expect(cwaOldStyle(9)).toEqual(cwaOldStyle(7))
+  expect(cwaOldStyle(-1)).toEqual(cwaOldStyle(0))
+  expect(cwaOldStyle(Number.NaN)).toEqual(cwaOldStyle(0))
+  const fills = [0, 1, 2, 3, 4, 5, 6, 7].map((cls) => cwaOldStyle(cls).bg)
+  expect(new Set(fills).size).toBe(8)
   expect(fills).not.toContain(BELOW_SCALE_STYLE.bg)
 })

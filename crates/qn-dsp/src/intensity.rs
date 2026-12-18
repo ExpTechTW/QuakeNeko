@@ -3,6 +3,8 @@
 //! Implements:
 //! - Taiwan CWA 2020 seismic intensity (causal 10 Hz LPF / 0.075 Hz HPF,
 //!   official PGA/PGV lookup table, continuous reference intensity, per-tier durations)
+//! - Taiwan CWA pre-2020 seismic intensity (in force until 2019-12-31): classes
+//!   `0`..`7` from the CWA 2020 path's PGA alone
 //! - Japan JMA seismic intensity (FFT `FL·FH·FF` filter, 0.3 s cumulative
 //!   threshold, realtime intensity curve, official JMA displacement recurrence)
 //! - Japan JMA Long-Period Ground Motion (LPGM, classes 0–4 across 1.6–7.8 s)
@@ -35,6 +37,9 @@ pub const INTENSITY_LEVELS: [&str; 10] = ["0", "1", "2", "3", "4", "5-", "5+", "
 pub const CWA_PGA_BOUNDS: [f64; 9] = [0.8, 2.5, 8.0, 25.0, 80.0, 140.0, 250.0, 440.0, 800.0];
 /// CWA 2020 PGV lower bounds (cm/s) for classes `1`..`7`.
 pub const CWA_PGV_BOUNDS: [f64; 9] = [0.2, 0.7, 1.9, 5.7, 15.0, 30.0, 50.0, 80.0, 140.0];
+/// CWA pre-2020 PGA lower bounds (gal) for classes `1`..`7`: the scale in
+/// force until 2019-12-31, read from PGA alone.
+pub const CWA_OLD_PGA_BOUNDS: [f64; 7] = [0.8, 2.5, 8.0, 25.0, 80.0, 250.0, 400.0];
 /// JMA continuous intensity lower bounds for classes `0`..`7`.
 pub const JMA_LOWER_BOUNDS: [f64; 10] = [0.0, 0.5, 1.5, 2.5, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5];
 
@@ -81,6 +86,18 @@ pub struct CwaAnalysis {
     pub max_disp: AxisPeaks,
     /// True when PGA >= 80 gal (tier determined by PGV table).
     pub uses_pgv: bool,
+}
+
+/// Taiwan CWA pre-2020 analysis result: the scale in force until 2019-12-31,
+/// read from the CWA 2020 path's vector PGA.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CwaOldAnalysis {
+    /// Reference value only ([`cwa_old_intensity`]); the class comes from
+    /// the PGA table.
+    pub intensity: f64,
+    /// `0`..`7` ([`cwa_old_class`]).
+    pub class_label: String,
+    pub pga_gal: f64,
 }
 
 /// Japan JMA analysis result.
@@ -219,6 +236,7 @@ pub struct GroundMotionAnalysis {
     pub sample_count: usize,
     pub triaxial: bool,
     pub cwa: CwaAnalysis,
+    pub cwa_old: CwaOldAnalysis,
     pub jma: JmaAnalysis,
     pub lpgm: LpgmAnalysis,
     pub csis: CsisAnalysis,
@@ -237,7 +255,7 @@ pub struct GroundMotionAnalysis {
     pub response_spectra: ResponseSpectraData,
 }
 
-fn cwa_table_index(value: f64, bounds: &[f64; 9]) -> usize {
+fn cwa_table_index(value: f64, bounds: &[f64]) -> usize {
     let mut idx = 0;
     for &b in bounds {
         if value >= b {
@@ -277,6 +295,36 @@ pub fn cwa_intensity(pga_gal: f64, pgv_cm_s: f64) -> f64 {
         return 4.4;
     }
     (2.0 * pga_gal.log10() + 0.7).max(0.0)
+}
+
+/// Taiwan CWA pre-2020 seismic intensity class (`0`..`7`) from PGA (gal)
+/// alone ([`CWA_OLD_PGA_BOUNDS`], lower bounds inclusive). Zero, negative or
+/// non-finite PGA is class `0`.
+pub fn cwa_old_class(pga_gal: f64) -> u8 {
+    if pga_gal <= 0.0 || !pga_gal.is_finite() {
+        return 0;
+    }
+    cwa_table_index(pga_gal, &CWA_OLD_PGA_BOUNDS) as u8
+}
+
+/// Taiwan CWA pre-2020 continuous reference intensity: `2·log10(PGA) + 0.7`,
+/// at least 0, the PGA formula CWA uses below class 5. A reference value
+/// only: the class is [`cwa_old_class`]'s table, not this value rounded.
+/// Zero, negative or non-finite PGA reads 0.
+pub fn cwa_old_intensity(pga_gal: f64) -> f64 {
+    if pga_gal <= 0.0 || !pga_gal.is_finite() {
+        return 0.0;
+    }
+    (2.0 * pga_gal.log10() + 0.7).max(0.0)
+}
+
+/// The CWA pre-2020 reading of a vector PGA (gal).
+pub fn cwa_old_analysis(pga_gal: f64) -> CwaOldAnalysis {
+    CwaOldAnalysis {
+        intensity: cwa_old_intensity(pga_gal),
+        class_label: cwa_old_class(pga_gal).to_string(),
+        pga_gal,
+    }
 }
 
 /// JMA intensity class (round to 2 decimals, floor to 1 decimal, then classify).
@@ -916,6 +964,7 @@ pub struct IntensitySummary {
     pub duration_s: f64,
     pub sample_count: usize,
     pub cwa: CwaAnalysis,
+    pub cwa_old: CwaOldAnalysis,
     pub jma: JmaAnalysis,
     pub lpgm: LpgmAnalysis,
     pub csis: CsisAnalysis,
@@ -923,7 +972,7 @@ pub struct IntensitySummary {
     pub mmi: MmiAnalysis,
 }
 
-/// The CWA, JMA, JMA long-period, CSIS, NIED and MMI readings of
+/// The CWA (2020 and pre-2020), JMA, JMA long-period, CSIS, NIED and MMI readings of
 /// baseline-corrected acceleration in **`gal` (`cm/s²`)**, through the same
 /// stages as [`analyze_ground_motion`]. Pass zeros for a missing axis.
 pub fn analyze_intensity(
@@ -935,6 +984,7 @@ pub fn analyze_intensity(
     let [raw_n, raw_e, raw_z] = demeaned_axes(ns_gal, ew_gal, ud_gal);
     let n = raw_n.len();
     let cwa = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate).analysis;
+    let cwa_old = cwa_old_analysis(cwa.pga_gal);
     let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
     let jma = jma_path(&raw_n, &raw_e, &raw_z, sample_rate, &nied).analysis;
     let lpgm = compute_lpgm(&raw_n, &raw_e, sample_rate);
@@ -945,6 +995,7 @@ pub fn analyze_intensity(
         duration_s: n as f64 / sample_rate,
         sample_count: n,
         cwa,
+        cwa_old,
         jma,
         lpgm,
         csis,
@@ -977,6 +1028,8 @@ pub fn analyze_ground_motion(
         disp: [disp_n, disp_e, disp_z],
         analysis: cwa,
     } = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate);
+    // Taiwan CWA pre-2020: the same vector PGA through the old table.
+    let cwa_old = cwa_old_analysis(cwa.pga_gal);
     let acc_vec = vector_mag(&acc_n, &acc_e, &acc_z);
     let vel_vec = vector_mag(&vel_n, &vel_e, &vel_z);
 
@@ -1097,6 +1150,7 @@ pub fn analyze_ground_motion(
         sample_count: n,
         triaxial,
         cwa,
+        cwa_old,
         jma,
         lpgm,
         csis,
@@ -1585,6 +1639,58 @@ mod tests {
         assert_eq!(jma_class(6.50), "7");
     }
 
+    /// Every CWA pre-2020 bound: just under it is the class below, the bound
+    /// itself the class above (lower bounds inclusive, as in `cwa_class`).
+    #[test]
+    fn cwa_old_classes_follow_the_pga_table_at_every_bound() {
+        let cases = [
+            (0.79, 0),
+            (0.8, 1),
+            (2.49, 1),
+            (2.5, 2),
+            (7.99, 2),
+            (8.0, 3),
+            (24.99, 3),
+            (25.0, 4),
+            (79.99, 4),
+            (80.0, 5),
+            (249.9, 5),
+            (250.0, 6),
+            (399.9, 6),
+            (400.0, 7),
+            (2500.0, 7),
+        ];
+        for (pga, class) in cases {
+            assert_eq!(cwa_old_class(pga), class, "{pga} gal");
+            let reading = cwa_old_analysis(pga);
+            assert_eq!(reading.class_label, class.to_string(), "{pga} gal");
+            assert_eq!(reading.pga_gal, pga);
+        }
+        for pga in [0.0, -3.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(cwa_old_class(pga), 0, "{pga}");
+            assert_eq!(cwa_old_intensity(pga), 0.0, "{pga}");
+            assert_eq!(cwa_old_analysis(pga).class_label, "0", "{pga}");
+        }
+    }
+
+    /// The reference value is `2·log10(PGA) + 0.7`, at least 0; under 80 gal
+    /// the old scale and CWA 2020 read the same value and class.
+    #[test]
+    fn cwa_old_reference_intensity_is_the_pga_formula() {
+        for (pga, value) in [(10.0, 2.7), (100.0, 4.7), (1000.0, 6.7), (1.0, 0.7)] {
+            assert!((cwa_old_intensity(pga) - value).abs() < 1e-12, "{pga} gal");
+        }
+        // 2·log10(0.1) + 0.7 = −1.3: clamped to 0.
+        assert_eq!(cwa_old_intensity(0.1), 0.0);
+        for pga in [0.5, 1.0, 3.0, 9.0, 30.0, 79.0] {
+            assert_eq!(cwa_old_intensity(pga), cwa_intensity(pga, 0.0), "{pga}");
+            assert_eq!(cwa_old_class(pga).to_string(), cwa_class(pga, 0.0), "{pga}");
+        }
+        // From 80 gal CWA 2020 reads PGV; the old scale stays on PGA.
+        assert_eq!(cwa_old_class(300.0), 6);
+        assert_eq!(cwa_class(300.0, 10.0), "4");
+    }
+
     #[test]
     fn synthetic_strong_motion_produces_consistent_multi_country_intensities() {
         let fs = 100.0;
@@ -1602,6 +1708,7 @@ mod tests {
         }
         let res = analyze_ground_motion(&ns, &ew, &ud, fs, true);
         assert!(res.cwa.pga_gal > 80.0 && res.cwa.pga_gal < 130.0);
+        assert_eq!(res.cwa_old.class_label, "5");
         assert!(res.jma.intensity > 3.5 && res.jma.intensity < 5.5);
         assert!(res.csis.available && res.csis.level >= 5);
         assert!(res.mmi.level >= 5);
@@ -1610,6 +1717,48 @@ mod tests {
         assert!((res.engineering.dominant_freq_hz.ns - 2.0).abs() < 0.5);
         assert_eq!(res.response_spectra.periods_s.len(), 96);
         assert_eq!(res.lpgm.periods_s.len(), 32);
+    }
+
+    /// The CWA pre-2020 reading of a full analysis is the CWA 2020 path's
+    /// vector PGA through the old table, and serialises as
+    /// `{ intensity, class_label, pga_gal }`.
+    #[test]
+    fn full_analysis_reads_cwa_old_from_the_cwa_vector_pga() {
+        let fs = 100.0;
+        let n = 100 * 30;
+        for (amp, expected) in [
+            (0.0, "0"),
+            (1.5, "1"),
+            (30.0, "4"),
+            (300.0, "6"),
+            (600.0, "7"),
+        ] {
+            let ns: Vec<f64> = (0..n)
+                .map(|i| amp * (2.0 * PI * 1.0 * i as f64 / fs).sin())
+                .collect();
+            let ew: Vec<f64> = (0..n)
+                .map(|i| 0.5 * amp * (2.0 * PI * 1.0 * i as f64 / fs).cos())
+                .collect();
+            let ud = vec![0.0; n];
+            let res = analyze_ground_motion(&ns, &ew, &ud, fs, true);
+            let pga = res.cwa.pga_gal;
+            assert_eq!(res.cwa_old.pga_gal.to_bits(), pga.to_bits(), "{amp}");
+            assert_eq!(res.cwa_old.intensity, cwa_old_intensity(pga), "{amp}");
+            assert_eq!(res.cwa_old.class_label, cwa_old_class(pga).to_string());
+            assert_eq!(res.cwa_old.class_label, expected, "{amp} gal: {pga}");
+        }
+
+        let res = analyze_ground_motion(&[3.0; 400], &[0.0; 400], &[0.0; 400], fs, false);
+        let json = serde_json::to_value(&res.cwa_old).expect("serialises");
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["class_label", "intensity", "pga_gal"]);
+        assert_eq!(json["class_label"], "0");
     }
 
     /// `analyze_intensity` reads every scale exactly as
@@ -1632,6 +1781,7 @@ mod tests {
         let full = analyze_ground_motion(&ns, &ew, &ud, fs, true);
         let lite = analyze_intensity(&ns, &ew, &ud, fs);
         assert_eq!(lite.cwa, full.cwa);
+        assert_eq!(lite.cwa_old, full.cwa_old);
         assert_eq!(lite.jma, full.jma);
         assert_eq!(lite.lpgm, full.lpgm);
         assert_eq!(lite.csis, full.csis);
@@ -1640,11 +1790,13 @@ mod tests {
         assert_eq!(lite.sample_count, full.sample_count);
         assert_eq!(lite.duration_s, full.duration_s);
         assert_eq!(lite.cwa.class_label, "4");
+        assert_eq!(lite.cwa_old.class_label, "4");
 
         let zeros = vec![0.0; n];
         let full = analyze_ground_motion(&zeros, &zeros, &ud, fs, false);
         let lite = analyze_intensity(&zeros, &zeros, &ud, fs);
         assert_eq!(lite.cwa, full.cwa);
+        assert_eq!(lite.cwa_old, full.cwa_old);
         assert_eq!(lite.jma, full.jma);
         assert_eq!(lite.mmi, full.mmi);
     }

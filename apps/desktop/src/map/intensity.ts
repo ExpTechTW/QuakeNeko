@@ -8,6 +8,7 @@ import type {
 } from "@/engine/client.ts"
 import {
   BELOW_SCALE_STYLE,
+  cwaOldStyle,
   INTENSITY_STEPS,
   intensityStepIndex,
   intensityStepStyle,
@@ -35,6 +36,7 @@ import type {
 /** The scales the mode offers, in the selector's order. */
 export const INTENSITY_SCALES: readonly IntensityScaleId[] = [
   "cwa",
+  "cwa_old",
   "jma",
   "lpgm",
   "mmi",
@@ -44,6 +46,7 @@ export const INTENSITY_SCALES: readonly IntensityScaleId[] = [
 /** Each scale's name key, as the selector and the caption show it. */
 export const SCALE_LABEL_KEYS: Record<IntensityScaleId, string> = {
   cwa: "map.scale_cwa",
+  cwa_old: "map.scale_cwa_old",
   jma: "map.scale_jma",
   lpgm: "map.scale_lpgm",
   mmi: "map.scale_mmi",
@@ -79,9 +82,10 @@ export type IntensityMark =
 /**
  * The mark of a reading on `scale`, or null for none (not measured, or
  * nothing at all). A grey dot when the station measured something above
- * zero that stays under the first step: CWA or JMA class 0 with an
- * instrumental intensity above 0, LPGM class 0 with `Sva` above 0, MMI or
- * CSIS level I. `rank` orders the marks: higher levels drawn on top.
+ * zero that stays under the first step: CWA (2020 or pre-2020) or JMA
+ * class 0 with an instrumental intensity above 0, LPGM class 0 with `Sva`
+ * above 0, MMI or CSIS level I. `rank` orders the marks: higher levels
+ * drawn on top.
  */
 export function intensityMark(
   reading: ScaleReading | null,
@@ -106,6 +110,23 @@ export function intensityMark(
         label: badgeLabel(reading.class),
         style: intensityStepStyle(reading.class),
         rank: step,
+      }
+    }
+    case "cwa_old": {
+      const cls = /^[0-7]$/.test(reading.class.trim())
+        ? Number(reading.class.trim())
+        : null
+      if (cls === null) {
+        return null
+      }
+      if (cls === 0) {
+        return reading.value > 0 ? dot : null
+      }
+      return {
+        kind: "ball",
+        label: String(cls),
+        style: cwaOldStyle(cls),
+        rank: cls,
       }
     }
     case "lpgm": {
@@ -201,8 +222,9 @@ export interface LegendStep {
 /**
  * The legend's felt steps of `scale`, lowest first (the legend draws them
  * top down from the highest, as TREM's does): 1 … 7 for CWA and JMA, the
- * long-period classes 1–4, MMI II–X (the reading stops at X), CSIS II–XII.
- * Level 0 / I is the grey dot's entry, not a step.
+ * CWA pre-2020 classes 1–7, the long-period classes 1–4, MMI II–X (the
+ * reading stops at X), CSIS II–XII. Level 0 / I is the grey dot's entry,
+ * not a step.
  */
 export function legendSteps(scale: IntensityScaleId): LegendStep[] {
   switch (scale) {
@@ -211,6 +233,11 @@ export function legendSteps(scale: IntensityScaleId): LegendStep[] {
       return INTENSITY_STEPS.slice(1).map((step) => ({
         label: badgeLabel(step),
         style: intensityStepStyle(step),
+      }))
+    case "cwa_old":
+      return [1, 2, 3, 4, 5, 6, 7].map((cls) => ({
+        label: String(cls),
+        style: cwaOldStyle(cls),
       }))
     case "lpgm":
       return [1, 2, 3, 4].map((cls) => ({

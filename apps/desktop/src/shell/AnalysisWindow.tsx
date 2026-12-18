@@ -673,7 +673,7 @@ export function AnalysisReportBody({
       {/* Intensity scale cards */}
       <section
         data-analysis-cards
-        className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-5"
+        className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6"
       >
         {view.cards.map((card) => (
           <IntensityCard key={card.id} card={card} />
