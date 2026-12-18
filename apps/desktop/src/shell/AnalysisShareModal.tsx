@@ -7,21 +7,11 @@ import {
   SunIcon,
 } from "lucide-react"
 
-import { useTheme } from "@/components/theme-provider.tsx"
-import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import type {
-  ChannelAnalysisReport,
-  EngineClient,
-  GroundMotionAnalysis,
-  ReportTheme,
-} from "@/engine/client.ts"
-import { zoneLabel } from "@/event/format.ts"
-import type { Locale } from "@/i18n/index.ts"
-import { translate } from "@/i18n/index.ts"
+import type { EngineClient, ReportTheme } from "@/engine/client.ts"
 import { cn } from "cn"
 import {
   ANALYSIS_SHARE_HEIGHT,
@@ -29,13 +19,7 @@ import {
   buildAnalysisShareFileName,
   renderAnalysisSharePng,
 } from "./analysisShareImage.ts"
-
-/** The image starts light only when the app is set to light; else dark. */
-function resolveInitialTheme(
-  appTheme: "dark" | "light" | "system"
-): ReportTheme {
-  return appTheme === "light" ? "light" : "dark"
-}
+import type { AnalysisView } from "./analysisView.ts"
 
 function base64ToPngBlob(b64: string): Blob {
   const bin = atob(b64)
@@ -48,29 +32,25 @@ function base64ToPngBlob(b64: string): Blob {
 
 /**
  * Preview & export dialog for the 2400×1760 detailed ground-motion &
- * multi-country seismic intensity share PNG.
+ * multi-country seismic intensity share PNG. The picture is drawn from
+ * `view`, the very model the analysis window shows (its language, zone,
+ * response spectrum and engineering tab), so it changes with the window.
+ * Only the picture's theme is chosen here, starting at the window's.
  */
 export function AnalysisShareModal({
   engine,
-  report,
-  analysis,
-  locale,
+  view,
+  initialTheme,
+  t,
   onClose,
 }: {
   engine: EngineClient
-  report: ChannelAnalysisReport
-  analysis: GroundMotionAnalysis
-  locale: Locale
+  view: AnalysisView
+  initialTheme: ReportTheme
+  t: (key: string) => string
   onClose: () => void
 }) {
-  const t = (key: string) => translate(locale, key)
-  const { theme: appTheme } = useTheme()
-  const { offsetSeconds } = useTimeZone()
-  const tzLabel = zoneLabel(offsetSeconds)
-
-  const [reportTheme, setReportTheme] = useState<ReportTheme>(() =>
-    resolveInitialTheme(appTheme)
-  )
+  const [reportTheme, setReportTheme] = useState<ReportTheme>(initialTheme)
   const [pngBase64, setPngBase64] = useState<string | null>(null)
   const [rendering, setRendering] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -87,14 +67,7 @@ export function AnalysisShareModal({
     setStatus(null)
     const id = window.requestAnimationFrame(() => {
       try {
-        const b64 = renderAnalysisSharePng({
-          report,
-          analysis,
-          theme: reportTheme,
-          locale,
-          offsetSeconds,
-          tzLabel,
-        })
+        const b64 = renderAnalysisSharePng({ view, theme: reportTheme })
         setPngBase64(b64)
       } catch (err: unknown) {
         setPngBase64(null)
@@ -104,7 +77,7 @@ export function AnalysisShareModal({
       }
     })
     return () => window.cancelAnimationFrame(id)
-  }, [report, analysis, reportTheme, locale, offsetSeconds, tzLabel])
+  }, [view, reportTheme])
 
   const copyImage = async () => {
     if (!pngBase64) {
@@ -139,11 +112,7 @@ export function AnalysisShareModal({
     setSaving(true)
     setStatus(null)
     try {
-      const defaultName = buildAnalysisShareFileName(
-        report,
-        reportTheme,
-        offsetSeconds
-      )
+      const defaultName = buildAnalysisShareFileName(view, reportTheme)
       const saved = await engine.savePngBytes(pngBase64, defaultName)
       if (saved) {
         setStatus(t("share.saved_notice"))

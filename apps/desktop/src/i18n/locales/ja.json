@@ -75,7 +75,6 @@
   "analysis.resp_file_stages": "{file}（{format}、{n} 段）",
   "analysis.deconv_params": "プレフィルタ = [{pre_filt}] Hz · ウォーターレベル = {water_level} dB",
   "analysis.lpgm_class": "階級{n}",
-  "analysis.peak_value": "最大 {value}",
   "analysis.sample_count": "{n} サンプル",
   "analysis.share_watermark": "QuakeNeko 地震動・震度解析レポート",
   "responses.clear": "すべて削除",

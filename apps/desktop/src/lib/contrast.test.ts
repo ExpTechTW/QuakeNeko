@@ -3,8 +3,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
-import { COMPONENT_COLORS } from "@/shell/AnalysisCharts.tsx"
-import { paletteFor } from "@/shell/analysisShareImage.ts"
+import { analysisPalette, COMPONENT_COLORS } from "@/shell/AnalysisCharts.tsx"
 import { ARRIVAL_OPACITY } from "@/wave/marks.ts"
 import { hexRgba, parseThemeTokens, type ThemeName } from "./tokens.ts"
 
@@ -183,16 +182,17 @@ describe.each(THEMES)("%s theme", (theme) => {
   })
 
   // The analysis window's NS / EW / UD (Okabe–Ito orange, bluish green,
-  // blue) are marks on the charts' `--panel` and on the share image's plot,
-  // and none of them is red: red is `--danger` only.
+  // blue) are marks on the charts' `--panel`, which the share image draws
+  // its charts on too (one palette, `analysisPalette`), and none of them is
+  // red: red is `--danger` only.
   it.each(["ns", "ew", "ud"] as const)(
-    "component %s reaches 3:1 on the charts' panel and the share image's plot, and is not red",
+    "component %s reaches 3:1 on the charts' panel (window and share image), and is not red",
     (component) => {
       const color = hexRgb(COMPONENT_COLORS[theme][component])
       expect(contrast(color, rgb(theme, "--panel"))).toBeGreaterThanOrEqual(3)
-      const share = paletteFor(theme)
-      expect(share[component]).toBe(COMPONENT_COLORS[theme][component])
-      expect(contrast(color, hexRgb(share.plotBg))).toBeGreaterThanOrEqual(3)
+      const pal = analysisPalette(theme)
+      expect(pal[component]).toBe(COMPONENT_COLORS[theme][component])
+      expect(contrast(color, hexRgb(pal.panel))).toBeGreaterThanOrEqual(3)
       const h = hue(color)
       expect(h > 15 && h < 345).toBe(true)
     }

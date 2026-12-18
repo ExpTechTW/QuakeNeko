@@ -75,7 +75,6 @@
   "analysis.resp_file_stages": "{file}（{format}，{n} 級）",
   "analysis.deconv_params": "預濾波 = [{pre_filt}] Hz · 水位 = {water_level} dB",
   "analysis.lpgm_class": "階級{n}",
-  "analysis.peak_value": "最大 {value}",
   "analysis.sample_count": "{n} 個取樣點",
   "analysis.share_watermark": "QuakeNeko 地動與震度分析報告",
   "responses.clear": "清空",

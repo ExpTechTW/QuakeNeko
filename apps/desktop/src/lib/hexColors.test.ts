@@ -10,7 +10,9 @@ import { expect, it } from "vitest"
  * canvas and map paint), never a `#rrggbb` / `#rgb` copy
  * (docs/UI_REDESIGN.md phase 9). This guard reads every `.tsx` under `src/`
  * as a syntax tree, so comments are free, and fails on a hex colour in any
- * string, template or JSX text outside the constants below.
+ * string, template or JSX text outside the constants below. Intensity
+ * scale colours live in `src/lib/intensityScale.ts`, the one palette every
+ * view draws from.
  */
 
 const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -21,21 +23,6 @@ const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
  * (a published scale, a convention), each in one named constant.
  */
 const ALLOWED: { file: string; constant: string; why: string }[] = [
-  {
-    file: "shell/AnalysisWindow.tsx",
-    constant: "INTENSITY_BADGE_STYLE",
-    why: "CWA seismic intensity 0–7: the scale's published colours",
-  },
-  {
-    file: "shell/AnalysisWindow.tsx",
-    constant: "LPGM_BADGE_STYLE",
-    why: "JMA long-period ground motion classes 0–4: the scale's published colours",
-  },
-  {
-    file: "shell/AnalysisCharts.tsx",
-    constant: "INTENSITY_BAND_COLORS_LIGHT",
-    why: "the same CWA intensity scale as plot-band tints (light theme)",
-  },
   {
     file: "shell/AnalysisCharts.tsx",
     constant: "COMPONENT_COLORS",
