@@ -1,0 +1,105 @@
+/**
+ * Seismic intensity scales' colours, in one place: the map's intensity
+ * mode, the analysis window and its share image all draw from here, so a
+ * level looks the same everywhere.
+ *
+ * The 10-step scale (CWA 2020 and JMA share the steps 0, 1, 2, 3, 4, 5-, 5+,
+ * 6-, 6+, 7) and the JMA long-period ground-motion classes use the TREM
+ * palette (TREM-Lite `globals.css` / `constants.ts`). MMI and CSIS
+ * (I–XII) use the USGS ShakeMap MMI colours.
+ */
+
+export interface ScaleStyle {
+  /** Fill. */
+  bg: string
+  /** Text drawn on the fill. */
+  fg: string
+}
+
+/** The 10-step scale's labels, as the engine sends them (`qn_dsp::intensity::INTENSITY_LEVELS`). */
+export const INTENSITY_STEPS = [
+  "0",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5-",
+  "5+",
+  "6-",
+  "6+",
+  "7",
+] as const
+
+export type IntensityStep = (typeof INTENSITY_STEPS)[number]
+
+/** TREM palette, index = step. */
+const STEP_STYLES: readonly ScaleStyle[] = [
+  { bg: "#202020", fg: "#ffffff" },
+  { bg: "#003264", fg: "#ffffff" },
+  { bg: "#0064c8", fg: "#ffffff" },
+  { bg: "#1e9632", fg: "#ffffff" },
+  { bg: "#ffc800", fg: "#000000" },
+  { bg: "#ff9600", fg: "#000000" },
+  { bg: "#ff6400", fg: "#000000" },
+  { bg: "#ff0000", fg: "#ffffff" },
+  { bg: "#c00000", fg: "#ffffff" },
+  { bg: "#9600c8", fg: "#ffffff" },
+]
+
+/** JMA long-period ground-motion classes 1–4 (TREM); class 0 is step 0's colour. */
+const LPGM_STYLES: readonly ScaleStyle[] = [
+  STEP_STYLES[0] as ScaleStyle,
+  { bg: "#0040ff", fg: "#ffffff" },
+  { bg: "#ffe600", fg: "#000000" },
+  { bg: "#ff2800", fg: "#ffffff" },
+  { bg: "#a50021", fg: "#ffffff" },
+]
+
+/** USGS ShakeMap MMI colours, index = level (0 unused, 1 = I … 12 = XII). */
+const ROMAN_STYLES: readonly ScaleStyle[] = [
+  { bg: "#ffffff", fg: "#000000" },
+  { bg: "#ffffff", fg: "#000000" },
+  { bg: "#bfccff", fg: "#000000" },
+  { bg: "#bfccff", fg: "#000000" },
+  { bg: "#a0e6ff", fg: "#000000" },
+  { bg: "#80ffff", fg: "#000000" },
+  { bg: "#7aff93", fg: "#000000" },
+  { bg: "#ffff00", fg: "#000000" },
+  { bg: "#ffc800", fg: "#000000" },
+  { bg: "#ff9100", fg: "#000000" },
+  { bg: "#ff0000", fg: "#ffffff" },
+  { bg: "#c80000", fg: "#ffffff" },
+  { bg: "#800000", fg: "#ffffff" },
+]
+
+/**
+ * A station that measured something but stays below the scale's first
+ * step (instrumental intensity above 0, under step 1): a grey dot, so felt
+ * and not-felt stay apart while the map still shows where data exists.
+ */
+export const BELOW_SCALE_STYLE: ScaleStyle = { bg: "#8a8f98", fg: "#000000" }
+
+/** The step's index (0–9) for an engine label, or null when it is not one. */
+export function intensityStepIndex(label: string): number | null {
+  const i = (INTENSITY_STEPS as readonly string[]).indexOf(label.trim())
+  return i >= 0 ? i : null
+}
+
+/** The 10-step scale's colours for an engine label; unknown labels get step 0's. */
+export function intensityStepStyle(label: string): ScaleStyle {
+  return STEP_STYLES[intensityStepIndex(label) ?? 0] as ScaleStyle
+}
+
+/** JMA long-period ground-motion class 0–4 colours (clamped). */
+export function lpgmClassStyle(cls: number): ScaleStyle {
+  const i = Number.isFinite(cls) ? Math.min(4, Math.max(0, Math.round(cls))) : 0
+  return LPGM_STYLES[i] as ScaleStyle
+}
+
+/** MMI / CSIS level 1–12 colours (clamped). */
+export function romanLevelStyle(level: number): ScaleStyle {
+  const i = Number.isFinite(level)
+    ? Math.min(12, Math.max(1, Math.round(level)))
+    : 1
+  return ROMAN_STYLES[i] as ScaleStyle
+}
