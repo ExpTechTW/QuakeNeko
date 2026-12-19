@@ -979,7 +979,9 @@ fn autopick_waits_for_stations_while_discovery_runs() {
 
 /// A network outside the Taiwan models (stations 170–800 km west of a
 /// source east of Hokkaido, all on one side) is located in IASP91 whatever
-/// Taiwan model is chosen, and the desk says so.
+/// Taiwan model is chosen, and the desk says so. The nearest station is too
+/// far to resolve the 40 km depth: it is held at 33 km
+/// (`qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM`) and marked fixed.
 #[test]
 fn locate_outside_taiwan_uses_iasp91() {
     let table = qn_engine::assets::global_travel_times().expect("IASP91");
@@ -1072,9 +1074,10 @@ fn locate_outside_taiwan_uses_iasp91() {
     let (lat, lon) = (origin.lat.unwrap(), origin.lon.unwrap());
     let off = qn_core::geo::distance_km(lat, lon, lat0, lon0);
     assert!(off < 2.0, "{off} km: {origin:?}");
-    assert!(
-        (origin.depth_km.unwrap() - depth0).abs() < 3.0,
-        "{origin:?}"
+    assert!(origin.depth_fixed, "{origin:?}");
+    assert_eq!(
+        origin.depth_km,
+        Some(qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM)
     );
     assert!((origin.time.unwrap() - time0).abs() < 0.5, "{origin:?}");
     // Every pick is used, the farthest 800 km away.

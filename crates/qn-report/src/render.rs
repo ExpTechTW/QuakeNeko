@@ -135,6 +135,10 @@ pub struct LocationReportInput {
     pub lat: f64,
     pub lon: f64,
     pub depth_km: f64,
+    /// The locator held the depth at `depth_km` (a regional location whose
+    /// stations cannot resolve it): drawn as fixed, without an ERZ.
+    #[serde(default)]
+    pub depth_fixed: bool,
     pub rms_s: f64,
     pub erh_km: Option<f64>,
     pub erz_km: Option<f64>,
@@ -1197,12 +1201,6 @@ fn draw_card_content(
     draw_hero_magnitude(pixmap, fonts, CONTENT_X, hero_y, hero_w, hero_h, input, pal);
 
     // Tile 2: Depth
-    let depth_note = match input.erz_km {
-        Some(erz) if erz.is_finite() => {
-            format!("{} · ±{erz:.1} km", depth_class_zh(input.depth_km))
-        }
-        _ => depth_class_zh(input.depth_km).to_string(),
-    };
     draw_hero_metric(
         pixmap,
         fonts,
@@ -1211,9 +1209,9 @@ fn draw_card_content(
         hero_w,
         hero_h,
         "震源深度",
-        &format!("{:.1}", input.depth_km),
+        &depth_value_text(input),
         "km",
-        &depth_note,
+        &depth_note(input),
         pal.value,
         pal,
     );
@@ -1502,11 +1500,7 @@ fn draw_metrics_grid(
         .filter(|v| v.is_finite())
         .map(|v| format!("{v:.2} km"))
         .unwrap_or_else(|| "—".into());
-    let erz_str = input
-        .erz_km
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{v:.2} km"))
-        .unwrap_or_else(|| "—".into());
+    let erz_str = erz_text(input);
     let gap_str = format!("{:.0}°", input.gap_deg);
     let dmin_str = format!("{:.1} km", input.dmin_km);
     let phases_str = format!("{} P / {} S", input.p_phases, input.s_phases);
@@ -2320,6 +2314,41 @@ fn quality_color(q: &str, pal: &Palette) -> Color {
     }
 }
 
+/// The depth tile's value: `19.7`, or a held depth as held (`33`).
+fn depth_value_text(input: &LocationReportInput) -> String {
+    let text = format!("{:.1}", input.depth_km);
+    match text.strip_suffix(".0") {
+        Some(whole) if input.depth_fixed => whole.to_string(),
+        _ => text,
+    }
+}
+
+/// The depth tile's note: the depth class and the ERZ (`淺層地震 · ±2.2
+/// km`), or `固定深度` for a held depth (neither applies to it).
+fn depth_note(input: &LocationReportInput) -> String {
+    if input.depth_fixed {
+        return "固定深度".to_string();
+    }
+    match input.erz_km {
+        Some(erz) if erz.is_finite() => {
+            format!("{} · ±{erz:.1} km", depth_class_zh(input.depth_km))
+        }
+        _ => depth_class_zh(input.depth_km).to_string(),
+    }
+}
+
+/// The ERZ cell: `2.15 km`, `固定` for a held depth, `—` when unknown.
+fn erz_text(input: &LocationReportInput) -> String {
+    if input.depth_fixed {
+        return "固定".to_string();
+    }
+    input
+        .erz_km
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:.2} km"))
+        .unwrap_or_else(|| "—".into())
+}
+
 fn depth_class_zh(depth_km: f64) -> &'static str {
     if depth_km < 30.0 {
         "極淺層地震"
@@ -2415,6 +2444,7 @@ mod tests {
             lat: 23.8557,
             lon: 121.5667,
             depth_km: 19.7,
+            depth_fixed: false,
             rms_s: 0.18,
             erh_km: Some(1.42),
             erz_km: Some(2.15),
@@ -2686,6 +2716,28 @@ mod tests {
         report.preferred_mag_lower_bound = true;
         report.magnitudes[2].lower_bound = true;
         let png = render_location_report(&report, Theme::Dark, &test_fonts()).expect("render");
+        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+    }
+
+    /// A held depth reads as held and fixed, without a depth error.
+    #[test]
+    fn a_held_depth_is_drawn_fixed_without_an_erz() {
+        let mut report = sample_report();
+        assert_eq!(depth_value_text(&report), "19.7");
+        assert_eq!(depth_note(&report), "極淺層地震 · ±2.1 km");
+        assert_eq!(erz_text(&report), "2.15 km");
+        report.erz_km = None;
+        assert_eq!(depth_note(&report), "極淺層地震");
+        assert_eq!(erz_text(&report), "—");
+        report.depth_km = 33.0;
+        report.depth_fixed = true;
+        report.erz_km = Some(0.0);
+        assert_eq!(depth_value_text(&report), "33");
+        assert_eq!(depth_note(&report), "固定深度");
+        assert_eq!(erz_text(&report), "固定");
+        report.depth_km = 7.5;
+        assert_eq!(depth_value_text(&report), "7.5");
+        let png = render_location_report(&report, Theme::Light, &test_fonts()).expect("render");
         assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
     }
 

@@ -11,6 +11,7 @@ import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import { toNslc, windowEdges } from "@/state/workspace.ts"
 import {
   componentLetter,
+  depthText,
   fixed,
   preferredMagnitude,
   stationCode,
@@ -122,11 +123,14 @@ export function pickSummary(picks: { nslc: string }[], t: Translate): string {
   })
 }
 
-/** `23.95 N 121.60 E · 深 14.6 km · B`, or an em dash without an origin. */
+/**
+ * `23.95 N 121.60 E · 深 14.6 km · B` (`深 33 km（固定）` for a held depth),
+ * or an em dash without an origin.
+ */
 export function originSummary(
   origin: Pick<
     NonNullable<EventView["origin"]>,
-    "lat" | "lon" | "depth_km" | "quality"
+    "lat" | "lon" | "depth_km" | "depth_fixed" | "quality"
   > | null,
   t: Translate
 ): string {
@@ -136,7 +140,7 @@ export function originSummary(
   const line = fill(t("inspector.result_origin"), {
     lat: fixed(origin.lat, 2),
     lon: fixed(origin.lon, 2),
-    depth: fixed(origin.depth_km, 1),
+    depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
   })
   return origin.quality === "" ? line : `${line} · ${origin.quality}`
 }

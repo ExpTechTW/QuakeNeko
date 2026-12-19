@@ -1,3 +1,5 @@
+import { fill } from "@/i18n/fill.ts"
+
 // `stationKey` lives in `engine/nslc.ts`; re-exported for existing importers.
 export { stationKey } from "@/engine/nslc.ts"
 
@@ -50,6 +52,63 @@ export function fixed(value: number | null, digits: number): string {
     return DASH
   }
   return value.toFixed(digits)
+}
+
+/**
+ * A hypocentre depth with its unit: `14.6 km` to `digits` decimals; a
+ * depth the locator held fixed (`depth_fixed`) as held, without trailing
+ * zeros (`33 km`: a convention, not a measurement); an em dash when not
+ * determined. {@link depthText} adds the fixed mark.
+ */
+export function depthKm(
+  km: number | null,
+  depthFixed: boolean,
+  digits: number
+): string {
+  if (km === null || !Number.isFinite(km)) {
+    return DASH
+  }
+  return `${depthFixed ? String(Number(km.toFixed(digits))) : km.toFixed(digits)} km`
+}
+
+/**
+ * `text` (a {@link depthKm}) marked as held fixed — `33 km（固定）`
+ * (`eventpanel.depth_fixed`) — when `depthFixed`; unchanged otherwise or
+ * when it is the em dash.
+ */
+export function markHeldDepth(
+  text: string,
+  depthFixed: boolean,
+  t: (key: string) => string
+): string {
+  return depthFixed && text !== DASH
+    ? fill(t("eventpanel.depth_fixed"), { depth: text })
+    : text
+}
+
+/**
+ * The one way a hypocentre depth is written: `14.6 km`, `33 km（固定）`
+ * for a depth the locator held fixed, or an em dash. A held depth has no
+ * depth error: see {@link depthErrorKm}.
+ */
+export function depthText(
+  km: number | null,
+  depthFixed: boolean,
+  digits: number,
+  t: (key: string) => string
+): string {
+  return markHeldDepth(depthKm(km, depthFixed, digits), depthFixed, t)
+}
+
+/**
+ * The depth error (ERZ), km, or null where there is none to show: not
+ * determined, or the depth was held fixed (the locator reports 0 then).
+ */
+export function depthErrorKm(
+  erzKm: number | null,
+  depthFixed: boolean
+): number | null {
+  return depthFixed || erzKm === null || !Number.isFinite(erzKm) ? null : erzKm
 }
 
 /** Like `fixed`, with a leading `+` or a real minus sign. */

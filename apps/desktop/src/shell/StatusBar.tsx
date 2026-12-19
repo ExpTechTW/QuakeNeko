@@ -3,7 +3,7 @@ import { TriangleAlertIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { EventView } from "@/engine/client.ts"
-import { fixed, preferredMagnitude } from "@/event/format.ts"
+import { depthText, fixed, preferredMagnitude } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { isDocumentVisible, subscribeVisibility } from "@/lib/visibility.ts"
 import { magnitudeLabel } from "@/monitor/format.ts"
@@ -196,7 +196,7 @@ function eventSummary(
       fill(t("status.origin"), {
         lat: fixed(origin.lat, 2),
         lon: fixed(origin.lon, 2),
-        depth: fixed(origin.depth_km, 1),
+        depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
       })
     )
     if (origin.quality) {

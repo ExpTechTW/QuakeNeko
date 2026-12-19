@@ -3,7 +3,7 @@ import type {
   MessageView,
   MonitorView,
 } from "@/engine/client.ts"
-import { fixed, localStamp } from "@/event/format.ts"
+import { depthKm, localStamp } from "@/event/format.ts"
 
 /**
  * Text and tones for the auto monitor (docs/DESIGN.md, "Auto monitor", UI).
@@ -140,9 +140,13 @@ export function placeText(
   return latLonText(item.origin.lat, item.origin.lon)
 }
 
-/** `12.0 km`, or an em dash. */
+/**
+ * `12.0 km`, or an em dash: an automatic event's depth (the monitor never
+ * holds one fixed; an event's own origin is written with `depthText` in
+ * `event/format.ts`).
+ */
 export function depthText(km: number | null): string {
-  return finite(km) ? `${fixed(km, 1)} km` : DASH
+  return depthKm(km, false, 1)
 }
 
 /** `MM-DD HH:MM:SS` of the origin in the display zone. */

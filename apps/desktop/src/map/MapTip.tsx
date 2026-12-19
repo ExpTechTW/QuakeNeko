@@ -11,7 +11,7 @@ import {
   type StationIntensity,
   type WorkspaceEvent,
 } from "@/engine/client.ts"
-import { fixed, localStamp } from "@/event/format.ts"
+import { depthText, fixed, localStamp } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
 import { formatSignificant } from "@/lib/significant.ts"
 import {
@@ -212,7 +212,12 @@ export function MapTip({
             {localStamp(hoverWorkspace.time, offsetSeconds)} ·{" "}
             {magnitudeBadge(hoverWorkspace)} ·{" "}
             {fill(t("eventpanel.depth"), {
-              km: fixed(hoverWorkspace.depth_km, 1),
+              depth: depthText(
+                hoverWorkspace.depth_km,
+                hoverWorkspace.depth_fixed,
+                1,
+                t
+              ),
             })}
           </span>
           {hoverWorkspace.id === currentId ? (

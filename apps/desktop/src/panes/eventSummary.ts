@@ -100,6 +100,8 @@ export interface EventSummary {
   /** The place name, else the epicentre as lat/lon, else an em dash. */
   place: string
   depthKm: number | null
+  /** The origin's depth was held fixed: drawn `33 km（固定）`. */
+  depthFixed: boolean
   quality: string | null
   picks: number | null
   stations: number | null
@@ -154,6 +156,7 @@ export function eventSummary(
         ? item.place.trim()
         : latLonText(item.origin.lat, item.origin.lon),
       depthKm: finite(item.origin.depth_km) ? item.origin.depth_km : null,
+      depthFixed: false,
       quality: item.origin.quality?.trim() ? item.origin.quality.trim() : null,
       picks: item.picks,
       stations: item.stations,
@@ -213,6 +216,8 @@ export function eventSummary(
     time,
     place,
     depthKm,
+    // Only the origin's own depth can be held; a catalogue one is as given.
+    depthFixed: finite(origin?.depth_km) && origin.depth_fixed,
     quality: origin?.quality.trim() ? origin.quality.trim() : null,
     picks: counted ? view.picks.length : null,
     stations: counted ? stationCount(view.picks) : null,

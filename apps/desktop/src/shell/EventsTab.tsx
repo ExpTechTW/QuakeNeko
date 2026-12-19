@@ -32,6 +32,7 @@ import {
   eventFocusWindow,
   locatedEventRows,
   magnitudeRowTitle,
+  rowDepth,
 } from "@/event/list.ts"
 import { fill } from "@/i18n/index.ts"
 import {
@@ -382,7 +383,7 @@ function DetectedSection() {
                 <span className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-micro text-muted-foreground tabular-nums">
                   <span className="min-w-0 truncate">
                     {coords ? `${coords} · ` : ""}
-                    {row.depth}
+                    {rowDepth(row, t)}
                   </span>
                   <span className="shrink-0">
                     {row.picks}/{row.stations}

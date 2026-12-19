@@ -16,6 +16,9 @@ import { cn } from "cn"
 import { ChoiceMenu, StaleBanner } from "./controls.tsx"
 import {
   clockMs,
+  depthErrorKm,
+  depthKm,
+  depthText,
   fixed,
   localStamp,
   originTime,
@@ -54,6 +57,21 @@ function lonText(value: number | null): string {
 function quantity(value: number | null, digits: number, unit: string): string {
   const text = fixed(value, digits)
   return text === "—" ? text : `${text}${unit}`
+}
+
+/**
+ * The depth tile's second line: `±1.2 km` (ERZ), `固定` for a depth the
+ * locator held fixed (it has no error), or nothing.
+ */
+function depthTileSub(
+  origin: Pick<NonNullable<EventView["origin"]>, "erz_km" | "depth_fixed">,
+  t: Translate
+): string | null {
+  if (origin.depth_fixed) {
+    return t("eventpanel.depth_fixed_short")
+  }
+  const erz = depthErrorKm(origin.erz_km, origin.depth_fixed)
+  return erz === null ? null : `±${erz.toFixed(1)} km`
 }
 
 function qualityBadgeClass(quality: string | null): string {
@@ -209,7 +227,9 @@ export function OriginHeroCard({
     const parts = [
       originTime(origin.time, offsetSeconds),
       `${latText(origin.lat)} ${lonText(origin.lon)}`,
-      fill(t("eventpanel.depth"), { km: fixed(origin.depth_km, 1) }),
+      fill(t("eventpanel.depth"), {
+        depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
+      }),
       ...(mag
         ? [magnitudeLabel(mag.value, mag.mag_type, mag.lower_bound === true)]
         : []),
@@ -344,12 +364,11 @@ export function OriginHeroCard({
       >
         <MetricTile
           label={t("inspector.depth")}
-          value={quantity(origin.depth_km, 1, " km")}
-          sub={
-            origin.erz_km !== null && Number.isFinite(origin.erz_km)
-              ? `±${origin.erz_km.toFixed(1)} km`
-              : null
+          title={
+            origin.depth_fixed ? t("eventpanel.depth_fixed_hint") : undefined
           }
+          value={depthKm(origin.depth_km, origin.depth_fixed, 1)}
+          sub={depthTileSub(origin, t)}
         />
         <MetricTile
           label="RMS"
@@ -430,7 +449,9 @@ function ReferenceBadge({ event, t }: { event: EventView; t: Translate }) {
   ]
   if (reference.depth_km !== null && Number.isFinite(reference.depth_km)) {
     parts.push(
-      fill(t("eventpanel.depth"), { km: fixed(reference.depth_km, 0) })
+      fill(t("eventpanel.depth"), {
+        depth: depthText(reference.depth_km, false, 0, t),
+      })
     )
   }
   const text = `${t("eventpanel.reference")} ${parts.join(" · ")}`
@@ -482,8 +503,16 @@ export function LocateDetailsCard({
         },
         {
           label: "ERZ",
-          title: t("inspector.erz"),
-          value: quantity(origin.erz_km, 2, " km"),
+          title: origin.depth_fixed
+            ? t("eventpanel.depth_fixed_hint")
+            : t("inspector.erz"),
+          value: origin.depth_fixed
+            ? t("eventpanel.depth_fixed_short")
+            : quantity(
+                depthErrorKm(origin.erz_km, origin.depth_fixed),
+                2,
+                " km"
+              ),
         },
         {
           label: "GAP",

@@ -16,10 +16,11 @@ import {
   MagnitudeCard,
   WaveformFitCard,
 } from "@/event/MagnitudeSection.tsx"
+import { depthText } from "@/event/format.ts"
 import type { Section } from "@/event/panel.ts"
 import { PicksTabView } from "@/event/PicksSection.tsx"
 import { fill } from "@/i18n/index.ts"
-import { countText, depthText, originStamp } from "@/monitor/format.ts"
+import { countText, originStamp } from "@/monitor/format.ts"
 import { statusChipClass } from "@/shell/EventsTab.tsx"
 import {
   useEventActions,
@@ -105,7 +106,7 @@ export function EventSummaryCard({
     event.reference !== null ||
     event.path !== null
   const facts = [
-    depthText(summary.depthKm),
+    depthText(summary.depthKm, summary.depthFixed, 1, t),
     summary.quality ?? "—",
     `${countText(summary.picks)}/${countText(summary.stations)}`,
   ]

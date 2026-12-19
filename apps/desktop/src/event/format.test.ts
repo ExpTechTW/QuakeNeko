@@ -4,13 +4,18 @@ import {
   offsetSeconds,
   type TimeZone,
 } from "@/components/timezone-provider.tsx"
+import { translate } from "@/i18n/index.ts"
 import {
   civilFromDays,
   clockMs,
   componentLetter,
+  depthErrorKm,
+  depthKm,
+  depthText,
   fixed,
   localClock,
   localStamp,
+  markHeldDepth,
   originTime,
   preferredMagnitude,
   qualityText,
@@ -182,4 +187,39 @@ it("splits a dotted NSLC into station key, code and component", () => {
   expect(componentLetter("TW.NACB..BHN")).toBe("N")
   expect(componentLetter("IU.TATO.00.BH1")).toBe("1")
   expect(componentLetter("TW.NACB")).toBe("")
+})
+
+it("writes a measured depth to the digits asked, a held one as held", () => {
+  expect(depthKm(14.56, false, 1)).toBe("14.6 km")
+  expect(depthKm(14.56, false, 0)).toBe("15 km")
+  expect(depthKm(33, false, 1)).toBe("33.0 km")
+  // Held: a convention, not a measurement, so no trailing zeros.
+  expect(depthKm(33, true, 1)).toBe("33 km")
+  expect(depthKm(33, true, 0)).toBe("33 km")
+  expect(depthKm(7.5, true, 1)).toBe("7.5 km")
+  expect(depthKm(null, false, 1)).toBe("\u2014")
+  expect(depthKm(Number.NaN, true, 1)).toBe("\u2014")
+})
+
+it("marks a held depth as fixed in every language", () => {
+  const t = (locale: Parameters<typeof translate>[0]) => (key: string) =>
+    translate(locale, key)
+  expect(depthText(33, true, 1, t("zh-TW"))).toBe("33 km（固定）")
+  expect(depthText(33, true, 1, t("zh-CN"))).toBe("33 km（固定）")
+  expect(depthText(33, true, 1, t("ja"))).toBe("33 km（固定）")
+  expect(depthText(33, true, 1, t("en"))).toBe("33 km (fixed)")
+  // A measured depth, or none, carries no mark.
+  expect(depthText(14.56, false, 1, t("zh-TW"))).toBe("14.6 km")
+  expect(depthText(null, true, 1, t("en"))).toBe("\u2014")
+  expect(markHeldDepth("14 km", false, t("en"))).toBe("14 km")
+  expect(markHeldDepth("33 km", true, t("en"))).toBe("33 km (fixed)")
+  expect(markHeldDepth("\u2014", true, t("en"))).toBe("\u2014")
+})
+
+it("has no depth error for a held depth", () => {
+  expect(depthErrorKm(2.6, false)).toBe(2.6)
+  expect(depthErrorKm(0, true)).toBeNull()
+  expect(depthErrorKm(2.6, true)).toBeNull()
+  expect(depthErrorKm(null, false)).toBeNull()
+  expect(depthErrorKm(Number.NaN, false)).toBeNull()
 })

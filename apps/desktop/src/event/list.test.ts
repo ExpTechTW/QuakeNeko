@@ -8,6 +8,7 @@ import {
   eventFocusWindow,
   eventListRows,
   locatedEventRows,
+  rowDepth,
   magnitudeRowTitle,
   unassociatedRows,
 } from "./list.ts"
@@ -22,6 +23,7 @@ function item(extra: Partial<WorkspaceEvent> = {}): WorkspaceEvent {
     lat: null,
     lon: null,
     depth_km: null,
+    depth_fixed: false,
     magnitude: null,
     quality: null,
     n_picks: 0,
@@ -115,11 +117,26 @@ describe("eventListRows", () => {
       magnitude: "ML 4.6",
       magnitudeTitle: "ML 4.62",
       depth: "14 km",
+      depthFixed: false,
       quality: "B",
       picks: 12,
       stations: 7,
       chips: [],
     })
+    expect(rowDepth(row!, tw)).toBe("14 km")
+  })
+
+  it("draws a held depth as fixed", () => {
+    const [held, none] = eventListRows({
+      current_id: "e1",
+      events: [
+        item({ located: true, depth_km: 33, depth_fixed: true }),
+        item({ id: "e2", depth_km: null }),
+      ],
+    })
+    expect(held).toMatchObject({ depth: "33 km", depthFixed: true })
+    expect(rowDepth(held!, tw)).toBe("33 km（固定）")
+    expect(rowDepth(none!, tw)).toBe("\u2014")
   })
 
   it("shows dashes for what the event does not have yet", () => {

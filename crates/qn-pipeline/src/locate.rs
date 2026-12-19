@@ -211,11 +211,43 @@ pub fn regional_start(model: &dyn TravelTimeModel, obs: &[Observation]) -> Optio
     Some(if fine <= coarse { f } else { c })
 }
 
+/// A regional location whose nearest used station is farther than this
+/// from its epicentre, km, cannot resolve its depth: [`locate_regional`]
+/// then holds the depth at [`REGIONAL_FIXED_DEPTH_KM`].
+///
+/// A focal depth is constrained by stations at epicentral distances
+/// comparable to it, where the travel time still changes with depth faster
+/// than with distance; from 100 km out, a shallower focus is traded almost
+/// one for one against an earlier origin time and a shifted epicentre, and
+/// the free depth wanders wherever the reading errors take it. With JMA's
+/// stations for the 2026-12-18 M 7.1 east of Hokkaido (all to one side,
+/// the nearest about 170 km away; USGS 80 km, JMA about 40 km deep) the
+/// free depth came out at 0.1 or 12.6 km depending on the start, with an
+/// ERZ of 31–36 km.
+pub const REGIONAL_DEPTH_CONTROL_KM: f64 = 100.0;
+
+/// The depth a regional location is held at when its stations cannot
+/// resolve it ([`REGIONAL_DEPTH_CONTROL_KM`]), km: 33 km, the conventional
+/// default depth that catalogues (USGS, ISC) give unconstrained events,
+/// near the base of an average continental crust. It says the depth is
+/// unknown (the origin is marked `depth_fixed`) instead of reporting a
+/// surface focus the data do not support; it does not by itself correct
+/// the epicentre, which with one-sided stations has its own trade-off
+/// against the origin time.
+pub const REGIONAL_FIXED_DEPTH_KM: f64 = 33.0;
+
 /// Locates `event` in a regional model (IASP91 for a network outside the
 /// Taiwan models): [`locate_with_model`] with the regional distance window
 /// ([`LocateConfig::regional_window`]) from `start` and from
 /// [`regional_start`], keeping the solution with the lower truncated
 /// misfit ([`qn_locate::Location::misfit`]).
+///
+/// When that solution's nearest used station (non-zero final weight) is
+/// more than [`REGIONAL_DEPTH_CONTROL_KM`] from its epicentre, the depth is
+/// not resolvable: the event is located again from the same starts with the
+/// depth held at [`REGIONAL_FIXED_DEPTH_KM`] (`Origin::depth_fixed` set),
+/// and that solution is returned — unless it fails, then the free one is.
+/// A depth `cfg` already fixes is kept as it is.
 pub fn locate_regional(
     event: &Event,
     stations: &StationIndex,
@@ -223,16 +255,37 @@ pub fn locate_regional(
     cfg: &LocateConfig,
     start: Option<Hypocenter>,
 ) -> Result<Origin> {
-    let cfg = &LocateConfig {
+    let cfg = LocateConfig {
         regional_window: true,
         ..cfg.clone()
     };
     let obs = observations(&event.picks, stations);
-    let given = qn_locate::locate_detailed(model, &obs, start, cfg);
-    let Some(grid) = regional_start(model, &obs) else {
+    let grid = regional_start(model, &obs);
+    let free = locate_from_starts(model, &obs, &cfg, start, grid)?;
+    if cfg.fixed_depth.is_some() || free.dmin_km <= REGIONAL_DEPTH_CONTROL_KM {
+        return Ok(free);
+    }
+    let held = LocateConfig {
+        fixed_depth: Some(REGIONAL_FIXED_DEPTH_KM),
+        ..cfg
+    };
+    Ok(locate_from_starts(model, &obs, &held, start, grid).unwrap_or(free))
+}
+
+/// [`qn_locate::locate_detailed`] from `start` and, when there is one, from
+/// `grid`, keeping the solution with the lower truncated misfit.
+fn locate_from_starts(
+    model: &dyn TravelTimeModel,
+    obs: &[Observation],
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+    grid: Option<Hypocenter>,
+) -> Result<Origin> {
+    let given = qn_locate::locate_detailed(model, obs, start, cfg);
+    let Some(grid) = grid else {
         return Ok(given?.origin);
     };
-    let searched = qn_locate::locate_detailed(model, &obs, Some(grid), cfg);
+    let searched = qn_locate::locate_detailed(model, obs, Some(grid), cfg);
     match (given, searched) {
         (Ok(a), Ok(b)) => Ok(if b.misfit < a.misfit { b } else { a }.origin),
         (Ok(a), Err(_)) => Ok(a.origin),
@@ -836,24 +889,26 @@ mod tests {
         qn_velocity::load_global_travel_times(&dir).unwrap()
     }
 
-    /// A source east of Hokkaido and 24 stations 170–800 km west and
-    /// south-west of it, on land only (as JMA's network sees the
-    /// 2026-12-18 M 7.1), with their IASP91 P (and, on every fourth, S)
-    /// times plus `noise(i)` s.
-    fn regional(
+    /// A source east of Hokkaido at `depth_km` and 24 stations
+    /// `near_km`–`far_km` west and south-west of it, on land only (as JMA's
+    /// network sees the 2026-12-18 M 7.1), with their IASP91 P (and, on
+    /// every fourth, S) times plus `noise(i)` s.
+    fn regional_net(
         model: &dyn TravelTimeModel,
+        depth_km: f64,
+        (near_km, far_km): (f64, f64),
         noise: impl Fn(usize) -> f64,
     ) -> (Hypocenter, StationIndex, Event) {
         let truth = Hypocenter {
             time: 1000.0,
             lat: 44.0,
             lon: 147.6,
-            depth_km: 40.0,
+            depth_km,
         };
         let mut stations = Vec::new();
         for i in 0..24 {
             let az = 200.0 + 80.0 * ((i * 7) % 24) as f64 / 23.0;
-            let d = 170.0 + 630.0 * i as f64 / 23.0;
+            let d = near_km + (far_km - near_km) * i as f64 / 23.0;
             let (lat, lon) = qn_core::geo::destination(truth.lat, truth.lon, az, d);
             stations.push(Station::new("JP", &format!("R{i:02}"), lat, lon, 0.0));
         }
@@ -879,6 +934,14 @@ mod tests {
             ..Default::default()
         };
         (truth, idx, event)
+    }
+
+    /// [`regional_net`] at 40 km with stations 170–800 km away.
+    fn regional(
+        model: &dyn TravelTimeModel,
+        noise: impl Fn(usize) -> f64,
+    ) -> (Hypocenter, StationIndex, Event) {
+        regional_net(model, 40.0, (170.0, 800.0), noise)
     }
 
     fn off_km(h: &Hypocenter, truth: &Hypocenter) -> f64 {
@@ -909,8 +972,10 @@ mod tests {
     fn locate_regional_finds_a_one_sided_source_from_any_start() {
         let table = iasp91();
         let cfg = LocateConfig::default();
-        // Exact times: the source itself, whatever the start.
-        let (truth, idx, event) = regional(&table, |_| 0.0);
+        // Exact times from a source at the depth a network this far away is
+        // held at: the source itself, whatever the start.
+        let held = REGIONAL_FIXED_DEPTH_KM;
+        let (truth, idx, event) = regional_net(&table, held, (170.0, 800.0), |_| 0.0);
         let among = Hypocenter {
             lat: 42.0,
             lon: 141.0,
@@ -926,11 +991,8 @@ mod tests {
         for start in [None, Some(among), Some(truth)] {
             let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
             assert!(off_km(&o.hypo, &truth) < 1.0, "{start:?}: {:?}", o.hypo);
-            assert!(
-                (o.hypo.depth_km - truth.depth_km).abs() < 2.0,
-                "{:?}",
-                o.hypo
-            );
+            assert!(o.depth_fixed, "{:?}", o.hypo);
+            assert_eq!(o.hypo.depth_km, truth.depth_km);
             assert!((o.hypo.time - truth.time).abs() < 0.3, "{:?}", o.hypo);
             assert_eq!(o.velocity_model, "IASP91");
             // Every arrival in the distance window (none beyond 3 × XNEAR).
@@ -938,7 +1000,7 @@ mod tests {
         }
         // ±0.5 s of reading error: still near the source, on every arrival.
         let jitter = |i: usize| 0.5 * ((i * 37 % 11) as f64 / 5.0 - 1.0);
-        let (truth, idx, event) = regional(&table, jitter);
+        let (truth, idx, event) = regional_net(&table, held, (170.0, 800.0), jitter);
         let o = locate_regional(&event, &idx, &table, &cfg, Some(among)).unwrap();
         assert!(off_km(&o.hypo, &truth) < 15.0, "{:?}", o.hypo);
         assert!(o.arrivals.iter().filter(|a| a.used).count() >= 28, "{o:?}");
@@ -946,5 +1008,56 @@ mod tests {
         let mut sparse = event.clone();
         sparse.picks.truncate(3);
         assert!(locate_regional(&sparse, &idx, &table, &cfg, None).is_err());
+    }
+
+    #[test]
+    fn locate_regional_holds_an_unresolvable_depth() {
+        let table = iasp91();
+        let cfg = LocateConfig::default();
+        // Every station 150–700 km away on one side of a 40 km source: the
+        // depth is held at 33 km, and the epicentre stays near the source.
+        let (truth, idx, event) = regional_net(&table, 40.0, (150.0, 700.0), |_| 0.0);
+        let free_cfg = LocateConfig {
+            regional_window: true,
+            ..cfg.clone()
+        };
+        let free = locate_with_model(&event, &idx, &table, &free_cfg, Some(truth)).unwrap();
+        assert!(free.dmin_km > REGIONAL_DEPTH_CONTROL_KM, "{free:?}");
+        for start in [None, Some(truth)] {
+            let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
+            assert!(o.depth_fixed, "{:?}", o.hypo);
+            assert_eq!(o.hypo.depth_km, REGIONAL_FIXED_DEPTH_KM);
+            assert!(off_km(&o.hypo, &truth) < 3.0, "{start:?}: {:?}", o.hypo);
+            assert!(o.dmin_km > REGIONAL_DEPTH_CONTROL_KM, "{o:?}");
+            assert_eq!(o.velocity_model, "IASP91");
+        }
+        // A depth the caller fixes is kept.
+        let mine = LocateConfig {
+            fixed_depth: Some(60.0),
+            ..cfg.clone()
+        };
+        let o = locate_regional(&event, &idx, &table, &mine, None).unwrap();
+        assert!(o.depth_fixed);
+        assert_eq!(o.hypo.depth_km, 60.0);
+    }
+
+    #[test]
+    fn locate_regional_keeps_a_resolvable_depth_free() {
+        let table = iasp91();
+        let cfg = LocateConfig::default();
+        // The nearest station 50 km from the source: the depth is free and
+        // found.
+        let (truth, idx, event) = regional_net(&table, 40.0, (50.0, 700.0), |_| 0.0);
+        for start in [None, Some(truth)] {
+            let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
+            assert!(!o.depth_fixed, "{:?}", o.hypo);
+            assert!(o.dmin_km <= REGIONAL_DEPTH_CONTROL_KM, "{o:?}");
+            assert!(off_km(&o.hypo, &truth) < 1.0, "{:?}", o.hypo);
+            assert!(
+                (o.hypo.depth_km - truth.depth_km).abs() < 2.0,
+                "{:?}",
+                o.hypo
+            );
+        }
     }
 }

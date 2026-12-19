@@ -22,14 +22,7 @@ export function translate(locale: Locale, key: string): string {
   return DICTS[locale][key] ?? key
 }
 
-export function fill(
-  template: string,
-  values: Record<string, string>
-): string {
-  return template.replace(/\{([A-Za-z0-9_]+)\}/g, (_match, key: string) => {
-    return values[key] ?? ""
-  })
-}
+export { fill } from "./fill.ts"
 
 export function localeKeys(locale: Locale): string[] {
   return Object.keys(DICTS[locale]).sort()

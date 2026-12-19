@@ -10,6 +10,7 @@ import {
   createAutoLocateStore,
   driveAutoLocate,
   LOCATE_SETTLE_MS,
+  locatedWith,
   locateInputKey,
   locateNow,
   nextTickMs,
@@ -95,6 +96,7 @@ describe("auto-locate decision", () => {
         lat: 24,
         lon: 121,
         depth_km: 10,
+        depth_fixed: false,
         rms: 0.1,
         erh_km: 1,
         erz_km: 2,
@@ -161,6 +163,7 @@ function staleEvent(sTime = 110): EventView {
       lat: 24,
       lon: 121,
       depth_km: 10,
+      depth_fixed: false,
       rms: 0.1,
       erh_km: 1,
       erz_km: 2,
@@ -186,6 +189,62 @@ const LOCATE: EventCommand = {
   model: MODEL,
   station_terms: true,
 }
+
+describe("the model an origin was located in", () => {
+  it("matches the id, the engine's name with or without terms, and IASP91", () => {
+    expect(locatedWith("taiwan_h14_1d", "taiwan_h14_1d", true)).toBe(true)
+    expect(
+      locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", true)
+    ).toBe(true)
+    expect(locatedWith("Taiwan H14 1-D", "taiwan_h14_1d", false)).toBe(true)
+    expect(
+      locatedWith("TW-PS-H14 3-D + station terms", "tw_ps_h14", true)
+    ).toBe(true)
+    expect(locatedWith("Taiwan 1-D", "taiwan_1d", false)).toBe(true)
+    expect(locatedWith("Swarm default", "swarm_default", false)).toBe(true)
+    // Another model, or the same one with other terms, is another solver.
+    expect(locatedWith("Taiwan H14 1-D", "taiwan_h14_1d", true)).toBe(false)
+    expect(
+      locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", false)
+    ).toBe(false)
+    expect(locatedWith("Taiwan H14 1-D", "taiwan_1d", false)).toBe(false)
+    expect(locatedWith("", "taiwan_h14_1d", true)).toBe(false)
+    // IASP91 is the engine's stand-in for any chosen model.
+    for (const model of ["taiwan_h14_1d", "taiwan_1d", "tw_ps_h14"]) {
+      expect(locatedWith("IASP91", model, true)).toBe(true)
+      expect(locatedWith("IASP91", model, false)).toBe(true)
+    }
+  })
+
+  it("a regional (IASP91) location is not a model change", () => {
+    const regional = (stale: boolean): EventView => ({
+      ...staleEvent(),
+      origin: { ...staleEvent().origin!, velocity_model: "IASP91" },
+      origin_stale: stale,
+    })
+    for (const model of [MODEL, "taiwan_1d", "tw_ps_h14"]) {
+      expect(shouldAutoLocate(regional(false), model, true, null).run).toBe(
+        false
+      )
+    }
+    // Its picks edited: located again.
+    expect(shouldAutoLocate(regional(true), MODEL, true, null).run).toBe(true)
+  })
+
+  it("an origin under the engine's name is clean until the solver changes", () => {
+    const named = {
+      ...staleEvent(),
+      origin: {
+        ...staleEvent().origin!,
+        velocity_model: "Taiwan H14 1-D + station terms",
+      },
+      origin_stale: false,
+    }
+    expect(shouldAutoLocate(named, MODEL, true, null).run).toBe(false)
+    expect(shouldAutoLocate(named, MODEL, false, null).run).toBe(true)
+    expect(shouldAutoLocate(named, "taiwan_1d", true, null).run).toBe(true)
+  })
+})
 
 describe("auto-locate settle", () => {
   let store: AutoLocateStore

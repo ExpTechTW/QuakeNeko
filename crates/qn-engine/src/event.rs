@@ -475,6 +475,8 @@ pub struct WorkspaceEvent {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub depth_km: Option<f64>,
+    /// The origin's depth was held fixed ([`OriginView::depth_fixed`]).
+    pub depth_fixed: bool,
     /// ML when measured, else the preferred magnitude.
     pub magnitude: Option<EventMagnitude>,
     pub quality: Option<String>,
@@ -507,6 +509,10 @@ pub struct OriginView {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub depth_km: Option<f64>,
+    /// The locator held the depth at `depth_km` (a regional location whose
+    /// stations cannot resolve it): not a measured depth, and `erz_km` is
+    /// meaningless.
+    pub depth_fixed: bool,
     pub rms: Option<f64>,
     pub erh_km: Option<f64>,
     pub erz_km: Option<f64>,
@@ -1725,6 +1731,7 @@ fn workspace_event(event: &WsEvent, number: usize, picks: &[&WsPick]) -> Workspa
         lat: origin.and_then(|o| finite(o.hypo.lat)),
         lon: origin.and_then(|o| finite(o.hypo.lon)),
         depth_km: origin.and_then(|o| finite(o.hypo.depth_km)),
+        depth_fixed: origin.is_some_and(|o| o.depth_fixed),
         magnitude: event.summary_magnitude().map(|mag| EventMagnitude {
             value: mag.value,
             mag_type: mag.mag_type.to_string(),
@@ -1770,6 +1777,7 @@ fn origin_view(origin: &Origin) -> OriginView {
         lat: finite(origin.hypo.lat),
         lon: finite(origin.hypo.lon),
         depth_km: finite(origin.hypo.depth_km),
+        depth_fixed: origin.depth_fixed,
         rms: finite(origin.rms),
         erh_km: finite(origin.erh_km),
         erz_km: finite(origin.erz_km),
@@ -3086,6 +3094,42 @@ mod tests {
         assert!(!json.contains("NaN"));
     }
 
+    #[test]
+    fn a_held_depth_reaches_the_origin_and_the_event_list() {
+        let mut session = EventSession::default();
+        let view = |session: &EventSession| {
+            let value = serde_json::to_value(session.view()).unwrap();
+            (
+                value["origin"]["depth_fixed"].clone(),
+                value["events"][0]["depth_fixed"].clone(),
+            )
+        };
+        // No origin yet: the event list says free.
+        assert_eq!(view(&session).1, serde_json::json!(false));
+        session.set_origin(located(0.2), Vec::new(), false);
+        assert_eq!(
+            view(&session),
+            (serde_json::json!(false), serde_json::json!(false))
+        );
+        session.set_origin(
+            Origin {
+                depth_fixed: true,
+                hypo: Hypocenter {
+                    depth_km: 33.0,
+                    ..Hypocenter::default()
+                },
+                ..located(0.2)
+            },
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            view(&session),
+            (serde_json::json!(true), serde_json::json!(true))
+        );
+        assert_eq!(session.view().origin.unwrap().depth_km, Some(33.0));
+    }
+
     fn keys(value: &serde_json::Value) -> Vec<String> {
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort_unstable();
@@ -3157,6 +3201,7 @@ mod tests {
             keys(&value["events"][0]),
             [
                 "auto_id",
+                "depth_fixed",
                 "depth_km",
                 "dirty",
                 "edited",

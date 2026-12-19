@@ -26,6 +26,50 @@ export function locateInputKey(
 }
 
 /**
+ * The model the engine locates in, in place of the chosen one, when the
+ * picked stations lie outside the Taiwan models (`event.regional_model`).
+ */
+export const REGIONAL_MODEL = "IASP91"
+
+/**
+ * What the engine names each model an origin is located in (its
+ * `velocity_model`; `qn_velocity::BundledModel::name`), by the model id
+ * the page sends.
+ */
+const ENGINE_MODEL_NAMES: Readonly<Record<string, string>> = {
+  taiwan_h14_1d: "Taiwan H14 1-D",
+  taiwan_1d: "Taiwan 1-D",
+  swarm_default: "Swarm default",
+  tw_ps_h14: "TW-PS-H14 3-D",
+}
+
+/** Appended to the name when station terms were applied (`qn_velocity::terms`). */
+const TERMS_SUFFIX = " + station terms"
+
+/**
+ * Whether an origin located in `originModel` (its `velocity_model`) is what
+ * locating with `model` and `stationTerms` (already effective) gives: the
+ * model id itself, the engine's name for it (with ` + station terms` when
+ * they apply), or IASP91 — the engine's own stand-in for whichever model is
+ * chosen when the stations are outside the Taiwan models, so the choice
+ * does not change it.
+ */
+export function locatedWith(
+  originModel: string,
+  model: string,
+  stationTerms: boolean
+): boolean {
+  if (originModel === REGIONAL_MODEL || originModel === model) {
+    return true
+  }
+  const name = ENGINE_MODEL_NAMES[model]
+  return (
+    name !== undefined &&
+    originModel === (stationTerms ? `${name}${TERMS_SUFFIX}` : name)
+  )
+}
+
+/**
  * True when Manual mode should automatically trigger `locate` for `event`.
  * Avoids re-running on already-located clean events or retrying unchanged inputs
  * after a failed locate attempt.
@@ -41,7 +85,8 @@ export function shouldAutoLocate(
   }
   const effectiveTerms = hasStationTerms(model) && stationTerms
   const solverChanged =
-    event.origin !== null && event.origin.velocity_model !== model
+    event.origin !== null &&
+    !locatedWith(event.origin.velocity_model, model, effectiveTerms)
   const needsLocate =
     event.origin === null || event.origin_stale || solverChanged
   if (!needsLocate) {

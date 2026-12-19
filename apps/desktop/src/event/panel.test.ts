@@ -39,7 +39,8 @@ import {
 const t = (key: string) =>
   ({
     "inspector.result_picks": "{picks} picks · {stations} stations",
-    "inspector.result_origin": "{lat} N {lon} E · {depth} km deep",
+    "inspector.result_origin": "{lat} N {lon} E · depth {depth}",
+    "eventpanel.depth_fixed": "{depth} (fixed)",
     "event.need_picks": "needs {picks} on {stations}",
     "event.busy": "wait",
     "event.autopick_no_rows": "add rows",
@@ -82,6 +83,7 @@ function origin(extra: Partial<Origin> = {}): Origin {
     lat: 23.952,
     lon: 121.604,
     depth_km: 14.6,
+    depth_fixed: false,
     rms: 0.14,
     erh_km: 1.8,
     erz_km: 2.6,
@@ -167,10 +169,14 @@ describe("section summaries", () => {
 
   it("summarises the origin with its quality, or a dash", () => {
     expect(originSummary(origin(), t)).toBe(
-      "23.95 N 121.60 E · 14.6 km deep · B"
+      "23.95 N 121.60 E · depth 14.6 km · B"
     )
     expect(originSummary(origin({ quality: "", depth_km: null }), t)).toBe(
-      "23.95 N 121.60 E · — km deep"
+      "23.95 N 121.60 E · depth —"
+    )
+    // A depth the locator held: as held, marked fixed.
+    expect(originSummary(origin({ depth_km: 33, depth_fixed: true }), t)).toBe(
+      "23.95 N 121.60 E · depth 33 km (fixed) · B"
     )
     expect(originSummary(null, t)).toBe("—")
   })

@@ -1,6 +1,11 @@
 import type { EventView, WorkspaceEvent } from "@/engine/client.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
-import { componentLetter, fixed, stationCode } from "./format.ts"
+import {
+  componentLetter,
+  depthKm,
+  markHeldDepth,
+  stationCode,
+} from "./format.ts"
 
 /**
  * Pure models of the event panel's 0 事件清單 (docs/DESIGN.md, "Workspace",
@@ -25,8 +30,10 @@ export interface EventListRow {
   magnitudeTitle: string | null
   /** The magnitude is a lower bound: the method saturates. */
   magnitudeLowerBound: boolean
-  /** `14 km`, or an em dash. */
+  /** `14 km`, or an em dash ({@link depthKm}); see {@link rowDepth}. */
   depth: string
+  /** The locator held the depth fixed: drawn `33 km（固定）`. */
+  depthFixed: boolean
   /** HYPO71 quality A–D, or an em dash. */
   quality: string
   picks: number
@@ -124,10 +131,8 @@ export function eventListRows(
             ? null
             : `${magnitude.type} ${lowerBound ? LOWER_BOUND : ""}${value.toFixed(2)}`,
         magnitudeLowerBound: lowerBound,
-        depth:
-          item.depth_km !== null && Number.isFinite(item.depth_km)
-            ? `${fixed(item.depth_km, 0)} km`
-            : DASH,
+        depth: depthKm(item.depth_km, item.depth_fixed, 0),
+        depthFixed: item.depth_fixed,
         quality: item.quality && item.quality !== "" ? item.quality : DASH,
         picks: item.n_picks,
         stations: item.n_stations,
@@ -154,6 +159,14 @@ export function magnitudeRowTitle(
   return row.magnitudeLowerBound
     ? `${row.magnitudeTitle}\n${t("event.mag_lower_bound")}`
     : row.magnitudeTitle
+}
+
+/** A row's depth as drawn: `14 km`, `33 km（固定）` when held, or a dash. */
+export function rowDepth(
+  row: Pick<EventListRow, "depth" | "depthFixed">,
+  t: (key: string) => string
+): string {
+  return markHeldDepth(row.depth, row.depthFixed, t)
 }
 
 /**

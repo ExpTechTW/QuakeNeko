@@ -256,6 +256,8 @@ export interface WorkspaceEvent {
   lat: number | null
   lon: number | null
   depth_km: number | null
+  /** The origin's depth was held fixed (see `EventView.origin.depth_fixed`). */
+  depth_fixed: boolean
   /** ML when measured, else the preferred magnitude. */
   magnitude: HeadlineMagnitude | null
   quality: string | null
@@ -597,6 +599,12 @@ export interface EventView {
     lat: number | null
     lon: number | null
     depth_km: number | null
+    /**
+     * The locator held the depth at `depth_km` (a regional location whose
+     * stations cannot resolve it): not a measured depth, and `erz_km` means
+     * nothing. Shown as `33 km（固定）` (`depthText` in `event/format.ts`).
+     */
+    depth_fixed: boolean
     rms: number | null
     erh_km: number | null
     erz_km: number | null
@@ -4749,6 +4757,7 @@ export function currentEventItem(
     lat: located ? origin.lat : null,
     lon: located ? origin.lon : null,
     depth_km: located ? origin.depth_km : null,
+    depth_fixed: located ? origin.depth_fixed : false,
     magnitude:
       chosen?.value != null
         ? {
@@ -4927,6 +4936,7 @@ export function emptyEventItem(id: string, number: number): WorkspaceEvent {
     lat: null,
     lon: null,
     depth_km: null,
+    depth_fixed: false,
     magnitude: null,
     quality: null,
     n_picks: 0,
@@ -4996,6 +5006,7 @@ function summaryDetail(item: WorkspaceEvent): EventDetail {
           lat: item.lat,
           lon: item.lon,
           depth_km: item.depth_km,
+          depth_fixed: item.depth_fixed,
           rms: null,
           erh_km: null,
           erz_km: null,

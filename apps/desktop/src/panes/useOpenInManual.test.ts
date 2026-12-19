@@ -14,6 +14,7 @@ function located(time: number | null): Pick<EventView, "origin"> {
       lat: 23.9,
       lon: 121.6,
       depth_km: 10,
+      depth_fixed: false,
       rms: 0.2,
       erh_km: 1,
       erz_km: 2,

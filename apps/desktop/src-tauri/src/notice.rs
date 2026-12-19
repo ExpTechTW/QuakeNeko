@@ -1177,13 +1177,13 @@ pub(crate) mod tests {
             json!([
                 {
                     "id": "e1", "number": 1, "time": 100.0, "lat": null, "lon": null,
-                    "depth_km": null, "magnitude": null, "quality": null, "n_picks": 1,
+                    "depth_km": null, "depth_fixed": false, "magnitude": null, "quality": null, "n_picks": 1,
                     "n_stations": 1, "located": false, "origin_stale": false, "dirty": true,
                     "edited": true, "unreliable": false, "reference": null, "auto_id": null, "path": null,
                 },
                 {
                     "id": second, "number": 2, "time": null, "lat": null, "lon": null,
-                    "depth_km": null, "magnitude": null, "quality": null, "n_picks": 0,
+                    "depth_km": null, "depth_fixed": false, "magnitude": null, "quality": null, "n_picks": 0,
                     "n_stations": 0, "located": false, "origin_stale": false, "dirty": false,
                     "edited": false, "unreliable": false, "reference": null, "auto_id": null, "path": null,
                 },

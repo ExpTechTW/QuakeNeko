@@ -39,6 +39,7 @@ import {
   eventFocusWindow,
   eventListRows,
   magnitudeRowTitle,
+  rowDepth,
   unassociatedRows,
   type EventChip,
   type EventListRow,
@@ -540,7 +541,7 @@ function EventRow({
         <div className="flex min-w-0 items-center justify-between gap-2 pl-7 font-mono text-micro text-muted-foreground tabular-nums">
           <span className="min-w-0 truncate">
             {coords ? `${coords} · ` : ""}
-            <span data-event-depth>{row.depth}</span>
+            <span data-event-depth>{rowDepth(row, t)}</span>
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
             <span data-event-quality>{row.quality}</span>

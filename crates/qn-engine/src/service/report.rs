@@ -193,9 +193,13 @@ impl Actor {
             lat,
             lon,
             depth_km,
+            depth_fixed: origin.depth_fixed,
             rms_s: origin.rms.unwrap_or(0.0),
             erh_km: origin.erh_km.filter(|v| v.is_finite()),
-            erz_km: origin.erz_km.filter(|v| v.is_finite()),
+            // A held depth has no error (the locator reports 0).
+            erz_km: origin
+                .erz_km
+                .filter(|v| v.is_finite() && !origin.depth_fixed),
             gap_deg: origin.gap_deg.unwrap_or(0.0),
             dmin_km: origin.dmin_km.unwrap_or(0.0),
             p_phases: origin.n_p,
@@ -856,6 +860,7 @@ mod tests {
             lat: Some(24.0),
             lon: Some(121.5),
             depth_km: Some(10.0),
+            depth_fixed: false,
             magnitude: None,
             quality: Some("A".into()),
             n_picks: 4,

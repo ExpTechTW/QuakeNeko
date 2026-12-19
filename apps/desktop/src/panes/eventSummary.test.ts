@@ -66,6 +66,7 @@ function origin(extra: Partial<Origin> = {}): Origin {
     lat: 23.952,
     lon: 121.604,
     depth_km: 14.6,
+    depth_fixed: false,
     rms: 0.14,
     erh_km: 1.8,
     erz_km: 2.6,
@@ -178,6 +179,7 @@ it("an automatic event reads its row: magnitude, status, place and counts", () =
     time: AT,
     place: "23.85°N 121.60°E",
     depthKm: 12,
+    depthFixed: false,
     quality: "B",
     picks: 14,
     stations: 8,
@@ -219,6 +221,7 @@ it("an automatic event whose row is not listed reads the event view", () => {
     time: AT + 1,
     place: "23.95°N 121.60°E",
     depthKm: 14.6,
+    depthFixed: false,
     quality: "B",
     picks: 3,
     stations: 2,
@@ -236,6 +239,7 @@ it("a catalogue earthquake reads its reference until it is located", () => {
     time: AT - 60,
     place: "Hualien, Taiwan",
     depthKm: 12.5,
+    depthFixed: false,
     quality: null,
     picks: null,
     stations: null,
@@ -273,6 +277,26 @@ it("a catalogue earthquake reads its reference until it is located", () => {
   expect(bare.magnitude).toBe("—")
   expect(bare.depthKm).toBeNull()
   expect(bare.place).toBe("23.50°N 121.40°E")
+})
+
+it("a depth the locator held is the origin's, marked fixed", () => {
+  const held = eventSummary(
+    emptyEventView({
+      reference: REFERENCE,
+      origin: origin({ depth_km: 33, depth_fixed: true }),
+    }),
+    []
+  )
+  expect([held.depthKm, held.depthFixed]).toEqual([33, true])
+  // Without the origin's depth, the catalogue's is shown as given.
+  const fallback = eventSummary(
+    emptyEventView({
+      reference: REFERENCE,
+      origin: origin({ depth_km: null, depth_fixed: true }),
+    }),
+    []
+  )
+  expect([fallback.depthKm, fallback.depthFixed]).toEqual([12.5, false])
 })
 
 it("a saved event says 已存, before its automatic or catalogue source", () => {
