@@ -1,4 +1,4 @@
-import type { Frame, Row, Tick } from "@/engine/frame.ts"
+import type { Frame, Row } from "@/engine/frame.ts"
 
 export const MIN_SPAN_S = 0.05
 export const MAX_SPAN_S = 400 * 86400
@@ -188,65 +188,6 @@ export function keptTickLabels(
 export const AXIS_CHAR_PX = 6.5
 /** Clear space kept between two time-axis labels. */
 export const AXIS_GAP_PX = 8
-/** A time-axis label starts this far right of its tick line (`left-1`). */
-export const AXIS_LABEL_INSET_PX = 4
-
-export interface TimeAxisTick {
-  t: number
-  major: boolean
-  /** Percent of the plot width from its left edge. */
-  at: number
-  label: string
-  showLabel: boolean
-}
-
-/**
- * The frame's ticks placed on a plot `plotWidth` CSS pixels wide showing
- * `edges`. The engine spaces its labels for the axis width the page sends,
- * but a frame can carry more labels than fit (one made for another width, or
- * still in flight after a span change), so labels that would land on the
- * previous one, or run past the plot's right edge, are hidden. Tick lines
- * stay. `charPx` is one label character's width: `AXIS_CHAR_PX` at the
- * compact 10 px, scaled with the density's `--ui-font-micro`.
- */
-export function timeAxisTicks(
-  ticks: Tick[],
-  edges: { left: number; span: number },
-  plotWidth: number,
-  charPx = AXIS_CHAR_PX
-): TimeAxisTick[] {
-  if (!(edges.span > 0)) {
-    return []
-  }
-  const placed = ticks.flatMap((tick) => {
-    const at = ((tick.t - edges.left) / edges.span) * 100
-    if (!Number.isFinite(at) || at < 0 || at > 100) {
-      return []
-    }
-    const label = tick.label ?? ""
-    const x = (at / 100) * plotWidth + AXIS_LABEL_INSET_PX
-    const fits = x + label.length * charPx <= plotWidth
-    return [{ tick, at, label, x, fits }]
-  })
-  const keep =
-    plotWidth > 0
-      ? keptTickLabels(
-          placed.map((item) => ({
-            x: item.x,
-            text: item.fits ? item.label : "",
-          })),
-          charPx,
-          AXIS_GAP_PX
-        )
-      : placed.map(() => false)
-  return placed.map((item, index) => ({
-    t: item.tick.t,
-    major: item.tick.major,
-    at: item.at,
-    label: item.label,
-    showLabel: keep[index] === true,
-  }))
-}
 
 /** `HH:MM:SS` from an epoch plus a fixed offset. No wall clock. */
 export function formatClock(epoch: number, offsetSeconds: number): string {
@@ -305,8 +246,6 @@ export type MarkerPlacement<P extends PlacedPick = PlacedPick> =
       phase: string
       time: number
       leftPercent: number
-      /** False next to the current event's pick of the same phase (within 1 s). */
-      showLabel: boolean
     }
 
 /**
@@ -334,22 +273,18 @@ export function markerLayout<P extends PlacedPick>(
       ink: pick.nslc === row.label ? "filled" : "outlined",
     })
   }
+  // Every arrival keeps its `~P` / `~S`, even beside a pick of its phase: a
+  // phase mark is never told apart by colour alone (docs/CHARTS.md 1.2). The
+  // label sits at the line's foot, a pick's at its head, so they never meet.
   for (const arrival of row.arrivals) {
     if (!inside(arrival.time, edges.left, right)) {
       continue
     }
-    const nearPick = picks.some(
-      (pick) =>
-        pick.owner === "current" &&
-        pick.phase === arrival.phase &&
-        Math.abs(pick.time - arrival.time) <= 1
-    )
     placed.push({
       kind: "arrival",
       phase: arrival.phase,
       time: arrival.time,
       leftPercent: percent(arrival.time, edges.left, edges.span),
-      showLabel: !nearPick,
     })
   }
   return placed

@@ -1,4 +1,5 @@
-import type { Row } from "@/engine/frame.ts"
+import type { Row, SpectroGrid } from "@/engine/frame.ts"
+import { placeVerticalRanked } from "@/lib/chartAxis.ts"
 import { grownCapacity } from "./grow.ts"
 import { evalSpectroColormap } from "./renderer.ts"
 
@@ -365,34 +366,36 @@ export interface PlacedFreqTick {
 }
 
 /**
- * Places `ticks` on a row of `rowHeightPx`. A label is kept when its box
- * fits inside the row without covering one already kept. The highest
- * frequency kept gains a single `Hz` suffix.
+ * Places `ticks` on a row of `rowHeightPx` through the one collision filter
+ * (`placeVerticalRanked`, docs/CHARTS.md 2.3): the highest frequency first,
+ * then, when filtered, the passband's lower edge, then the rest from the top.
+ * A label is kept when its box fits inside the row without covering one
+ * already kept. With `unitOnTop` the highest frequency kept carries the
+ * unit (`40 Hz`), for a row too short for the axis title.
  */
 export function freqTickPlaces(
   ticks: FreqTickInput[],
   fMax: number,
   rowHeightPx: number,
   labelPx = 12,
-  fMin = 0
+  fMin = 0,
+  unitOnTop = true
 ): PlacedFreqTick[] {
   const low = Number.isFinite(fMin) && fMin > 0 ? fMin : 0
   const span = fMax - low
   if (!(span > 0) || !(rowHeightPx >= labelPx) || !(labelPx > 0)) {
     return []
   }
-  const half = labelPx / 2
   const eps = 1e-6 * Math.max(fMax, 1)
-  const ranked: { f: number; label: string; center: number }[] = []
+  const ranked: { f: number; label: string; y: number }[] = []
   for (const tick of ticks) {
     if (!Number.isFinite(tick.f) || tick.f < low - eps || tick.f > fMax + eps) {
       continue
     }
-    const natural = (1 - (tick.f - low) / span) * rowHeightPx
-    const center = Math.min(rowHeightPx - half, Math.max(half, natural))
-    ranked.push({ f: tick.f, label: tick.label, center })
+    const y = (1 - (tick.f - low) / span) * rowHeightPx
+    ranked.push({ f: tick.f, label: tick.label, y })
   }
-  ranked.sort((a, b) => b.f - a.f || a.center - b.center)
+  ranked.sort((a, b) => b.f - a.f || a.y - b.y)
   // When filtered (`low > 0`), keep both passband edges (`fMax` and `low`)
   // before interior ticks so the bottom edge label is never dropped for a
   // nearby interior tick.
@@ -400,24 +403,153 @@ export function freqTickPlaces(
     low > 0 && ranked.length >= 2
       ? [ranked[0]!, ranked[ranked.length - 1]!, ...ranked.slice(1, -1)]
       : ranked
-  const kept: { f: number; label: string; center: number }[] = []
-  for (const tick of order) {
-    const crowded = kept.some(
-      (other) => Math.abs(other.center - tick.center) < labelPx
-    )
-    if (!crowded) {
-      kept.push(tick)
-    }
-  }
-  kept.sort((a, b) => a.center - b.center)
-  const top = kept.reduce<(typeof kept)[number] | null>((best, tick) => {
-    if (!best || tick.f > best.f) {
-      return tick
-    }
-    return best
-  }, null)
-  return kept.map((tick) => ({
-    text: tick === top ? `${tick.label} Hz` : tick.label,
+  const kept = placeVerticalRanked(
+    order.map((tick) => ({ y: tick.y, text: tick.label })),
+    { top: 0, bottom: rowHeightPx, heightPx: labelPx }
+  )
+  // Top to bottom: the first kept is the highest frequency.
+  return kept.map((tick, index) => ({
+    text: unitOnTop && index === 0 ? `${tick.text} Hz` : tick.text,
     top: tick.center / rowHeightPx,
   }))
+}
+
+/** CJK and full-width glyphs, about 1 em wide where a Latin one is 0.6. */
+const WIDE =
+  /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/
+
+/**
+ * About how wide `text` is in a label font whose Latin glyph is `charPx`
+ * wide: a CJK or full-width glyph counts 1.55 of them (1 em of a 0.65 em
+ * mono digit), so a title is never measured short in Chinese or Japanese.
+ */
+export function labelWidthPx(text: string, charPx: number): number {
+  let width = 0
+  for (const char of text) {
+    width += WIDE.test(char) ? charPx * 1.55 : charPx
+  }
+  return width
+}
+
+/** The row height handle at the foot of each row label (`data-row-resize-handle`). */
+export const ROW_HANDLE_PX = 5
+
+/**
+ * How many micro text lines (`microPx`, set solid) fit in a row's colour
+ * bar on a row of `rowPx`: the bar spans the label less its bottom border,
+ * 3 px above and `ROW_HANDLE_PX` + 1 below, so it never runs into the
+ * height handle, and 2 px of padding a side. Three show the top, `dB` and
+ * the bottom; two the top and bottom (the unit stays on the plot's `dB re`
+ * label and in the tooltip); fewer, the bar alone.
+ */
+export function colourBarLines(rowPx: number, microPx: number): number {
+  if (!(rowPx > 0) || !(microPx > 0)) {
+    return 0
+  }
+  const inner = rowPx - 1 - 3 - (ROW_HANDLE_PX + 1) - 4
+  return Math.max(0, Math.floor(inner / microPx))
+}
+
+/**
+ * Whether the frequency axis title (`Frequency (Hz)`) fits along a row of
+ * `rowPx`, written bottom to top at the plot's left edge with 8 px to spare
+ * at each end. A shorter row writes the unit on its top tick instead.
+ */
+export function freqTitleFits(
+  title: string,
+  rowPx: number,
+  charPx: number
+): boolean {
+  return title !== "" && rowPx >= labelWidthPx(title, charPx) + 16
+}
+
+/** The rotated title's left edge, CSS pixels from the plot's. */
+const FREQ_TITLE_LEFT_PX = 2
+/** The clear gap between the rotated title and the tick labels. */
+const FREQ_TITLE_GAP_PX = 4
+
+/**
+ * Where the rotated title's centre goes: its box is one label line
+ * (`lineHeightPx`) wide once turned, starting 2 px in from the plot's edge.
+ */
+export function freqTitleCentrePx(lineHeightPx: number): number {
+  return FREQ_TITLE_LEFT_PX + lineHeightPx / 2
+}
+
+/**
+ * Where the frequency tick labels start: past the rotated title and a 4 px
+ * gap when it is shown, so the two never touch.
+ */
+export function freqLabelLeftPx(
+  hasTitle: boolean,
+  lineHeightPx: number
+): number {
+  return hasTitle
+    ? Math.ceil(FREQ_TITLE_LEFT_PX + lineHeightPx + FREQ_TITLE_GAP_PX)
+    : 4
+}
+
+/**
+ * How far a spectrogram's frequency axis (title and tick labels on their
+ * plates, 2 px padding a side) reaches into the plot from its left edge.
+ */
+export function freqAxisWidthPx(
+  texts: readonly string[],
+  hasTitle: boolean,
+  charPx: number,
+  lineHeightPx: number
+): number {
+  const widest = Math.max(0, ...texts.map((text) => labelWidthPx(text, charPx)))
+  return freqLabelLeftPx(hasTitle, lineHeightPx) + (widest > 0 ? widest + 4 : 0)
+}
+
+/** Where a spectrogram row's frequency axis goes. */
+export interface SpectroAxisLayout {
+  /** The rotated title fits the row (else the top tick carries `Hz`). */
+  hasTitle: boolean
+  places: PlacedFreqTick[]
+  /** The tick labels' left edge, CSS pixels from the plot's. */
+  labelLeft: number
+  /** The rotated title's centre, CSS pixels from the plot's left edge. */
+  titleCentre: number
+  /** How far the axis reaches into the plot. */
+  width: number
+}
+
+/**
+ * A spectrogram row's frequency axis on a row of `rowPx`: the title
+ * (`title`, e.g. `Frequency (Hz)`) when it fits, the tick labels through the
+ * collision filter, and how much of the plot's left edge they take (the
+ * filter chip moves right of it).
+ */
+export function spectroAxisLayout(
+  grid: Pick<SpectroGrid, "freqTicks" | "fMax" | "fMin">,
+  rowPx: number,
+  title: string,
+  charPx: number,
+  labelPx: number
+): SpectroAxisLayout {
+  // A grid still without its first payload has no ticks: nothing to title.
+  const hasTitle =
+    grid.freqTicks.length > 0 && freqTitleFits(title, rowPx, charPx)
+  const places = freqTickPlaces(
+    grid.freqTicks,
+    grid.fMax,
+    rowPx,
+    labelPx,
+    grid.fMin,
+    !hasTitle
+  )
+  return {
+    hasTitle,
+    places,
+    labelLeft: freqLabelLeftPx(hasTitle, labelPx),
+    titleCentre: freqTitleCentrePx(labelPx),
+    width: freqAxisWidthPx(
+      places.map((place) => place.text),
+      hasTitle,
+      charPx,
+      labelPx
+    ),
+  }
 }

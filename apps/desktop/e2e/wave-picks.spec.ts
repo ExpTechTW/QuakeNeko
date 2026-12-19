@@ -653,7 +653,7 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await expect(page.locator("[data-pick]")).toHaveCount(10)
 })
 
-test("arrivals are dashed in their phase's hue at 60% (dark), labelled ~P / ~S, lose their label next to a pick, and fade to 30% when stale", async ({
+test("arrivals are dashed in their phase's hue at 60% (dark), labelled ~P / ~S even next to a pick, and fade to 30% when stale", async ({
   page,
 }) => {
   await openPicks(page, stationRows())
@@ -682,8 +682,9 @@ test("arrivals are dashed in their phase's hue at 60% (dark), labelled ~P / ~S, 
   await expect(sslbP).toHaveAttribute("data-stale", "false")
   await expect(sslbP).toHaveCSS("opacity", "0.6")
   await expect(page.locator("[data-arrival=S]")).toHaveCSS("opacity", "0.6")
-  // 0.5 s from the P pick on NACB: the line stays, its label goes.
-  await expect(page.locator("[data-arrival=P]").first()).toHaveText("")
+  // 0.5 s from the P pick on NACB: the label stays too, at the line's foot
+  // (the pick's is at its head); a phase mark is never colour alone.
+  await expect(page.locator("[data-arrival=P]").first()).toHaveText("~P")
 
   await pushEvent(
     page,

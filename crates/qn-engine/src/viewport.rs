@@ -1734,8 +1734,12 @@ fn held_scale(
 }
 
 fn axis_ticks(view: TimeView, px_width: f32, utc_offset_secs: i32, now: Epoch) -> Vec<TickMark> {
+    // `HH:MM:SS` on every clock step and no date in place of midnight: the
+    // page writes the date on a row of its own (docs/CHARTS.md 2.3).
     let cfg = TickConfig {
         tz: DisplayTz::fixed(utc_offset_secs),
+        date_at_midnight: false,
+        clock_seconds: true,
         ..TickConfig::default()
     };
     time_ticks(&view, px_width, &cfg)

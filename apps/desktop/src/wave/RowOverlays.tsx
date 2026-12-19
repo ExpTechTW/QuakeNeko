@@ -2,8 +2,8 @@ import { TriangleAlertIcon } from "lucide-react"
 
 import { useResolvedTheme } from "@/components/theme-provider.tsx"
 import type { MonitorPickItem } from "@/engine/client.ts"
-import type { Row } from "@/engine/frame.ts"
-import type { Locale } from "@/i18n/index.ts"
+import type { Row, SpectroGrid } from "@/engine/frame.ts"
+import { translate, type Locale } from "@/i18n/index.ts"
 import { useWorkspace } from "@/state/provider.tsx"
 import { cn } from "cn"
 import type { ReadRow } from "./heads.ts"
@@ -17,9 +17,14 @@ import {
   markLabel,
   type WaveMark,
 } from "./marks.ts"
-import { freqTickPlaces } from "./spectro.ts"
+import { amplitudeTicks, traceInsetPx, zeroLineY } from "./rowAxis.ts"
+import { spectroAxisLayout } from "./spectro.ts"
 import type { Edges } from "./stageGeometry.ts"
+import { gridBackground } from "./timeStrip.ts"
 import { XyChrome } from "./XyChrome.tsx"
+
+/** A spectrogram row at least this tall names its colour scale's reference on the plot. */
+const SPECTRO_REF_MIN_PX = 48
 
 /**
  * One row's read state while a job runs (DESIGN.md "Read heads"): the parts
@@ -72,6 +77,62 @@ export function ReadOverlay({
       ) : null}
     </div>
   )
+}
+
+/**
+ * The grid behind the traces (docs/CHARTS.md 2.4), under the canvas, whose
+ * clear colour is transparent: on every visible time row a 1 px line in
+ * `--chart-grid` at each major time tick (`xs`, CSS pixels from the plot's
+ * left), and on a time series at least 40 px tall whose range holds zero, the
+ * zero line. Spectra and particle-motion rows have axes of their own.
+ */
+export function PlotGrid({
+  rows,
+  first,
+  last,
+  rowPx,
+  xs,
+  dpr,
+}: {
+  rows: Row[]
+  first: number
+  last: number
+  rowPx: number
+  xs: readonly number[]
+  dpr: number
+}) {
+  const background = gridBackground(xs, "var(--chart-grid)", dpr)
+  const inset = traceInsetPx(rowPx, dpr)
+  const end = Math.min(rows.length - 1, last)
+  const items = []
+  for (let index = Math.max(0, first); index <= end; index += 1) {
+    const row = rows[index]
+    if (!row || row.mode === "xy") {
+      continue
+    }
+    const zero = zeroLineY(row, rowPx, inset)
+    if (!background && zero === null) {
+      continue
+    }
+    items.push(
+      <div
+        key={`grid-${index}-${row.label}`}
+        data-grid-row={row.label}
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0"
+        style={{ top: index * rowPx, height: rowPx, ...background }}
+      >
+        {zero !== null ? (
+          <div
+            data-zero-line
+            className="absolute inset-x-0 h-px bg-chart-axis"
+            style={{ top: Math.round((zero - 0.5) * dpr) / dpr }}
+          />
+        ) : null}
+      </div>
+    )
+  }
+  return <>{items}</>
 }
 
 /**
@@ -135,6 +196,9 @@ export function RowOverlay({
   stale,
   locale,
   stopped = null,
+  charPx,
+  labelPx,
+  dpr,
 }: {
   row: Row
   index: number
@@ -163,6 +227,12 @@ export function RowOverlay({
    * sample and the words for it, drawn at the row's right end.
    */
   stopped?: { seconds: number; text: string } | null
+  /** One mono label character's width (the time axis's). */
+  charPx: number
+  /** One micro label's line height. */
+  labelPx: number
+  /** Device pixels per CSS pixel, for the renderers' margin. */
+  dpr: number
 }) {
   const theme = useResolvedTheme()
   if (row.mode === "xy") {
@@ -202,8 +272,27 @@ export function RowOverlay({
         })
       : []
   const band = { top, height: rowPx }
+  // Limits and zero at the right edge; zero gives way to a stopped row's
+  // warning at the same height.
+  const amplitude = amplitudeTicks(
+    row,
+    rowPx,
+    traceInsetPx(rowPx, dpr),
+    labelPx,
+    stopped === null
+  )
   return (
     <>
+      {amplitude.map((tick) => (
+        <span
+          key={`amp-${tick.text}-${tick.y}`}
+          data-amplitude-tick={tick.text}
+          className="pointer-events-none absolute right-0.5 z-[1] rounded-[2px] bg-panel/70 px-0.5 font-mono text-micro leading-[1.3] whitespace-nowrap text-muted-foreground tabular-nums"
+          style={{ top: top + tick.center, transform: "translateY(-50%)" }}
+        >
+          {tick.text}
+        </span>
+      ))}
       {stopped ? (
         <span
           data-ui="label"
@@ -228,28 +317,17 @@ export function RowOverlay({
           {captionText(item.caption)}
         </div>
       ))}
-      {row.mode === "spectrogram" && row.grid
-        ? freqTickPlaces(
-            row.grid.freqTicks,
-            row.grid.fMax,
-            rowPx,
-            12,
-            row.grid.fMin
-          ).map((place) => (
-            <span
-              key={`f-${place.text}`}
-              data-ui="label"
-              data-freq
-              className="pointer-events-none absolute left-1 z-[5] rounded-sm bg-black/55 px-0.5 font-mono text-micro leading-[12px] whitespace-nowrap text-white"
-              style={{
-                top: top + place.top * rowPx,
-                transform: "translateY(-50%)",
-              }}
-            >
-              {place.text}
-            </span>
-          ))
-        : null}
+      {row.mode === "spectrogram" && row.grid ? (
+        <SpectroAxis
+          grid={row.grid}
+          top={top}
+          rowPx={rowPx}
+          charPx={charPx}
+          labelPx={labelPx}
+          locale={locale}
+          showRef={stopped === null}
+        />
+      ) : null}
       {/* The live monitor's picks, drawn by the review desk's rules. */}
       {visibleAutoPicks.map(({ mark, leftPercent }) => (
         <PickMark
@@ -287,17 +365,96 @@ export function RowOverlay({
               opacity: stale ? ARRIVAL_STALE_OPACITY : ARRIVAL_OPACITY[theme],
             }}
           >
-            {mark.showLabel ? (
-              <span
-                className="absolute bottom-[3px] left-[3px] font-mono text-micro leading-none font-medium"
-                style={{ color: arrivalColor(mark.phase) }}
-              >
-                ~{mark.phase}
-              </span>
-            ) : null}
+            <span
+              className="absolute bottom-[3px] left-[3px] font-mono text-micro leading-none font-medium"
+              style={{ color: arrivalColor(mark.phase) }}
+            >
+              ~{mark.phase}
+            </span>
           </div>
         )
       )}
+    </>
+  )
+}
+
+/**
+ * A spectrogram row's frequency axis (docs/CHARTS.md 2.2): the title with its
+ * unit written bottom to top at the plot's left edge when the row holds it
+ * (else the top tick carries `Hz`), the tick labels beside it through the
+ * collision filter, and the colour scale's reference (`dB re 1 count²/Hz`,
+ * the engine's PSD of counts) at the top right. Each on a plate of the panel
+ * colour, so it reads over any colormap.
+ */
+function SpectroAxis({
+  grid,
+  top,
+  rowPx,
+  charPx,
+  labelPx,
+  locale,
+  showRef,
+}: {
+  grid: SpectroGrid
+  top: number
+  rowPx: number
+  charPx: number
+  labelPx: number
+  locale: Locale
+  showRef: boolean
+}) {
+  const t = (key: string) => translate(locale, key)
+  const title = t("wave.axis_frequency")
+  const { hasTitle, places, labelLeft, titleCentre } = spectroAxisLayout(
+    grid,
+    rowPx,
+    title,
+    charPx,
+    labelPx
+  )
+  return (
+    <>
+      {hasTitle ? (
+        // Turned a quarter about its own centre, which sits in the gutter
+        // left of the tick labels: one line (`labelPx`) wide, read bottom
+        // to top. A plain rotation, not a vertical writing mode, so the box
+        // is that wide in every engine and Chinese turns with the Latin.
+        <span
+          data-freq-title
+          className="pointer-events-none absolute z-[5] block rounded-[2px] bg-panel/70 px-1 text-micro leading-[1.3] whitespace-nowrap text-foreground"
+          style={{
+            left: titleCentre,
+            top: top + rowPx / 2,
+            transform: "translate(-50%, -50%) rotate(-90deg)",
+          }}
+        >
+          {title}
+        </span>
+      ) : null}
+      {places.map((place) => (
+        <span
+          key={`f-${place.text}`}
+          data-ui="label"
+          data-freq
+          className="pointer-events-none absolute z-[5] rounded-[2px] bg-panel/70 px-0.5 font-mono text-micro leading-[1.3] whitespace-nowrap text-foreground"
+          style={{
+            left: labelLeft,
+            top: top + place.top * rowPx,
+            transform: "translateY(-50%)",
+          }}
+        >
+          {place.text}
+        </span>
+      ))}
+      {showRef && grid.freqTicks.length > 0 && rowPx >= SPECTRO_REF_MIN_PX ? (
+        <span
+          data-spectro-ref
+          className="pointer-events-none absolute right-0.5 z-[5] rounded-[2px] bg-panel/70 px-0.5 font-mono text-micro leading-[1.3] whitespace-nowrap text-foreground"
+          style={{ top: top + 2 }}
+        >
+          {t("wave.spectro_db_ref")}
+        </span>
+      ) : null}
     </>
   )
 }

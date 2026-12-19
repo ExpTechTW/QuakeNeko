@@ -6,8 +6,6 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
-  AXIS_CHAR_PX,
-  AXIS_GAP_PX,
   BOX_MIN_PX,
   BOX_MIN_S,
   boxZoomRange,
@@ -23,7 +21,6 @@ import {
   rowLabel,
   rowParts,
   sampleValue,
-  timeAxisTicks,
 } from "./interact.ts"
 
 it("box-zooms a drag of at least half a second and 4 pixels, earlier time first", () => {
@@ -51,105 +48,6 @@ it("drops tick labels that would land on the previous one", () => {
   ]
   expect(keptTickLabels(tight)).toEqual([true, false, true])
   expect(keptTickLabels([{ x: 0, text: "" }])).toEqual([false])
-})
-
-/** `HH:MM:SS` labels every `step` seconds over `[0, span]`. */
-function clockTicks(span: number, step: number) {
-  const ticks = []
-  for (let t = 0; t <= span + 1e-9; t += step) {
-    ticks.push({ t, major: true, label: formatClock(t, 3 * 3600 + 43 * 60) })
-  }
-  return ticks
-}
-
-it("spaces time-axis labels by the width the mono glyphs really take", () => {
-  // SF Mono at 10 px advances 6.2 px; a 46.4 px estimate let labels touch.
-  expect(AXIS_CHAR_PX).toBeGreaterThanOrEqual(6.2)
-  // A 120 s recording labelled every 5 s, shown in a 5-minute window on a
-  // 1280 px screen's plot.
-  for (const plotWidth of [560, 700, 1340]) {
-    for (const span of [30, 60, 120, 300, 600, 1800, 3600, 7200, 21600]) {
-      const shown = timeAxisTicks(
-        clockTicks(span, span / 240),
-        { left: 0, span },
-        plotWidth
-      ).filter((tick) => tick.showLabel)
-      expect(shown.length).toBeGreaterThanOrEqual(2)
-      for (let i = 1; i < shown.length; i += 1) {
-        const before = shown[i - 1]
-        const after = shown[i]
-        if (!before || !after) {
-          continue
-        }
-        const gap =
-          ((after.at - before.at) / 100) * plotWidth -
-          before.label.length * AXIS_CHAR_PX
-        expect(gap).toBeGreaterThanOrEqual(AXIS_GAP_PX)
-      }
-      for (const tick of shown) {
-        expect(
-          (tick.at / 100) * plotWidth + 4 + tick.label.length * AXIS_CHAR_PX
-        ).toBeLessThanOrEqual(plotWidth)
-      }
-    }
-  }
-})
-
-it("spaces time-axis labels for the density's text size", () => {
-  // Spacious draws the axis at 12 px: 1.2 × the compact glyph width.
-  const charPx = (AXIS_CHAR_PX * 12) / 10
-  const ticks = clockTicks(600, 15)
-  const compact = timeAxisTicks(ticks, { left: 0, span: 600 }, 700)
-  const spacious = timeAxisTicks(ticks, { left: 0, span: 600 }, 700, charPx)
-  const shown = (list: typeof compact) => list.filter((t) => t.showLabel)
-  expect(shown(spacious).length).toBeLessThan(shown(compact).length)
-  expect(shown(spacious).length).toBeGreaterThanOrEqual(2)
-  const kept = shown(spacious)
-  for (let i = 1; i < kept.length; i += 1) {
-    const gap =
-      ((kept[i]!.at - kept[i - 1]!.at) / 100) * 700 -
-      kept[i - 1]!.label.length * charPx
-    expect(gap).toBeGreaterThanOrEqual(AXIS_GAP_PX)
-  }
-  // The default is the compact width.
-  expect(
-    timeAxisTicks(ticks, { left: 0, span: 600 }, 700, AXIS_CHAR_PX)
-  ).toEqual(compact)
-})
-
-it("keeps every label the engine spaced for the plot, and every tick line", () => {
-  // The engine leaves at least 7 px per character plus 18 px between labels.
-  const ticks = clockTicks(300, 60)
-  const placed = timeAxisTicks(ticks, { left: 0, span: 300 }, 600)
-  expect(placed.map((tick) => tick.at)).toEqual([0, 20, 40, 60, 80, 100])
-  expect(placed.map((tick) => tick.showLabel)).toEqual([
-    true,
-    true,
-    true,
-    true,
-    true,
-    false,
-  ])
-  expect(placed[1]?.label).toBe("03:44:00")
-  // Minor ticks have no label; ticks outside the view are dropped.
-  const minor = timeAxisTicks(
-    [
-      { t: -5, major: true, label: "early" },
-      { t: 10, major: false, label: null },
-      { t: 400, major: true, label: "late" },
-    ],
-    { left: 0, span: 300 },
-    600
-  )
-  expect(minor).toEqual([
-    { t: 10, major: false, at: (10 / 300) * 100, label: "", showLabel: false },
-  ])
-  expect(timeAxisTicks(ticks, { left: 0, span: 0 }, 600)).toEqual([])
-  expect(
-    timeAxisTicks(ticks, { left: 0, span: 300 }, 0).some(
-      (tick) => tick.showLabel
-    )
-  ).toBe(false)
 })
 
 it("labels a channel on one line", () => {
@@ -247,36 +145,31 @@ it("lays out the station's picks and the row's arrivals that fall inside the vie
       phase: "S",
       time: 1000,
       leftPercent: 0,
-      showLabel: true,
     },
     {
       kind: "arrival",
       phase: "P",
       time: 1050.5,
       leftPercent: 50.5,
-      showLabel: false,
     },
     {
       kind: "arrival",
       phase: "P",
       time: 1051,
       leftPercent: 51,
-      showLabel: false,
     },
-    // Only the current event's picks hide an arrival's label.
+    // Every arrival keeps its label, beside a pick of its phase too.
     {
       kind: "arrival",
       phase: "S",
       time: 1060,
       leftPercent: 60,
-      showLabel: true,
     },
     {
       kind: "arrival",
       phase: "P",
       time: 1099.5,
       leftPercent: 99.5,
-      showLabel: true,
     },
   ])
   expect(markerLayout(markedRow([], []), [p1], { left: 0, span: 0 })).toEqual(

@@ -137,7 +137,7 @@ export function DisplaySettingsSection({
                 </span>
                 <span
                   aria-hidden
-                  className="h-2.5 w-full rounded-[2px] border border-white/15"
+                  className="h-2.5 w-full rounded-[2px] border border-foreground/15"
                   style={{
                     backgroundImage: spectroGradient(palette, "to right"),
                   }}

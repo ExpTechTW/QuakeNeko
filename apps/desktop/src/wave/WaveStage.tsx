@@ -19,6 +19,7 @@ import { fill } from "@/i18n/index.ts"
 import { useRootPx } from "@/lib/density.ts"
 import { visibleInterval } from "@/lib/visibility.ts"
 import { useSection } from "@/state/config.ts"
+import { filterChipText } from "@/state/filters.ts"
 import { useChannelPrefs, usePrefsActions } from "@/state/prefs.ts"
 import {
   useActions,
@@ -48,10 +49,8 @@ import {
   boxZoomRange,
   captionFits,
   coverageCaption,
-  formatScale,
   HIT_PX,
   polarityOf,
-  timeAxisTicks,
   type CoverageCaption,
 } from "./interact.ts"
 import { POPUP, POSITIONER } from "./menu.ts"
@@ -68,7 +67,13 @@ import {
 import { PickMenu, type PickMenuTarget } from "./PickMenu.tsx"
 import { RowContextMenu, type RowMenuTarget } from "./RowContextMenu.tsx"
 import { RowLabel, type RowLabelActions } from "./RowLabel.tsx"
-import { CrosshairLayer, ReadOverlay, RowOverlay } from "./RowOverlays.tsx"
+import { rowMeta, scaleOwnLine } from "./rowAxis.ts"
+import {
+  CrosshairLayer,
+  PlotGrid,
+  ReadOverlay,
+  RowOverlay,
+} from "./RowOverlays.tsx"
 import {
   clampRowHeightPx,
   evaluateChannelStatus,
@@ -83,7 +88,13 @@ import {
   type ChannelHealthStatus,
   type ChannelStatusEvaluation,
 } from "./rows.ts"
-import { rememberSpectro, spectroCell, type SpectroCopy } from "./spectro.ts"
+import {
+  colourBarLines,
+  rememberSpectro,
+  spectroAxisLayout,
+  spectroCell,
+  type SpectroCopy,
+} from "./spectro.ts"
 import {
   CAPTION_KEY,
   edgesOf,
@@ -93,6 +104,7 @@ import {
   stationCoords,
   tipStyle,
 } from "./stageGeometry.ts"
+import { timeStrip } from "./timeStrip.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { xyReadout } from "./XyChrome.tsx"
 
@@ -198,6 +210,7 @@ export function WaveStage({
   const events = useEventActions()
   const { frame, arrivedAt } = useWaveFrame()
   const timeWindow = useWorkspace((state) => state.window)
+  const filter = useWorkspace((state) => state.filter)
   const storeRows = useWorkspace((state) => state.rows)
   const selection = useWorkspace((state) => state.selection)
   const armed = useWorkspace((state) => state.armed)
@@ -357,7 +370,12 @@ export function WaveStage({
   // The density's row minimum (`--row-min`) and time-axis text size
   // (`--ui-font-micro`): the rows lay out again when the density changes.
   const rowMinPx = useRootPx("--row-min", ROW_MIN_PX)
-  const axisCharPx = (AXIS_CHAR_PX * useRootPx("--ui-font-micro", 10)) / 10
+  const microPx = useRootPx("--ui-font-micro", 10)
+  const uiFontPx = useRootPx("--ui-font", 12)
+  const axisCharPx = (AXIS_CHAR_PX * microPx) / 10
+  /** One micro label's line (`leading-[1.3]`), for the plot's labels. */
+  const labelPx = Math.ceil(microPx * 1.3)
+  const dpr = window.devicePixelRatio || 1
   const count = frame?.rows.length ?? 0
   const layout = rowLayout(count, viewportPx, {
     minPx: rowMinPx,
@@ -1184,6 +1202,36 @@ export function WaveStage({
     }
   })
 
+  // The time axis (docs/CHARTS.md 2.3): gridlines through the rows at its
+  // major ticks, clocks and the zone under the plot, the date below them.
+  const strip = frame
+    ? timeStrip(frame.ticks, edges, plotWidth, {
+        offsetSeconds,
+        charPx: axisCharPx,
+      })
+    : null
+  const gridXs = (strip?.lines ?? []).flatMap((line) =>
+    line.major ? [line.x] : []
+  )
+  // The filter the plot is drawn with, at its top left; right of the
+  // frequency axis when the row at the top is a spectrogram.
+  const chipText = filterChipText(
+    filter,
+    t,
+    manualMode || timeWindow.kind === "fixed"
+  )
+  const topRow = frame?.rows[range.first]
+  const chipLeft =
+    topRow?.mode === "spectrogram" && topRow.grid
+      ? spectroAxisLayout(
+          topRow.grid,
+          rowPx,
+          t("wave.axis_frequency"),
+          axisCharPx,
+          labelPx
+        ).width + 2
+      : 4
+
   const menuNslc = menu?.kind === "row" ? menu.nslc : null
   const menuIndex = menuNslc
     ? storeRows.findIndex((row) => row.nslc === menuNslc)
@@ -1240,12 +1288,7 @@ export function WaveStage({
                 className="relative w-(--label-col) shrink-0 border-r"
               >
                 {frame?.rows.map((row, index) => {
-                  const timeRow =
-                    row.mode === "columns" || row.mode === "polyline"
-                  const half = Math.abs(row.yMax - row.yMin) / 2
-                  const meta = timeRow
-                    ? `${rateText(row.rate)} Hz · ±${formatScale(half)}`
-                    : `${rateText(row.rate)} Hz`
+                  const meta = rowMeta(row, t("status.counts"))
                   const read = reads[index] ?? null
                   const failed = read?.state === "failed"
                   const stationKey = stationOf(row.label)
@@ -1317,7 +1360,10 @@ export function WaveStage({
                       errorTip={failed && read.error ? read.error : null}
                       failed={failed}
                       spinner={read?.spinner === true}
-                      meta={meta}
+                      scale={meta.scale}
+                      meta={meta.rate}
+                      metaTip={meta.text}
+                      scaleLine={scaleOwnLine(rowPx, uiFontPx, microPx)}
                       customWinS={
                         row.mode === "spectrogram"
                           ? channelSpectroWindowS[row.label]
@@ -1331,6 +1377,8 @@ export function WaveStage({
                       issues={statusEval.issues.join(",")}
                       indicatorTip={indicatorTip}
                       kind={kindOf.get(row.label) ?? "wave"}
+                      drawnSpectro={row.mode === "spectrogram"}
+                      barLines={colourBarLines(rowPx, microPx)}
                       rate={row.rate}
                       autoMin={row.grid?.dbMin ?? Number.NaN}
                       autoMax={row.grid?.dbMax ?? Number.NaN}
@@ -1391,6 +1439,16 @@ export function WaveStage({
                   }
                 }}
               >
+                {frame ? (
+                  <PlotGrid
+                    rows={frame.rows}
+                    first={range.first}
+                    last={range.last}
+                    rowPx={rowPx}
+                    xs={gridXs}
+                    dpr={dpr}
+                  />
+                ) : null}
                 <div className="sticky top-0" style={{ height: viewportPx }}>
                   <WaveCanvas
                     frame={frame}
@@ -1408,6 +1466,20 @@ export function WaveStage({
                     }}
                     onWidth={onWidth}
                   />
+                  {frame && frame.rows.length > 0 ? (
+                    <span
+                      data-filter-chip={filter.kind}
+                      className={cn(
+                        "pointer-events-none absolute top-0.5 max-w-[calc(100%-8px)] truncate rounded-[2px] border border-border bg-panel/85 px-1 text-micro leading-[1.3] whitespace-nowrap",
+                        filter.kind === "none"
+                          ? "text-muted-foreground"
+                          : "text-foreground"
+                      )}
+                      style={{ left: chipLeft }}
+                    >
+                      {chipText}
+                    </span>
+                  ) : null}
                 </div>
                 {rowDrag?.active &&
                 rowDrag.targetIndex !== rowDrag.fromIndex ? (
@@ -1471,6 +1543,9 @@ export function WaveStage({
                             preview={preview}
                             stale={stale}
                             locale={locale}
+                            charPx={axisCharPx}
+                            labelPx={labelPx}
+                            dpr={dpr}
                             stopped={
                               stopped === null
                                 ? null
@@ -1632,35 +1707,54 @@ export function WaveStage({
           </ContextMenu.Positioner>
         </ContextMenu.Portal>
       </ContextMenu.Root>
-      <div className="flex h-5 shrink-0 border-t">
+      <div data-time-axis className="flex shrink-0 border-t">
         <div className="w-(--label-col) shrink-0 border-r" />
         <div
-          className="pointer-events-none relative h-full"
+          className="pointer-events-none relative h-[calc(2.6em+4px)] text-micro"
           style={{ width: plotWidth }}
         >
-          {(frame
-            ? timeAxisTicks(frame.ticks, edges, plotWidth, axisCharPx)
-            : []
-          ).map((tick) => (
+          {(strip?.lines ?? []).map((line) => (
             <div
-              key={`${tick.t}-${tick.major ? "m" : "n"}`}
-              className={
-                tick.major
-                  ? "absolute top-0 h-full border-l border-foreground/30"
-                  : "absolute top-0 h-full border-l border-foreground/10"
-              }
-              style={{ left: `${tick.at}%` }}
+              key={`${line.t}-${line.major ? "m" : "n"}`}
+              className={cn(
+                "absolute top-0 w-px",
+                line.major
+                  ? "h-[3px] bg-chart-axis"
+                  : "h-[2px] bg-chart-axis/60"
+              )}
+              style={{ left: line.x }}
+            />
+          ))}
+          {(strip?.clocks ?? []).map((label) => (
+            <span
+              key={`c-${label.x}-${label.text}`}
+              data-ui="label"
+              data-tick
+              className="absolute top-[3px] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+              style={{ left: label.left }}
             >
-              {tick.showLabel ? (
-                <span
-                  data-ui="label"
-                  data-tick
-                  className="absolute top-0 left-1 font-mono text-micro leading-5 whitespace-nowrap text-muted-foreground"
-                >
-                  {tick.label}
-                </span>
-              ) : null}
-            </div>
+              {label.text}
+            </span>
+          ))}
+          {strip ? (
+            <span
+              data-ui="label"
+              data-time-zone
+              className="absolute top-[3px] right-0 font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+            >
+              {strip.zone}
+            </span>
+          ) : null}
+          {(strip?.dates ?? []).map((label) => (
+            <span
+              key={`d-${label.x}-${label.text}`}
+              data-ui="label"
+              data-tick-date
+              className="absolute top-[calc(1.3em+3px)] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+              style={{ left: label.left }}
+            >
+              {label.text}
+            </span>
           ))}
         </div>
       </div>

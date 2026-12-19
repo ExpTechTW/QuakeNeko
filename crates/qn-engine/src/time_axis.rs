@@ -508,6 +508,10 @@ pub struct TickConfig {
     pub label_gap_px: f32,
     /// Label ticks at local midnight with the date instead of `00:00`.
     pub date_at_midnight: bool,
+    /// Label minute and hour steps `HH:MM:SS` (docs/CHARTS.md 2.3) instead of
+    /// `HH:MM`; steps of a day and longer keep their dates.
+    #[serde(default)]
+    pub clock_seconds: bool,
 }
 
 impl Default for TickConfig {
@@ -520,6 +524,7 @@ impl Default for TickConfig {
             char_px: 7.0,
             label_gap_px: 18.0,
             date_at_midnight: true,
+            clock_seconds: false,
         }
     }
 }
@@ -774,7 +779,9 @@ pub fn label_for(t: Epoch, step: TickStep, cfg: &TickConfig) -> String {
         TickStep::Months(_) => format!("{:04}-{:02}", c.year, c.month),
         TickStep::Seconds(s) if s >= DAY => date(),
         TickStep::Seconds(s) if cfg.date_at_midnight && midnight && s >= 1.0 => date(),
-        TickStep::Seconds(s) if s >= 60.0 => format!("{:02}:{:02}", c.hour, c.minute),
+        TickStep::Seconds(s) if s >= 60.0 && !cfg.clock_seconds => {
+            format!("{:02}:{:02}", c.hour, c.minute)
+        }
         TickStep::Seconds(_) => c.time(),
     }
 }
@@ -1138,6 +1145,39 @@ mod tests {
         };
         let ts = time_ticks(&view(t0, t0 + 6.0 * 3600.0), 800.0, &cfg);
         assert_eq!(majors(&ts)[0].1, "00:00");
+    }
+
+    #[test]
+    fn clock_seconds_labels_every_step_below_a_day_hh_mm_ss() {
+        // 2026-11-07 15:30 UTC == 23:30 at UTC+8.
+        let t0 = from_ymdhms(2026, 11, 7, 15, 30, 0.0);
+        let cfg = TickConfig {
+            tz: DisplayTz::fixed(8 * 3600),
+            date_at_midnight: false,
+            clock_seconds: true,
+            ..Default::default()
+        };
+        let ts = time_ticks(&view(t0, t0 + 6.0 * 3600.0), 800.0, &cfg);
+        assert_eq!(ts.major, TickStep::Seconds(3600.0));
+        let m = majors(&ts);
+        // Midnight is a clock like any other: the page writes the date apart.
+        assert_eq!(m[0].1, "00:00:00");
+        assert_eq!(m[1].1, "01:00:00");
+        // The wider label still fits its step: 8 characters and the gap.
+        assert!(m.len() >= 2);
+        let ts = time_ticks(&view(t0, t0 + 1800.0), 800.0, &cfg);
+        assert!(matches!(ts.major, TickStep::Seconds(s) if s >= 60.0));
+        assert!(
+            majors(&ts)
+                .iter()
+                .all(|(_, l)| l.len() == 8 && l.ends_with(":00"))
+        );
+        // Sub-second steps keep their decimals; day steps keep their dates.
+        let ts = time_ticks(&view(t0, t0 + 1.0), 1500.0, &cfg);
+        assert!(majors(&ts).iter().all(|(_, l)| l.contains('.')));
+        let ts = time_ticks(&view(t0, t0 + 10.0 * DAY), 900.0, &cfg);
+        assert_eq!(ts.major, TickStep::Seconds(DAY));
+        assert_eq!(majors(&ts)[0].1, "11-08");
     }
 
     #[test]

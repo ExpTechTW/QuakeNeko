@@ -755,7 +755,7 @@ for (const locale of ["en", "ja"] as const) {
     expect(fit?.inside).toBe(true)
     // The tooltip has the reason and the rate the line may not show.
     expect(fit?.title).toContain(locale === "en" ? "no coords" : "座標なし")
-    expect(fit?.title).toMatch(/20 Hz · ±\d+(\.\d)?k/)
+    expect(fit?.title).toMatch(/±\d+(\.\d)?k counts · 20 Hz/)
     await assertWaveLayout(page)
   })
 }

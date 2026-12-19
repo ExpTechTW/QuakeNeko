@@ -50,13 +50,15 @@ export interface PlotRenderer {
 
 /**
  * The plot's colours, from the page's tokens (`src/index.css`) in the theme
- * the page shows: `--trace` the waveform, `--border` the grid and dividers,
- * and the coverage behind the traces (`--danger` a failed read,
- * `--dim` a gap, `--muted-foreground` the loading hatch).
+ * the page shows: `--trace` the waveform (the helicorder alternates it with
+ * `--trace-alt` line by line), `--border` the grid and dividers, and the
+ * coverage behind the traces (`--danger` a failed read, `--dim` a gap,
+ * `--muted-foreground` the loading hatch).
  */
 export interface PlotInk {
   theme: ThemeName
   trace: Rgba
+  traceAlt: Rgba
   border: Rgba
   failed: Rgba
   gap: Rgba
@@ -79,6 +81,7 @@ export function plotInk(): PlotInk {
   const next: PlotInk = {
     theme,
     trace: tokenRgba(theme, "--trace"),
+    traceAlt: tokenRgba(theme, "--trace-alt"),
     border: tokenRgba(theme, "--border"),
     failed: tokenRgba(theme, "--danger"),
     gap: tokenRgba(theme, "--dim"),
@@ -86,6 +89,14 @@ export function plotInk(): PlotInk {
   }
   inks.set(theme, next)
   return next
+}
+
+/**
+ * A helicorder line's ink: `--trace` on even lines, `--trace-alt` on odd
+ * ones (docs/CHARTS.md 1.2), so neighbouring lines that overlap stay apart.
+ */
+export function heliLineInk(ink: PlotInk, line: number): Rgba {
+  return line % 2 === 1 ? ink.traceAlt : ink.trace
 }
 
 export function rgbaToCss(color: Rgba, alphaScale = 1): string {

@@ -390,11 +390,12 @@ function SpectroDbSliders({
       <div className="flex flex-col gap-1">
         <span
           aria-hidden
-          className="h-2.5 w-full rounded-[2px] border border-white/15"
+          className="h-2.5 w-full rounded-[2px] border border-foreground/15"
           style={{ backgroundImage: spectroGradient(palette, "to right") }}
         />
-        <div className="flex justify-between font-mono text-micro text-muted-foreground tabular-nums">
+        <div className="flex justify-between gap-2 font-mono text-micro text-muted-foreground tabular-nums">
           <span>{roundedMin} dB</span>
+          <span className="min-w-0 truncate">{t("wave.spectro_db_ref")}</span>
           <span>{roundedMax} dB</span>
         </div>
       </div>
@@ -1103,7 +1104,9 @@ export function LiveSpectroDbEditor() {
 
 /**
  * Unified per-channel settings popover anchored to each row in the left channel
- * gutter. On spectrogram rows the trigger is the compact vertical dB color bar;
+ * gutter. On spectrogram rows the trigger is the compact vertical dB color bar
+ * (the row's legend: it shows while the row is drawn as a spectrogram, from
+ * the frame, as well as when the channel's view type is one);
  * on other row kinds an invisible anchor lets the row context menu ("通道設定…")
  * open the exact same unified panel right beside the row. Memoised: the wave
  * stage renders up to 10 times a second while live, and its row labels hand
@@ -1113,6 +1116,8 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
   nslc,
   label,
   kind,
+  drawnSpectro = false,
+  barLines = 3,
   rowCount,
   rate,
   autoMin,
@@ -1129,6 +1134,10 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
   nslc: string
   label: string
   kind: RowKind
+  /** The frame draws this row as a spectrogram (before or after `kind` says so). */
+  drawnSpectro?: boolean
+  /** Micro lines the colour bar has room for (`colourBarLines`). */
+  barLines?: number
   rowCount: number
   rate: number
   autoMin: number
@@ -1174,7 +1183,10 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
     })
   }
 
-  const isSpectro = kind === "spectrogram"
+  // The colour bar is the legend of what the row shows: the frame's
+  // spectrogram keeps it, and its settings, even while the view type the
+  // engine has not drawn yet says otherwise.
+  const isSpectro = kind === "spectrogram" || drawnSpectro
   const effectiveDb = customRange ?? globalRange
   const { dbMin, dbMax } = resolveSpectroDb(autoMin, autoMax, effectiveDb)
   const hasMinMax = Number.isFinite(dbMin) && Number.isFinite(dbMax)
@@ -1201,33 +1213,42 @@ export const ChannelSettingsPopover = memo(function ChannelSettingsPopover({
           data-channel-spectro-db={nslc}
           data-custom={hasAnyOverride ? "true" : "false"}
           aria-label={fill(t("wave.channel_settings_tip"), { channel: label })}
-          title={fill(t("wave.channel_settings_tip"), { channel: label })}
+          title={`${t("wave.spectro_db_ref")}: ${hasMinMax ? fill(t("wave.spectro_db_range"), { min: String(Math.round(dbMin)), max: String(Math.round(dbMax)) }) : "—"}\n${fill(t("wave.channel_settings_tip"), { channel: label })}`}
           onClick={(ev) => ev.stopPropagation()}
           onDoubleClick={(ev) => ev.stopPropagation()}
           className={cn(
-            "my-[3px] flex h-[calc(100%-6px)] shrink-0 cursor-pointer items-stretch gap-1 rounded-[2px] px-0.5 py-0.5 transition-colors outline-none hover:bg-panel/70",
+            // 3 px above, 6 px below: clear of the row's 5 px height handle.
+            "mt-[3px] mb-[6px] flex h-[calc(100%-9px)] shrink-0 cursor-pointer items-stretch gap-1 rounded-[2px] px-0.5 py-0.5 transition-colors outline-none hover:bg-panel/70",
             FOCUS_RING
           )}
         >
+          {/* As many of top, unit and bottom as the row has room for
+              (`barLines`); the reference is in the title and on the plot. */}
           <span
             className={cn(
               "flex flex-col items-end justify-between text-right font-mono text-micro leading-none tabular-nums",
-              hasAnyOverride ? "text-accent/90" : "text-muted-foreground"
+              hasAnyOverride ? "text-accent/90" : "text-muted-foreground",
+              barLines < 2 && "hidden"
             )}
           >
-            <span>{hasMinMax ? Math.round(dbMax) : "—"}</span>
-            {hasAnyOverride ? (
-              <span
-                data-spectro-solo-badge
-                aria-label={t("wave.spectro_db_solo_badge")}
-                className="size-1.5 rounded-full bg-accent"
-              />
+            <span data-spectro-max>{hasMinMax ? Math.round(dbMax) : "—"}</span>
+            {barLines >= 3 || hasAnyOverride ? (
+              <span className="flex items-center gap-0.5">
+                {hasAnyOverride ? (
+                  <span
+                    data-spectro-solo-badge
+                    aria-label={t("wave.spectro_db_solo_badge")}
+                    className="size-1.5 rounded-full bg-accent"
+                  />
+                ) : null}
+                {barLines >= 3 ? <span data-spectro-unit>dB</span> : null}
+              </span>
             ) : null}
-            <span>{hasMinMax ? Math.round(dbMin) : "—"}</span>
+            <span data-spectro-min>{hasMinMax ? Math.round(dbMin) : "—"}</span>
           </span>
           <span
             aria-hidden
-            className="w-1.5 rounded-[1px] border border-white/20"
+            className="w-1.5 rounded-[1px] border border-foreground/20"
             style={{
               backgroundImage: spectroGradient(palette, "to bottom"),
             }}

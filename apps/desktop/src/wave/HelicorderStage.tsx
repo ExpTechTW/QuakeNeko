@@ -16,9 +16,11 @@ import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { HELICORDER_ID, type RowKind, type Station } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { fill } from "@/i18n/index.ts"
+import { useRootPx } from "@/lib/density.ts"
 import { visibleInterval } from "@/lib/visibility.ts"
 import { MENU_ITEM, MENU_LABEL, MENU_POPUP } from "@/shell/menu.ts"
 import { useSection } from "@/state/config.ts"
+import { filterChipText } from "@/state/filters.ts"
 import { getKeybindingOverrides, matchesBinding } from "@/state/keybindings.ts"
 import { useChannelPrefs } from "@/state/prefs.ts"
 import {
@@ -42,18 +44,23 @@ import {
 } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { FilterControl } from "./FilterControl.tsx"
+import { AXIS_CHAR_PX } from "./interact.ts"
 import { VIEW_KINDS } from "./rows.ts"
+import { labelWidthPx, resolveSpectroDb } from "./spectro.ts"
 import { SpectroDbControl } from "./SpectroDbControl.tsx"
+import { gridBackground } from "./timeStrip.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { XyChrome } from "./XyChrome.tsx"
 import {
   bandSegments,
   channelText,
   heliChannel,
+  heliHeader,
   heliSpanSeconds,
   labelStep,
   lineCount,
   markAt,
+  minuteAxis,
   nowOffset,
   pointerTime,
   scrollEnd,
@@ -135,6 +142,8 @@ export const HelicorderStage = memo(function HelicorderStage({
   const { frame, arrivedAt } = useHeliFrame()
   const [width, setWidth] = useState({ device: 0, css: 0 })
   const [plotHeight, setPlotHeight] = useState(0)
+  const microPx = useRootPx("--ui-font-micro", 10)
+  const axisCharPx = (AXIS_CHAR_PX * microPx) / 10
   const plotRef = useRef<HTMLDivElement>(null)
   const nowRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<{
@@ -387,6 +396,35 @@ export const HelicorderStage = memo(function HelicorderStage({
       : null
   const step = labelStep(rowCount > 0 ? plotHeight / rowCount : 0)
   const rowPct = rowCount > 0 ? 100 / rowCount : 0
+  // The minute axis (docs/CHARTS.md 2.3): gridlines down the lines at its
+  // major ticks, labels through the collision filter, its title at the end.
+  const minutesTitle = t("heli.axis_minutes")
+  const axis = minuteAxis(frame?.ticks ?? [], lineS, width.css, {
+    charPx: axisCharPx,
+    reservePx: labelWidthPx(minutesTitle, axisCharPx),
+  })
+  const grid =
+    !isXy && !isSpectro
+      ? gridBackground(
+          axis.lines.flatMap((line) => (line.major ? [line.x] : [])),
+          "var(--chart-grid)",
+          window.devicePixelRatio || 1
+        )
+      : null
+  const spectroGrid = isSpectro ? frame?.rows[0]?.grid : undefined
+  const spectroRange = spectroGrid
+    ? resolveSpectroDb(spectroGrid.dbMin, spectroGrid.dbMax, effectiveSpectroDb)
+    : null
+  const header = heliHeader(t, {
+    kind: heli.kind,
+    half: layout && layout.half > 0 ? layout.half : null,
+    db: spectroRange
+      ? { min: spectroRange.dbMin, max: spectroRange.dbMax }
+      : null,
+    lineS: lineS > 0 ? lineS : heli.line_s,
+    offsetSeconds,
+    filter: filterChipText(heli.filter, t, heli.end !== null),
+  })
   const rowNslcs = useMemo(() => rows.map((row) => row.nslc), [rows])
   const pickChannel = useCallback(
     (nslc: string) => actions.setHeli({ nslc, follow: false }),
@@ -518,6 +556,16 @@ export const HelicorderStage = memo(function HelicorderStage({
         <div className="min-w-0 flex-1" />
         {toolbarEnd}
       </div>
+      {channelKey !== null && !isXy ? (
+        <div
+          data-heli-header
+          className="flex h-[1.7em] shrink-0 items-center border-b px-2 text-micro whitespace-nowrap text-muted-foreground"
+        >
+          <span data-ui="label" className="min-w-0 truncate">
+            {header.join(" · ")}
+          </span>
+        </div>
+      ) : null}
       {channelKey === null ? (
         <div className="flex min-h-0 flex-1 items-center justify-center">
           <p data-heli-empty className="text-muted-foreground">
@@ -527,7 +575,7 @@ export const HelicorderStage = memo(function HelicorderStage({
       ) : (
         <div className="flex min-h-0 flex-1">
           {!isXy ? (
-            <div className="relative w-[84px] shrink-0 border-r">
+            <div className="relative w-(--label-col) shrink-0 border-r">
               {frame && plotHeight > 0
                 ? frame.rows.map((row, index) => {
                     if (index % step !== 0) {
@@ -620,6 +668,14 @@ export const HelicorderStage = memo(function HelicorderStage({
                 }
               }}
             >
+              {grid ? (
+                <div
+                  data-heli-grid
+                  aria-hidden
+                  className="pointer-events-none absolute inset-0"
+                  style={grid}
+                />
+              ) : null}
               <WaveCanvas
                 mode="helicorder"
                 frame={frame}
@@ -715,37 +771,42 @@ export const HelicorderStage = memo(function HelicorderStage({
               ) : null}
             </div>
             {!isXy ? (
-              <div className="relative h-[20px] shrink-0">
-                {layout && layout.lineS > 0
-                  ? frame?.ticks.map((tick) => {
-                      const at = (tick.t / layout.lineS) * 100
-                      if (at < 0 || at > 100) {
-                        return null
-                      }
-                      return (
-                        <div
-                          key={`${tick.t}-${tick.major ? "m" : "n"}`}
-                          className={cn(
-                            "absolute top-0 h-full border-l",
-                            tick.major
-                              ? "border-foreground/30"
-                              : "border-foreground/10"
-                          )}
-                          style={{ left: `${at}%` }}
-                        >
-                          {tick.label && at <= 97 ? (
-                            <span
-                              data-ui="label"
-                              data-tick
-                              className="absolute top-0 left-1 font-mono text-micro leading-5 whitespace-nowrap text-muted-foreground"
-                            >
-                              {tick.label}
-                            </span>
-                          ) : null}
-                        </div>
-                      )
-                    })
-                  : null}
+              <div
+                data-heli-axis
+                className="pointer-events-none relative h-[calc(1.3em+5px)] shrink-0 text-micro"
+              >
+                {axis.lines.map((line) => (
+                  <div
+                    key={`${line.t}-${line.major ? "m" : "n"}`}
+                    className={cn(
+                      "absolute top-0 w-px",
+                      line.major
+                        ? "h-[3px] bg-chart-axis"
+                        : "h-[2px] bg-chart-axis/60"
+                    )}
+                    style={{ left: line.x }}
+                  />
+                ))}
+                {axis.labels.map((label) => (
+                  <span
+                    key={`${label.x}-${label.text}`}
+                    data-ui="label"
+                    data-tick
+                    className="absolute top-[3px] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+                    style={{ left: label.left }}
+                  >
+                    {label.text}
+                  </span>
+                ))}
+                {layout && layout.lineS > 0 ? (
+                  <span
+                    data-ui="label"
+                    data-heli-axis-title
+                    className="absolute top-[3px] right-0 leading-[1.3] whitespace-nowrap text-muted-foreground"
+                  >
+                    {minutesTitle}
+                  </span>
+                ) : null}
               </div>
             ) : null}
           </div>

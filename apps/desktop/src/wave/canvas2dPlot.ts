@@ -2,6 +2,7 @@ import type { Frame, Row } from "@/engine/frame.ts"
 import { coverageFloats, snapLeft } from "./geometry.ts"
 import { GrowFloats } from "./grow.ts"
 import {
+  heliLineInk,
   plotInk,
   rgbaToCss,
   spectroPaletteLut,
@@ -295,7 +296,6 @@ export class Canvas2dPlot implements PlotRenderer {
     const rowCss = cssH / rows
     const half = heli.half > 0 ? heli.half : 1
     const ink = plotInk()
-    const traceCss = rgbaToCss(ink.trace)
     const borderCss = rgbaToCss(ink.border)
     const hasSpectro = frame.rows[0]?.mode === "spectrogram"
 
@@ -327,7 +327,7 @@ export class Canvas2dPlot implements PlotRenderer {
         cssW,
         index * rowCss,
         rowCss,
-        traceCss,
+        rgbaToCss(heliLineInk(ink, index)),
         borderCss,
         { yMin: -half, yMax: half },
         palette,

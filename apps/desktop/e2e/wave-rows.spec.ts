@@ -192,7 +192,15 @@ test("row labels: station and channel, a second line with rate and scale, accent
 
   const meta = row.locator("[data-row-meta]")
   await expect(meta).toBeVisible()
-  await expect(meta).toHaveText(/^20 Hz · ±\d+(\.\d)?k$/)
+  await expect(meta).toHaveText("20 Hz")
+  // The scale always shows with its unit (docs/CHARTS.md 2.2): on a line of
+  // its own in a row this tall, whole.
+  const scale = row.locator("[data-row-scale]")
+  await expect(scale).toBeVisible()
+  await expect(scale).toHaveText(/^±\d+(\.\d)?k counts$/)
+  expect(
+    await scale.evaluate((el) => el.scrollWidth - el.clientWidth)
+  ).toBeLessThanOrEqual(0)
   await row.hover()
   await expect(row.locator("[data-row-remove]")).toHaveCount(0)
   await page.mouse.move(5, 5)

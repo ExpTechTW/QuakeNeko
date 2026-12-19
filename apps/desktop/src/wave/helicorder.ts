@@ -1,5 +1,10 @@
-import type { Nslc, Station, TimeWindow } from "@/engine/client.ts"
+import type { Nslc, RowKind, Station, TimeWindow } from "@/engine/client.ts"
+import type { Tick } from "@/engine/frame.ts"
+import { zoneLabel } from "@/event/format.ts"
+import { fill } from "@/i18n/fill.ts"
+import { placeHorizontal, TICK_GAP_PX, type PlacedX } from "@/lib/chartAxis.ts"
 import { fixedAt, toNslc } from "@/state/workspace.ts"
+import { formatScale } from "./interact.ts"
 
 /** A helicorder click puts its time this far from the wave window's left edge. */
 export const WAVE_ANCHOR = 0.25
@@ -229,4 +234,104 @@ export function defaultChannel(stations: Station[]): Nslc | null {
     }
   }
   return first
+}
+
+/** A minute tick on the helicorder's axis: its offset in the line and x on the plot. */
+export interface MinuteLine {
+  t: number
+  major: boolean
+  /** CSS pixels from the plot's left edge. */
+  x: number
+}
+
+/**
+ * The helicorder's minute axis on a plot `plotWidth` CSS pixels wide: every
+ * tick of the line (`ticks[].t` in seconds from the line's start) as a line,
+ * and the labels kept by the one collision filter (`placeHorizontal`,
+ * docs/CHARTS.md 2.3), clear of the axis title that takes `reservePx` at the
+ * right end.
+ */
+export function minuteAxis(
+  ticks: readonly Tick[],
+  lineS: number,
+  plotWidth: number,
+  opts: { charPx: number; reservePx: number; gapPx?: number }
+): { lines: MinuteLine[]; labels: PlacedX[] } {
+  if (!(lineS > 0) || !(plotWidth > 0)) {
+    return { lines: [], labels: [] }
+  }
+  const lines: MinuteLine[] = []
+  const items: { x: number; text: string }[] = []
+  for (const tick of ticks) {
+    const x = (tick.t / lineS) * plotWidth
+    if (!Number.isFinite(x) || x < -0.5 || x > plotWidth + 0.5) {
+      continue
+    }
+    lines.push({ t: tick.t, major: tick.major, x })
+    if (tick.major && tick.label) {
+      items.push({ x, text: tick.label })
+    }
+  }
+  lines.sort((a, b) => a.x - b.x)
+  items.sort((a, b) => a.x - b.x)
+  const gapPx = opts.gapPx ?? TICK_GAP_PX
+  return {
+    lines,
+    labels: placeHorizontal(items, {
+      left: 0,
+      right: plotWidth - opts.reservePx - gapPx,
+      charPx: opts.charPx,
+      gapPx,
+    }),
+  }
+}
+
+/**
+ * The helicorder's metadata line (docs/CHARTS.md 2.1), the parts that are
+ * known: the amplitude of a line with its unit and where traces are clipped
+ * (the engine draws `±half` across one line and clips at three lines), or a
+ * spectrogram's colour scale with its reference; the line period; the zone;
+ * the filter.
+ */
+export function heliHeader(
+  t: (key: string) => string,
+  input: {
+    kind: RowKind
+    /** `helicorder.half`, in counts; null before a frame. */
+    half: number | null
+    /** A spectrogram's dB range; null when unknown. */
+    db: { min: number; max: number } | null
+    lineS: number
+    offsetSeconds: number
+    filter: string
+  }
+): string[] {
+  const parts: string[] = []
+  if (input.kind === "wave" && input.half !== null && input.half > 0) {
+    parts.push(
+      fill(t("heli.header_amplitude"), {
+        half: formatScale(input.half),
+        unit: t("status.counts"),
+        clip: formatScale(3 * input.half),
+      })
+    )
+  }
+  if (input.kind === "spectrogram") {
+    const range =
+      input.db && Number.isFinite(input.db.min) && Number.isFinite(input.db.max)
+        ? ` ${fill(t("wave.spectro_db_range"), {
+            min: String(Math.round(input.db.min)),
+            max: String(Math.round(input.db.max)),
+          })}`
+        : ""
+    parts.push(`${t("wave.spectro_db_ref")}${range}`)
+  }
+  if (input.lineS > 0) {
+    parts.push(fill(t("heli.header_line"), { n: String(input.lineS / 60) }))
+  }
+  parts.push(zoneLabel(input.offsetSeconds))
+  if (input.filter !== "") {
+    parts.push(input.filter)
+  }
+  return parts
 }

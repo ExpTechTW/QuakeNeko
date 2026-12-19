@@ -4,6 +4,7 @@ import { tokenRgba } from "@/lib/tokens.ts"
 import {
   clampSpectroGrid,
   evalSpectroColormap,
+  heliLineInk,
   plotInk,
   spectroPaletteLut,
 } from "./renderer.ts"
@@ -103,6 +104,7 @@ it("reads the plot's colours from the page tokens, one object per theme", () => 
   const ink = plotInk()
   expect(ink.theme).toBe("dark")
   expect(ink.trace).toEqual(tokenRgba("dark", "--trace"))
+  expect(ink.traceAlt).toEqual(tokenRgba("dark", "--trace-alt"))
   expect(ink.border).toEqual(tokenRgba("dark", "--border"))
   expect(ink.failed).toEqual(tokenRgba("dark", "--danger"))
   expect(ink.gap).toEqual(tokenRgba("dark", "--dim"))
@@ -113,4 +115,13 @@ it("reads the plot's colours from the page tokens, one object per theme", () => 
     expect(COVER_FS).toContain(`uniform vec3 ${name};`)
   }
   expect(COVER_FS).not.toMatch(/vec4\(\s*\d*\.\d+\s*,/)
+})
+
+it("alternates helicorder lines between --trace and --trace-alt", () => {
+  const ink = plotInk()
+  expect(heliLineInk(ink, 0)).toBe(ink.trace)
+  expect(heliLineInk(ink, 1)).toBe(ink.traceAlt)
+  expect(heliLineInk(ink, 46)).toBe(ink.trace)
+  expect(heliLineInk(ink, 47)).toBe(ink.traceAlt)
+  expect(ink.traceAlt).not.toEqual(ink.trace)
 })

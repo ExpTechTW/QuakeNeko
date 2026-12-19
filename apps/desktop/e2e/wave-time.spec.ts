@@ -718,12 +718,12 @@ function denseTicks(t0: number, span: number) {
     const sod = ((t % 86400) + 86400) % 86400
     const clock = `${pad(Math.floor(sod / 3600))}:${pad(Math.floor((sod % 3600) / 60))}`
     const seconds = sod % 60
+    // The wave pane's axis is always to the second (`HH:MM:SS`), and to the
+    // tenth below a 1 s step.
     const label =
-      step >= 60
-        ? clock
-        : step >= 1
-          ? `${clock}:${pad(Math.floor(seconds))}`
-          : `${clock}:${seconds.toFixed(1).padStart(4, "0")}`
+      step >= 1
+        ? `${clock}:${pad(Math.floor(seconds))}`
+        : `${clock}:${seconds.toFixed(1).padStart(4, "0")}`
     return { t, major: true, label }
   })
 }

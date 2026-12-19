@@ -501,11 +501,11 @@ test("several P picks on one station: owners, labels, solid or dashed, 45% for o
     marker(page, looseP.id, 0).locator("[data-pick-label]")
   ).not.toHaveCSS("background-color", grey)
 
-  // Theoretical arrivals are the current event's: one next to its P loses
-  // its label; one next to event #2's P keeps it.
+  // Theoretical arrivals are the current event's, and each keeps its label:
+  // the one next to its P as well as the one next to event #2's P.
   const arrivals = page.locator("[data-arrival]")
   await expect(arrivals).toHaveCount(2)
-  await expect(arrivals.nth(0)).toHaveText("")
+  await expect(arrivals.nth(0)).toHaveText("~P")
   await expect(arrivals.nth(1)).toHaveText("~P")
   await expect(arrivals.nth(0)).not.toHaveAttribute("data-owner")
   await expect(arrivals.nth(0)).toHaveCSS("border-left-style", "dashed")

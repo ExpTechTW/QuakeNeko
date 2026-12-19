@@ -3,15 +3,23 @@ import { expect, it } from "vitest"
 import type { Frame, Row } from "@/engine/frame.ts"
 import { FrameStore } from "@/state/provider.tsx"
 import {
+  colourBarLines,
   DEFAULT_SPECTRO_DB,
+  freqAxisWidthPx,
+  freqLabelLeftPx,
+  freqTitleCentrePx,
   freqTickPlaces,
+  freqTitleFits,
+  labelWidthPx,
   normalizeSpectroDb,
   rememberSpectro,
   resolveSpectroDb,
+  ROW_HANDLE_PX,
   sanitizeSpectroForGpu,
   SPECTRO_MISSING_CUTOFF,
   SPECTRO_MISSING_SENTINEL,
   SPECTRO_PALETTES,
+  spectroAxisLayout,
   spectroCell,
   spectroGradient,
   spectroPaletteIndex,
@@ -152,6 +160,55 @@ it("maps filtered spectrogram frequency bounds and keeps passband edge ticks", (
     1
   )
   expect(placed.map((tick) => tick.text)).toEqual(["10 Hz", "5", "1"])
+})
+
+it("leaves the unit to the axis title when the row holds one", () => {
+  const ticks = [
+    { f: 10, label: "10" },
+    { f: 20, label: "20" },
+    { f: 40, label: "40" },
+  ]
+  expect(
+    freqTickPlaces(ticks, 40, 200, 12, 0, false).map((tick) => tick.text)
+  ).toEqual(["40", "20", "10"])
+  // The collision filter keeps a gap: labels 12 px tall need 14 px apart.
+  // On an 80 px row 40 Hz sits at 6 px, 30.5 Hz at 19 px, 30 Hz at 20 px.
+  const pair = (f: number) =>
+    freqTickPlaces(
+      [
+        { f: 40, label: "40" },
+        { f, label: String(f) },
+      ],
+      40,
+      80,
+      12,
+      0,
+      false
+    ).map((tick) => tick.text)
+  expect(pair(30.5)).toEqual(["40"])
+  expect(pair(30)).toEqual(["40", "30"])
+})
+
+it("measures titles wide enough in every script, and fits the title only in a tall row", () => {
+  expect(labelWidthPx("Hz", 6.5)).toBe(13)
+  expect(labelWidthPx("頻率（Hz）", 6.5)).toBeCloseTo(4 * 6.5 * 1.55 + 13, 6)
+  expect(freqTitleFits("Frequency (Hz)", 14 * 6.5 + 16, 6.5)).toBe(true)
+  expect(freqTitleFits("Frequency (Hz)", 14 * 6.5 + 15, 6.5)).toBe(false)
+  expect(freqTitleFits("", 500, 6.5)).toBe(false)
+  // The turned title spans 2 to 2 + 13 px; the labels start 4 px past it,
+  // at every density's line height.
+  expect(freqTitleCentrePx(13)).toBe(8.5)
+  expect(freqLabelLeftPx(true, 13)).toBe(19)
+  expect(freqLabelLeftPx(false, 13)).toBe(4)
+  for (const line of [13, 14.3, 15, 15.6, 16]) {
+    const titleRight = freqTitleCentrePx(line) + line / 2
+    expect(freqLabelLeftPx(true, line) - titleRight).toBeGreaterThanOrEqual(4)
+  }
+  // Title, then the widest label on its plate.
+  expect(freqAxisWidthPx(["40", "20", "100"], true, 6.5, 13)).toBe(
+    19 + 3 * 6.5 + 4
+  )
+  expect(freqAxisWidthPx([], false, 6.5, 13)).toBe(4)
 })
 
 it("maps every spectrogram palette to a distinct shader index and gradient", () => {
@@ -474,4 +531,52 @@ it("a patch sanitised alone gives the texels of those columns of the whole grid"
     ).upload
     expect(Array.from(part)).toEqual(all.slice(first * 2, (first + cols) * 2))
   }
+})
+
+it("fits the colour bar's labels to the row, clear of the height handle", () => {
+  // The bar's inside: the row less its border, 3 px above, the 5 px handle
+  // and 1 px below, 2 px padding a side.
+  expect(ROW_HANDLE_PX).toBe(5)
+  expect(colourBarLines(48, 10)).toBe(3)
+  expect(colourBarLines(48, 11)).toBe(3)
+  // Spacious type in a row dragged down to 48 px: top and bottom only.
+  expect(colourBarLines(48, 12)).toBe(2)
+  expect(colourBarLines(64, 11)).toBe(4)
+  expect(colourBarLines(80, 12)).toBe(5)
+  expect(colourBarLines(30, 12)).toBe(1)
+  expect(colourBarLines(10, 10)).toBe(0)
+  expect(colourBarLines(Number.NaN, 10)).toBe(0)
+})
+
+it("lays out a spectrogram's frequency axis: title, ticks and the room they take", () => {
+  const grid = {
+    freqTicks: [
+      { f: 10, label: "10" },
+      { f: 20, label: "20" },
+      { f: 40, label: "40" },
+    ],
+    fMax: 40,
+    fMin: 0,
+  }
+  const tall = spectroAxisLayout(grid, 200, "Frequency (Hz)", 6.5, 13)
+  expect(tall.hasTitle).toBe(true)
+  expect(tall.places.map((place) => place.text)).toEqual(["40", "20", "10"])
+  expect(tall.labelLeft).toBe(19)
+  expect(tall.titleCentre).toBe(8.5)
+  expect(tall.width).toBe(19 + 2 * 6.5 + 4)
+  const short = spectroAxisLayout(grid, 60, "Frequency (Hz)", 6.5, 13)
+  expect(short.hasTitle).toBe(false)
+  expect(short.places[0]?.text).toBe("40 Hz")
+  expect(short.labelLeft).toBe(4)
+  expect(short.width).toBe(4 + 5 * 6.5 + 4)
+  // No payload yet, no ticks: no title either.
+  const bare = spectroAxisLayout(
+    { ...grid, freqTicks: [] },
+    200,
+    "Frequency (Hz)",
+    6.5,
+    13
+  )
+  expect(bare.hasTitle).toBe(false)
+  expect(bare.places).toEqual([])
 })

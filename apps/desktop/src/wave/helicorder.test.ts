@@ -1,16 +1,20 @@
 import { expect, it } from "vitest"
 
 import type { Station } from "@/engine/client.ts"
+import { translate } from "@/i18n/index.ts"
+import { TICK_GAP_PX } from "@/lib/chartAxis.ts"
 import {
   bandSegments,
   channelText,
   defaultChannel,
   heliChannel,
+  heliHeader,
   heliSpanSeconds,
   labelStep,
   lineCount,
   lineTime,
   markAt,
+  minuteAxis,
   nowOffset,
   pointerTime,
   scrollEnd,
@@ -214,4 +218,87 @@ it("names a channel NET.STA LOC CHA", () => {
   expect(channelText("TW.NACB..BHZ")).toBe("TW.NACB BHZ")
   expect(channelText("IU.TATO.00.BHZ")).toBe("IU.TATO 00 BHZ")
   expect(channelText("broken")).toBe("broken")
+})
+
+it("places the minute labels through the collision filter, clear of the axis title", () => {
+  const ticks = [0, 300, 600].map((t) => ({
+    t,
+    major: true,
+    label: String(t / 60),
+  }))
+  const axis = minuteAxis(
+    [...ticks, { t: 60, major: false, label: null }],
+    900,
+    600,
+    {
+      charPx: 6.5,
+      reservePx: 20,
+    }
+  )
+  expect(axis.lines.map((line) => [line.x, line.major])).toEqual([
+    [0, true],
+    [40, false],
+    [200, true],
+    [400, true],
+  ])
+  expect(axis.labels.map((label) => [label.text, label.left])).toEqual([
+    ["0", 0],
+    ["5", 200 - 6.5 / 2],
+    ["10", 400 - 6.5],
+  ])
+  // A label that would reach the title is dropped, not squeezed.
+  // 14.5 min sits at 580 px: ending there it still crosses 600 − 20 − gap.
+  const tight = minuteAxis([{ t: 870, major: true, label: "14" }], 900, 600, {
+    charPx: 6.5,
+    reservePx: 20,
+  })
+  expect(tight.lines).toHaveLength(1)
+  expect(580 - 13).toBeLessThan(600 - 20 - TICK_GAP_PX)
+  expect(580).toBeGreaterThan(600 - 20 - TICK_GAP_PX)
+  expect(tight.labels).toEqual([])
+  expect(minuteAxis(ticks, 0, 600, { charPx: 6.5, reservePx: 0 })).toEqual({
+    lines: [],
+    labels: [],
+  })
+})
+
+it("writes the helicorder's header: amplitude and clip with the unit, period, zone, filter", () => {
+  const en = (key: string) => translate("en", key)
+  expect(
+    heliHeader(en, {
+      kind: "wave",
+      half: 1200,
+      db: null,
+      lineS: 900,
+      offsetSeconds: 8 * 3600,
+      filter: "Band-pass 1–10 Hz · O4 · 1-way",
+    })
+  ).toEqual([
+    "Amplitude ±1.2k counts per line, clipped at ±3.6k",
+    "15 min per line",
+    "UTC+8",
+    "Band-pass 1–10 Hz · O4 · 1-way",
+  ])
+  const zh = (key: string) => translate("zh-TW", key)
+  expect(
+    heliHeader(zh, {
+      kind: "spectrogram",
+      half: 1,
+      db: { min: -120.4, max: -20 },
+      lineS: 600,
+      offsetSeconds: 0,
+      filter: "",
+    })
+  ).toEqual(["dB re 1 count²/Hz -120–-20 dB", "每行 10 分鐘", "UTC"])
+  // Before a frame: no amplitude yet.
+  expect(
+    heliHeader(en, {
+      kind: "wave",
+      half: null,
+      db: null,
+      lineS: 300,
+      offsetSeconds: 0,
+      filter: "No filter",
+    })
+  ).toEqual(["5 min per line", "UTC", "No filter"])
 })

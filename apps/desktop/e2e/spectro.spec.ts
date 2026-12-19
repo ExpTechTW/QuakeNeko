@@ -160,8 +160,10 @@ async function openSpectro(
   })
   await pushFrame(page, firstFrame)
   await expect(page.locator("[data-row]")).toHaveCount(3)
+  // The axis title carries the unit; the ticks are plain numbers.
+  await expect(page.locator("[data-freq-title]")).toHaveText("Frequency (Hz)")
   await expect(
-    page.locator("[data-freq]").filter({ hasText: "40 Hz" })
+    page.locator("[data-freq]").filter({ hasText: /^40$/ })
   ).toBeVisible()
 }
 
@@ -272,7 +274,25 @@ test("a spectrogram row: ticks, gradient, gaps, Hz dB readout, and it pans with 
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(String(error)))
   await openSpectro(page)
-  await expect(page.locator("[data-freq]")).toHaveText(["40 Hz", "20", "10"])
+  await expect(page.locator("[data-freq]")).toHaveText(["40", "20", "10"])
+  // The turned title stays in its gutter, clear of the tick labels.
+  const title = await page.locator("[data-freq-title]").boundingBox()
+  const tickLefts = await page
+    .locator("[data-freq]")
+    .evaluateAll((nodes) =>
+      nodes.map((node) => node.getBoundingClientRect().left)
+    )
+  expect(title).not.toBeNull()
+  expect(Math.min(...tickLefts)).toBeGreaterThanOrEqual(
+    (title?.x ?? 0) + (title?.width ?? 0) + 2
+  )
+  // The colour scale's reference, on the plot and on the label column's bar.
+  await expect(page.locator("[data-spectro-ref]")).toHaveText(
+    "dB re 1 count²/Hz"
+  )
+  await expect(
+    page.locator("[data-channel-spectro-db='TW.NACB..BHZ'] [data-spectro-unit]")
+  ).toHaveText("dB")
   await expect.poll(() => spectroPixels(page, 0)).toBe("ok")
 
   const box = await plotBox(page)

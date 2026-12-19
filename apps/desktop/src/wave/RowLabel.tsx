@@ -47,9 +47,12 @@ export interface RowLabelActions {
 /**
  * One row of the label column: station and channel, status bar, the second
  * line (the channel state's reason with its level's icon unless it is ready,
- * a coverage caption, then rate, scale and spectrogram window; the reason
- * never gives way to the rate, at any density), the channel settings popover
- * and the height handle. The bar's colour is the state's
+ * a coverage caption, then the rate and spectrogram window; the reason never
+ * gives way to the rate, at any density), the scale with its unit on a third
+ * line (`scaleLine`), the channel settings popover and the height handle. A
+ * row too short for a third line puts the scale on the second, right after
+ * the state's icon (its words go to the tooltip and to screen readers): the
+ * unit is never cut off. The bar's colour is the state's
  * level (`CHANNEL_STATUS_META`); the reason says which state it is. Memoised on plain values and one
  * stable callback object, so the stage's live overlay renders (up to 10 a
  * second) leave the labels and their popovers alone. The `tabStop` label is
@@ -66,7 +69,10 @@ export const RowLabel = memo(function RowLabel({
   errorTip,
   failed,
   spinner,
+  scale,
   meta,
+  metaTip,
+  scaleLine,
   customWinS,
   caption,
   qcReason,
@@ -76,6 +82,8 @@ export const RowLabel = memo(function RowLabel({
   issues,
   indicatorTip,
   kind,
+  drawnSpectro,
+  barLines,
   rate,
   autoMin,
   autoMax,
@@ -101,7 +109,14 @@ export const RowLabel = memo(function RowLabel({
   errorTip: string | null
   failed: boolean
   spinner: boolean
+  /** `±3.5k counts`; null on rows without an amplitude axis. */
+  scale: string | null
+  /** The rate, `20 Hz`. */
   meta: string
+  /** Scale and rate together, for the second line's tooltip. */
+  metaTip: string
+  /** The row has room for the scale on a line of its own. */
+  scaleLine: boolean
   customWinS: number | undefined
   caption: CoverageCaption | null
   qcReason: string | null
@@ -112,6 +127,10 @@ export const RowLabel = memo(function RowLabel({
   issues: string
   indicatorTip: string
   kind: RowKind
+  /** The frame draws this row as a spectrogram. */
+  drawnSpectro: boolean
+  /** Micro lines the colour bar has room for (`colourBarLines`). */
+  barLines: number
   rate: number
   autoMin: number
   autoMax: number
@@ -145,14 +164,18 @@ export const RowLabel = memo(function RowLabel({
       })
     : null
   // The second line: the state's reason first (never cut short by the
-  // rate), then a coverage caption, then the rate and scale in the room
-  // left; the line's tooltip says all of it.
+  // rate), then a coverage caption, then the rate in the room left; the
+  // line's tooltip says all of it. The scale has the third line, or, on a
+  // row too short for one, comes right after the state, which then shows as
+  // its icon alone.
   const reason = status !== "ready" ? t(`wave.reason_${status}`) : null
   const captionText = caption ? t(CAPTION_KEY[caption]) : null
+  const scaleInline = scale !== null && !scaleLine
+  const reasonIconOnly = scaleInline && reason !== null
   const lineTip = [
     reason,
     captionText,
-    meta,
+    metaTip,
     customWinS !== undefined ? formatSpectroWindowS(customWinS) : null,
   ]
     .filter((part): part is string => part !== null)
@@ -307,13 +330,24 @@ export const RowLabel = memo(function RowLabel({
             {reason !== null ? (
               <span
                 data-row-reason={status}
+                data-icon-only={reasonIconOnly ? "true" : undefined}
+                title={reasonIconOnly ? reason : undefined}
                 className="inline-flex max-w-full shrink-0 items-center gap-0.5"
               >
                 <StatusIcon
                   level={CHANNEL_STATUS_META[status].level}
                   className="size-[1em]"
                 />
-                <span className="min-w-0 truncate">{reason}</span>
+                <span
+                  className={reasonIconOnly ? "sr-only" : "min-w-0 truncate"}
+                >
+                  {reason}
+                </span>
+              </span>
+            ) : null}
+            {scaleInline ? (
+              <span data-row-scale className="shrink-0 font-mono">
+                {scale}
               </span>
             ) : null}
             {caption ? (
@@ -333,7 +367,9 @@ export const RowLabel = memo(function RowLabel({
                 "flex-1 truncate font-mono",
                 // After a reason or caption, the rate shows whole or not
                 // at all: a few letters of it say nothing.
-                reason !== null || caption ? "min-w-[5ch]" : "min-w-0"
+                reason !== null || caption || scaleInline
+                  ? "min-w-[5ch]"
+                  : "min-w-0"
               )}
             >
               <span>{meta}</span>
@@ -345,12 +381,22 @@ export const RowLabel = memo(function RowLabel({
               ) : null}
             </span>
           </span>
+          {scale !== null && scaleLine ? (
+            <span
+              data-row-scale
+              className="h-[1.3em] font-mono text-micro leading-[1.3] whitespace-nowrap text-muted-foreground"
+            >
+              {scale}
+            </span>
+          ) : null}
         </div>
       </div>
       <ChannelSettingsPopover
         nslc={nslc}
         label={rowLabel(nslc)}
         kind={kind}
+        drawnSpectro={drawnSpectro}
+        barLines={barLines}
         rowCount={rowCount}
         rate={rate}
         autoMin={autoMin}

@@ -9,6 +9,7 @@ import {
 } from "./geometry.ts"
 import {
   clampSpectroGrid,
+  heliLineInk,
   plotInk,
   type PlotRenderer,
   type RowBand,
@@ -525,7 +526,7 @@ export class GlPlot implements PlotRenderer {
     const span = frame.t1 - frame.t0
     const left = frame.t0
     const pixelY = 2 / height
-    const color = plotInk().trace
+    const ink = plotInk()
     const half = heli.half > 0 ? heli.half : 1
     const rows = frame.rows.length
     const hasSpectro = frame.rows[0]?.mode === "spectrogram"
@@ -572,7 +573,7 @@ export class GlPlot implements PlotRenderer {
         rowLeft,
         span > 0 ? span : heli.lineS,
         pixelY,
-        color,
+        heliLineInk(ink, index),
         { yMin: -half, yMax: half },
         undefined,
         palette,
