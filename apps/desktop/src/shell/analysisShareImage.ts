@@ -1,9 +1,15 @@
 import type { ReportTheme } from "@/engine/client.ts"
-import type { ScaleStyle } from "@/lib/intensityScale.ts"
-import { UI_FONT_FALLBACK_PX } from "@/lib/uiFont.ts"
+import {
+  SCALE_RING,
+  scaleNeedsRing,
+  type ScaleStyle,
+} from "@/lib/intensityScale.ts"
+import { fontStack, UI_FONT_FALLBACK_PX } from "@/lib/uiFont.ts"
 import {
   analysisPalette,
+  CHART_HEIGHT_PX,
   drawChartPanel,
+  fitText,
   withAlpha,
   type AnalysisPalette,
   type ChartFonts,
@@ -22,14 +28,21 @@ import type { AnalysisView, ChartPanel, Tone } from "./analysisView.ts"
 export const ANALYSIS_SHARE_WIDTH = 2400
 export const ANALYSIS_SHARE_HEIGHT = 1760
 
-/** The charts at the window's compact-density sizes, scaled up 1.4×: the same picture in every density. */
-const CHART_SCALE = 1.4
-const CHART_FONTS: ChartFonts = { px: (size) => UI_FONT_FALLBACK_PX[size] }
+/** The charts at the window's compact-density sizes, scaled up 1.2×: the same picture in every density. */
+const CHART_SCALE = 1.2
+const CHART_FONTS: ChartFonts = {
+  px: (size) => UI_FONT_FALLBACK_PX[size],
+  font: (size, kind, weight) => {
+    const px = UI_FONT_FALLBACK_PX[size]
+    return weight === undefined
+      ? `${px}px ${fontStack(kind)}`
+      : `${weight} ${px}px ${fontStack(kind)}`
+  },
+}
 
-const SANS =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", "Hiragino Sans", sans-serif'
-const MONO =
-  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace'
+/** The page's font stacks (`--font-sans`, `--font-mono`), at the picture's own sizes. */
+const SANS = fontStack("sans")
+const MONO = fontStack("mono")
 
 const PAD = 32
 const FULL_W = ANALYSIS_SHARE_WIDTH - PAD * 2
@@ -109,27 +122,6 @@ function card(
   fillStroke(ctx, x, y, w, h, pal.panel, pal.line, r)
 }
 
-function truncateText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number
-): string {
-  if (ctx.measureText(text).width <= maxWidth) {
-    return text
-  }
-  let lo = 0
-  let hi = text.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (ctx.measureText(`${text.slice(0, mid)}…`).width <= maxWidth) {
-      lo = mid
-    } else {
-      hi = mid - 1
-    }
-  }
-  return `${text.slice(0, lo)}…`
-}
-
 /** One line of text, vertically centred on `y`, cut to `maxWidth` when given. */
 function text(
   ctx: CanvasRenderingContext2D,
@@ -146,7 +138,7 @@ function text(
   ctx.textAlign = align
   ctx.textBaseline = "middle"
   ctx.fillText(
-    maxWidth === undefined ? value : truncateText(ctx, value, maxWidth),
+    maxWidth === undefined ? value : fitText(ctx, value, maxWidth),
     x,
     y
   )
@@ -191,7 +183,11 @@ function tonePill(
   return pill(ctx, x, y, label, pal.text, withAlpha(c, 0.12), withAlpha(c, 0.5))
 }
 
-/** A scale level in its colour; neutral (raised) for a scale with no value. */
+/**
+ * A scale level in its colour; neutral (raised) for a scale with no value.
+ * On `surface`, a class colour below 3:1 gets the 1.5 px ring
+ * (docs/CHARTS.md section 1.3), as in the window.
+ */
 function scaleBadge(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -201,11 +197,17 @@ function scaleBadge(
   style: ScaleStyle | null,
   label: string,
   fontPx: number,
-  pal: AnalysisPalette
+  pal: AnalysisPalette,
+  surface: string
 ) {
   roundRectPath(ctx, x, y, w, h, Math.min(8, h / 4))
   ctx.fillStyle = style ? style.bg : pal.raised
   ctx.fill()
+  if (style && scaleNeedsRing(style.bg, surface)) {
+    ctx.strokeStyle = pal.ring
+    ctx.lineWidth = SCALE_RING.widthPx * CHART_SCALE
+    ctx.stroke()
+  }
   text(
     ctx,
     label,
@@ -243,9 +245,9 @@ function drawHeader(
   card(ctx, PAD, HEADER_Y, FULL_W, HEADER_H, pal, 10)
 
   roundRectPath(ctx, PAD + 18, HEADER_Y + 18, 152, 38, 6)
-  ctx.fillStyle = pal.peak
+  ctx.fillStyle = pal.accent
   ctx.fill()
-  ctx.fillStyle = pal.peakText
+  ctx.fillStyle = pal.accentText
   ctx.font = `700 20px ${SANS}`
   ctx.textAlign = "center"
   ctx.textBaseline = "middle"
@@ -353,7 +355,7 @@ function drawCards(
     const bx = cx + 16
     const by = CARDS_Y + (CARDS_H - box) / 2
     const badgePx = c.badge.length >= 4 ? 19 : c.badge.length >= 3 ? 22 : 28
-    scaleBadge(ctx, bx, by, box, box, c.style, c.badge, badgePx, pal)
+    scaleBadge(ctx, bx, by, box, box, c.style, c.badge, badgePx, pal, pal.panel)
 
     const tx = bx + box + 14
     const maxW = cx + cardW - tx - 12
@@ -400,8 +402,10 @@ function drawLeftColumn(
   const inner = 12
   const gap = 10
   const panels: ChartPanel[] = [...view.waveforms, ...view.amplitudes]
-  // The window's canvas heights (168 / 116 px), in proportion.
-  const weights = panels.map((p) => (p.kind === "triaxial" ? 168 : 116))
+  // The window's canvas heights, in proportion.
+  const weights = panels.map((p) =>
+    p.kind === "triaxial" ? CHART_HEIGHT_PX.triaxial : CHART_HEIGHT_PX.amplitude
+  )
   const total = weights.reduce((sum, w) => sum + w, 0)
   const avail = BODY_H - inner * 2 - gap * (panels.length - 1)
   let y = BODY_Y + inner
@@ -435,7 +439,8 @@ function drawLpgmBands(
       band.style,
       String(band.cls),
       14,
-      pal
+      pal,
+      pal.page
     )
     text(ctx, band.label, cx + 42, y + h / 2, `600 13px ${MONO}`, pal.muted)
     text(
@@ -563,7 +568,18 @@ function drawTables(
   items.forEach((d, i) => {
     const cx = x + 14 + i * (cellW + gap)
     fillStroke(ctx, cx, cellY, cellW, cellH, pal.page, pal.line, 4)
-    scaleBadge(ctx, cx + 6, cellY + 6, 30, 20, d.style, d.level, 12, pal)
+    scaleBadge(
+      ctx,
+      cx + 6,
+      cellY + 6,
+      30,
+      20,
+      d.style,
+      d.level,
+      12,
+      pal,
+      pal.page
+    )
     text(
       ctx,
       d.cwa,
@@ -762,8 +778,8 @@ function drawResponses(
         ry - 13,
         row.temporary,
         pal.text,
-        withAlpha(pal.peak, 0.1),
-        withAlpha(pal.peak, 0.5)
+        withAlpha(pal.accent, 0.1),
+        withAlpha(pal.accent, 0.5)
       )
     }
     cell(3, row.file, pal.muted)

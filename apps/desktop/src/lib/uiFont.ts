@@ -1,3 +1,5 @@
+import css from "@/index.css?raw"
+
 /**
  * The semantic type sizes for text the page draws itself (canvas labels, a
  * map marker's inline style): the same CSS variables `text-ui-lg`,
@@ -56,4 +58,38 @@ export function canvasFont(
   return weight === undefined
     ? `${px}px ${family}`
     : `${weight} ${px}px ${family}`
+}
+
+/** The two families of `src/index.css` (`--font-sans`, `--font-mono`). */
+export type FontKind = "sans" | "mono"
+
+/** What a family falls back to when the stylesheet does not declare it. */
+const FAMILY_FALLBACK: Record<FontKind, string> = {
+  sans: "sans-serif",
+  mono: "monospace",
+}
+
+/**
+ * `--font-<kind>` as declared in `source` (the stylesheet's text), for a
+ * canvas `font`: a canvas cannot read `var()`, so canvas text takes the
+ * stack itself, from the one place the page's text takes it.
+ */
+export function parseFontStack(source: string, kind: FontKind): string {
+  const text = source.replace(/\/\*[\s\S]*?\*\//g, "")
+  const match = new RegExp(`--font-${kind}\\s*:\\s*([^;]+);`).exec(text)
+  return match?.[1]?.trim() || FAMILY_FALLBACK[kind]
+}
+
+const STACKS: Record<FontKind, string> = {
+  sans: parseFontStack(css, "sans"),
+  mono: parseFontStack(css, "mono"),
+}
+
+/**
+ * The page's font stack for canvas text: `--font-sans` for text,
+ * `--font-mono` for tick labels and numbers that align (docs/CHARTS.md
+ * section 1). Pass it to {@link canvasFont}.
+ */
+export function fontStack(kind: FontKind): string {
+  return STACKS[kind]
 }

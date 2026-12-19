@@ -28,16 +28,6 @@ const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
  */
 const FIGURES: { file: string; size: string; why: string }[] = [
   {
-    file: "shell/AnalysisWindow.tsx",
-    size: "text-[15px]",
-    why: "a summary card's value and the out-of-range heading: figures",
-  },
-  {
-    file: "shell/AnalysisWindow.tsx",
-    size: "text-[17px]",
-    why: "the intensity badge's class, a figure in a 44 px tile",
-  },
-  {
     file: "panes/EventSummaryCard.tsx",
     size: "text-[15px]",
     why: "the event's magnitude, the card's headline figure",

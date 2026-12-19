@@ -3,8 +3,14 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
-import { analysisPalette, COMPONENT_COLORS } from "@/shell/AnalysisCharts.tsx"
+import { analysisPalette } from "@/shell/AnalysisCharts.tsx"
 import { ARRIVAL_OPACITY } from "@/wave/marks.ts"
+import {
+  intensityStepStyle,
+  lpgmClassStyle,
+  romanLevelStyle,
+  scaleNeedsRing,
+} from "./intensityScale.ts"
 import { hexRgba, parseThemeTokens, type ThemeName } from "./tokens.ts"
 
 /**
@@ -39,7 +45,7 @@ function rgb(theme: ThemeName, name: string): [number, number, number] {
   return [parsed[0], parsed[1], parsed[2]]
 }
 
-/** A `#rrggbb` that is not a token (a component colour, the share image). */
+/** A `#rrggbb` that is not a token (a scale colour, the share image). */
 function hexRgb(value: string): [number, number, number] {
   const parsed = hexRgba(value)
   if (!parsed) {
@@ -127,6 +133,15 @@ const UI: { fg: string; on: string[] }[] = [
   // the panels.
   ...PHASES.map((fg) => ({ fg, on: ["--background", "--panel"] })),
   { fg: "--trace", on: ["--background"] },
+  // Chart marks (docs/CHARTS.md section 1.1): the NS / EW / UD components
+  // on the charts' panel and the page, the helicorder's alternate line and
+  // the synthetic waveform on the plot.
+  ...["--comp-ns", "--comp-ew", "--comp-ud"].map((fg) => ({
+    fg,
+    on: ["--panel", "--background"],
+  })),
+  { fg: "--trace-alt", on: ["--background", "--panel"] },
+  { fg: "--chart-model", on: ["--background", "--panel"] },
 ]
 
 describe.each(THEMES)("%s theme", (theme) => {
@@ -181,22 +196,60 @@ describe.each(THEMES)("%s theme", (theme) => {
     expect(TOKENS[theme]["--ok"]).toBe(TOKENS[theme]["--live"])
   })
 
-  // The analysis window's NS / EW / UD (Okabe–Ito orange, bluish green,
-  // blue) are marks on the charts' `--panel`, which the share image draws
-  // its charts on too (one palette, `analysisPalette`), and none of them is
-  // red: red is `--danger` only.
+  // The analysis charts' NS / EW / UD are the `--comp-*` tokens, read by
+  // the one palette the window and the share image draw with, on the
+  // charts' `--panel`; none of them is red (red is `--danger` only), and
+  // they stay far apart in hue.
   it.each(["ns", "ew", "ud"] as const)(
-    "component %s reaches 3:1 on the charts' panel (window and share image), and is not red",
+    "component %s is the --comp token in the charts' palette, 3:1 on its panel, and not red",
     (component) => {
-      const color = hexRgb(COMPONENT_COLORS[theme][component])
-      expect(contrast(color, rgb(theme, "--panel"))).toBeGreaterThanOrEqual(3)
+      const name = `--comp-${component}`
       const pal = analysisPalette(theme)
-      expect(pal[component]).toBe(COMPONENT_COLORS[theme][component])
+      expect(pal[component]).toBe(TOKENS[theme][name])
+      const color = rgb(theme, name)
       expect(contrast(color, hexRgb(pal.panel))).toBeGreaterThanOrEqual(3)
       const h = hue(color)
       expect(h > 15 && h < 345).toBe(true)
     }
   )
+
+  it("NS, EW and UD are three distinct hues, at least 30° apart", () => {
+    const hues = ["--comp-ns", "--comp-ew", "--comp-ud"].map((name) =>
+      hue(rgb(theme, name))
+    )
+    for (const [i, a] of hues.entries()) {
+      for (const b of hues.slice(i + 1)) {
+        const d = Math.abs(a - b)
+        expect(Math.min(d, 360 - d)).toBeGreaterThanOrEqual(30)
+      }
+    }
+  })
+
+  it("the chart grid is quieter than the axis, and the axis is the border", () => {
+    expect(TOKENS[theme]["--chart-axis"]).toBe(TOKENS[theme]["--border"])
+    const panel = rgb(theme, "--panel")
+    const grid = contrast(rgb(theme, "--chart-grid"), panel)
+    expect(grid).toBeGreaterThan(1)
+    expect(grid).toBeLessThan(contrast(rgb(theme, "--chart-axis"), panel))
+  })
+
+  // Class colours stay as published; where one is below 3:1 on the surface
+  // it sits on, its mark gets a ring (docs/CHARTS.md section 1.3).
+  it("rings exactly the class colours below 3:1 on the panel", () => {
+    const panel = TOKENS[theme]["--panel"] ?? ""
+    const styles = [
+      ...["0", "1", "2", "3", "4", "5-", "5+", "6-", "6+", "7"].map(
+        intensityStepStyle
+      ),
+      ...[0, 1, 2, 3, 4].map(lpgmClassStyle),
+      ...[1, 2, 4, 6, 8, 10, 12].map(romanLevelStyle),
+    ]
+    for (const style of styles) {
+      expect(scaleNeedsRing(style.bg, panel), style.bg).toBe(
+        contrast(hexRgb(style.bg), rgb(theme, "--panel")) < 3
+      )
+    }
+  })
 
   // A theoretical arrival is drawn dashed at ARRIVAL_OPACITY
   // (src/wave/marks.ts): 60% in dark (3.3–4.3:1), 70% in light (3.1–3.6:1),
@@ -213,6 +266,17 @@ describe.each(THEMES)("%s theme", (theme) => {
       ).toBeGreaterThanOrEqual(3)
     }
   })
+})
+
+it("rings CWA 0 on the dark panel and the pale MMI levels on the light one", () => {
+  const dark = TOKENS.dark["--panel"] ?? ""
+  const light = TOKENS.light["--panel"] ?? ""
+  expect(scaleNeedsRing(intensityStepStyle("0").bg, dark)).toBe(true)
+  expect(scaleNeedsRing(intensityStepStyle("4").bg, dark)).toBe(false)
+  expect(scaleNeedsRing(romanLevelStyle(1).bg, light)).toBe(true)
+  expect(scaleNeedsRing(romanLevelStyle(2).bg, light)).toBe(true)
+  expect(scaleNeedsRing(intensityStepStyle("0").bg, light)).toBe(false)
+  expect(scaleNeedsRing("not a colour", light)).toBe(false)
 })
 
 it("a theoretical arrival stays at 60% in the dark theme", () => {

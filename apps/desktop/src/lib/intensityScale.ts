@@ -126,3 +126,42 @@ export function romanLevelStyle(level: number): ScaleStyle {
     : 1
   return ROMAN_STYLES[i] as ScaleStyle
 }
+
+/** WCAG relative luminance of `#rgb` / `#rrggbb`; null for anything else. */
+function luminance(color: string): number | null {
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim())?.[1]
+  if (!hex) {
+    return null
+  }
+  const full =
+    hex.length === 3
+      ? hex
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : hex
+  const channel = (i: number) => {
+    const c = parseInt(full.slice(i, i + 2), 16) / 255
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+}
+
+/** The 1.5 px ring a low-contrast class mark gets (docs/CHARTS.md section 1.3). */
+export const SCALE_RING = { widthPx: 1.5, alpha: 0.6 } as const
+
+/**
+ * Whether a class colour `fill` drawn on `surface` (both `#rrggbb`) is below
+ * 3:1 there, so its mark gets {@link SCALE_RING} in `--foreground`
+ * (docs/CHARTS.md section 1.3): CWA 0 on the dark panel, the pale MMI
+ * levels on the light one. The class colour itself never changes.
+ */
+export function scaleNeedsRing(fill: string, surface: string): boolean {
+  const a = luminance(fill)
+  const b = luminance(surface)
+  if (a === null || b === null) {
+    return false
+  }
+  const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+  return ratio < 3
+}

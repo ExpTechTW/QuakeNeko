@@ -1,11 +1,22 @@
 import { afterEach, expect, it, vi } from "vitest"
 
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
 import {
   canvasFont,
+  fontStack,
+  parseFontStack,
   UI_FONT_FALLBACK_PX,
   uiFontPx,
   uiFontVar,
 } from "./uiFont.ts"
+
+const CSS = readFileSync(
+  join(dirname(dirname(fileURLToPath(import.meta.url))), "index.css"),
+  "utf8"
+)
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -46,4 +57,24 @@ it("ignores a value that is not a size", () => {
 it("names the variable for an inline style", () => {
   expect(uiFontVar("micro")).toBe("var(--ui-font-micro)")
   expect(uiFontVar("lg")).toBe("var(--ui-font-lg)")
+})
+
+it("gives canvas text the stylesheet's own font stacks", () => {
+  expect(fontStack("sans")).toBe(
+    '-apple-system, "PingFang TC", "Noto Sans TC", sans-serif'
+  )
+  expect(fontStack("mono")).toBe('ui-monospace, "SF Mono", Menlo, monospace')
+  expect(fontStack("sans")).toBe(parseFontStack(CSS, "sans"))
+  expect(fontStack("mono")).toBe(parseFontStack(CSS, "mono"))
+  // Not `--font-heading: var(--font-sans)`, and comments are skipped.
+  expect(
+    parseFontStack(
+      "/* --font-mono: x; */ --font-heading: var(--font-sans); --font-sans: A, B;",
+      "sans"
+    )
+  ).toBe("A, B")
+  expect(parseFontStack("", "mono")).toBe("monospace")
+  expect(canvasFont("micro", fontStack("mono"), 600)).toBe(
+    '600 10px ui-monospace, "SF Mono", Menlo, monospace'
+  )
 })

@@ -22,13 +22,7 @@ const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
  * relative to `src/`. Keep it short: only colours that are not the page's
  * (a published scale, a convention), each in one named constant.
  */
-const ALLOWED: { file: string; constant: string; why: string }[] = [
-  {
-    file: "shell/AnalysisCharts.tsx",
-    constant: "COMPONENT_COLORS",
-    why: "NS / EW / UD in the Okabe–Ito colour-blind-safe orange / bluish green / blue (no red)",
-  },
-]
+const ALLOWED: { file: string; constant: string; why: string }[] = []
 
 const HEX = /#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F])/g
 

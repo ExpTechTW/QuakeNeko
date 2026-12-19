@@ -21,7 +21,12 @@ import {
   romanLevelStyle,
 } from "@/lib/intensityScale.ts"
 import { formatSignificant } from "@/lib/significant.ts"
-import { analysisPalette } from "./AnalysisCharts.tsx"
+import {
+  analysisPalette,
+  drawChartPanel,
+  withAlpha,
+  type ChartFonts,
+} from "./AnalysisCharts.tsx"
 import {
   ANALYSIS_SHARE_HEIGHT,
   ANALYSIS_SHARE_WIDTH,
@@ -29,17 +34,23 @@ import {
   drawAnalysisShare,
 } from "./analysisShareImage.ts"
 import {
+  analysisChannels,
+  analysisFilter,
   analysisIdent,
   buildAnalysisView,
+  curvePeak,
   CWA_PGA_BANDS,
   CWA_PGV_BANDS,
   DEFAULT_ANALYSIS_UI,
   floor1,
   formatPlain,
+  JMA_BANDS,
+  LPGM_BANDS,
   niceMax,
   spectrumRange,
   type AnalysisUiState,
   type AnalysisView,
+  type ChartPanel,
 } from "./analysisView.ts"
 import { AnalysisReportBody } from "./AnalysisWindow.tsx"
 
@@ -386,29 +397,52 @@ describe("the analysis view model", () => {
     })
   })
 
-  it("decides the tier bands, axes and peaks of the amplitude panels", () => {
+  it("decides the class bands, axes and peaks of the amplitude panels", () => {
     const v = view()
     const [pga, pgv, jma] = v.amplitudes
+    // Classes 1–4 on PGA: no class-0 band and no untinted "PGV" band.
     expect(pga?.bands).toEqual(CWA_PGA_BANDS)
-    for (const band of CWA_PGA_BANDS) {
-      expect(band.style).toEqual(
-        band.label === "PGV" ? null : intensityStepStyle(band.label)
-      )
+    expect(CWA_PGA_BANDS.map((b) => [b.lo, b.hi, b.label])).toEqual([
+      [0.8, 2.5, "1"],
+      [2.5, 8, "2"],
+      [8, 25, "3"],
+      [25, 80, "4"],
+    ])
+    for (const band of [...CWA_PGA_BANDS, ...CWA_PGV_BANDS, ...JMA_BANDS]) {
+      expect(band.style).toEqual(intensityStepStyle(band.label))
+      expect(band.label).not.toBe("0")
     }
+    expect(JMA_BANDS.map((b) => b.label)).toEqual(INTENSITY_STEPS.slice(1))
     expect(pga?.yMax).toBe(niceMax(12.3456 * 1.15))
-    expect(pga?.peak).toEqual({ t: 21 * 0.2, value: 12.3456 })
-    expect(pga?.peakLabel).toBe(
-      `PGA 12.35 gal  ${localClock(START + 4.2, OFFSET)}`
+    expect(pga?.yTitle).toBe("PGA (gal)")
+    expect(pga?.peak).toEqual({
+      x: 4.2,
+      y: 12.3456,
+      label: `PGA 12.35 gal · ${localClock(START + 4.2, OFFSET)}`,
+      color: "trace",
+    })
+    expect(pga?.meta).toBe(
+      `TW.ABCD.10.HN · HNN/HNE/HNZ · pre_filt 0.01/0.02–40/45 Hz · Window ${localClock(START, OFFSET)}–${localClock(START + 10, OFFSET)} (10 s)`
     )
-    // PGA under 80 gal: no PGV tiers, the note says why.
+    // PGA under 80 gal: no PGV classes, the note says why.
     expect(pgv?.bands).toEqual([])
     expect(pgv?.note).toBe(t("analysis.pgv_note_under_80"))
+    expect(pgv?.peak?.label).toBe(
+      `PGV 0.8123 cm/s · ${localClock(START + 4.6, OFFSET)}`
+    )
+    // The JMA axis stops a class above the peak; its ticks are whole.
     expect(jma).toMatchObject({
-      yMax: 7,
+      yMax: 4,
       integerTicks: true,
-      peak: null,
-      bottomTicks: true,
-      peakLabel: "JMA 2.9 [3]",
+      unit: "",
+      yTitle: t("analysis.axis_jma_intensity"),
+    })
+    expect(jma?.bands).toEqual(JMA_BANDS)
+    expect(jma?.peak).toEqual({
+      x: 30 * 0.2,
+      y: 2.98,
+      label: `JMA 2.9 [3] · ${localClock(START + 6, OFFSET)}`,
+      color: "trace",
     })
 
     const strong = fixtureAnalysis()
@@ -416,44 +450,134 @@ describe("the analysis view model", () => {
     const s = view({}, strong)
     expect(s.amplitudes[1]?.bands).toEqual(CWA_PGV_BANDS)
     expect(s.amplitudes[1]?.note).toBeNull()
+    const top = fixtureAnalysis()
+    top.jma_rt_plot = {
+      ...top.jma_rt_plot,
+      values: top.jma_rt_plot.values.map(() => 6.8),
+    }
+    expect(view({}, top).amplitudes[2]?.yMax).toBe(7)
   })
 
-  it("puts the waveforms on one symmetric scale per panel", () => {
+  it("puts the waveforms on one symmetric scale per panel, a peak per strip", () => {
     const v = view()
     expect(v.waveforms.map((p) => p.id)).toEqual(["acc", "vel", "disp"])
-    const acc = v.waveforms[0]
-    expect(acc?.rows.map((r) => r.label)).toEqual([
-      `${t("analysis.acc")} NS`,
-      "EW",
-      "UD",
+    expect(v.waveforms.map((p) => p.yTitle)).toEqual([
+      `${t("analysis.acc")} (gal)`,
+      `${t("analysis.vel")} (cm/s)`,
+      `${t("analysis.disp")} (cm)`,
     ])
-    const peak = Math.max(...fixtureAnalysis().acc_plot.ns.map(Math.abs))
+    const acc = v.waveforms[0]
+    expect(acc?.title).toBe(t("analysis.acc"))
+    expect(acc?.rows.map((r) => [r.label, r.color])).toEqual([
+      ["NS", "ns"],
+      ["EW", "ew"],
+      ["UD", "ud"],
+    ])
+    const plot = fixtureAnalysis().acc_plot
+    const peak = Math.max(...plot.ns.map(Math.abs))
     expect(acc?.yLimit).toBe(niceMax(peak * 1.1))
-    expect(acc?.topTicks).toBe(true)
-    expect(v.waveforms[1]?.topTicks).toBe(false)
+    const ns = acc?.rows[0]?.peak
+    const i = plot.ns.findIndex((x) => Math.abs(x) === peak)
+    expect(ns).toEqual({
+      x: plot.t_s[i],
+      y: plot.ns[i],
+      label: `NS ${formatSignificant(peak)} gal · ${localClock(START + (plot.t_s[i] ?? 0), OFFSET)}`,
+      color: "ns",
+    })
+    expect(acc?.time).toEqual({
+      startEpoch: START,
+      durationS: 10,
+      offsetSeconds: OFFSET,
+    })
+    // A flat strip has no peak.
+    const flat = fixtureAnalysis()
+    flat.vel_plot = { ...flat.vel_plot, ud: flat.vel_plot.ud.map(() => 0) }
+    expect(view({}, flat).waveforms[1]?.rows[2]?.peak).toBeNull()
   })
 
-  it("shows the response spectrum the window chose", () => {
+  it("lists the channels in NS / EW / UD order and the filter only when deconvolved", () => {
+    expect(
+      analysisChannels([
+        { axis: "Z", nslc: "TW.A..HHZ" },
+        { axis: "E", nslc: "TW.A..HHE" },
+        { axis: "N", nslc: "TW.A..HHN" },
+      ])
+    ).toBe("HHN/HHE/HHZ")
+    expect(analysisChannels([])).toBe("")
+    const pre: [number, number, number, number] = [0.005, 0.01, 20, 25]
+    expect(
+      analysisFilter([{ status: "matched", format: "RESP", pre_filt: pre }])
+    ).toBe("pre_filt 0.005/0.01–20/25 Hz")
+    expect(
+      analysisFilter([
+        { status: "gdms", format: "GDMS 1e4 counts/gal", pre_filt: pre },
+        { status: "matched", format: "Pre-calibrated (gal)", pre_filt: pre },
+        { status: "missing", format: "", pre_filt: pre },
+      ])
+    ).toBeNull()
+    const gdms = view({}, fixtureAnalysis(), {
+      calibration_mode: "gdms",
+      components: [
+        component("Z", { status: "gdms", format: "GDMS 1e4 counts/gal" }),
+      ],
+    })
+    expect(gdms.waveforms[0]?.meta).toBe(
+      `TW.ABCD.10.HN · HNZ · Window ${localClock(START, OFFSET)}–${localClock(START + 10, OFFSET)} (10 s)`
+    )
+  })
+
+  it("shows the response spectrum the window chose, its horizontal peak labelled", () => {
+    const rs = fixtureAnalysis().response_spectra
     const sv = view({ spectrum: "sv" }).response
     expect(sv.mode).toBe("sv")
     expect(sv.panel.id).toBe("sv")
     expect(sv.panel.title).toBe(t("analysis.sv_title"))
-    expect(sv.panel.yLabel).toBe("cm/s")
+    expect(sv.panel.yTitle).toBe("Sv (cm/s)")
+    expect(sv.panel.xTitle).toBe(t("axis.period_s"))
+    expect(sv.panel.meta).toContain("Damping h = 5%")
     expect(sv.panel.curves.map((c) => c.values)).toEqual([
-      fixtureAnalysis().response_spectra.sv_ns,
-      fixtureAnalysis().response_spectra.sv_ew,
-      fixtureAnalysis().response_spectra.sv_ud,
-      fixtureAnalysis().response_spectra.sv_h,
+      rs.sv_ns,
+      rs.sv_ew,
+      rs.sv_ud,
+      rs.sv_h,
     ])
+    expect(sv.panel.curves.map((c) => c.width)).toEqual([1.5, 1.5, 1.5, 2])
+    const svPeak = curvePeak(rs.periods_s, rs.sv_h, 0.05, 20)
+    expect(sv.panel.peak).toEqual({
+      x: svPeak?.x,
+      y: svPeak?.y,
+      label: `${t("analysis.horizontal")} ${formatSignificant(svPeak?.y ?? 0)} cm/s · ${formatPlain(svPeak?.x ?? 0)} s`,
+      color: "horizontal",
+    })
     const sa = view({ spectrum: "sa" }).response
     expect(sa.panel.id).toBe("sa")
     expect(sa.panel.title).toBe(t("analysis.sa_title"))
-    expect(sa.panel.yLabel).toBe("gal")
+    expect(sa.panel.yTitle).toBe("Sa (gal)")
     expect(sa.panel.curves[3]).toMatchObject({
       label: t("analysis.horizontal"),
       color: "horizontal",
-      values: fixtureAnalysis().response_spectra.sa_h_gal,
+      values: rs.sa_h_gal,
     })
+    const saPeak = curvePeak(rs.periods_s, rs.sa_h_gal, 0.05, 20)
+    expect(sa.panel.peak?.y).toBe(saPeak?.y)
+    expect(sa.panel.peak?.label).toMatch(/ gal · [\d.]+ s$/)
+  })
+
+  it("labels the Fourier spectra's highest component at its frequency", () => {
+    const f = view().fourier
+    expect(f.yTitle).toBe(`${t("analysis.axis_fourier_amplitude")} (cm/s)`)
+    expect(f.xTitle).toBe(t("axis.frequency_hz"))
+    expect(f.meta).toContain(t("analysis.parzen_smoothing"))
+    expect(f.curves.map((c) => c.label)).toEqual(["NS", "EW", "UD"])
+    const fourier = fixtureAnalysis().fourier
+    const peak = curvePeak(fourier.freq_hz, fourier.ns, 0.1, 40)
+    expect(f.peak).toEqual({
+      x: peak?.x,
+      y: peak?.y,
+      label: `NS ${formatSignificant(peak?.y ?? 0)} cm/s · ${formatPlain(peak?.x ?? 0)} Hz`,
+      color: "ns",
+    })
+    expect(curvePeak([1, 2], [0, -1], 0, 10)).toBeNull()
   })
 
   it("shows the engineering panel the window chose", () => {
@@ -470,15 +594,30 @@ describe("the analysis view model", () => {
     ])
     expect(lpgm.lpgmBands?.[0]?.style).toEqual(lpgmClassStyle(1))
     if (lpgm.panel.kind === "lpgm") {
-      expect(lpgm.panel.tiers.map((tier) => [tier.lo, tier.label])).toEqual([
-        [5, "Class 1"],
-        [15, "Class 2"],
-        [50, "Class 3"],
-        [100, "Class 4"],
+      expect(lpgm.panel.title).toBe(
+        `${t("analysis.scale_lpgm")} Sva (1.6–7.8 s)`
+      )
+      expect(lpgm.panel.xTitle).toBe(t("axis.period_s"))
+      expect(lpgm.panel.yTitle).toBe("Sva (cm/s)")
+      expect(lpgm.panel.meta).toContain("Damping h = 5%")
+      expect(lpgm.panel.bands).toEqual(LPGM_BANDS)
+      expect(lpgm.panel.bands.map((band) => [band.lo, band.label])).toEqual([
+        [5, "1"],
+        [15, "2"],
+        [50, "3"],
+        [100, "4"],
       ])
-      expect(lpgm.panel.tiers.map((tier) => tier.style)).toEqual(
+      expect(lpgm.panel.bands.map((band) => band.style)).toEqual(
         [1, 2, 3, 4].map(lpgmClassStyle)
       )
+      // The class reached, at the peak.
+      expect(lpgm.panel.peak).toEqual({
+        x: 1.6,
+        y: 6.2 / 1.6,
+        label: "Sva 3.875 cm/s · 1.6 s · Class 1",
+        color: "trace",
+      })
+      expect(lpgm.panel.yMax).toBe(20)
     }
 
     const hvsr = view({ engineering: "hvsr" }).engineering
@@ -487,17 +626,40 @@ describe("the analysis view model", () => {
       kind: "spectrum",
       id: "hvsr",
       yLog: false,
-      subtitle: "f₀ = 2.500 Hz (A₀ = 3.100)",
-      marker: { x: 2.5, label: "f₀ 2.500 Hz" },
+      yTitle: "H/V",
+      reference: { x: 2.5, label: "f₀ = 2.500 Hz · A₀ = 3.100" },
+      peak: { x: 2.5, y: 3.1, label: "", color: "trace" },
+      note: null,
+    })
+    const one = fixtureAnalysis()
+    one.engineering = { ...one.engineering, hvsr_f0_hz: null, hvsr_a0: null }
+    expect(view({ engineering: "hvsr" }, one).engineering.panel).toMatchObject({
+      reference: null,
+      peak: null,
+      note: t("analysis.hvsr_need_3comp"),
     })
 
     const husid = view({ engineering: "husid" }).engineering
     expect(husid.panel).toMatchObject({
       kind: "husid",
-      title: `${t("analysis.husid_title")} · D₅₋₉₅ = 3.210 s`,
-      t5: 3.5,
-      t95: 6.71,
+      title: t("analysis.husid_title"),
+      yTitle: t("analysis.axis_arias_percent"),
+      time: { startEpoch: START, durationS: 10, offsetSeconds: OFFSET },
+      marks: [
+        { t: 3.5, label: `D₅ ${localClock(START + 3.5, OFFSET)}` },
+        { t: 5, label: `D₇₅ ${localClock(START + 5, OFFSET)}` },
+        { t: 6.71, label: `D₉₅ ${localClock(START + 6.71, OFFSET)}` },
+      ],
+      span: { t0: 3.5, t1: 6.71, label: "D₅₋₉₅ = 3.210 s" },
     })
+    expect(husid.panel.meta).toContain(
+      `Iₐ = ${formatSignificant(0.0012345)} m/s`
+    )
+    const quiet = fixtureAnalysis()
+    quiet.engineering = { ...quiet.engineering, d_5_95_s: 0 }
+    expect(
+      view({ engineering: "husid" }, quiet).engineering.panel
+    ).toMatchObject({ marks: [], span: null })
   })
 
   it("lists the peaks, metrics and durations with four significant digits", () => {
@@ -780,25 +942,43 @@ describe("the share image and the window draw the same model", () => {
     const sv = drawn(view({ spectrum: "sv", engineering: "lpgm" })).texts
     expect(sv).toContain(t("analysis.sv_title"))
     expect(sv).not.toContain(t("analysis.sa_title"))
-    expect(sv).toContain(`${t("analysis.scale_lpgm")} Sva (1.6–7.8 s, h = 5%)`)
+    expect(sv).toContain(`${t("analysis.scale_lpgm")} Sva (1.6–7.8 s)`)
     expect(sv).not.toContain(t("analysis.hvsr_title"))
 
     const v = view({ spectrum: "sa", engineering: "husid" })
-    const sa = drawn(v).texts
+    // Measured by font size, so a title is cut only where it would be.
+    const measured = measuringContext()
+    drawAnalysisShare(measured.ctx, v, analysisPalette("dark"))
+    const sa = measured.texts
     expect(sa).toContain(t("analysis.sa_title"))
     expect(sa).not.toContain(t("analysis.sv_title"))
     expect(sa).toContain(v.engineering.panel.title)
     expect(sa).not.toContain("1s")
-    // Every panel the window charts is in the picture, from the same draw.
+    // Every panel the window charts is in the picture, from the same draw:
+    // title, metadata line, axis title and peak labels.
     for (const p of v.amplitudes) {
       expect(sa).toContain(p.title)
-      expect(sa).toContain(p.peakLabel)
+      expect(sa).toContain(p.meta)
+      expect(sa).toContain(p.yTitle)
+      expect(sa).toContain(p.peak?.label)
     }
     for (const p of v.waveforms) {
-      expect(sa).toContain(p.rows[0]?.label)
-      expect(sa).toContain(p.unit)
+      expect(sa).toContain(p.title)
+      expect(sa).toContain(p.yTitle)
+      for (const row of p.rows) {
+        expect(sa).toContain(row.label)
+        expect(sa).toContain(row.peak?.label)
+      }
     }
     expect(sa).toContain(v.fourier.title)
+    expect(sa).toContain(v.fourier.meta)
+    expect(sa).toContain(v.fourier.peak?.label)
+    expect(sa).toContain("UTC+8")
+    // Log ticks are written out or in powers of ten, never 1e-3 (the
+    // audit table's sensitivity, 4.200e+5, is not a tick).
+    for (const text of sa) {
+      expect(text).not.toMatch(/^\d+e[+-]?\d+$/)
+    }
 
     const ids = [
       ...windowMarkup(v).matchAll(/data-analysis-chart="([a-z]+)"/g),
@@ -834,9 +1014,207 @@ describe("the share image and the window draw the same model", () => {
 
   it("keeps no colour of its own in the model or the picture", () => {
     const dir = dirname(fileURLToPath(import.meta.url))
-    for (const file of ["analysisView.ts", "analysisShareImage.ts"]) {
+    for (const file of [
+      "analysisView.ts",
+      "analysisShareImage.ts",
+      "AnalysisCharts.tsx",
+    ]) {
       const source = readFileSync(join(dir, file), "utf8")
       expect(source, file).not.toMatch(/#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b/)
+    }
+  })
+})
+
+/** A context that records texts with their fonts, and every colour set. */
+function chartContext() {
+  const texts: { text: string; font: string }[] = []
+  const colors: string[] = []
+  const dashes: number[][] = []
+  const state: Record<string | symbol, unknown> = {
+    font: "10px sans-serif",
+    measureText: (s: string) => {
+      const px = Number(/(\d+(?:\.\d+)?)px/.exec(String(state.font))?.[1] ?? 10)
+      return { width: [...s].length * px * 0.62 }
+    },
+    fillText: (s: string) => {
+      texts.push({ text: s, font: String(state.font) })
+    },
+    setLineDash: (d: number[]) => {
+      dashes.push(d)
+    },
+  }
+  const ctx = new Proxy(state, {
+    get(target, key) {
+      return key in target ? target[key] : () => undefined
+    },
+    set(target, key, value) {
+      if (
+        (key === "fillStyle" || key === "strokeStyle") &&
+        typeof value === "string"
+      ) {
+        colors.push(value)
+      }
+      target[key] = value
+      return true
+    },
+  })
+  return {
+    ctx: ctx as unknown as CanvasRenderingContext2D,
+    texts,
+    colors,
+    dashes,
+  }
+}
+
+const FONTS: ChartFonts = {
+  px: (size) => ({ lg: 13, ui: 12, sm: 11, micro: 10 })[size],
+  font: (size, kind, weight) =>
+    `${weight ?? 400} ${{ lg: 13, ui: 12, sm: 11, micro: 10 }[size]}px ${kind}`,
+}
+
+/** Every panel of the three engineering tabs and both spectra. */
+function everyPanel(): ChartPanel[] {
+  const a = view({ spectrum: "sv", engineering: "lpgm" })
+  return [
+    ...a.waveforms,
+    ...a.amplitudes,
+    a.fourier,
+    a.response.panel,
+    view({ spectrum: "sa" }).response.panel,
+    a.engineering.panel,
+    view({ engineering: "hvsr" }).engineering.panel,
+    view({ engineering: "husid" }).engineering.panel,
+  ]
+}
+
+function drawPanel(panel: ChartPanel, theme: "dark" | "light" = "dark") {
+  const rec = chartContext()
+  const h =
+    panel.kind === "triaxial" ? 220 : panel.kind === "amplitude" ? 140 : 290
+  drawChartPanel(rec.ctx, 900, h, panel, analysisPalette(theme), FONTS)
+  return rec
+}
+
+describe("every chart follows the chart standard", () => {
+  it.each(["dark", "light"] as const)(
+    "titles, metadata, axis titles and tick labels in the %s theme",
+    (theme) => {
+      for (const panel of everyPanel()) {
+        const { texts } = drawPanel(panel, theme)
+        const all = texts.map((x) => x.text)
+        expect(all, panel.id).toContain(panel.title)
+        expect(all, panel.id).toContain(panel.meta)
+        expect(all, panel.id).toContain(panel.yTitle)
+        // Tick labels are mono; the title is sans.
+        expect(
+          texts.find((x) => x.text === panel.title)?.font,
+          panel.id
+        ).toContain("sans")
+        const mono = texts.filter((x) => x.font.endsWith("mono"))
+        expect(mono.length, panel.id).toBeGreaterThan(3)
+        expect(
+          all.some((x) => x.includes("undefined") || x.includes("NaN"))
+        ).toBe(false)
+      }
+    }
+  )
+
+  it("draws no chart in the accent colour, which means selection only", () => {
+    for (const theme of ["dark", "light"] as const) {
+      const pal = analysisPalette(theme)
+      for (const panel of everyPanel()) {
+        expect(drawPanel(panel, theme).colors, panel.id).not.toContain(
+          pal.accent
+        )
+      }
+    }
+  })
+
+  it("gives the time charts clock ticks, the date once and the zone at the end", () => {
+    for (const panel of everyPanel()) {
+      if (
+        panel.kind !== "triaxial" &&
+        panel.kind !== "amplitude" &&
+        panel.kind !== "husid"
+      ) {
+        continue
+      }
+      const all = drawPanel(panel).texts.map((x) => x.text)
+      expect(
+        all.filter((x) => x === "UTC+8"),
+        panel.id
+      ).toHaveLength(1)
+      const clocks = all.filter((x) => /^\d\d:\d\d:\d\d$/.test(x))
+      expect(clocks.length, panel.id).toBeGreaterThanOrEqual(3)
+      // The date on a row of its own, once: no clock is widened by it.
+      expect(
+        all.filter((x) => /^\d{4}-\d\d-\d\d$/.test(x)),
+        panel.id
+      ).toHaveLength(1)
+      expect(
+        all.some((x) => /^\d{4}-\d\d-\d\d \d/.test(x)),
+        panel.id
+      ).toBe(false)
+    }
+  })
+
+  it("puts the legend above every multi-series plot and labels each strip's peak", () => {
+    const v = view()
+    const acc = drawPanel(v.waveforms[0] as ChartPanel).texts.map((x) => x.text)
+    for (const row of v.waveforms[0]?.rows ?? []) {
+      expect(acc).toContain(row.label)
+      expect(acc).toContain(row.peak?.label)
+    }
+    const rs = drawPanel(v.response.panel).texts.map((x) => x.text)
+    expect(rs).toContain(t("analysis.horizontal"))
+    expect(rs).toContain(v.response.panel.peak?.label)
+  })
+
+  it("marks classes with chips and boundary values, never class 0 or a PGV band on PGA", () => {
+    const v = view()
+    const pga = drawPanel(v.amplitudes[0] as ChartPanel)
+    const texts = pga.texts.map((x) => x.text)
+    expect(texts).toContain("3")
+    expect(texts).toContain("8 gal")
+    expect(texts).not.toContain("PGV")
+    // No class-0 chip or band: its colour is nowhere, solid or tinted.
+    const zero = intensityStepStyle("0").bg
+    expect(pga.colors).not.toContain(zero)
+    expect(pga.colors).not.toContain(withAlpha(zero, 0.08))
+    expect(pga.colors).toContain(withAlpha(intensityStepStyle("3").bg, 0.08))
+    // Boundaries are reference lines: 6 on, 4 off.
+    expect(pga.dashes).toContainEqual([6, 4])
+    // Bands at most 8 %: a class colour appears only translucent or as a chip.
+    const pal = analysisPalette("dark")
+    expect(pal.bandAlpha).toBeLessThanOrEqual(0.08)
+    const lpgm = drawPanel(v.engineering.panel).texts.map((x) => x.text)
+    expect(lpgm).toContain("1")
+    expect(lpgm).toContain("5 cm/s")
+    expect(lpgm).toContain("15 cm/s")
+    expect(lpgm).toContain("Sva 3.875 cm/s · 1.6 s · Class 1")
+  })
+
+  it("writes log ticks out from 0.01 to 1000 and labels f₀ and the Husid bounds", () => {
+    const v = view()
+    const fourier = drawPanel(v.fourier).texts.map((x) => x.text)
+    expect(fourier).toContain("0.1")
+    expect(fourier).toContain("1")
+    expect(fourier).toContain("10")
+    expect(fourier).toContain(t("axis.frequency_hz"))
+    for (const text of fourier) {
+      expect(text).not.toMatch(/^\d+(\.\d+)?e[+-]?\d+$/)
+    }
+    const hvsr = drawPanel(view({ engineering: "hvsr" }).engineering.panel)
+    expect(hvsr.texts.map((x) => x.text)).toContain(
+      "f₀ = 2.500 Hz · A₀ = 3.100"
+    )
+    const husidPanel = view({ engineering: "husid" }).engineering.panel
+    const husid = drawPanel(husidPanel).texts.map((x) => x.text)
+    if (husidPanel.kind === "husid") {
+      for (const mark of husidPanel.marks) {
+        expect(husid).toContain(mark.label)
+      }
+      expect(husid).toContain(husidPanel.span?.label)
     }
   })
 })

@@ -62,45 +62,71 @@ export interface TimeAxis {
   offsetSeconds: number
 }
 
-/** A tier band behind a chart: a scale step's range, label and colour (none: untinted). */
-export interface TierBand {
+/**
+ * A class of an intensity scale on a chart (docs/CHARTS.md section 2.8): a
+ * reference region on the chart's own scale, from `lo` to `hi` (`Infinity`
+ * when the class has no top), drawn as boundary lines, a fill of at most 8 %
+ * and a chip in the class's colour. Class 0 is never one.
+ */
+export interface ClassBand {
   lo: number
   hi: number
+  /** The class as the chip reads it: `3`, `5-`. */
   label: string
-  style: ScaleStyle | null
+  style: ScaleStyle
+}
+
+/** The value a chart is about: a ringed marker and its label (section 2.6). */
+export interface ChartPeak {
+  /** Seconds from the window's start on a time axis; Hz or s on a spectrum. */
+  x: number
+  y: number
+  /** What the marker reads; empty for a marker another label names. */
+  label: string
+  color: CurveColor
 }
 
 /** Three stacked strips (NS / EW / UD) on one symmetric scale. */
 export interface TriaxialPanel {
   kind: "triaxial"
   id: "acc" | "vel" | "disp"
+  title: string
+  /** The metadata line under the title (section 2.1). */
+  meta: string
+  /** The y axis title with its unit: `Acceleration (gal)`. */
+  yTitle: string
   unit: string
   time: TimeAxis
   t_s: number[]
-  rows: { label: string; color: "ns" | "ew" | "ud"; values: number[] }[]
+  rows: {
+    label: "NS" | "EW" | "UD"
+    color: "ns" | "ew" | "ud"
+    values: number[]
+    /** The strip's largest absolute value, or none on a flat strip. */
+    peak: ChartPeak | null
+  }[]
   /** The strips run from −yLimit to +yLimit. */
   yLimit: number
-  topTicks: boolean
 }
 
-/** One scalar series over intensity tier bands. */
+/** One scalar series over an intensity scale's classes. */
 export interface AmplitudePanel {
   kind: "amplitude"
   id: "pga" | "pgv" | "jma"
   title: string
-  peakLabel: string
+  meta: string
+  yTitle: string
+  /** The boundary labels' unit; empty for an intensity. */
   unit: string
   time: TimeAxis
   t_s: number[]
   values: number[]
-  bands: TierBand[]
+  bands: ClassBand[]
   yMax: number
-  /** Ticks at every whole number up to `yMax` (an intensity axis), else four even steps. */
+  /** Whole-number ticks only (an intensity axis). */
   integerTicks: boolean
-  /** The peak's dot, or none. */
-  peak: { t: number; value: number } | null
+  peak: ChartPeak | null
   note: string | null
-  bottomTicks: boolean
 }
 
 export interface SpectrumCurve {
@@ -115,45 +141,56 @@ export interface SpectrumPanel {
   kind: "spectrum"
   id: "fourier" | "sv" | "sa" | "hvsr"
   title: string
-  subtitle: string | null
-  xLabel: string
-  yLabel: string
+  meta: string
+  xTitle: string
+  yTitle: string
   x: number[]
   xMin: number
   xMax: number
   yLog: boolean
   yLo: number
   yHi: number
-  marker: { x: number; label: string } | null
   curves: SpectrumCurve[]
+  /** The extreme the chart is about, labelled with its x and value. */
+  peak: ChartPeak | null
+  /** A vertical reference line (HVSR f₀) with its label. */
+  reference: { x: number; label: string } | null
+  note: string | null
 }
 
-/** Husid's normalised Arias energy (percent) with the D₅₋₉₅ window. */
+/** Husid's normalised Arias energy (percent) on the clock, with D₅, D₇₅, D₉₅. */
 export interface HusidPanel {
   kind: "husid"
   id: "husid"
   title: string
+  meta: string
+  yTitle: string
+  time: TimeAxis
   t_s: number[]
   /** Percent, 0–100. */
   values: number[]
-  durationS: number
-  t5: number
-  t75: number
-  t95: number
+  /** D₅, D₇₅, D₉₅: seconds from the start, labelled with their clock times. */
+  marks: { t: number; label: string }[]
+  /** The D₅–D₉₅ duration between its bounds. */
+  span: { t0: number; t1: number; label: string } | null
 }
 
-/** The long-period Sva curve over the LPGM class bands. */
+/** The long-period Sva curve over the LPGM classes. */
 export interface LpgmPanel {
   kind: "lpgm"
   id: "lpgm"
   title: string
+  meta: string
+  xTitle: string
+  yTitle: string
+  unit: string
   periods: number[]
   sva: number[]
   pMin: number
   pMax: number
   yMax: number
-  tiers: TierBand[]
-  xTicks: number[]
+  bands: ClassBand[]
+  peak: ChartPeak | null
 }
 
 export type ChartPanel =
@@ -270,36 +307,33 @@ export function niceMax(v: number): number {
   return step * mag
 }
 
-function stepBand(lo: number, hi: number, label: string): TierBand {
+function stepBand(lo: number, hi: number, label: string): ClassBand {
   return { lo, hi, label, style: intensityStepStyle(label) }
 }
 
 /**
- * CWA 2020 PGA tiers (gal, `qn_dsp::intensity::CWA_PGA_BOUNDS`): from
- * 80 gal the class is read from PGV, so that range is a plain "PGV" band.
+ * CWA 2020 PGA classes 1–4 (gal, `qn_dsp::intensity::CWA_PGA_BOUNDS`); from
+ * 80 gal the class is read from PGV, so the PGA chart's classes stop there.
  */
-export const CWA_PGA_BANDS: readonly TierBand[] = [
-  stepBand(0, 0.8, "0"),
+export const CWA_PGA_BANDS: readonly ClassBand[] = [
   stepBand(0.8, 2.5, "1"),
   stepBand(2.5, 8, "2"),
   stepBand(8, 25, "3"),
   stepBand(25, 80, "4"),
-  { lo: 80, hi: 1e9, label: "PGV", style: null },
 ]
 
-/** CWA 2020 PGV tiers (cm/s, `CWA_PGV_BOUNDS`), used once PGA reaches 80 gal. */
-export const CWA_PGV_BANDS: readonly TierBand[] = [
+/** CWA 2020 PGV classes (cm/s, `CWA_PGV_BOUNDS`), used once PGA reaches 80 gal. */
+export const CWA_PGV_BANDS: readonly ClassBand[] = [
   stepBand(0, 15, "4"),
   stepBand(15, 30, "5-"),
   stepBand(30, 50, "5+"),
   stepBand(50, 80, "6-"),
   stepBand(80, 140, "6+"),
-  stepBand(140, 1e9, "7"),
+  stepBand(140, Number.POSITIVE_INFINITY, "7"),
 ]
 
-/** JMA instrumental intensity tiers (`JMA_LOWER_BOUNDS`). */
-export const JMA_BANDS: readonly TierBand[] = [
-  stepBand(0, 0.5, "0"),
+/** JMA instrumental intensity classes 1–7 (`JMA_LOWER_BOUNDS`). */
+export const JMA_BANDS: readonly ClassBand[] = [
   stepBand(0.5, 1.5, "1"),
   stepBand(1.5, 2.5, "2"),
   stepBand(2.5, 3.5, "3"),
@@ -308,16 +342,72 @@ export const JMA_BANDS: readonly TierBand[] = [
   stepBand(5, 5.5, "5+"),
   stepBand(5.5, 6, "6-"),
   stepBand(6, 6.5, "6+"),
-  stepBand(6.5, 7.5, "7"),
+  stepBand(6.5, Number.POSITIVE_INFINITY, "7"),
 ]
 
-/** JMA LPGM class lower bounds (Sva cm/s, `lpgm_class`), classes 1–4. */
-const LPGM_CLASS_BOUNDS: readonly [number, number, number][] = [
-  [5, 15, 1],
-  [15, 50, 2],
-  [50, 100, 3],
-  [100, 1e6, 4],
+/** JMA LPGM classes 1–4 (Sva cm/s, `lpgm_class`). */
+export const LPGM_BANDS: readonly ClassBand[] = [
+  { lo: 5, hi: 15, label: "1", style: lpgmClassStyle(1) },
+  { lo: 15, hi: 50, label: "2", style: lpgmClassStyle(2) },
+  { lo: 50, hi: 100, label: "3", style: lpgmClassStyle(3) },
+  {
+    lo: 100,
+    hi: Number.POSITIVE_INFINITY,
+    label: "4",
+    style: lpgmClassStyle(4),
+  },
 ]
+
+/** The NS / EW / UD order of the component axes (`1`, `2`, `3` for unoriented ones). */
+const AXIS_ORDER = ["N", "1", "E", "2", "Z", "3"]
+
+/**
+ * The channels the analysis read, in NS / EW / UD order: `HNN/HNE/HNZ`.
+ * Empty without any.
+ */
+export function analysisChannels(
+  components: readonly Pick<ComponentCalibrationInfo, "axis" | "nslc">[]
+): string {
+  const rank = (axis: string) => {
+    const i = AXIS_ORDER.indexOf(axis.toUpperCase())
+    return i < 0 ? AXIS_ORDER.length : i
+  }
+  return [...components]
+    .sort((a, b) => rank(a.axis) - rank(b.axis))
+    .map((c) => c.nslc.split(".").pop() ?? "")
+    .filter((code) => code !== "")
+    .join("/")
+}
+
+/**
+ * The deconvolution's pre-filter, when a response was actually removed:
+ * `pre_filt 0.01/0.02–40/45 Hz` (taper and pass corners). Pre-calibrated
+ * data (GDMS, a header in gal) is only scaled, so it has none.
+ */
+export function analysisFilter(
+  components: readonly Pick<
+    ComponentCalibrationInfo,
+    "status" | "format" | "pre_filt"
+  >[]
+): string | null {
+  const used = components.find(
+    (c) =>
+      (c.status === "matched" ||
+        c.status === "fdsn_paz" ||
+        c.status === "applied") &&
+      !c.format.startsWith("Pre-calibrated")
+  )
+  if (!used) {
+    return null
+  }
+  const [f1, f2, f3, f4] = used.pre_filt.map(formatPlain)
+  return `pre_filt ${f1}/${f2}–${f3}/${f4} Hz`
+}
+
+/** The metadata line of a chart: the items known, joined (section 2.1). */
+function metaLine(items: readonly (string | null | undefined)[]): string {
+  return items.filter((item): item is string => Boolean(item)).join(" · ")
+}
 
 /** `±ddd.ddd°N, ddd.ddd°E`, or null without a position. */
 function formatCoords(lat: number | null, lon: number | null): string | null {
@@ -381,6 +471,61 @@ function spectrumPanel(
     ...p,
     ...spectrumRange(p.x, p.curves, p.xMin, p.xMax, p.yLog),
   }
+}
+
+/**
+ * The highest point of `values` against `x` inside `[xMin, xMax]`, or null
+ * when nothing there is above zero.
+ */
+export function curvePeak(
+  x: readonly number[],
+  values: readonly number[],
+  xMin: number,
+  xMax: number
+): { x: number; y: number } | null {
+  let best: { x: number; y: number } | null = null
+  for (let i = 0; i < x.length && i < values.length; i += 1) {
+    const xv = x[i] ?? 0
+    const v = values[i] ?? 0
+    if (xv < xMin || xv > xMax || !Number.isFinite(v) || v <= 0) {
+      continue
+    }
+    if (!best || v > best.y) {
+      best = { x: xv, y: v }
+    }
+  }
+  return best
+}
+
+/**
+ * A spectrum's peak marker: the highest curve's highest point, labelled
+ * `NS 3.210 cm/s · 2.5 Hz` (`xUnit` Hz or s). With `only`, that curve's.
+ */
+function spectrumPeak(
+  x: readonly number[],
+  curves: readonly SpectrumCurve[],
+  xMin: number,
+  xMax: number,
+  unit: string,
+  xUnit: string,
+  only?: CurveColor
+): ChartPeak | null {
+  let best: ChartPeak | null = null
+  for (const curve of curves) {
+    if (only && curve.color !== only) {
+      continue
+    }
+    const peak = curvePeak(x, curve.values, xMin, xMax)
+    if (peak && (!best || peak.y > best.y)) {
+      best = {
+        x: peak.x,
+        y: peak.y,
+        label: `${curve.label} ${formatSignificant(peak.y)} ${unit} · ${formatPlain(peak.x)} ${xUnit}`,
+        color: curve.color,
+      }
+    }
+  }
+  return best
 }
 
 function peakRow(
@@ -462,19 +607,71 @@ function intensityCards(
   ]
 }
 
+/** The time and value of `values`' largest absolute sample, or null when all are 0. */
+function absPeak(
+  t_s: readonly number[],
+  values: readonly number[]
+): { t: number; value: number } | null {
+  let best: { t: number; value: number } | null = null
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i] ?? 0
+    if (
+      Number.isFinite(v) &&
+      v !== 0 &&
+      (!best || Math.abs(v) > Math.abs(best.value))
+    ) {
+      best = { t: t_s[i] ?? 0, value: v }
+    }
+  }
+  return best
+}
+
+/** What every chart's metadata line and peak labels are built from. */
+interface ChartContext {
+  t: (key: string) => string
+  startEpoch: number
+  offsetSeconds: number
+  /** `NET.STA[.LOC].BAND · HNN/HNE/HNZ`, the items every metadata line starts with. */
+  source: string[]
+  filter: string | null
+  window: string
+}
+
+/** `HH:MM:SS.ss` of `t` seconds after the window's start, in the display zone. */
+function clockAt(c: ChartContext, t: number): string {
+  return localClock(c.startEpoch + t, c.offsetSeconds)
+}
+
 function triaxialPanel(
   id: TriaxialPanel["id"],
   title: string,
   unit: string,
   plot: GroundMotionAnalysis["acc_plot"],
   time: TimeAxis,
-  topTicks: boolean
+  c: ChartContext
 ): TriaxialPanel {
-  const rows: TriaxialPanel["rows"] = [
-    { label: `${title} NS`, color: "ns", values: plot.ns },
-    { label: "EW", color: "ew", values: plot.ew },
-    { label: "UD", color: "ud", values: plot.ud },
-  ]
+  const rows: TriaxialPanel["rows"] = (
+    [
+      ["NS", "ns", plot.ns],
+      ["EW", "ew", plot.ew],
+      ["UD", "ud", plot.ud],
+    ] as const
+  ).map(([label, color, values]) => {
+    const peak = absPeak(plot.t_s, values)
+    return {
+      label,
+      color,
+      values,
+      peak: peak
+        ? {
+            x: peak.t,
+            y: peak.value,
+            label: `${label} ${formatSignificant(Math.abs(peak.value))} ${unit} · ${clockAt(c, peak.t)}`,
+            color,
+          }
+        : null,
+    }
+  })
   let peak = 0
   for (const row of rows) {
     for (const v of row.values) {
@@ -484,115 +681,164 @@ function triaxialPanel(
   return {
     kind: "triaxial",
     id,
+    title,
+    meta: metaLine([...c.source, c.filter, c.window]),
+    yTitle: `${title} (${unit})`,
     unit,
     time,
     t_s: plot.t_s,
     rows,
     yLimit: niceMax(peak * 1.1),
-    topTicks,
   }
 }
 
 function amplitudePanel(p: {
   id: AmplitudePanel["id"]
   title: string
-  peakLabel: string
+  yTitle: string
   unit: string
   series: { t_s: number[]; values: number[] }
   time: TimeAxis
-  bands: readonly TierBand[]
-  /** A fixed intensity axis 0…fixedMax with whole-number ticks and no peak dot. */
-  fixedMax: number | null
+  bands: readonly ClassBand[]
+  /** The peak the label names: the engine's value and time, else the series'. */
+  peak: { t: number; value: number; label: string } | null
+  /** An intensity axis: whole-number ticks, 0 to this or less. */
+  intensityMax: number | null
   note: string | null
-  bottomTicks: boolean
+  c: ChartContext
 }): AmplitudePanel {
-  let peakValue = 0
-  let peakIndex = 0
-  p.series.values.forEach((v, i) => {
-    if (v > peakValue) {
-      peakValue = v
-      peakIndex = i
-    }
-  })
+  const top = p.series.values.reduce(
+    (m, v) => (Number.isFinite(v) ? Math.max(m, v) : m),
+    p.peak?.value ?? 0
+  )
+  const yMax =
+    p.intensityMax !== null
+      ? Math.min(p.intensityMax, Math.max(3, Math.ceil(top + 0.5)))
+      : niceMax(Math.max(top, 1e-4) * 1.15)
   return {
     kind: "amplitude",
     id: p.id,
     title: p.title,
-    peakLabel: p.peakLabel,
+    meta: metaLine([...p.c.source, p.c.filter, p.c.window]),
+    yTitle: p.yTitle,
     unit: p.unit,
     time: p.time,
     t_s: p.series.t_s,
     values: p.series.values,
     bands: [...p.bands],
-    yMax: p.fixedMax ?? niceMax(Math.max(peakValue, 1e-4) * 1.15),
-    integerTicks: p.fixedMax !== null,
+    yMax,
+    integerTicks: p.intensityMax !== null,
     peak:
-      p.fixedMax === null && peakValue > 0
-        ? { t: p.series.t_s[peakIndex] ?? 0, value: peakValue }
+      p.peak && p.peak.value > 0
+        ? { x: p.peak.t, y: p.peak.value, label: p.peak.label, color: "trace" }
         : null,
     note: p.note,
-    bottomTicks: p.bottomTicks,
   }
 }
 
 function engineeringPanel(
   a: GroundMotionAnalysis,
   tab: EngineeringTab,
-  t: (key: string) => string
+  time: TimeAxis,
+  c: ChartContext
 ): AnalysisView["engineering"]["panel"] {
+  const { t } = c
   const eng = a.engineering
   if (tab === "hvsr") {
     const f0 = eng.hvsr_f0_hz
+    const a0 = eng.hvsr_a0
     return spectrumPanel({
       id: "hvsr",
       title: t("analysis.hvsr_title"),
-      subtitle:
-        f0 !== null
-          ? `f₀ = ${formatSignificant(f0)} Hz (A₀ = ${formatSignificant(eng.hvsr_a0 ?? 0)})`
-          : t("analysis.hvsr_need_3comp"),
-      xLabel: t("axis.frequency_hz"),
-      yLabel: "H / V",
+      meta: metaLine([...c.source, t("analysis.parzen_smoothing"), c.window]),
+      xTitle: t("axis.frequency_hz"),
+      yTitle: "H/V",
       x: a.fourier.freq_hz,
       xMin: 0.1,
       xMax: Math.min(25, Math.max(2, 0.4 * a.sample_rate)),
       yLog: false,
-      marker:
-        f0 !== null ? { x: f0, label: `f₀ ${formatSignificant(f0)} Hz` } : null,
       curves: [
-        { label: "H/V", values: a.fourier.hvsr, color: "trace", width: 1.8 },
+        { label: "H/V", values: a.fourier.hvsr, color: "trace", width: 1.5 },
       ],
+      peak:
+        f0 !== null && a0 !== null
+          ? { x: f0, y: a0, label: "", color: "trace" }
+          : null,
+      reference:
+        f0 !== null
+          ? {
+              x: f0,
+              label: `f₀ = ${formatSignificant(f0)} Hz${a0 !== null ? ` · A₀ = ${formatSignificant(a0)}` : ""}`,
+            }
+          : null,
+      note: f0 === null ? t("analysis.hvsr_need_3comp") : null,
     })
   }
   if (tab === "husid") {
+    const known = eng.d_5_95_s > 0
     return {
       kind: "husid",
       id: "husid",
-      title: `${t("analysis.husid_title")} · D₅₋₉₅ = ${formatSignificant(eng.d_5_95_s)} s`,
+      title: t("analysis.husid_title"),
+      meta: metaLine([
+        ...c.source,
+        `Iₐ = ${formatSignificant(eng.arias_total_m_s)} m/s`,
+        c.window,
+      ]),
+      yTitle: t("analysis.axis_arias_percent"),
+      time,
       t_s: a.husid_plot.t_s,
       values: a.husid_plot.values,
-      durationS: a.duration_s,
-      t5: eng.t_5_s,
-      t75: eng.t_75_s,
-      t95: eng.t_95_s,
+      marks: known
+        ? (
+            [
+              ["D₅", eng.t_5_s],
+              ["D₇₅", eng.t_75_s],
+              ["D₉₅", eng.t_95_s],
+            ] as const
+          ).map(([name, at]) => ({ t: at, label: `${name} ${clockAt(c, at)}` }))
+        : [],
+      span: known
+        ? {
+            t0: eng.t_5_s,
+            t1: eng.t_95_s,
+            label: `D₅₋₉₅ = ${formatSignificant(eng.d_5_95_s)} s`,
+          }
+        : null,
     }
   }
-  const peak = a.lpgm.sva_cm_s.reduce((m, v) => Math.max(m, v), 0)
+  const peak = curvePeak(
+    a.lpgm.periods_s,
+    a.lpgm.sva_cm_s,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY
+  )
   return {
     kind: "lpgm",
     id: "lpgm",
-    title: `${t("analysis.scale_lpgm")} Sva (1.6–7.8 s, h = 5%)`,
+    title: `${t("analysis.scale_lpgm")} Sva (1.6–7.8 s)`,
+    meta: metaLine([
+      ...c.source,
+      fill(t("analysis.meta_damping"), { h: "5%" }),
+      c.window,
+    ]),
+    xTitle: t("axis.period_s"),
+    yTitle: "Sva (cm/s)",
+    unit: "cm/s",
     periods: a.lpgm.periods_s,
     sva: a.lpgm.sva_cm_s,
     pMin: 1.6,
     pMax: 7.8,
-    yMax: niceMax(Math.max(peak * 1.15, 16)),
-    tiers: LPGM_CLASS_BOUNDS.map(([lo, hi, level]) => ({
-      lo,
-      hi,
-      label: fill(t("analysis.lpgm_class"), { n: String(level) }),
-      style: lpgmClassStyle(level),
-    })),
-    xTicks: [2, 3, 4, 5, 6, 7],
+    yMax: niceMax(Math.max((peak?.y ?? 0) * 1.15, 16)),
+    bands: [...LPGM_BANDS],
+    peak: peak
+      ? {
+          x: peak.x,
+          y: peak.y,
+          label: `Sva ${formatSignificant(peak.y)} cm/s · ${formatPlain(peak.x)} s · ${fill(t("analysis.lpgm_class"), { n: String(a.lpgm.class_level) })}`,
+          color: "trace",
+        }
+      : null,
   }
 }
 
@@ -647,6 +893,19 @@ export function buildAnalysisView(
   const components = report.components.filter((c) => c.status !== "absent")
   const first = components[0]
   const open = t("responses.epoch_open")
+  const chart: ChartContext = {
+    t,
+    startEpoch: report.start_epoch,
+    offsetSeconds,
+    source: [ident, analysisChannels(components)].filter((s) => s !== ""),
+    filter: analysisFilter(components),
+    window: fill(t("analysis.meta_window"), {
+      start: localClock(report.start_epoch, offsetSeconds),
+      end: localClock(report.start_epoch + a.duration_s, offsetSeconds),
+      dur: formatPlain(a.duration_s),
+    }),
+  }
+  const damping = fill(t("analysis.meta_damping"), { h: "5%" })
 
   return {
     header: {
@@ -680,111 +939,161 @@ export function buildAnalysisView(
     },
     cards: intensityCards(a, t),
     waveforms: [
-      triaxialPanel("acc", t("analysis.acc"), "gal", a.acc_plot, time, true),
-      triaxialPanel("vel", t("analysis.vel"), "cm/s", a.vel_plot, time, false),
-      triaxialPanel("disp", t("analysis.disp"), "cm", a.disp_plot, time, false),
+      triaxialPanel("acc", t("analysis.acc"), "gal", a.acc_plot, time, chart),
+      triaxialPanel("vel", t("analysis.vel"), "cm/s", a.vel_plot, time, chart),
+      triaxialPanel("disp", t("analysis.disp"), "cm", a.disp_plot, time, chart),
     ],
     amplitudes: [
       amplitudePanel({
         id: "pga",
         title: t("analysis.pga_series_title"),
-        peakLabel: `PGA ${formatSignificant(a.cwa.pga_gal)} gal  ${localClock(report.start_epoch + a.cwa.pga_time_s, offsetSeconds)}`,
+        yTitle: "PGA (gal)",
         unit: "gal",
         series: a.pga_plot,
         time,
         bands: CWA_PGA_BANDS,
-        fixedMax: null,
+        peak: {
+          t: a.cwa.pga_time_s,
+          value: a.cwa.pga_gal,
+          label: `PGA ${formatSignificant(a.cwa.pga_gal)} gal · ${clockAt(chart, a.cwa.pga_time_s)}`,
+        },
+        intensityMax: null,
         note: null,
-        bottomTicks: false,
+        c: chart,
       }),
       amplitudePanel({
         id: "pgv",
         title: t("analysis.pgv_series_title"),
-        peakLabel: `PGV ${formatSignificant(a.cwa.pgv_cm_s)} cm/s  ${localClock(report.start_epoch + a.cwa.pgv_time_s, offsetSeconds)}`,
+        yTitle: "PGV (cm/s)",
         unit: "cm/s",
         series: a.pgv_plot,
         time,
         bands: a.cwa.uses_pgv ? CWA_PGV_BANDS : [],
-        fixedMax: null,
+        peak: {
+          t: a.cwa.pgv_time_s,
+          value: a.cwa.pgv_cm_s,
+          label: `PGV ${formatSignificant(a.cwa.pgv_cm_s)} cm/s · ${clockAt(chart, a.cwa.pgv_time_s)}`,
+        },
+        intensityMax: null,
         note: a.cwa.uses_pgv ? null : t("analysis.pgv_note_under_80"),
-        bottomTicks: false,
+        c: chart,
       }),
-      amplitudePanel({
-        id: "jma",
-        title: t("analysis.jma_rt_title"),
-        peakLabel: `JMA ${floor1(a.jma.intensity)} [${a.jma.class_label}]`,
-        unit: "JMA",
-        series: a.jma_rt_plot,
-        time,
-        bands: JMA_BANDS,
-        fixedMax: 7,
-        note: null,
-        bottomTicks: true,
-      }),
+      (() => {
+        const rt = absPeak(a.jma_rt_plot.t_s, a.jma_rt_plot.values)
+        return amplitudePanel({
+          id: "jma",
+          title: t("analysis.jma_rt_title"),
+          yTitle: t("analysis.axis_jma_intensity"),
+          unit: "",
+          series: a.jma_rt_plot,
+          time,
+          bands: JMA_BANDS,
+          peak: rt
+            ? {
+                t: rt.t,
+                value: rt.value,
+                label: `JMA ${floor1(a.jma.intensity)} [${a.jma.class_label}] · ${clockAt(chart, rt.t)}`,
+              }
+            : null,
+          intensityMax: 7,
+          note: null,
+          c: chart,
+        })
+      })(),
     ],
-    fourier: spectrumPanel({
-      id: "fourier",
-      title: t("analysis.fourier_title"),
-      subtitle: t("analysis.parzen_smoothing"),
-      xLabel: t("axis.frequency_hz"),
-      yLabel: "cm/s (gal·s)",
-      x: a.fourier.freq_hz,
-      xMin: 0.1,
-      xMax: Math.min(40, Math.max(2, 0.4 * a.sample_rate)),
-      yLog: true,
-      marker: null,
-      curves: [
-        { label: "NS", values: a.fourier.ns, color: "ns", width: 1.25 },
-        { label: "EW", values: a.fourier.ew, color: "ew", width: 1.25 },
-        { label: "UD", values: a.fourier.ud, color: "ud", width: 1.25 },
-      ],
-    }),
-    response: {
-      heading: t("analysis.response_spectra_heading"),
-      mode: ui.spectrum,
-      options: [
-        { id: "sv", label: "Sv (cm/s)" },
-        { id: "sa", label: "Sa (gal)" },
-      ],
-      panel: spectrumPanel({
-        id: ui.spectrum,
-        title: sv ? t("analysis.sv_title") : t("analysis.sa_title"),
-        subtitle: "h = 5%",
-        xLabel: t("axis.period_s"),
-        yLabel: sv ? "cm/s" : "gal",
-        x: rs.periods_s,
-        xMin: 0.05,
-        xMax: 20,
+    fourier: (() => {
+      const xMax = Math.min(40, Math.max(2, 0.4 * a.sample_rate))
+      const curves: SpectrumCurve[] = [
+        { label: "NS", values: a.fourier.ns, color: "ns", width: 1.5 },
+        { label: "EW", values: a.fourier.ew, color: "ew", width: 1.5 },
+        { label: "UD", values: a.fourier.ud, color: "ud", width: 1.5 },
+      ]
+      return spectrumPanel({
+        id: "fourier",
+        title: t("analysis.fourier_title"),
+        meta: metaLine([
+          ...chart.source,
+          chart.filter,
+          t("analysis.parzen_smoothing"),
+          chart.window,
+        ]),
+        xTitle: t("axis.frequency_hz"),
+        yTitle: `${t("analysis.axis_fourier_amplitude")} (cm/s)`,
+        x: a.fourier.freq_hz,
+        xMin: 0.1,
+        xMax,
         yLog: true,
-        marker: null,
-        curves: [
-          {
-            label: "NS",
-            values: sv ? rs.sv_ns : rs.sa_ns_gal,
-            color: "ns",
-            width: 1.25,
-          },
-          {
-            label: "EW",
-            values: sv ? rs.sv_ew : rs.sa_ew_gal,
-            color: "ew",
-            width: 1.25,
-          },
-          {
-            label: "UD",
-            values: sv ? rs.sv_ud : rs.sa_ud_gal,
-            color: "ud",
-            width: 1.25,
-          },
-          {
-            label: t("analysis.horizontal"),
-            values: sv ? rs.sv_h : rs.sa_h_gal,
-            color: "horizontal",
-            width: 2,
-          },
+        curves,
+        peak: spectrumPeak(a.fourier.freq_hz, curves, 0.1, xMax, "cm/s", "Hz"),
+        reference: null,
+        note: null,
+      })
+    })(),
+    response: ((): AnalysisView["response"] => {
+      const unit = sv ? "cm/s" : "gal"
+      const curves: SpectrumCurve[] = [
+        {
+          label: "NS",
+          values: sv ? rs.sv_ns : rs.sa_ns_gal,
+          color: "ns",
+          width: 1.5,
+        },
+        {
+          label: "EW",
+          values: sv ? rs.sv_ew : rs.sa_ew_gal,
+          color: "ew",
+          width: 1.5,
+        },
+        {
+          label: "UD",
+          values: sv ? rs.sv_ud : rs.sa_ud_gal,
+          color: "ud",
+          width: 1.5,
+        },
+        {
+          label: t("analysis.horizontal"),
+          values: sv ? rs.sv_h : rs.sa_h_gal,
+          color: "horizontal",
+          width: 2,
+        },
+      ]
+      return {
+        heading: t("analysis.response_spectra_heading"),
+        mode: ui.spectrum,
+        options: [
+          { id: "sv", label: "Sv (cm/s)" },
+          { id: "sa", label: "Sa (gal)" },
         ],
-      }),
-    },
+        panel: spectrumPanel({
+          id: ui.spectrum,
+          title: sv ? t("analysis.sv_title") : t("analysis.sa_title"),
+          meta: metaLine([
+            ...chart.source,
+            chart.filter,
+            damping,
+            chart.window,
+          ]),
+          xTitle: t("axis.period_s"),
+          yTitle: sv ? "Sv (cm/s)" : "Sa (gal)",
+          x: rs.periods_s,
+          xMin: 0.05,
+          xMax: 20,
+          yLog: true,
+          curves,
+          peak: spectrumPeak(
+            rs.periods_s,
+            curves,
+            0.05,
+            20,
+            unit,
+            "s",
+            "horizontal"
+          ),
+          reference: null,
+          note: null,
+        }),
+      }
+    })(),
     engineering: {
       tab: ui.engineering,
       tabs: [
@@ -792,7 +1101,7 @@ export function buildAnalysisView(
         { id: "hvsr", label: t("analysis.tab_hvsr") },
         { id: "husid", label: t("analysis.tab_husid") },
       ],
-      panel: engineeringPanel(a, ui.engineering, t),
+      panel: engineeringPanel(a, ui.engineering, time, chart),
       lpgmBands:
         ui.engineering === "lpgm"
           ? a.lpgm.sva_by_band.map((value, i) => {

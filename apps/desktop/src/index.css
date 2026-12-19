@@ -20,6 +20,13 @@
     --color-phase-s: var(--phase-s);
     --color-phase-p-pred: var(--phase-p-pred);
     --color-phase-s-pred: var(--phase-s-pred);
+    --color-chart-grid: var(--chart-grid);
+    --color-chart-axis: var(--chart-axis);
+    --color-comp-ns: var(--comp-ns);
+    --color-comp-ew: var(--comp-ew);
+    --color-comp-ud: var(--comp-ud);
+    --color-trace-alt: var(--trace-alt);
+    --color-chart-model: var(--chart-model);
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
     --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -131,6 +138,14 @@
     --phase-p-pred: #2dd4bf;
     --phase-s-pred: #f472b6;
     --trace: #cfe2f3;
+    /* Chart tokens (docs/CHARTS.md section 1.1). */
+    --chart-grid: #1a1f24;
+    --chart-axis: var(--border);
+    --comp-ns: #cf8d00;
+    --comp-ew: #009e73;
+    --comp-ud: #3a9ad6;
+    --trace-alt: #8fb3d4;
+    --chart-model: #e879f9;
     --card: var(--panel);
     --card-foreground: var(--foreground);
     --popover: var(--raised);
@@ -179,6 +194,14 @@
     --phase-p-pred: #0e716a;
     --phase-s-pred: #be185d;
     --trace: #1b2a38;
+    /* Chart tokens (docs/CHARTS.md section 1.1). */
+    --chart-grid: #dde1e5;
+    --chart-axis: var(--border);
+    --comp-ns: #a36200;
+    --comp-ew: #00805c;
+    --comp-ud: #0072b2;
+    --trace-alt: #3d5f7d;
+    --chart-model: #a21caf;
     --card: var(--panel);
     --card-foreground: var(--foreground);
     --popover: var(--raised);

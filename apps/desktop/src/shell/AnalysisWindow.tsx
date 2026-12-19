@@ -31,7 +31,8 @@ import type {
 } from "@/engine/client.ts"
 import { localClock, localStamp, zoneLabel } from "@/event/format.ts"
 import { fill, translate } from "@/i18n/index.ts"
-import type { ScaleStyle } from "@/lib/intensityScale.ts"
+import { scaleNeedsRing, type ScaleStyle } from "@/lib/intensityScale.ts"
+import { token } from "@/lib/tokens.ts"
 import {
   attachConfigMirror,
   useGeneral,
@@ -40,7 +41,7 @@ import {
 import { noticeHub } from "@/state/hub.ts"
 import { routeAnalysisDrop } from "@/state/responseDrops.ts"
 import { cn } from "cn"
-import { AnalysisChart } from "./AnalysisCharts.tsx"
+import { AnalysisChart, CHART_HEIGHT_PX } from "./AnalysisCharts.tsx"
 import { AnalysisShareModal } from "./AnalysisShareModal.tsx"
 import {
   analysisIdent,
@@ -332,6 +333,7 @@ export function AnalysisWindow({
             variant="default"
             disabled={loading || !view}
             className="h-[calc(var(--control-h)+6px)] gap-1 px-2 text-ui-sm"
+            data-analysis-share
             onClick={() => setShareOpen(true)}
           >
             <ImageIcon className="size-3.5" />
@@ -392,7 +394,7 @@ export function AnalysisWindow({
             <div className="flex items-start gap-3">
               <AlertTriangleIcon className="mt-0.5 size-6 shrink-0 text-warn" />
               <div className="min-w-0 flex-1">
-                <h2 className="text-[15px] font-semibold text-foreground">
+                <h2 className="text-ui-lg font-semibold text-foreground">
                   {report.components.some((c) => c.status === "out_of_range")
                     ? t("analysis.out_of_range_title")
                     : t("analysis.missing_resp_title")}
@@ -599,24 +601,44 @@ function segmentClass(active: boolean): string {
   )
 }
 
-/** A scale level in its colour (`lib/intensityScale.ts`); neutral without one. */
+/**
+ * A scale level in its colour (`lib/intensityScale.ts`); neutral without
+ * one. On `surface` (the colour it sits on), a class colour below 3:1 gets
+ * the 1.5 px `--foreground` ring at 60 % (docs/CHARTS.md section 1.3).
+ */
 function ScaleBadge({
   style,
+  surface,
   className,
   children,
 }: {
   style: ScaleStyle | null
+  surface: string
   className: string
   children: ReactNode
 }) {
+  const ring = style !== null && scaleNeedsRing(style.bg, surface)
   return (
     <span
-      className={cn(className, style ? null : "bg-raised text-foreground")}
+      data-scale-ring={ring ? "" : undefined}
+      className={cn(
+        className,
+        style ? null : "bg-raised text-foreground",
+        ring ? "ring-[1.5px] ring-foreground/60" : null
+      )}
       style={style ? { backgroundColor: style.bg, color: style.fg } : undefined}
     >
       {children}
     </span>
   )
+}
+
+/** The colours a scale badge can sit on, for its ring. */
+interface BadgeSurfaces {
+  /** A card or panel (`--panel`). */
+  panel: string
+  /** A cell inside a panel (`--background` under its tint). */
+  cell: string
 }
 
 /**
@@ -637,6 +659,11 @@ export function AnalysisReportBody({
   bannerExtra?: ReactNode
 }) {
   const { header } = view
+  const theme = dark ? "dark" : "light"
+  const surfaces: BadgeSurfaces = {
+    panel: token(theme, "--panel"),
+    cell: token(theme, "--background"),
+  }
   return (
     <div className="mx-auto flex max-w-[1600px] flex-col gap-3">
       {/* Calibration status / warnings banner */}
@@ -676,7 +703,7 @@ export function AnalysisReportBody({
         className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6"
       >
         {view.cards.map((card) => (
-          <IntensityCard key={card.id} card={card} />
+          <IntensityCard key={card.id} card={card} surface={surfaces.panel} />
         ))}
       </section>
 
@@ -688,7 +715,7 @@ export function AnalysisReportBody({
               key={panel.id}
               panel={panel}
               dark={dark}
-              className="h-[168px]"
+              height={CHART_HEIGHT_PX.triaxial}
             />
           ))}
           {view.amplitudes.map((panel) => (
@@ -696,7 +723,7 @@ export function AnalysisReportBody({
               key={panel.id}
               panel={panel}
               dark={dark}
-              className="h-[116px]"
+              height={CHART_HEIGHT_PX.amplitude}
             />
           ))}
         </div>
@@ -707,7 +734,7 @@ export function AnalysisReportBody({
             <AnalysisChart
               panel={view.fourier}
               dark={dark}
-              className="h-[245px]"
+              height={CHART_HEIGHT_PX.fourier}
             />
           </div>
 
@@ -735,7 +762,7 @@ export function AnalysisReportBody({
             <AnalysisChart
               panel={view.response.panel}
               dark={dark}
-              className="h-[245px]"
+              height={CHART_HEIGHT_PX.response}
             />
           </div>
 
@@ -760,7 +787,7 @@ export function AnalysisReportBody({
             <AnalysisChart
               panel={view.engineering.panel}
               dark={dark}
-              className="h-[220px]"
+              height={CHART_HEIGHT_PX.engineering}
             />
             {view.engineering.lpgmBands ? (
               <div className="mt-2 grid grid-cols-7 gap-1 text-center font-mono text-micro">
@@ -774,6 +801,7 @@ export function AnalysisReportBody({
                     </div>
                     <ScaleBadge
                       style={band.style}
+                      surface={surfaces.cell}
                       className="mx-auto my-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-ui-sm font-bold"
                     >
                       {band.cls}
@@ -864,6 +892,7 @@ export function AnalysisReportBody({
                   <div className="flex items-center justify-between">
                     <ScaleBadge
                       style={d.style}
+                      surface={surfaces.cell}
                       className="inline-flex h-4 min-w-5 items-center justify-center rounded px-1 text-micro font-bold"
                     >
                       {d.level}
@@ -953,7 +982,13 @@ export function AnalysisReportBody({
   )
 }
 
-function IntensityCard({ card }: { card: IntensityCardView }) {
+function IntensityCard({
+  card,
+  surface,
+}: {
+  card: IntensityCardView
+  surface: string
+}) {
   return (
     <div
       data-analysis-card={card.id}
@@ -961,7 +996,8 @@ function IntensityCard({ card }: { card: IntensityCardView }) {
     >
       <ScaleBadge
         style={card.style}
-        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[4px] font-mono text-[17px] font-bold"
+        surface={surface}
+        className="flex size-[calc(var(--control-h)+14px)] shrink-0 items-center justify-center rounded-[4px] font-mono text-ui-lg font-bold"
       >
         {card.badge}
       </ScaleBadge>
@@ -969,7 +1005,7 @@ function IntensityCard({ card }: { card: IntensityCardView }) {
         <div className="truncate text-micro font-medium text-muted-foreground">
           {card.title}
         </div>
-        <div className="truncate font-mono text-[15px] font-semibold">
+        <div className="truncate font-mono text-ui-lg font-semibold">
           {card.primary}
         </div>
         <div className="truncate font-mono text-micro text-muted-foreground">
