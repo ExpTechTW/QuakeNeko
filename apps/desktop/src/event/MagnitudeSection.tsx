@@ -5,8 +5,19 @@ import type {
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { cn } from "cn"
+import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
-import { Beachball } from "./Beachball.tsx"
+import { Beachball, principalAxes } from "./Beachball.tsx"
+import {
+  ccLevel,
+  ccText,
+  distanceText,
+  fitPeak,
+  fitPolyline,
+  scaleBarSeconds,
+  sharedWindowS,
+  shiftText,
+} from "./cmtFit.ts"
 import { StaleBanner } from "./controls.tsx"
 import { fixed, preferredMagnitude } from "./format.ts"
 import {
@@ -323,7 +334,7 @@ export function FocalMechanismCard({
             mt={cmt.mt}
             plane1={cmt.plane1}
             plane2={cmt.plane2}
-            size={56}
+            size={72}
             className="shrink-0"
             label={fill(t("eventpanel.beachball_label"), {
               strike: String(Math.round(cmt.plane1.strike)),
@@ -353,6 +364,7 @@ export function FocalMechanismCard({
               NP2 {Math.round(cmt.plane2.strike)}° /{" "}
               {Math.round(cmt.plane2.dip)}° / {Math.round(cmt.plane2.rake)}°
             </div>
+            <PtAxesLine mt={cmt.mt} t={t} />
             <div className="mt-0.5 text-micro text-muted-foreground">
               {cmt.n_sta} {t("event.col_stations")} · {cmt.n_comp}{" "}
               {t("event.cmt_components")} · {cmt.band_lo}–{cmt.band_hi} Hz
@@ -402,124 +414,186 @@ export function FocalMechanismCard({
   )
 }
 
-function fitPolyline(
-  samples: number[],
-  peak: number,
-  w: number,
-  h: number
-): string {
-  if (samples.length < 2 || peak <= 0) {
-    return ""
+/** The P and T axes as trend / plunge, beside the nodal planes. */
+function PtAxesLine({ mt, t }: { mt: readonly number[]; t: Translate }) {
+  const axes = principalAxes(mt)
+  if (!axes) {
+    return null
   }
-  const mid = h / 2
-  const scale = (h * 0.42) / peak
-  const denom = samples.length - 1
-  const pts: string[] = []
-  for (let i = 0; i < samples.length; i += 1) {
-    const x = (i / denom) * w
-    const y = mid - samples[i] * scale
-    pts.push(`${x.toFixed(1)},${y.toFixed(1)}`)
-  }
-  return pts.join(" ")
+  const text = (axis: { trend: number; plunge: number }) =>
+    `${Math.round(axis.trend)}° / ${Math.round(axis.plunge)}°`
+  return (
+    <div
+      data-cmt-axes
+      title={t("event.cmt_axes_tip")}
+      className="text-micro text-foreground/90"
+    >
+      P {text(axes.p)} · T {text(axes.t)}
+    </div>
+  )
 }
 
-function FitStationRow({ fit }: { fit: CmtFitView }) {
+/** A trace's plot, in its own units: the SVG stretches to the cell, strokes do not. */
+const TRACE_W = 100
+/** The trace's height, CSS px (docs/CHARTS.md: tall enough to read). */
+const TRACE_H = 44
+
+/** A legend line key, 14 × 2 px (docs/CHARTS.md section 2.5). */
+function LineKey({ color, dashed }: { color: string; dashed?: boolean }) {
+  return (
+    <svg aria-hidden="true" width={14} height={2} className="shrink-0">
+      <line
+        x1={0}
+        x2={14}
+        y1={1}
+        y2={1}
+        stroke={color}
+        strokeWidth={2}
+        strokeDasharray={dashed ? "4 2" : undefined}
+      />
+    </svg>
+  )
+}
+
+/**
+ * The time scale bar under a trace column: `seconds` long on a trace that
+ * spans `windowS`, as a share of the column's width, with its length.
+ */
+function TimeScaleBar({
+  seconds,
+  windowS,
+}: {
+  seconds: number
+  windowS: number
+}) {
+  const share = Math.min(100, (seconds / windowS) * 100)
+  return (
+    <div
+      data-cmt-fit-scale={seconds}
+      className="flex items-center gap-1 font-mono text-micro leading-none text-muted-foreground tabular-nums"
+    >
+      <span
+        aria-hidden="true"
+        className="h-1.5 shrink-0 border-x border-b border-foreground"
+        style={{ width: `${share}%` }}
+      />
+      <span className="whitespace-nowrap">{seconds} s</span>
+    </div>
+  )
+}
+
+function FitStationRow({
+  fit,
+  t,
+  ownScale,
+}: {
+  fit: CmtFitView
+  t: Translate
+  /** The fits' windows differ: this row draws its own scale bar. */
+  ownScale: boolean
+}) {
   const shortSta = fit.station.includes(".")
     ? fit.station.split(".").slice(1).join(".")
     : fit.station
-  let peak = 0
-  for (let c = 0; c < 3; c += 1) {
-    for (const arr of [fit.obs[c], fit.syn[c]]) {
-      if (!arr) {
-        continue
-      }
-      for (const v of arr) {
-        const a = Math.abs(v)
-        if (Number.isFinite(a) && a > peak) {
-          peak = a
-        }
-      }
-    }
-  }
-  const w = 78
-  const h = 24
+  const peak = fitPeak(fit)
+  const bar = ownScale ? scaleBarSeconds(fit.window_len_s) : null
+  const distance = distanceText(fit.dist_km)
+  const azimuth = String(Math.round(fit.az_deg))
+  const shift = shiftText(fit.shift_s)
 
   return (
     <div
       data-cmt-fit-station={fit.station}
       className="flex flex-col gap-1 border-b border-border/30 py-1.5 last:border-b-0 last:pb-0"
     >
-      <div className="flex items-center justify-between gap-1 font-mono text-micro tabular-nums">
+      <div
+        title={fill(t("event.waveform_fit_row_tip"), {
+          station: fit.station,
+          dist: distance,
+          az: azimuth,
+          shift,
+        })}
+        className="flex items-baseline justify-between gap-1 font-mono text-micro tabular-nums"
+      >
         <span className="font-semibold text-foreground">{shortSta}</span>
         <span className="truncate text-muted-foreground">
-          {Math.round(fit.dist_km)} km · {Math.round(fit.az_deg)}°
-          {Math.abs(fit.shift_s) >= 0.05
-            ? ` · ${fit.shift_s >= 0 ? "+" : ""}${fit.shift_s.toFixed(1)}s`
-            : ""}
+          {distance} km · {azimuth}° · Δt {shift} s
         </span>
       </div>
       <div className="grid grid-cols-3 gap-1">
         {CMT_COMP_LABELS.map((label, idx) => {
           const obs = fit.obs[idx]
           const syn = fit.syn[idx]
-          const cc = fit.cc[idx]
+          const cc = fit.cc[idx] ?? null
+          const level = ccLevel(cc)
           const hasPair =
             obs !== null &&
             syn !== null &&
+            obs !== undefined &&
+            syn !== undefined &&
             obs.length >= 2 &&
             syn.length >= 2 &&
             peak > 0
           return (
             <div
               key={label}
-              className="flex flex-col rounded-[3px] border border-border/40 bg-background/50 px-1 py-0.5"
+              data-cmt-fit-component={label}
+              className="flex min-w-0 flex-col gap-0.5 rounded-[3px] border border-border/40 bg-background/50 px-1 py-0.5"
             >
-              <div className="flex items-center justify-between font-mono text-micro leading-none tabular-nums">
-                <span className="text-muted-foreground">{label}</span>
+              <div
+                title={t("event.waveform_fit_cc_tip")}
+                className="flex items-center justify-between gap-1 font-mono text-micro leading-none tabular-nums"
+              >
+                <span className="font-semibold text-foreground">{label}</span>
                 <span
-                  className={cn(
-                    cc !== null && cc >= 0.6
-                      ? "text-live"
-                      : cc !== null && cc >= 0.3
-                        ? "text-accent"
-                        : "text-muted-foreground/75"
-                  )}
+                  data-cmt-fit-cc={cc === null ? "" : cc.toFixed(2)}
+                  className="inline-flex items-center gap-0.5 text-foreground"
                 >
-                  {cc !== null ? `${Math.round(cc * 100)}%` : "—"}
+                  <StatusIcon level={level} className="size-2.5" />
+                  CC {ccText(cc)}
                 </span>
               </div>
               {hasPair ? (
                 <svg
-                  viewBox={`0 0 ${w} ${h}`}
-                  className="mt-0.5 h-6 w-full overflow-visible"
+                  viewBox={`0 0 ${TRACE_W} ${TRACE_H}`}
                   preserveAspectRatio="none"
+                  className="w-full overflow-visible"
+                  style={{ height: TRACE_H }}
                 >
                   <line
                     x1="0"
-                    y1={h / 2}
-                    x2={w}
-                    y2={h / 2}
-                    stroke="currentColor"
-                    strokeWidth="0.5"
-                    className="text-border"
+                    y1={TRACE_H / 2}
+                    x2={TRACE_W}
+                    y2={TRACE_H / 2}
+                    stroke="var(--chart-axis)"
+                    strokeWidth={1}
+                    vectorEffect="non-scaling-stroke"
                   />
                   <polyline
+                    data-cmt-fit-trace="obs"
                     fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.1"
-                    className="text-foreground/90"
-                    points={fitPolyline(obs, peak, w, h)}
+                    stroke="var(--foreground)"
+                    strokeWidth={1.5}
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                    points={fitPolyline(obs, peak, TRACE_W, TRACE_H)}
                   />
                   <polyline
+                    data-cmt-fit-trace="syn"
                     fill="none"
-                    stroke="var(--phase-s)"
-                    strokeWidth="1.1"
-                    strokeDasharray="2.5 1.5"
-                    points={fitPolyline(syn, peak, w, h)}
+                    stroke="var(--chart-model)"
+                    strokeWidth={1.5}
+                    strokeDasharray="4 2"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                    points={fitPolyline(syn, peak, TRACE_W, TRACE_H)}
                   />
                 </svg>
               ) : (
-                <div className="mt-0.5 flex h-6 items-center justify-center font-mono text-micro text-muted-foreground/50">
+                <div
+                  className="flex items-center justify-center font-mono text-micro text-muted-foreground/50"
+                  style={{ height: TRACE_H }}
+                >
                   —
                 </div>
               )}
@@ -527,6 +601,13 @@ function FitStationRow({ fit }: { fit: CmtFitView }) {
           )
         })}
       </div>
+      {bar !== null ? (
+        <div className="grid grid-cols-3 gap-1">
+          <div className="border border-transparent px-1">
+            <TimeScaleBar seconds={bar} windowS={fit.window_len_s} />
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -545,28 +626,41 @@ export function WaveformFitCard({
   const stale = staleBanners(event).magnitudes
   const cmt = event.cmt ?? null
   const fits = cmt?.fits ?? []
+  const windowS = sharedWindowS(fits)
+  const bar = windowS === null ? null : scaleBarSeconds(windowS)
 
   return (
     <section
       data-waveform-fit-card
       className="flex flex-col gap-2 rounded-[5px] border bg-panel p-2.5"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-col gap-1">
         <SectionLabel as="h3">{t("event.waveform_fit_title")}</SectionLabel>
         {cmt && fits.length > 0 ? (
-          <div className="flex items-center gap-2 font-sans text-micro text-muted-foreground">
-            <span className="inline-flex items-center gap-1">
-              <span className="inline-block h-0 w-2.5 border-t-[1.5px] border-foreground/90" />
-              {t("event.waveform_fit_obs")}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span
-                className="inline-block h-0 w-2.5 border-t-[1.5px] border-dashed"
-                style={{ borderColor: "var(--phase-s)" }}
-              />
-              {t("event.waveform_fit_syn")}
-            </span>
-          </div>
+          <>
+            <p
+              data-cmt-fit-meta
+              className="text-micro leading-snug text-muted-foreground"
+            >
+              {fill(t("event.waveform_fit_meta"), {
+                lo: String(cmt.band_lo),
+                hi: String(cmt.band_hi),
+              })}
+            </p>
+            <div
+              data-cmt-fit-legend
+              className="flex items-center gap-3 text-micro text-foreground"
+            >
+              <span className="inline-flex items-center gap-1">
+                <LineKey color="var(--foreground)" />
+                {t("event.waveform_fit_obs")}
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <LineKey color="var(--chart-model)" dashed />
+                {t("event.waveform_fit_syn")}
+              </span>
+            </div>
+          </>
         ) : null}
       </div>
       {cmt && fits.length > 0 ? (
@@ -575,8 +669,20 @@ export function WaveformFitCard({
           className={cn("flex flex-col", stale && "opacity-60")}
         >
           {fits.map((fit) => (
-            <FitStationRow key={`${fit.station}.${fit.loc}`} fit={fit} />
+            <FitStationRow
+              key={`${fit.station}.${fit.loc}`}
+              fit={fit}
+              t={t}
+              ownScale={windowS === null}
+            />
           ))}
+          {bar !== null && windowS !== null ? (
+            <div className="grid grid-cols-3 gap-1 pt-1.5">
+              <div className="border border-transparent px-1">
+                <TimeScaleBar seconds={bar} windowS={windowS} />
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div

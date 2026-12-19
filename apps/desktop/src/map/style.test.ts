@@ -2,7 +2,10 @@ import { expect, it } from "vitest"
 
 import { token } from "@/lib/tokens.ts"
 import {
+  basemapSurfaces,
+  HEALTH_BADGES,
   mapStyle,
+  MARKS,
   ORIGIN_STAR,
   OVERLAY_COLORS,
   OVERLAY_LAYERS,
@@ -135,6 +138,7 @@ it("ends every style with the catalogue, event and station overlays", () => {
         "catalog",
         "catalog-loaded",
         "auto",
+        "auto-newest",
         "auto-opened",
         "workspace",
         "workspace-current",
@@ -146,6 +150,7 @@ it("ends every style with the catalogue, event and station overlays", () => {
         "stations-mag-ring",
         "stations-located-ring",
         "stations",
+        "stations-health",
         "reference",
         "origin",
       ])
@@ -159,7 +164,7 @@ it("ends every style with the catalogue, event and station overlays", () => {
   }
 })
 
-it("draws a station dot filled for a wave row and ringed in its health, the event's stations with accent halos", () => {
+it("draws a station dot filled for a wave row and ringed in its health, the event's stations with foreground halos", () => {
   for (const theme of THEMES) {
     const style = mapStyle("standard", theme)
     const layer = (id: string) => style.layers.find((item) => item.id === id)
@@ -187,18 +192,77 @@ it("draws a station dot filled for a wave row and ringed in its health, the even
       type: "circle",
       source: "stations",
       filter: ["==", ["get", "mag"], true],
-      paint: { "circle-stroke-color": ink.accent },
+      paint: {
+        "circle-radius": MARKS.magRing.radius,
+        "circle-color": ink.foreground,
+        "circle-stroke-color": ink.foreground,
+      },
     })
     expect(layer("stations-located-ring")).toMatchObject({
       type: "circle",
       source: "stations",
       filter: ["==", ["get", "located"], true],
       paint: {
+        "circle-radius": MARKS.locatedRing.radius,
         "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-color": ink.accent,
+        "circle-stroke-color": ink.foreground,
       },
     })
   }
+})
+
+// docs/CHARTS.md section 1.2: a status is never told by colour alone.
+it("gives a warn or danger station its badge beside the ring", () => {
+  const style = mapStyle("standard", "dark")
+  const ids = style.layers.map((item) => item.id)
+  expect(
+    style.layers.find((item) => item.id === "stations-health")
+  ).toMatchObject({
+    type: "symbol",
+    source: "stations",
+    filter: ["in", ["get", "health"], ["literal", ["warn", "danger"]]],
+    layout: {
+      "icon-image": [
+        "match",
+        ["get", "health"],
+        "warn",
+        HEALTH_BADGES.warn,
+        HEALTH_BADGES.danger,
+      ],
+      "icon-offset": [MARKS.badge.offset, -MARKS.badge.offset],
+      "icon-allow-overlap": true,
+    },
+  })
+  // Over the dots, under the event's star.
+  expect(ids.indexOf("stations-health")).toBe(ids.indexOf("stations") + 1)
+  expect(ids.indexOf("stations-health")).toBeLessThan(ids.indexOf("origin"))
+})
+
+// docs/CHARTS.md section 1.2: the accent is the current event and its ERH
+// only (its star, circle, ERH, and the ring on the event it came from).
+it("keeps the accent to the current event's layers", () => {
+  const CURRENT = new Set([
+    "catalog-loaded",
+    "auto-opened",
+    "workspace-current",
+    "origin-erh",
+    "origin-erh-line",
+  ])
+  for (const theme of THEMES) {
+    const ink = OVERLAY_COLORS[theme]
+    const overlays = mapStyle("standard", theme).layers.slice(
+      -OVERLAY_LAYERS.length
+    )
+    const accented = overlays
+      .filter((layer) => JSON.stringify(layer).includes(ink.accent))
+      .map((layer) => layer.id)
+    expect(new Set(accented)).toEqual(CURRENT)
+  }
+})
+
+it("names the basemap's sea and land as the surfaces a mark sits on", () => {
+  expect(basemapSurfaces("dark")).toEqual(["#1f2025", "#3F4045"])
+  expect(basemapSurfaces("light")).toEqual(["#E0E0E0", "#ADADAD"])
 })
 
 it("reads the overlay colours from the page tokens of each theme", () => {
@@ -283,7 +347,7 @@ it("draws rows in the accent, the origin as the star image, the reference hollow
   }
 })
 
-it("draws automatic events final solid, open outlined, the newest in the accent", () => {
+it("draws automatic events final solid, open outlined, the newest with a foreground halo", () => {
   for (const theme of THEMES) {
     const style = mapStyle("standard", theme)
     const layer = style.layers.find((item) => item.id === "auto")
@@ -297,23 +361,32 @@ it("draws automatic events final solid, open outlined, the newest in the accent"
       throw new Error("auto is not a circle layer")
     }
     const paint = layer.paint ?? {}
-    // Fill: transparent unless final; a final newest one is accent.
+    // Fill: the foreground when final, transparent while open.
     expect(paint["circle-color"]).toEqual([
       "case",
-      ["!=", ["get", "status"], "final"],
-      "rgba(0,0,0,0)",
-      ["get", "newest"],
-      ink.accent,
+      ["==", ["get", "status"], "final"],
       ink.foreground,
+      "rgba(0,0,0,0)",
     ])
     expect(paint["circle-stroke-color"]).toEqual([
       "case",
-      ["get", "newest"],
-      ink.accent,
       ["==", ["get", "status"], "final"],
       ink.background,
       ink.foreground,
     ])
+    // The newest: a halo outside its circle, not the accent.
+    expect(
+      style.layers.find((item) => item.id === "auto-newest")
+    ).toMatchObject({
+      type: "circle",
+      source: "auto",
+      filter: ["==", ["get", "newest"], true],
+      paint: {
+        "circle-radius": ["+", ["get", "radius"], MARKS.newest.gap],
+        "circle-color": "rgba(0,0,0,0)",
+        "circle-stroke-color": ink.foreground,
+      },
+    })
     expect(paint["circle-stroke-width"]).toEqual([
       "case",
       ["==", ["get", "status"], "final"],

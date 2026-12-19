@@ -3,7 +3,7 @@ import { FileUpIcon, HistoryIcon, Maximize2Icon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import { Spinner } from "@/components/ui/spinner.tsx"
+import { ProgressLabel, ProgressTrack } from "@/components/ProgressBar.tsx"
 import type { EventView, RowSpec } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { localStamp } from "@/event/format.ts"
@@ -16,7 +16,7 @@ import { fill } from "@/i18n/index.ts"
 import { magnitudeLabel } from "@/monitor/format.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
 import { AlertBanner } from "@/shell/MonitorAlerts.tsx"
-import { historyProgressDisplay } from "@/shell/job.ts"
+import { historyProgressDisplay, progressFigures } from "@/shell/job.ts"
 import { useConfig } from "@/state/config.ts"
 import { getKeybindingOverrides } from "@/state/keybindings.ts"
 import { useChannelPrefs } from "@/state/prefs.ts"
@@ -279,46 +279,29 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
           {history?.state === "loading" ? (
             (() => {
               const info = historyProgressDisplay(history.progress, t)
+              // The shared progress bar and label (no spinner: the bar is
+              // the one indicator), then the engine's time estimate.
+              const figures = progressFigures(info.done, info.total)
               return (
                 <div
                   data-history-progress
-                  className="flex w-72 max-w-full flex-col items-center gap-2.5"
+                  className="flex w-72 max-w-full flex-col gap-2"
                 >
-                  <div className="flex items-center gap-2">
-                    <Spinner className="size-4 text-accent" />
-                    <p className="text-ui-lg font-medium text-foreground">
-                      {info.stageLabel}
-                    </p>
-                  </div>
-                  <div
-                    role="progressbar"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={info.percent ?? undefined}
-                    className="relative h-1.5 w-full overflow-hidden rounded-full bg-border"
-                  >
-                    {info.fraction !== null ? (
-                      <div
-                        className="h-full rounded-full bg-accent transition-[width] duration-150 ease-out"
-                        style={{ width: `${Math.round(info.fraction * 100)}%` }}
-                      />
-                    ) : (
-                      <div className="h-full w-1/3 animate-pulse rounded-full bg-accent/80" />
-                    )}
-                  </div>
-                  <div className="flex w-full items-center justify-between gap-2 font-mono text-ui-sm text-muted-foreground tabular-nums">
-                    <span>
-                      {info.percent !== null
-                        ? `${info.percent}% (${info.done}/${info.total})`
-                        : t("history.eta_estimating")}
-                    </span>
-                    <span>
-                      {info.etaLabel ??
-                        (info.percent !== null
-                          ? t("history.eta_estimating")
-                          : "")}
-                    </span>
-                  </div>
+                  <ProgressLabel
+                    stage={info.stageLabel}
+                    figures={figures}
+                    className="flex-wrap justify-center text-ui"
+                    stageClassName="text-center font-medium text-foreground"
+                    countData={{ "data-history-progress-count": "" }}
+                    percentData={{ "data-history-progress-percent": "" }}
+                  />
+                  <ProgressTrack
+                    fraction={figures.fraction}
+                    label={info.stageLabel}
+                  />
+                  <span className="text-center font-mono text-ui-sm text-muted-foreground tabular-nums">
+                    {info.etaLabel ?? t("history.eta_estimating")}
+                  </span>
                 </div>
               )
             })()

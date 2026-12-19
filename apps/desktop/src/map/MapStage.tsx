@@ -4,6 +4,7 @@ import {
   GeoJSONSource,
   Map as MaplibreMap,
   Marker,
+  ScaleControl,
   setWorkerUrl,
   type MapMouseEvent,
   type PaddingOptions,
@@ -14,7 +15,6 @@ import "maplibre-gl/dist/maplibre-gl.css"
 
 setWorkerUrl(maplibreWorkerUrl)
 
-import { StatusIcon } from "@/components/StatusIcon.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
@@ -29,11 +29,10 @@ import {
 } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
-import { STATUS_LEVEL_STYLE } from "@/lib/status.ts"
 import { canvasFont, uiFontPx, uiFontVar } from "@/lib/uiFont.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
 import { StationMenuItems } from "@/shell/StationMenu.tsx"
-import { HEALTH_LEVELS, healthByStation } from "@/shell/stationHealth.ts"
+import { healthByStation } from "@/shell/stationHealth.ts"
 import {
   useActions,
   useAppMode,
@@ -56,6 +55,8 @@ import {
 } from "./intensity.ts"
 import { IntensityLegend } from "./IntensityLegend.tsx"
 import { IntensityMarkers } from "./intensityMarkers.ts"
+import { MapLegend } from "./MapLegend.tsx"
+import { addHealthBadges, addStar, isMarkImage } from "./marks.ts"
 import { useIntensityMap } from "./useIntensityMap.ts"
 import {
   arrivalCirclesCollection,
@@ -70,7 +71,6 @@ import {
   locateStations,
   magnitudeStations,
   shownStations,
-  starPoints,
   stationBounds,
   stationClickChannels,
   stationCollection,
@@ -84,12 +84,7 @@ import {
   type WorkspaceCollection,
 } from "./overlay.ts"
 import { MapTip, type Hit, type SetHover } from "./MapTip.tsx"
-import {
-  mapStyle,
-  ORIGIN_STAR,
-  OVERLAY_COLORS,
-  type MapTheme,
-} from "./style.ts"
+import { mapStyle, OVERLAY_COLORS, type MapTheme } from "./style.ts"
 
 const BASES: MapBase[] = ["standard", "terrain", "streets"]
 const MODES: MapMode[] = ["locate", "intensity"]
@@ -148,47 +143,6 @@ function writeSource(
 }
 
 type SourceId = Parameters<typeof writeSource>[1]
-
-/** Registers the origin star for the `origin` symbol layer (styles drop images). */
-function addStar(map: MaplibreMap, theme: MapTheme) {
-  if (map.hasImage(ORIGIN_STAR)) {
-    map.removeImage(ORIGIN_STAR)
-  }
-  const ratio = 2
-  const size = 22 * ratio
-  const canvas = document.createElement("canvas")
-  canvas.width = size
-  canvas.height = size
-  const context = canvas.getContext("2d")
-  if (!context) {
-    return
-  }
-  const ink = OVERLAY_COLORS[theme]
-  const points = starPoints(
-    size / 2,
-    size / 2 + ratio,
-    size / 2 - 2 * ratio,
-    size / 5
-  )
-  context.beginPath()
-  points.forEach(([x, y], index) => {
-    if (index === 0) {
-      context.moveTo(x, y)
-    } else {
-      context.lineTo(x, y)
-    }
-  })
-  context.closePath()
-  context.fillStyle = ink.accent
-  context.fill()
-  context.lineWidth = 1.5 * ratio
-  context.lineJoin = "round"
-  context.strokeStyle = ink.background
-  context.stroke()
-  map.addImage(ORIGIN_STAR, context.getImageData(0, 0, size, size), {
-    pixelRatio: ratio,
-  })
-}
 
 type CodeFeature = StationCollection["features"][number]
 
@@ -286,13 +240,14 @@ function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
   el.style.whiteSpace = "nowrap"
   const ink = OVERLAY_COLORS[theme]
   const status = feature.properties.status
-  // The codes follow the event's use: excluded in the danger token, used
-  // (or shown, with no event) in the accent, the rest muted.
+  // The codes follow the event's use: excluded in the danger token (and
+  // bold), used (or shown, with no event) in the foreground, the rest muted.
+  // The accent is the current event's alone (docs/CHARTS.md section 1.2).
   el.style.color =
     status === "anomaly"
       ? ink.danger
       : status === "mag" || status === "used"
-        ? ink.accent
+        ? ink.foreground
         : ink.muted
   const weight = codeWeight(status)
   if (weight !== 400) {
@@ -532,9 +487,9 @@ export function MapStage({
   const locked = event?.pending != null
   // The tooltip owns the hover state (MapTip); the map's handlers set it here.
   const hoverRef = useRef<SetHover>(() => {})
-  const [legendOpen, setLegendOpen] = useState(false)
-  // The 震度 legend is the colour key of every mark, so it starts open.
-  const [intensityLegendOpen, setIntensityLegendOpen] = useState(true)
+  // The legend is the key to every mark, so both modes' start open; the
+  // user's toggle is kept with the layout (`mapLegend`).
+  const legend = useWorkspace((state) => state.mapLegend)
   const [menuStation, setMenuStation] = useState<Station | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MaplibreMap | null>(null)
@@ -635,6 +590,7 @@ export function MapStage({
   // (overlaysForMode). The toggles shape the data above and are left alone,
   // so 定位 draws exactly what it drew before.
   const intensityMode = settings.mode === "intensity"
+  const legendOpen = intensityMode ? legend.intensity : legend.locate
   const overlays = useMemo(
     () =>
       overlaysForMode(settings.mode, {
@@ -807,6 +763,10 @@ export function MapStage({
       },
     })
     map.touchZoomRotate.disableRotation()
+    map.addControl(
+      new ScaleControl({ maxWidth: 96, unit: "metric" }),
+      "bottom-right"
+    )
     mapRef.current = map
     if (window.__QN_EXPOSE_MAP) {
       window.__QN_MAP = map
@@ -815,6 +775,7 @@ export function MapStage({
       writtenRef.current.clear()
       workspaceDrawnRef.current = null
       addStar(map, themeRef.current)
+      addHealthBadges(map, themeRef.current)
       const write = writeRef.current
       write(map, "catalog", overlaysRef.current.catalog)
       write(map, "stations", overlaysRef.current.stations)
@@ -826,8 +787,9 @@ export function MapStage({
     }
     map.on("style.load", restore)
     map.on("styleimagemissing", (missing) => {
-      if (missing.id === ORIGIN_STAR) {
+      if (isMarkImage(missing.id)) {
         addStar(map, themeRef.current)
+        addHealthBadges(map, themeRef.current)
       }
     })
     let hadHover = false
@@ -1322,70 +1284,21 @@ export function MapStage({
           ) : null}
           <div
             data-map-legend
-            className="absolute bottom-1.5 left-1.5 z-[5] flex flex-col items-start gap-1"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
+            data-map-legend-open={legendOpen ? "true" : "false"}
+            className="pointer-events-none absolute bottom-1.5 left-1.5 z-[5] flex max-w-[calc(100%-0.75rem)] flex-col items-start gap-1"
           >
-            {intensityMode ? (
-              intensityLegendOpen ? (
-                <div className="rounded-[3px] border bg-popover/90 px-2 py-1.5 text-ui-sm text-popover-foreground backdrop-blur-xs">
-                  <IntensityLegend scale={scale} />
-                </div>
-              ) : null
-            ) : legendOpen ? (
-              <div className="flex flex-col gap-1 rounded-[3px] border bg-popover/90 px-2 py-1.5 text-ui-sm text-popover-foreground backdrop-blur-xs">
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2.5 rounded-full border-2 border-muted-foreground bg-foreground" />
-                  {t("map.legend_station_shown")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2.5 rounded-full border-2 border-muted-foreground" />
-                  {t("map.legend_station_hidden")}
-                </span>
-                {HEALTH_LEVELS.map((level) => (
-                  <span
-                    key={level}
-                    data-map-legend-health={level}
-                    className="flex items-center gap-1.5"
-                  >
-                    <span
-                      className="inline-block size-2.5 rounded-full border-2"
-                      style={{ borderColor: STATUS_LEVEL_STYLE[level].token }}
-                    />
-                    <StatusIcon level={level} className="size-2.5" />
-                    {t(`live.health.${level}`)}
-                  </span>
-                ))}
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2.5 rounded-full border-[1.5px] border-accent bg-accent/20" />
-                  {t("map.legend_station_mag")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2.5 rounded-full border-[1.5px] border-accent" />
-                  {t("map.legend_station_used")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block text-ui-sm leading-none text-accent">
-                    ★
-                  </span>
-                  {t("map.legend_event")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2 rounded-full border border-accent bg-accent/25" />
-                  {t("map.legend_auto")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block size-2 rounded-full border border-foreground/60 bg-muted-foreground/50" />
-                  {t("map.legend_catalog")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block h-0 w-3 border-t-[1.5px] border-phase-p" />
-                  {t("map.legend_circle_p")}
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="inline-block h-0 w-3 border-t-[1.5px] border-dashed border-phase-s" />
-                  {t("map.legend_circle_s")}
-                </span>
+            {legendOpen ? (
+              // The key only: clicks and hovers pass through to the map.
+              <div className="max-w-full rounded-[3px] border bg-popover/90 px-2 py-1.5 text-ui-sm text-popover-foreground backdrop-blur-xs">
+                {intensityMode ? (
+                  <IntensityLegend scale={scale} theme={theme} />
+                ) : (
+                  <MapLegend
+                    live={mode === "live"}
+                    catalog={mode === "live" && settings.show_catalog}
+                    circles={settings.show_circles}
+                  />
+                )}
               </div>
             ) : null}
             <button
@@ -1393,13 +1306,17 @@ export function MapStage({
               tabIndex={0}
               data-ui="control"
               data-map-legend-toggle
-              aria-expanded={intensityMode ? intensityLegendOpen : legendOpen}
-              className="rounded-[3px] border bg-popover/85 px-1.5 py-0.5 text-micro text-muted-foreground backdrop-blur-xs hover:bg-raised hover:text-foreground"
-              onClick={() =>
-                intensityMode
-                  ? setIntensityLegendOpen((open) => !open)
-                  : setLegendOpen((open) => !open)
-              }
+              aria-expanded={legendOpen}
+              className="pointer-events-auto rounded-[3px] border bg-popover/85 px-1.5 py-0.5 text-micro text-muted-foreground backdrop-blur-xs hover:bg-raised hover:text-foreground"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation()
+                actions.setMapLegend(
+                  intensityMode
+                    ? { intensity: !legendOpen }
+                    : { locate: !legendOpen }
+                )
+              }}
             >
               {t("map.legend")}
             </button>
@@ -1441,13 +1358,13 @@ function IntensityCaption({
   return (
     <div
       data-intensity-caption
-      className="pointer-events-none absolute top-1.5 left-1.5 z-[5] flex max-w-[calc(100%-0.75rem)] flex-col gap-0.5 rounded-[3px] border bg-popover/85 px-2 py-1 text-ui-sm text-popover-foreground backdrop-blur-xs"
+      className="pointer-events-none absolute top-1.5 left-1.5 z-[5] flex max-w-[calc(100%-0.75rem)] flex-col gap-0.5 rounded-[3px] border bg-popover px-2 py-1 text-ui-sm text-popover-foreground shadow-xs"
     >
       <span className="font-medium">{t(SCALE_LABEL_KEYS[scale])}</span>
       {view ? (
         <span
           data-intensity-measured={`${view.measured}/${view.total}`}
-          className="font-mono text-micro text-muted-foreground"
+          className="font-mono text-ui-sm text-foreground tabular-nums"
         >
           {fill(t("map.intensity_caption"), {
             start: formatClock(view.t0, offsetSeconds),
@@ -1462,7 +1379,7 @@ function IntensityCaption({
           data-intensity-progress={
             progress ? `${progress.done}/${progress.total}` : ""
           }
-          className="text-micro text-muted-foreground"
+          className="font-mono text-ui-sm text-muted-foreground tabular-nums"
         >
           {progress
             ? fill(t("map.intensity_progress"), {
@@ -1473,7 +1390,7 @@ function IntensityCaption({
         </span>
       ) : null}
       {error ? (
-        <span data-intensity-error={error} className="text-micro text-danger">
+        <span data-intensity-error={error} className="text-ui-sm text-danger">
           {error === INTENSITY_WINDOW_TOO_LONG
             ? t("map.intensity_window_too_long")
             : fill(t("map.intensity_error"), { error })}

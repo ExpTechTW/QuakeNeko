@@ -45,6 +45,16 @@ const JAPAN_BOUNDS: [[number, number], [number, number]] = [
 ]
 const MAX_LABEL_MARKERS = 40
 
+/**
+ * The picker's marks (docs/CHARTS.md section 1.2): a station with data is
+ * neutral (`--foreground` at reduced opacity; `--ok` means healthy
+ * elsewhere), the selected ones the accent. The legend copies these.
+ */
+export const PICKER_MARKS = {
+  available: { radius: 6, opacity: 0.55, ring: 1.5 },
+  selected: { radius: 7.5, ring: 2 },
+} as const
+
 export interface MapStationPoint {
   key: string
   code: string
@@ -71,10 +81,10 @@ function addPickerLayers(map: MaplibreMap, theme: MapTheme) {
       source: SOURCE_ID,
       filter: ["==", ["get", "selected"], false],
       paint: {
-        "circle-radius": 6,
-        "circle-color": token(theme, "--ok"),
-        "circle-opacity": 0.96,
-        "circle-stroke-width": 1.5,
+        "circle-radius": PICKER_MARKS.available.radius,
+        "circle-color": token(theme, "--foreground"),
+        "circle-opacity": PICKER_MARKS.available.opacity,
+        "circle-stroke-width": PICKER_MARKS.available.ring,
         "circle-stroke-color": token(theme, "--background"),
       },
     })
@@ -86,14 +96,55 @@ function addPickerLayers(map: MaplibreMap, theme: MapTheme) {
       source: SOURCE_ID,
       filter: ["==", ["get", "selected"], true],
       paint: {
-        "circle-radius": 7.5,
+        "circle-radius": PICKER_MARKS.selected.radius,
         "circle-color": token(theme, "--accent"),
         "circle-opacity": 1,
-        "circle-stroke-width": 2,
+        "circle-stroke-width": PICKER_MARKS.selected.ring,
         "circle-stroke-color": token(theme, "--foreground"),
       },
     })
   }
+}
+
+/**
+ * A picker mark as the map draws it: MapLibre strokes outside the radius,
+ * SVG on it, so the ring circle is half a stroke larger.
+ */
+function PickerSwatch({ kind }: { kind: keyof typeof PICKER_MARKS }) {
+  const mark = PICKER_MARKS[kind]
+  const outer = mark.radius + mark.ring
+  return (
+    <svg
+      aria-hidden="true"
+      width={outer * 2}
+      height={outer * 2}
+      viewBox={`${-outer} ${-outer} ${outer * 2} ${outer * 2}`}
+      className="shrink-0"
+    >
+      {kind === "available" ? (
+        <>
+          <circle
+            r={mark.radius}
+            fill="var(--foreground)"
+            fillOpacity={PICKER_MARKS.available.opacity}
+          />
+          <circle
+            r={mark.radius + mark.ring / 2}
+            fill="none"
+            stroke="var(--background)"
+            strokeWidth={mark.ring}
+          />
+        </>
+      ) : (
+        <circle
+          r={mark.radius + mark.ring / 2}
+          fill="var(--accent)"
+          stroke="var(--foreground)"
+          strokeWidth={mark.ring}
+        />
+      )}
+    </svg>
+  )
 }
 
 function toGeoJson(
@@ -124,7 +175,8 @@ function formatCoord(lat: number, lon: number): string {
  *
  * Automatically probes configured FDSN / WaveServer sources for the visible
  * viewport and chosen `[t0, t1]` time range, displaying ONLY stations verified
- * to have actual waveform data (green) and currently selected stations (amber).
+ * to have actual waveform data (neutral dots) and currently selected stations
+ * (accent).
  */
 export function HistoryStationMap({
   historySources,
@@ -748,13 +800,22 @@ export function HistoryStationMap({
         ) : null}
 
         {/* Top-left minimal 2-state status pill */}
-        <div className="pointer-events-none absolute top-2 left-2 z-10 flex items-center gap-2 rounded-[3px] border border-border/80 bg-panel/90 px-2 py-1 text-micro text-muted-foreground shadow-xs backdrop-blur-xs">
-          <span className="inline-flex items-center gap-1">
-            <span className="size-2 rounded-full bg-accent ring-1 ring-foreground/80" />
+        <div
+          data-history-map-legend
+          className="pointer-events-none absolute top-2 left-2 z-10 flex items-center gap-2 rounded-[3px] border border-border/80 bg-panel/90 px-2 py-1 text-micro text-foreground shadow-xs backdrop-blur-xs"
+        >
+          <span
+            data-history-map-legend-entry="selected"
+            className="inline-flex items-center gap-1"
+          >
+            <PickerSwatch kind="selected" />
             <span>{t("history.map_legend_selected")}</span>
           </span>
-          <span className="inline-flex items-center gap-1 text-live">
-            <span className="size-2 rounded-full bg-ok" />
+          <span
+            data-history-map-legend-entry="available"
+            className="inline-flex items-center gap-1"
+          >
+            <PickerSwatch kind="available" />
             <span>
               {fill(t("history.map_legend_verified"), {
                 n: String(points.length),

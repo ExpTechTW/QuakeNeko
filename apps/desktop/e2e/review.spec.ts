@@ -550,6 +550,7 @@ test("the scope chip names the handed-off event and shows only the engine's real
   const label = chip.locator("[data-scope-label]")
   const status = chip.locator("[data-scope-status]")
   const bar = chip.locator("[data-scope-progress]")
+  const track = chip.locator("[data-scope-track]")
   const range = `${taipeiClock(T - 30)}–${taipeiClock(T + 150)}`
   // The event's own stations, not the stored selection.
   await expect(chip).toHaveAttribute("data-scope-kind", "auto")
@@ -558,13 +559,16 @@ test("the scope chip names the handed-off event and shows only the engine's real
   await expect(chip).toHaveAttribute("data-scope-state", "requested")
   await expect(status).toHaveCount(0)
   await expect(bar).toHaveCount(0)
+  await expect(track).toHaveCount(0)
 
-  // Loading without a total: it says so, without a number or a bar.
+  // Loading without a total: it says so, without a number or a fill; the
+  // shared bar's track only pulses.
   await historyState(page, "loading", T - 30, T + 150)
   await expect(chip).toHaveAttribute("data-scope-state", "loading")
   await expect(status).toHaveText("Fetching…")
   await expect(bar).toHaveCount(0)
-  // With the engine's count: its percentage, and a bar that long.
+  await expect(track.locator("[data-progress-indeterminate]")).toHaveCount(1)
+  // With the engine's count: the progress label pattern, and a bar that long.
   await pushNotice(page, {
     type: "history",
     history: {
@@ -583,8 +587,9 @@ test("the scope chip names the handed-off event and shows only the engine's real
       },
     },
   })
-  await expect(status).toHaveText("Fetching 38%")
+  await expect(status).toHaveText("Fetching 3 / 8 · 38%")
   await expect(bar).toHaveAttribute("data-scope-progress", "38")
+  await expect(track.locator("[data-progress-indeterminate]")).toHaveCount(0)
 
   // Landed: the stations that loaded, and nothing more to report.
   await pushNotice(page, {

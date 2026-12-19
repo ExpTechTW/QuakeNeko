@@ -8,6 +8,7 @@ import {
 } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
+import { ProgressTrack } from "@/components/ProgressBar.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
 import { isMac } from "@/state/keys.ts"
@@ -33,6 +34,7 @@ import {
   scopeChipView,
   windowNumber,
 } from "./deskChips.ts"
+import { progressPercent } from "./job.ts"
 
 /**
  * The review desk's own parts (docs/UI_REDESIGN.md 3.2): its hand-off
@@ -257,12 +259,20 @@ export function ScopeChip() {
         </>
       ) : null}
       <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
-      {view.fraction !== null ? (
-        <span
-          aria-hidden="true"
-          data-scope-progress={Math.round(view.fraction * 100)}
-          className="absolute bottom-0 left-0 h-[2px] bg-accent transition-[width] duration-150 ease-out"
-          style={{ width: `${Math.round(view.fraction * 100)}%` }}
+      {view.state === "loading" ? (
+        // The shared progress bar: the engine's fraction, or the track's
+        // pulse while it has no total yet.
+        <ProgressTrack
+          fraction={view.fraction}
+          label={view.status ?? view.label}
+          className="absolute inset-x-0 bottom-0"
+          trackData={{ "data-scope-track": "" }}
+          fillData={{
+            "data-scope-progress":
+              view.fraction === null
+                ? undefined
+                : String(progressPercent(view.fraction, 1) ?? 0),
+          }}
         />
       ) : null}
     </Button>

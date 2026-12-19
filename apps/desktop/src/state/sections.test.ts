@@ -81,6 +81,7 @@ const layout: WorkspaceLayout = {
       magnitude: false,
     },
   },
+  mapLegend: { locate: false, intensity: true },
   leftWidthPx: 455,
   rightWidthPx: 612,
   heli: {
@@ -173,6 +174,7 @@ it("gives the store's field names", () => {
     "last_filter",
     "left",
     "event_panel",
+    "map_legend",
     "left_width_px",
     "right_width_px",
     "heli",
@@ -209,6 +211,7 @@ it("leaves data keys and nested values as they are", () => {
   expect(doc.auto_seen).toBe(layout.autoSeen)
   expect(doc.heli).toBe(layout.heli)
   expect(doc.event_panel).toBe(layout.eventPanel)
+  expect(doc.map_legend).toBe(layout.mapLegend)
 })
 
 it("keeps missing fields missing and drops unknown ones", () => {

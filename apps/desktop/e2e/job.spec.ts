@@ -27,9 +27,9 @@ import {
   type FrameRow,
 } from "./helpers-wave.ts"
 
-// docs/DESIGN.md, "Job bar": 24 px, spinner, stage, count, Cancel, 2 px
-// progress line; the final message stays in the event panel and the bar
-// collapses after 3 s. "Read heads (true scan)": while locked, each row shows
+// docs/DESIGN.md, "Job bar": 24 px, stage, count and %, Cancel, the shared
+// 3 px progress bar (no spinner); the final message stays in the event panel
+// and the bar collapses after 3 s. "Read heads (true scan)": while locked, each row shows
 // what the engine reports for its station in `progress.rows` and nothing
 // else: unread parts at 70%, a 1 px accent line at the reported `t`.
 
@@ -66,6 +66,8 @@ const cancelled = { key: "event.cancelled", args: {} }
 const CANVAS = `${PLOT} canvas`
 const HEADS = `${PLOT} [data-read-head]`
 const ACCENT = "rgb(229, 162, 58)"
+/** `--foreground` (dark): the shared progress bar's fill. */
+const FOREGROUND = "rgb(214, 221, 228)"
 const DANGER = "rgb(240, 86, 74)"
 
 /** The overlay of the row labelled `label`. */
@@ -137,7 +139,7 @@ test("the job bar is absent until the engine reports progress", async ({
   await expect(page.locator(CANVAS)).toHaveCSS("opacity", "1")
 })
 
-test("each stage shows its text, count and fraction in a 24 px bar", async ({
+test("each stage shows its text, count, percentage and fraction in a 24 px bar", async ({
   page,
 }) => {
   await openWave(page)
@@ -154,21 +156,24 @@ test("each stage shows its text, count and fraction in a 24 px bar", async ({
         "3 / 8 stations"
       )
     } else {
-      await expect(page.locator("[data-job-count]")).toHaveCount(0)
+      // The shared label pattern: a bare count once the total is known.
+      await expect(page.locator("[data-job-count]")).toHaveText("3 / 8")
     }
+    await expect(page.locator("[data-job-percent]")).toHaveText("38%")
     await expect(page.locator("[data-job-indeterminate]")).toHaveCount(0)
     expect(await fraction(page)).toBeCloseTo(3 / 8, 1)
     await expect(page.locator("[data-job-bar] [data-job-cancel]")).toHaveText(
       "Cancel"
     )
-    await expect(page.locator("[data-job-bar] [data-spinner]")).toBeVisible()
+    // The bar is the only indicator: no spinner beside it.
+    await expect(page.locator("[data-job-bar] [data-spinner]")).toHaveCount(0)
   }
   await barSettled(page)
   const track = await page.locator("[data-job-track]").boundingBox()
-  expect(track?.height).toBeCloseTo(2, 0)
+  expect(track?.height).toBeCloseTo(3, 0)
   await expect(page.locator("[data-job-fraction]")).toHaveCSS(
     "background-color",
-    "rgb(229, 162, 58)"
+    FOREGROUND
   )
   await expect(page.locator("[data-job-bar]")).toHaveCSS(
     "transition-duration",
@@ -180,8 +185,16 @@ test("each stage shows its text, count and fraction in a 24 px bar", async ({
     await pushEvent(page, running(stage, 0, 0))
     await expect(page.locator("[data-job-stage]")).toHaveText(enStage[stage])
     await expect(page.locator("[data-job-count]")).toHaveCount(0)
+    await expect(page.locator("[data-job-percent]")).toHaveCount(0)
     await expect(page.locator("[data-job-fraction]")).toHaveCount(0)
-    await expect(page.locator("[data-job-indeterminate]")).toBeVisible()
+    // The whole track pulses in opacity; nothing slides along it.
+    const pulse = page.locator("[data-job-indeterminate]")
+    await expect(pulse).toBeVisible()
+    await expect(pulse).toHaveCSS("animation-name", "qn-progress-pulse")
+    expect((await pulse.boundingBox())?.width ?? 0).toBeCloseTo(
+      (await page.locator("[data-job-track]").boundingBox())?.width ?? -1,
+      0
+    )
   }
 })
 

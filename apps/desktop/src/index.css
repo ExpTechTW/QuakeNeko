@@ -277,17 +277,36 @@
     }
 }
 
-@keyframes qn-indet {
+/*
+ * A progress bar whose total the engine has not reported yet
+ * (components/ProgressBar.tsx): the whole track breathes in opacity and
+ * nothing moves along it, so it never suggests progress. Under reduced
+ * motion it stays at the resting opacity.
+ */
+@keyframes qn-progress-pulse {
   from {
-    transform: translateX(-100%);
+    opacity: 0.2;
     }
   to {
-    transform: translateX(400%);
+    opacity: 0.6;
     }
 }
 
-.qn-indet {
-  width: 28%;
-  animation: qn-indet 1.4s ease-in-out infinite;
+.qn-progress-pulse {
+  opacity: 0.35;
+  animation: qn-progress-pulse 1.6s ease-in-out infinite alternate;
+}
+
+/*
+ * The map's scale bar (MapLibre ScaleControl), in the page's tokens: a
+ * metric bar with its length, on the popover surface like the legend.
+ */
+.maplibregl-map .maplibregl-ctrl-scale {
+  border-color: var(--foreground);
+  background-color: color-mix(in srgb, var(--popover) 85%, transparent);
+  color: var(--foreground);
+  @apply font-mono text-micro;
+  line-height: 1.4;
+  padding: 0 4px;
 }
 

@@ -297,12 +297,12 @@ describe("scopeChipView", () => {
       }),
     })
     expect(counted.state).toBe("loading")
-    expect(counted.status).toBe("撈取中 38%")
+    expect(counted.status).toBe("撈取中 3 / 8 · 38%")
     expect(counted.fraction).toBe(3 / 8)
     expect(counted.text).toBe(
-      "自動事件 qn-a · 8 站 · 03:42:50–03:45:50 · 撈取中 38%"
+      "自動事件 qn-a · 8 站 · 03:42:50–03:45:50 · 撈取中 3 / 8 · 38%"
     )
-    // No total yet: it says so, with no number and no bar.
+    // No total yet: it says so, with no number (the bar only pulses).
     const unknown = chip({ scope: auto, history: history("loading") })
     expect(unknown.status).toBe("撈取中…")
     expect(unknown.fraction).toBeNull()

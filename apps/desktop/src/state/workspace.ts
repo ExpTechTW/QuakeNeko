@@ -98,6 +98,16 @@ export interface LeftState {
   collapsed: boolean
 }
 
+/**
+ * Whether the map's legend is open, per map mode (定位, 震度). Both start
+ * open: the legend is the key to every mark. The user's toggle is kept with
+ * the layout.
+ */
+export interface MapLegendState {
+  locate: boolean
+  intensity: boolean
+}
+
 /** A side column's width limits, CSS px. */
 export interface SideWidthLimits {
   defaultPx: number
@@ -198,6 +208,8 @@ export interface WorkspaceState {
   activePane: PaneId
   left: LeftState
   eventPanel: EventPanelState
+  /** (P) The map's legend, open or closed per map mode. */
+  mapLegend: MapLegendState
   /** The left column's width, CSS px, within `LEFT_WIDTH`. */
   leftWidthPx: number
   /** The right column's width, CSS px, within `RIGHT_WIDTH`. */
@@ -282,6 +294,7 @@ export function defaultWorkspace(): WorkspaceState {
         magnitude: true,
       },
     },
+    mapLegend: { locate: true, intensity: true },
     leftWidthPx: LEFT_WIDTH.defaultPx,
     rightWidthPx: RIGHT_WIDTH.defaultPx,
     heli: {
@@ -967,6 +980,14 @@ function setEventPanel(
   return withSlice(state, "eventPanel", next)
 }
 
+/** Opens or closes the map's legend of one map mode or both. */
+function setMapLegend(
+  state: WorkspaceState,
+  patch: Partial<MapLegendState>
+): WorkspaceState {
+  return withSlice(state, "mapLegend", merge(state.mapLegend, patch))
+}
+
 /** The left column's width, clamped to `LEFT_WIDTH`. */
 function setLeftWidth(state: WorkspaceState, px: number): WorkspaceState {
   return withSlice(state, "leftWidthPx", clampSideWidth(px, LEFT_WIDTH))
@@ -1190,6 +1211,7 @@ export const actions = {
   setActivePane,
   setLeft,
   setEventPanel,
+  setMapLegend,
   setLeftWidth,
   setRightWidth,
   setHeli,
@@ -1256,6 +1278,7 @@ export const LAYOUT_SLICES = [
   "lastFilter",
   "left",
   "eventPanel",
+  "mapLegend",
   "leftWidthPx",
   "rightWidthPx",
   "heli",
@@ -1382,6 +1405,19 @@ function readLeft(value: unknown, fallback: LeftState): LeftState {
   }
 }
 
+function readMapLegend(
+  value: unknown,
+  fallback: MapLegendState
+): MapLegendState {
+  if (!isRecord(value)) {
+    return fallback
+  }
+  return {
+    locate: readBool(value.locate, fallback.locate),
+    intensity: readBool(value.intensity, fallback.intensity),
+  }
+}
+
 function readEventPanel(
   value: unknown,
   fallback: EventPanelState
@@ -1465,6 +1501,7 @@ export function readLayout(raw: unknown): WorkspaceLayout {
       lastFilter && lastFilter.kind !== "none" ? lastFilter : base.lastFilter,
     left: readLeft(raw.left, base.left),
     eventPanel: readEventPanel(raw.eventPanel, base.eventPanel),
+    mapLegend: readMapLegend(raw.mapLegend, base.mapLegend),
     leftWidthPx: readSideWidth(raw.leftWidthPx, LEFT_WIDTH),
     rightWidthPx: readSideWidth(raw.rightWidthPx, RIGHT_WIDTH),
     heli: {
@@ -1492,6 +1529,7 @@ export function layoutOf(
     lastFilter: state.lastFilter,
     left: state.left,
     eventPanel: state.eventPanel,
+    mapLegend: state.mapLegend,
     leftWidthPx: state.leftWidthPx,
     rightWidthPx: state.rightWidthPx,
     heli: {
@@ -1532,6 +1570,9 @@ export function withLayout(
         break
       case "eventPanel":
         next.eventPanel = layout.eventPanel
+        break
+      case "mapLegend":
+        next.mapLegend = layout.mapLegend
         break
       case "leftWidthPx":
         next.leftWidthPx = layout.leftWidthPx

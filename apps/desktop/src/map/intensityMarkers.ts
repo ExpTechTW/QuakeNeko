@@ -1,13 +1,39 @@
 import type { Map as MaplibreMap } from "maplibre-gl"
 
+import { SCALE_RING, scaleNeedsRing } from "@/lib/intensityScale.ts"
+import { tokenCss } from "@/lib/tokens.ts"
 import { uiFontPx, uiFontVar } from "@/lib/uiFont.ts"
 import type { IntensityPoint } from "./intensity.ts"
-import { OVERLAY_COLORS, type MapTheme } from "./style.ts"
+import { basemapSurfaces, OVERLAY_COLORS, type MapTheme } from "./style.ts"
 
 /** A ball's diameter in `micro` type sizes: about 19 px in compact density. */
 const BALL_EM = 1.9
 /** A grey dot's diameter in `micro` type sizes. */
 const DOT_EM = 0.75
+
+/**
+ * Whether a mark filled with `fill` needs the low-contrast ring on the
+ * basemap of `theme` (docs/CHARTS.md section 1.3): below 3:1 on the sea or
+ * the land, e.g. CWA 1 `#003264` on the dark land, the pale MMI levels and
+ * the grey below-scale dot on the light one.
+ */
+export function markNeedsRing(fill: string, theme: MapTheme): boolean {
+  return basemapSurfaces(theme).some((surface) => scaleNeedsRing(fill, surface))
+}
+
+/**
+ * A mark's outline as a CSS `box-shadow`: the 1.5 px `--foreground` ring at
+ * 60 % where the class colour is low-contrast, else a 1 px background
+ * keyline; both over a soft drop shadow.
+ */
+export function markShadow(fill: string, theme: MapTheme): string {
+  const drop = "0 1px 2px rgb(0 0 0 / 0.45)"
+  if (markNeedsRing(fill, theme)) {
+    const ring = tokenCss(theme, "--foreground", SCALE_RING.alpha)
+    return `0 0 0 ${SCALE_RING.widthPx}px ${ring}, ${drop}`
+  }
+  return `0 0 0 1px ${OVERLAY_COLORS[theme].background}, ${drop}`
+}
 
 interface Drawn {
   point: IntensityPoint
@@ -20,7 +46,6 @@ interface Drawn {
 function markElement(point: IntensityPoint, theme: MapTheme): HTMLSpanElement {
   const el = document.createElement("span")
   const { mark } = point
-  const ink = OVERLAY_COLORS[theme]
   el.dataset.intensityStation = point.code
   el.dataset.intensityMark = mark.kind
   el.style.position = "absolute"
@@ -30,7 +55,10 @@ function markElement(point: IntensityPoint, theme: MapTheme): HTMLSpanElement {
   el.style.boxSizing = "border-box"
   el.style.borderRadius = "9999px"
   el.style.backgroundColor = mark.style.bg
-  el.style.boxShadow = `0 0 0 1px ${ink.background}, 0 1px 2px rgb(0 0 0 / 0.45)`
+  el.style.boxShadow = markShadow(mark.style.bg, theme)
+  if (markNeedsRing(mark.style.bg, theme)) {
+    el.dataset.scaleRing = ""
+  }
   if (mark.kind === "dot") {
     const size = `calc(${uiFontVar("micro")} * ${DOT_EM})`
     el.style.width = size

@@ -730,6 +730,43 @@ describe("automatic events", () => {
   })
 })
 
+describe("the map legend", () => {
+  it("starts open in both map modes and keeps the user's toggle with the layout", () => {
+    const base = defaultWorkspace()
+    expect(base.mapLegend).toEqual({ locate: true, intensity: true })
+    const store = new WorkspaceStore(base)
+    store.actions.setMapLegend({ locate: false })
+    expect(store.getState().mapLegend).toEqual({
+      locate: false,
+      intensity: true,
+    })
+    const layout = layoutOf(store.getState(), 600)
+    expect(layout.mapLegend).toEqual({ locate: false, intensity: true })
+    expect(readLayout(layout).mapLegend).toEqual({
+      locate: false,
+      intensity: true,
+    })
+    expect(withLayout(defaultWorkspace(), layout).mapLegend).toEqual({
+      locate: false,
+      intensity: true,
+    })
+    // The same value again changes nothing.
+    const state = store.getState()
+    expect(a.setMapLegend(state, { locate: false })).toBe(state)
+  })
+
+  it("reads each mode's flag on its own, falling back to open", () => {
+    expect(readLayout({}).mapLegend).toEqual({ locate: true, intensity: true })
+    expect(
+      readLayout({ mapLegend: { locate: "no", intensity: false } }).mapLegend
+    ).toEqual({ locate: true, intensity: false })
+    expect(readLayout({ mapLegend: 3 }).mapLegend).toEqual({
+      locate: true,
+      intensity: true,
+    })
+  })
+})
+
 describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
   it("the dead top slice, the map and the shell prefs are gone from the state", () => {
     const state = defaultWorkspace()

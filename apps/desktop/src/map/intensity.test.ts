@@ -326,7 +326,7 @@ it("draws the CWA pre-2020 legend: classes 7 down to 1, then the grey dot", () =
     createElement(
       LocaleContext.Provider,
       { value: { locale: "zh-TW", setLocale: () => {}, t } },
-      createElement(IntensityLegend, { scale: "cwa_old" })
+      createElement(IntensityLegend, { scale: "cwa_old", theme: "dark" })
     )
   )
   expect(html).toContain('data-intensity-legend="cwa_old"')
@@ -339,6 +339,32 @@ it("draws the CWA pre-2020 legend: classes 7 down to 1, then the grey dot", () =
   }
   expect(html).toContain(`background-color:${BELOW_SCALE_STYLE.bg}`)
   expect(html).toContain("未達 1")
+})
+
+it("rings a legend swatch whose colour is below 3:1 on the legend's panel", () => {
+  const t = (key: string) => translate("en", key)
+  const ringed = (scale: "cwa" | "mmi", theme: "dark" | "light") => {
+    const html = renderToStaticMarkup(
+      createElement(
+        LocaleContext.Provider,
+        { value: { locale: "en", setLocale: () => {}, t } },
+        createElement(IntensityLegend, { scale, theme })
+      )
+    )
+    return html
+      .split("<li")
+      .slice(1)
+      .flatMap((item) => {
+        const step = /data-intensity-legend-step="([^"]+)"/.exec(item)?.[1]
+        return step && item.includes("data-scale-ring") ? [step] : []
+      })
+  }
+  // CWA 1 (#003264) all but vanishes on the dark panel; 4 (#ffc800) does not.
+  expect(ringed("cwa", "dark")).toContain("1")
+  expect(ringed("cwa", "dark")).not.toContain("4")
+  // The pale MMI levels need it on the light panel, not on the dark one.
+  expect(ringed("mmi", "light")).toContain("II")
+  expect(ringed("mmi", "dark")).not.toContain("II")
 })
 
 function locateOverlays(): MapOverlays {

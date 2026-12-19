@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 
+import { ProgressLabel, ProgressTrack } from "@/components/ProgressBar.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventView, MessageView } from "@/engine/client.ts"
 import { fill, translate, type Locale } from "@/i18n/index.ts"
 import { useRootPx } from "@/lib/density.ts"
@@ -23,10 +23,12 @@ const MIN_RUN_MS = 700
 const FULL_MS = 400
 
 /**
- * Centre-column job bar. Stage, count and fraction come from the session's
- * `jobProgress` (the event's `progress`, which progress-only notices do not
- * pass on through `event`). After the job ends, the event message stays for
- * 3 s, then the bar collapses.
+ * Centre-column job bar. Stage, count, percentage and fraction come from the
+ * session's `jobProgress` (the event's `progress`, which progress-only
+ * notices do not pass on through `event`), drawn with the shared progress
+ * bar and label (`components/ProgressBar.tsx`); no spinner: the bar is the
+ * only indicator. After the job ends, the event message stays for 3 s, then
+ * the bar collapses.
  */
 export function JobBar({
   event,
@@ -161,24 +163,15 @@ export function JobBar({
     const text = jobText(progress, t)
     body = (
       <>
-        <Spinner className="text-accent" />
-        <span
-          data-ui="label"
-          data-job-stage
-          className="shrink-0 whitespace-nowrap"
-        >
-          {text.stage}
-        </span>
-        {text.count ? (
-          <span
-            data-ui="label"
-            data-job-count
-            className="shrink-0 font-mono whitespace-nowrap text-muted-foreground tabular-nums"
-          >
-            {text.count}
-          </span>
-        ) : null}
-        <span className="min-w-0 flex-1" />
+        <ProgressLabel
+          stage={text.stage}
+          figures={text}
+          className="flex-1"
+          stageClassName="shrink-0 whitespace-nowrap"
+          stageData={{ "data-job-stage": "" }}
+          countData={{ "data-job-count": "" }}
+          percentData={{ "data-job-percent": "" }}
+        />
         <Button
           data-ui="control"
           data-job-cancel
@@ -188,20 +181,14 @@ export function JobBar({
         >
           {t("job.cancel")}
         </Button>
-        <div
-          data-job-track
-          className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-border"
-        >
-          {text.fraction === null ? (
-            <div data-job-indeterminate className="qn-indet h-full bg-accent" />
-          ) : (
-            <div
-              data-job-fraction
-              className="h-full bg-accent"
-              style={{ width: `${text.fraction * 100}%` }}
-            />
-          )}
-        </div>
+        <ProgressTrack
+          fraction={text.fraction}
+          label={text.stage}
+          className="absolute inset-x-0 bottom-0"
+          trackData={{ "data-job-track": "" }}
+          fillData={{ "data-job-fraction": "" }}
+          pulseData={{ "data-job-indeterminate": "" }}
+        />
       </>
     )
   } else if (hold) {

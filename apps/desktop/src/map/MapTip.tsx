@@ -171,11 +171,11 @@ export function MapTip({
             </span>
           ) : null}
           {isQcFault(stationQc[tip.code]) ? null : magUsed.has(tip.code) ? (
-            <span className="text-ui-sm font-medium text-accent">
+            <span className="text-ui-sm font-medium text-foreground">
               {t("map.station_mag_used")}
             </span>
           ) : locateUsed.has(tip.code) ? (
-            <span className="text-ui-sm font-medium text-accent">
+            <span className="text-ui-sm font-medium text-foreground">
               {t("map.station_locate_used")}
             </span>
           ) : hasActiveEvent ? (

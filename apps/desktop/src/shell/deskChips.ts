@@ -244,9 +244,12 @@ export function scopeChipView(
     if (state === "loading") {
       const info = historyProgressDisplay(fetch?.progress, t)
       fraction = info.fraction
+      // The progress bars' label pattern: stage, `done / total`, percentage.
       status =
         info.percent !== null
           ? fill(t("review.shell.scope_loading"), {
+              done: String(info.done),
+              total: String(info.total),
               percent: String(info.percent),
             })
           : t("history.loading_short")

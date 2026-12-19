@@ -46,6 +46,15 @@ const PALETTE = {
   },
 } as const
 
+/**
+ * The colours a mark on the standard basemap can sit on in `theme`: the sea
+ * and the land. A mark whose colour is below 3:1 on either gets the
+ * low-contrast ring (docs/CHARTS.md section 1.3).
+ */
+export function basemapSurfaces(theme: MapTheme): readonly string[] {
+  return [PALETTE[theme].background, PALETTE[theme].fill]
+}
+
 const TEXT_FONT = ["Noto Sans TC Regular"]
 
 function expression(value: unknown): ExpressionSpecification {
@@ -506,9 +515,11 @@ export interface OverlayInk {
 
 /**
  * The overlays' colours in `theme`, read from the page's tokens
- * (`src/index.css`) rather than copied: the accent is the selection and the
- * current event, P blue and S purple the arrival circles, and the status
- * levels a station's health ring.
+ * (`src/index.css`) rather than copied: the accent is the current event
+ * only (its star, ERH, circle and the ring on the catalogue or automatic
+ * event it came from; docs/CHARTS.md section 1.2), P blue and S purple the
+ * arrival circles, the status levels a station's health ring and badge, and
+ * everything else the foreground or muted text colour.
  *
  * The arrival circles take the picked phase colours (`--phase-p`,
  * `--phase-s`), not the theoretical ones (`--phase-*-pred`): each is drawn
@@ -554,11 +565,57 @@ export function healthInk(ink: OverlayInk): ExpressionSpecification {
 /** The image the `origin` symbol layer draws; `MapStage` registers it. */
 export const ORIGIN_STAR = "qn-origin-star"
 
+/**
+ * The images of the `stations-health` badges, by health level: the shape
+ * beside the ring, so a station's health is not told by colour alone
+ * (docs/CHARTS.md section 1.2). `MapStage` registers them.
+ */
+export const HEALTH_BADGES = {
+  warn: "qn-health-warn",
+  danger: "qn-health-danger",
+} as const
+
+/**
+ * The overlay marks' geometry in CSS px and their opacities. The layers draw
+ * with these and the legend's swatches (`MapLegend`) copy them, so a swatch
+ * is the mark it names.
+ */
+export const MARKS = {
+  /** A station's dot: filled with a wave row, hollow without; ring = health. */
+  station: { radius: 4.5, hollowRadius: 4, ring: 2, hollowRingOpacity: 0.8 },
+  /** The health badge, centred this far right of and above the dot. */
+  badge: { size: 9, offset: 6 },
+  /** Used in the event's magnitude: a halo. */
+  magRing: { radius: 9.5, ring: 1.5, fillOpacity: 0.14, ringOpacity: 0.85 },
+  /** Used in the event's location only: a ring. */
+  locatedRing: { radius: 8.5, ring: 1.5, ringOpacity: 0.85 },
+  /** A catalogue earthquake: muted, sized by magnitude (`catalogRadius`). */
+  catalog: { fillOpacity: 0.5, ring: 1, ringOpacity: 0.6 },
+  /** An automatic event: final solid, open outlined. */
+  auto: { opacity: 0.85, finalRing: 1, openRing: 2 },
+  /** The newest automatic event: a halo this far outside its circle. */
+  newest: { gap: 3, ring: 1.5, ringOpacity: 0.9 },
+  /** The ring on the event the current one came from (catalogue or automatic). */
+  source: { gap: 4, ring: 2.5 },
+  /** Another workspace event, and the current one. */
+  workspace: { fillOpacity: 0.3, ring: 1.5 },
+  current: { fillOpacity: 0.3, ring: 2 },
+  /** The arrival circles: P solid, S dashed. */
+  arrival: { width: 1.2, opacityP: 0.78, opacityS: 0.72, dash: [5, 3] },
+  /** The current origin's ERH: a tint inside a dashed line. */
+  erh: { fillOpacity: 0.14, width: 1, dash: [2, 2] },
+  /** The catalogue reference of the current event: a hollow circle. */
+  reference: { radius: 7, ring: 2 },
+  /** The origin star's image, CSS px square. */
+  star: { size: 22 },
+} as const
+
 /** Overlay layer ids, bottom to top. */
 export const OVERLAY_LAYERS = [
   "catalog",
   "catalog-loaded",
   "auto",
+  "auto-newest",
   "auto-opened",
   "workspace",
   "workspace-current",
@@ -570,6 +627,7 @@ export const OVERLAY_LAYERS = [
   "stations-mag-ring",
   "stations-located-ring",
   "stations",
+  "stations-health",
   "reference",
   "origin",
 ] as const
@@ -581,6 +639,7 @@ function kindIs(kind: string): FilterSpecification {
 function overlayLayers(theme: MapTheme): LayerSpecification[] {
   const ink = OVERLAY_COLORS[theme]
   const shown = ["==", ["get", "shown"], true]
+  const m = MARKS
   return [
     {
       // Catalogue events: reference data, neutral.
@@ -590,26 +649,27 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       paint: {
         "circle-radius": expression(["get", "radius"]),
         "circle-color": ink.muted,
-        "circle-opacity": 0.5,
-        "circle-stroke-width": 1,
+        "circle-opacity": m.catalog.fillOpacity,
+        "circle-stroke-width": m.catalog.ring,
         "circle-stroke-color": ink.foreground,
-        "circle-stroke-opacity": 0.6,
+        "circle-stroke-opacity": m.catalog.ringOpacity,
       },
     },
     {
+      // The current event was loaded from this earthquake: the accent ring.
       id: "catalog-loaded",
       type: "circle",
       source: "catalog",
       filter: filter(["==", ["get", "loaded"], true]),
       paint: {
-        "circle-radius": expression(["+", ["get", "radius"], 4]),
+        "circle-radius": expression(["+", ["get", "radius"], m.source.gap]),
         "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-width": 2.5,
+        "circle-stroke-width": m.source.ring,
         "circle-stroke-color": ink.accent,
       },
     },
     {
-      // Automatic events: final solid, open outlined, the newest in the accent.
+      // Automatic events: final solid, open outlined, in the foreground.
       id: "auto",
       type: "circle",
       source: "auto",
@@ -617,23 +677,19 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
         "circle-radius": expression(["get", "radius"]),
         "circle-color": expression([
           "case",
-          ["!=", ["get", "status"], "final"],
-          "rgba(0,0,0,0)",
-          ["get", "newest"],
-          ink.accent,
+          ["==", ["get", "status"], "final"],
           ink.foreground,
+          "rgba(0,0,0,0)",
         ]),
-        "circle-opacity": 0.85,
+        "circle-opacity": m.auto.opacity,
         "circle-stroke-width": expression([
           "case",
           ["==", ["get", "status"], "final"],
-          1,
-          2,
+          m.auto.finalRing,
+          m.auto.openRing,
         ]),
         "circle-stroke-color": expression([
           "case",
-          ["get", "newest"],
-          ink.accent,
           ["==", ["get", "status"], "final"],
           ink.background,
           ink.foreground,
@@ -641,14 +697,30 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       },
     },
     {
+      // The newest automatic event: a foreground halo, not the accent (the
+      // accent is the current event only).
+      id: "auto-newest",
+      type: "circle",
+      source: "auto",
+      filter: filter(["==", ["get", "newest"], true]),
+      paint: {
+        "circle-radius": expression(["+", ["get", "radius"], m.newest.gap]),
+        "circle-color": "rgba(0,0,0,0)",
+        "circle-stroke-width": m.newest.ring,
+        "circle-stroke-color": ink.foreground,
+        "circle-stroke-opacity": m.newest.ringOpacity,
+      },
+    },
+    {
+      // The current event was opened from this automatic event: the accent ring.
       id: "auto-opened",
       type: "circle",
       source: "auto",
       filter: filter(["==", ["get", "opened"], true]),
       paint: {
-        "circle-radius": expression(["+", ["get", "radius"], 4]),
+        "circle-radius": expression(["+", ["get", "radius"], m.source.gap]),
         "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-width": 2.5,
+        "circle-stroke-width": m.source.ring,
         "circle-stroke-color": ink.accent,
       },
     },
@@ -661,8 +733,8 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       paint: {
         "circle-radius": expression(["get", "radius"]),
         "circle-color": ink.muted,
-        "circle-opacity": 0.3,
-        "circle-stroke-width": 1.5,
+        "circle-opacity": m.workspace.fillOpacity,
+        "circle-stroke-width": m.workspace.ring,
         "circle-stroke-color": ink.muted,
       },
     },
@@ -675,8 +747,8 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       paint: {
         "circle-radius": expression(["get", "radius"]),
         "circle-color": ink.accent,
-        "circle-opacity": 0.3,
-        "circle-stroke-width": 2,
+        "circle-opacity": m.current.fillOpacity,
+        "circle-stroke-width": m.current.ring,
         "circle-stroke-color": ink.accent,
       },
     },
@@ -688,9 +760,19 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       filter: filter(["==", ["get", "phase"], "S"]),
       paint: {
         "line-color": ink.phaseS,
-        "line-dasharray": [5, 3],
-        "line-width": expression(["case", ["get", "dense"], 0.8, 1.2]),
-        "line-opacity": expression(["case", ["get", "dense"], 0.48, 0.72]),
+        "line-dasharray": [...m.arrival.dash],
+        "line-width": expression([
+          "case",
+          ["get", "dense"],
+          0.8,
+          m.arrival.width,
+        ]),
+        "line-opacity": expression([
+          "case",
+          ["get", "dense"],
+          0.48,
+          m.arrival.opacityS,
+        ]),
       },
     },
     {
@@ -701,8 +783,18 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       filter: filter(["==", ["get", "phase"], "P"]),
       paint: {
         "line-color": ink.phaseP,
-        "line-width": expression(["case", ["get", "dense"], 0.8, 1.2]),
-        "line-opacity": expression(["case", ["get", "dense"], 0.48, 0.78]),
+        "line-width": expression([
+          "case",
+          ["get", "dense"],
+          0.8,
+          m.arrival.width,
+        ]),
+        "line-opacity": expression([
+          "case",
+          ["get", "dense"],
+          0.48,
+          m.arrival.opacityP,
+        ]),
       },
     },
     {
@@ -723,7 +815,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       type: "fill",
       source: "origin",
       filter: kindIs("erh"),
-      paint: { "fill-color": ink.accent, "fill-opacity": 0.14 },
+      paint: { "fill-color": ink.accent, "fill-opacity": m.erh.fillOpacity },
     },
     {
       id: "origin-erh-line",
@@ -732,37 +824,37 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       filter: kindIs("erh"),
       paint: {
         "line-color": ink.accent,
-        "line-dasharray": [2, 2],
-        "line-width": 1,
+        "line-dasharray": [...m.erh.dash],
+        "line-width": m.erh.width,
       },
     },
     {
-      // Used in the active event's magnitude: an accent halo.
+      // Used in the active event's magnitude: a foreground halo.
       id: "stations-mag-ring",
       type: "circle",
       source: "stations",
       filter: filter(["==", ["get", "mag"], true]),
       paint: {
-        "circle-radius": 9.5,
-        "circle-color": ink.accent,
-        "circle-opacity": 0.18,
-        "circle-stroke-width": 1.5,
-        "circle-stroke-color": ink.accent,
-        "circle-stroke-opacity": 0.85,
+        "circle-radius": m.magRing.radius,
+        "circle-color": ink.foreground,
+        "circle-opacity": m.magRing.fillOpacity,
+        "circle-stroke-width": m.magRing.ring,
+        "circle-stroke-color": ink.foreground,
+        "circle-stroke-opacity": m.magRing.ringOpacity,
       },
     },
     {
-      // Used in the active event's location only: an accent ring.
+      // Used in the active event's location only: a foreground ring.
       id: "stations-located-ring",
       type: "circle",
       source: "stations",
       filter: filter(["==", ["get", "located"], true]),
       paint: {
-        "circle-radius": 8.5,
+        "circle-radius": m.locatedRing.radius,
         "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-width": 1.5,
-        "circle-stroke-color": ink.accent,
-        "circle-stroke-opacity": 0.85,
+        "circle-stroke-width": m.locatedRing.ring,
+        "circle-stroke-color": ink.foreground,
+        "circle-stroke-opacity": m.locatedRing.ringOpacity,
       },
     },
     {
@@ -773,16 +865,49 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       type: "circle",
       source: "stations",
       paint: {
-        "circle-radius": expression(["case", shown, 4.5, 4]),
+        "circle-radius": expression([
+          "case",
+          shown,
+          m.station.radius,
+          m.station.hollowRadius,
+        ]),
         "circle-color": expression([
           "case",
           shown,
           ink.foreground,
           "rgba(0,0,0,0)",
         ]),
-        "circle-stroke-width": 2,
+        "circle-stroke-width": m.station.ring,
         "circle-stroke-color": healthInk(ink),
-        "circle-stroke-opacity": expression(["case", shown, 1, 0.8]),
+        "circle-stroke-opacity": expression([
+          "case",
+          shown,
+          1,
+          m.station.hollowRingOpacity,
+        ]),
+      },
+    },
+    {
+      // A warn or danger station's shape beside its ring (⚠ triangle, ✕).
+      id: "stations-health",
+      type: "symbol",
+      source: "stations",
+      filter: filter([
+        "in",
+        ["get", "health"],
+        ["literal", ["warn", "danger"]],
+      ]),
+      layout: {
+        "icon-image": expression([
+          "match",
+          ["get", "health"],
+          "warn",
+          HEALTH_BADGES.warn,
+          HEALTH_BADGES.danger,
+        ]),
+        "icon-offset": [m.badge.offset, -m.badge.offset],
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
       },
     },
     {
@@ -791,9 +916,9 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       source: "origin",
       filter: kindIs("reference"),
       paint: {
-        "circle-radius": 7,
+        "circle-radius": m.reference.radius,
         "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-width": 2,
+        "circle-stroke-width": m.reference.ring,
         "circle-stroke-color": ink.foreground,
       },
     },

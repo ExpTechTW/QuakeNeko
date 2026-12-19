@@ -30,7 +30,7 @@ export interface StationCollection {
      * row (the dot is filled); `health` is the station's status level (the
      * dot's ring); `mag` is true when the station participated in the active
      * event's magnitude calculation, `located` when it participated in its
-     * location only (accent halos); `anomaly` is true when basic waveform QC
+     * location only (a halo and a ring); `anomaly` is true when basic waveform QC
      * flagged and excluded the station; `status` orders the dots and colours
      * the station codes.
      */
@@ -133,8 +133,8 @@ const STATUS_Z: Record<StationStatus, number> = {
  * dots and colours their codes:
  * - `anomaly`: a basic waveform QC fault excluded it (health danger); a
  *   station recording teleseismic waves is not excluded (health warn).
- * - `mag`: participated in the active event's magnitude (accent halo).
- * - `used`: participated in the active event's location (accent ring), or
+ * - `mag`: participated in the active event's magnitude (a halo).
+ * - `used`: participated in the active event's location (a ring), or
  *   has a wave row when no event is active.
  * - `unused`: not used by the active event (or not shown when idle).
  */
@@ -226,6 +226,14 @@ export function catalogRadius(magnitude: number | null): number {
   return Math.min(18, Math.max(4, 4 + 3 * (magnitude - 3)))
 }
 
+/**
+ * The magnitudes of the legend's size key, on the `catalogRadius` scale
+ * that catalogue, automatic and workspace events share: M3 is the smallest
+ * circle (4 px, as is anything below), M5 10 px, M7 16 px (18 px is reached
+ * at M7.7).
+ */
+export const MAGNITUDE_KEY = [3, 5, 7] as const
+
 export interface CatalogCollection {
   type: "FeatureCollection"
   features: {
@@ -291,7 +299,7 @@ export interface AutoCollection {
       radius: number
       /** `open` is drawn outlined, `final` solid. Withdrawn events are left out. */
       status: "open" | "final"
-      /** The newest drawn event, in the accent. */
+      /** The newest drawn event: a halo around it. */
       newest: boolean
       /** The current event was opened from this one (accent ring). */
       opened: boolean

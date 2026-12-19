@@ -5,6 +5,8 @@ import {
   historyProgressDisplay,
   jobFraction,
   jobText,
+  progressFigures,
+  progressPercent,
   shownProgress,
   stageHandover,
 } from "./job.ts"
@@ -29,24 +31,45 @@ const en: Record<string, string> = {
 
 const t = (key: string) => en[key] ?? key
 
-it("fills a counted stage and leaves the others without a unit", () => {
+it("fills a counted stage with its unit and the others with a bare count, each with its percentage", () => {
   expect(jobText({ stage: "loading", done: 3, total: 8 }, t)).toEqual({
     stage: "Loading waveforms",
     count: "3 / 8 channels",
+    percent: "38%",
     fraction: 3 / 8,
   })
   expect(jobText({ stage: "picking", done: 5, total: 8 }, t)).toEqual({
     stage: "Auto-picking",
     count: "5 / 8 stations",
+    percent: "63%",
     fraction: 5 / 8,
   })
   for (const stage of ["model", "associating", "locating", "magnitudes"]) {
     expect(jobText({ stage, done: 3, total: 8 }, t)).toEqual({
       stage: en[`job.${stage}`],
-      count: null,
+      count: "3 / 8",
+      percent: "38%",
       fraction: 3 / 8,
     })
   }
+})
+
+it("never shows 100 % before the work is done", () => {
+  expect(progressPercent(199, 200)).toBe(99)
+  expect(progressPercent(200, 200)).toBe(100)
+  expect(progressPercent(1, 3)).toBe(33)
+  expect(progressPercent(0, 0)).toBeNull()
+  expect(progressFigures(199, 200)).toEqual({
+    fraction: 199 / 200,
+    count: "199 / 200",
+    percent: "99%",
+  })
+  expect(progressFigures(2, 5, "2 / 5 stations").count).toBe("2 / 5 stations")
+  expect(progressFigures(0, 0, "0 / 0 stations")).toEqual({
+    fraction: null,
+    count: null,
+    percent: null,
+  })
 })
 
 it("is indeterminate when the engine has no total", () => {
@@ -61,6 +84,7 @@ it("is indeterminate when the engine has no total", () => {
     expect(jobText({ stage, done: 0, total: 0 }, t)).toEqual({
       stage: en[`job.${stage}`],
       count: null,
+      percent: null,
       fraction: null,
     })
   }
@@ -87,6 +111,7 @@ it("counts loading in channels and picking in stations, up to the total", () => 
   expect(jobText({ stage: "loading", done: 24, total: 24 }, t)).toEqual({
     stage: "Loading waveforms",
     count: "24 / 24 channels",
+    percent: "100%",
     fraction: 1,
   })
   expect(jobText({ stage: "picking", done: 8, total: 8 }, t).count).toBe(

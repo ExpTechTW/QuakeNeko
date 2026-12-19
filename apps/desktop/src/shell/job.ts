@@ -6,45 +6,83 @@ export interface JobProgress {
   total: number
 }
 
-export interface JobText {
-  stage: string
-  /** Null when this stage has no count, or `total` is 0. */
-  count: string | null
+/**
+ * The figures every progress bar's label shows (`components/ProgressBar.tsx`):
+ * `done / total` (or the stage's own counted text) and the percentage, both
+ * null while the engine has not said how much there is to do.
+ */
+export interface ProgressFigures {
   /** Null when `total` is 0: the bar is indeterminate. */
   fraction: number | null
+  /** `3 / 8`, or a stage's own `3 / 8 stations`; null without a total. */
+  count: string | null
+  /** `38%`; null without a total. */
+  percent: string | null
 }
 
 /**
- * What the job bar draws for one engine progress notice.
- * `fraction` is null when the stage has no count yet.
+ * The whole percentage of `done` out of `total`, never 100 before the work
+ * is done (199 / 200 is 99, not a rounded 100); null without a total.
+ */
+export function progressPercent(done: number, total: number): number | null {
+  const fraction = jobFraction(done, total)
+  if (fraction === null) {
+    return null
+  }
+  return fraction >= 1 ? 100 : Math.min(99, Math.round(fraction * 100))
+}
+
+/** `done` of `total` as a progress label's figures, with `counted` as the count when given. */
+export function progressFigures(
+  done: number,
+  total: number,
+  counted: string | null = null
+): ProgressFigures {
+  const fraction = jobFraction(done, total)
+  const percent = progressPercent(done, total)
+  if (fraction === null || percent === null) {
+    return { fraction: null, count: null, percent: null }
+  }
+  return {
+    fraction,
+    count: counted ?? `${done} / ${total}`,
+    percent: `${percent}%`,
+  }
+}
+
+export interface JobText extends ProgressFigures {
+  stage: string
+}
+
+/**
+ * What the job bar draws for one engine progress notice: the stage, and
+ * once the engine has a total its count (in channels while loading, in
+ * stations while picking, a bare `done / total` otherwise) and percentage.
  */
 export function jobText(
   progress: JobProgress,
   t: (key: string) => string
 ): JobText {
-  const fraction = jobFraction(progress.done, progress.total)
   const countKey =
-    fraction === null
+    progress.stage === "picking"
+      ? "job.stations"
+      : progress.stage === "loading"
+        ? "job.channels"
+        : null
+  const counted =
+    countKey === null
       ? null
-      : progress.stage === "picking"
-        ? "job.stations"
-        : progress.stage === "loading"
-          ? "job.channels"
-          : null
+      : fill(t(countKey), {
+          done: String(progress.done),
+          total: String(progress.total),
+        })
   return {
     stage: t(`job.${progress.stage}`),
-    count:
-      countKey === null
-        ? null
-        : fill(t(countKey), {
-            done: String(progress.done),
-            total: String(progress.total),
-          }),
-    fraction,
+    ...progressFigures(progress.done, progress.total, counted),
   }
 }
 
-/** Share of the bar to fill. Null means a moving segment. */
+/** Share of the bar to fill. Null means the total is unknown (an indeterminate bar). */
 export function jobFraction(done: number, total: number): number | null {
   if (!(total > 0) || !Number.isFinite(done) || !Number.isFinite(total)) {
     return null
@@ -165,7 +203,7 @@ export function historyProgressDisplay(
   const done = progress?.done ?? 0
   const total = progress?.total ?? 0
   const fraction = jobFraction(done, total)
-  const percent = fraction !== null ? Math.round(fraction * 100) : null
+  const percent = progressPercent(done, total)
   const etaLabel = formatEta(progress?.eta_s ?? null, t)
   return { stageLabel, fraction, percent, done, total, etaLabel }
 }

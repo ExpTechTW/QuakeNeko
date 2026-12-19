@@ -441,7 +441,9 @@ for (const size of SIZES) {
         },
       })
       const chip = page.locator("header [data-scope-chip]")
-      await expect(chip.locator("[data-scope-status]")).toHaveText("撈取中 63%")
+      await expect(chip.locator("[data-scope-status]")).toHaveText(
+        "撈取中 5 / 8 · 63%"
+      )
       // Unread problems: ⚠ n in the desk's top bar too.
       await pushProblem(page, "fdsn: dataselect timed out")
       await expect(page.locator("header [data-top-problems]")).toHaveText("1")

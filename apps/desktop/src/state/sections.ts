@@ -13,6 +13,7 @@ import type {
   EventPanelState,
   HeliState,
   LeftState,
+  MapLegendState,
   MapState,
   PickDisplay,
   WaveRow,
@@ -72,6 +73,7 @@ export interface WorkspaceLayout {
   lastFilter: WaveFilter
   left: LeftState
   eventPanel: EventPanelState
+  mapLegend: MapLegendState
   /** The left column's width, CSS px. */
   leftWidthPx: number
   /** The right column's width, CSS px. */
@@ -96,6 +98,7 @@ export interface WorkspaceDoc {
   last_filter: WaveFilter
   left: LeftState
   event_panel: EventPanelState
+  map_legend: MapLegendState
   left_width_px: number
   right_width_px: number
   heli: Omit<HeliState, "end">
@@ -155,8 +158,8 @@ const FIELDS = {
     ["mode", "mode"],
     ["intensityScale", "intensity_scale"],
   ],
-  // The nested values (`filter`, `left`, `event_panel`, `heli`, `rows`,
-  // `auto_seen`) already have snake_case or data keys. `top` is dead and not
+  // The nested values (`filter`, `left`, `event_panel`, `map_legend`,
+  // `heli`, `rows`, `auto_seen`) already have snake_case or data keys. `top` is dead and not
   // part of the section.
   workspace: [
     ["rows", "rows"],
@@ -165,6 +168,7 @@ const FIELDS = {
     ["lastFilter", "last_filter"],
     ["left", "left"],
     ["eventPanel", "event_panel"],
+    ["mapLegend", "map_legend"],
     ["leftWidthPx", "left_width_px"],
     ["rightWidthPx", "right_width_px"],
     ["heli", "heli"],

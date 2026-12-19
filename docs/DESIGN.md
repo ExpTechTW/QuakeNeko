@@ -219,7 +219,8 @@ trace, accent, phase-s, phase-p, dim; `--sidebar-*` panel, accent, raised, borde
 (`[data-slot="button"][aria-pressed="true"]`) and the selected tab of a side panel's tab bar
 (`[aria-selected="true"]`) are raised with accent text and a 1 px accent underline. Under
 `prefers-reduced-motion` every animation and transition is cut to 0.01 ms.
-`qn-indet` is the moving segment of a progress line whose total is unknown.
+`qn-progress-pulse` is a progress bar's whole track pulsing gently in opacity while the
+engine has not said how much there is to do; nothing moves along the bar.
 
 Type: UI `-apple-system, "PingFang TC", "Noto Sans TC", sans-serif` at 12 px (line height
 1.35); numbers, times and codes `ui-monospace, "SF Mono", Menlo, monospace` with tabular
@@ -640,8 +641,10 @@ arrivals from the origin are dashed in their own colours, teal P and pink S (cur
 only); when `origin_stale` they are drawn at 30% opacity. See *Phase colours*, and
 *Workspace* for other events' and unassociated picks.
 
-**Job bar.** 24 px: spinner, stage, count, Cancel, and a 2 px progress line that shows the
-engine's real fraction (a moving segment only when the total is unknown). The final message
+**Job bar.** 24 px: stage, `done / total` and % when the total is known, Cancel, and the
+shared 3 px progress bar (`components/ProgressBar.tsx`, also the review desk's scope chip and
+the history fetch) that shows the engine's real fraction (the track's opacity pulse only when
+the total is unknown; no spinner beside it). The final message
 stays in the event panel; the bar itself collapses after 3 s. When the workspace has several
 located events, a strip of them follows under the toolbar.
 

@@ -390,6 +390,30 @@ async function clickMap(
   await page.mouse.click(at.x, at.y, { button })
 }
 
+/** The screen colour (r, g, b) at a map point, read back from a screenshot. */
+async function dotCentre(
+  page: Page,
+  point: { x: number; y: number }
+): Promise<number[]> {
+  await page.waitForTimeout(600)
+  await idle(page)
+  const at = await onPage(page, point)
+  const png = await page.screenshot({
+    clip: { x: Math.floor(at.x), y: Math.floor(at.y), width: 1, height: 1 },
+  })
+  return page.evaluate(async (encoded) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${encoded}`
+    await image.decode()
+    const canvas = document.createElement("canvas")
+    canvas.width = image.width
+    canvas.height = image.height
+    const context = canvas.getContext("2d")
+    context?.drawImage(image, 0, 0)
+    return Array.from(context?.getImageData(0, 0, 1, 1).data ?? []).slice(0, 3)
+  }, png.toString("base64"))
+}
+
 async function hoverMap(page: Page, point: { x: number; y: number }) {
   const at = await onPage(page, point)
   await page.mouse.move(at.x, at.y)
@@ -594,24 +618,51 @@ test("a station dot is filled while it has a wave row, and a click toggles its v
     ])
   )
   await expect.poll(() => shownStations(page)).toEqual(expected)
-  // The code beside a filled dot is drawn in the accent, the others are not.
+  // The code beside a filled dot is drawn in the foreground, the others
+  // muted; the accent is the current event's alone (docs/CHARTS.md 1.2).
   const colors = await page.evaluate(() => {
-    const probe = document.createElement("span")
-    probe.style.color = "var(--accent)"
-    document.body.append(probe)
-    const accent = getComputedStyle(probe).color
-    probe.remove()
+    // A fresh probe per token: WebKit can hand back a reused probe's first
+    // colour after its style changes.
+    const tokenColor = (name: string) => {
+      const probe = document.createElement("span")
+      probe.style.color = `var(${name})`
+      document.body.append(probe)
+      const value = getComputedStyle(probe).color
+      probe.remove()
+      return value
+    }
+    const foreground = tokenColor("--foreground")
+    const accent = tokenColor("--accent")
     const color = (code: string) => {
       const node = document.querySelector(`[data-station-code='${code}']`)
       return node ? getComputedStyle(node).color : ""
     }
-    return { accent, shown: color("TW.NACB"), outlined: color("TW.HWAB") }
+    return {
+      foreground,
+      accent,
+      shown: color("TW.NACB"),
+      outlined: color("TW.HWAB"),
+    }
   })
-  expect(colors.shown).toBe(colors.accent)
-  expect(colors.outlined).not.toBe(colors.accent)
+  expect(colors.shown).toBe(colors.foreground)
+  expect(colors.outlined).not.toBe(colors.foreground)
+  expect(colors.shown).not.toBe(colors.accent)
 
   await closeUp(page)
   const hwab = await stationPoint(page, "HWAB")
+  // The dot itself, as drawn: filled in the foreground with a wave row,
+  // hollow (the basemap through its centre) without one. The legend closes
+  // first so it cannot sit over either dot.
+  await page.locator("[data-map-legend-toggle]").click()
+  const foreground = colors.foreground.match(/\d+/g)?.map(Number) ?? []
+  const isForeground = (pixel: number[]) =>
+    pixel.length === 3 &&
+    pixel.every((value, index) => Math.abs(value - foreground[index]) <= 24)
+  expect(
+    isForeground(await dotCentre(page, await stationPoint(page, "NACB")))
+  ).toBe(true)
+  expect(isForeground(await dotCentre(page, hwab))).toBe(false)
+
   await clickMap(page, hwab)
   await expect
     .poll(async () => (await mainView(page))?.rows)
@@ -900,6 +951,37 @@ test("while a job runs, a workspace event click sends nothing", async ({
   await clickMap(page, three)
   await page.waitForTimeout(300)
   expect(await commandsOf(page, "select_event")).toEqual([])
+})
+
+// docs/CHARTS.md: the legend keys every mark (with the magnitude sizes),
+// starts open, and remembers the user's toggle; a metric scale bar.
+test("the legend starts open with the size key, its toggle is kept with the layout, and the map has a scale bar", async ({
+  page,
+}) => {
+  await openMap(page)
+  const legend = page.locator("[data-map-legend]")
+  await expect(legend).toHaveAttribute("data-map-legend-open", "true")
+  await expect(
+    legend.locator("[data-map-legend-size] [data-map-legend-magnitude]")
+  ).toHaveCount(3)
+  await expect(legend.locator("[data-map-legend-health]")).toHaveCount(4)
+  // The key only: it takes no clicks, the map under it does.
+  await expect(legend.locator("[data-map-legend-body]")).toHaveCSS(
+    "pointer-events",
+    "none"
+  )
+  const scale = page.locator("[data-map] .maplibregl-ctrl-scale")
+  await expect(scale).toBeVisible()
+  await expect(scale).toHaveText(/\d+\s*(km|m)$/)
+
+  await page.locator("[data-map-legend-toggle]").click()
+  await expect(legend).toHaveAttribute("data-map-legend-open", "false")
+  await expect(legend.locator("[data-map-legend-body]")).toHaveCount(0)
+  await expect
+    .poll(async () => (await storedLayout(page))?.map_legend)
+    .toEqual({ locate: false, intensity: true })
+  await page.locator("[data-map-legend-toggle]").click()
+  await expect(legend).toHaveAttribute("data-map-legend-open", "true")
 })
 
 test("the loaded earthquake has an accent ring", async ({ page }) => {
