@@ -10,6 +10,12 @@
 //! The model runs on tract's CPU kernels and the filters use the platform's
 //! libm, so the constants are recorded on Apple Silicon macOS and the test
 //! runs only there.
+//!
+//! The snapshot keeps the thresholds it was recorded with (P 0.5, S 0.4),
+//! not the recall-first defaults, so that it goes on pinning the code. One
+//! constant was recorded again on purpose: `stream_gap_15`, when the stream
+//! began to pick the hole its gap leaves (the S at 239.18 s, lost before;
+//! `qn_picker::stream`).
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
@@ -155,16 +161,25 @@ fn check(case: &str, text: &str, want: u64) -> Option<String> {
     (got != want).then(|| format!("{case}: got 0x{got:016x}, want 0x{want:016x}"))
 }
 
+/// The thresholds the snapshot was recorded with.
+fn recorded() -> PhaseNetConfig {
+    PhaseNetConfig {
+        p_threshold: 0.5,
+        s_threshold: 0.4,
+        ..PhaseNetConfig::default()
+    }
+}
+
 #[test]
 fn batch_and_stream_picking_are_bit_identical_to_the_snapshot() {
     let max_cfg = PhaseNetConfig {
         stacking: Stacking::Max,
         high_pass_hz: 0.0,
         batch_size: 4,
-        ..PhaseNetConfig::default()
+        ..recorded()
     };
     let max_net = PhaseNet::from_onnx_bytes(model_bytes(), max_cfg).expect("model");
-    let net = phasenet();
+    let net = &PhaseNet::from_onnx_bytes(model_bytes(), recorded()).expect("model");
     let hz100 = record(100.0, 470.0, T0, 1, None);
     let hz40 = record(40.0, 470.0, T0, 2, None);
     let gappy = record(100.0, 470.0, T0, 3, Some((250.0, 262.5)));
@@ -201,7 +216,7 @@ fn batch_and_stream_picking_are_bit_identical_to_the_snapshot() {
         (
             "stream_gap_15",
             stream_text(net, &gappy, first, last, 15.0),
-            0xef44_257e_4151_d797,
+            0x9e59_906e_08ef_7eac,
         ),
         (
             "stream_max_100_15",

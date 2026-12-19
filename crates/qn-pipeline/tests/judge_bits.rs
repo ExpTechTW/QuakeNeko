@@ -387,7 +387,7 @@ fn scene_quiet(snap: &mut Snap) {
         at(2, Phase::P, 0.1, 0.5),
         at(0, Phase::S, -0.2, 0.5),
     ];
-    let cfg = AutoLocateConfig::default();
+    let cfg = recorded_config();
     let lcfg = cfg.likelihood_config();
     let model = h14_model();
     let mut run = |tag: &str, traces: &[Trace]| {
@@ -436,7 +436,7 @@ fn scene_holed(snap: &mut Snap) {
         arrival(&m, &q, &picked[0], Phase::S) - 0.1,
         0.7,
     ));
-    let cfg = AutoLocateConfig::default();
+    let cfg = recorded_config();
     let lcfg = cfg.likelihood_config();
     let model = h14_model();
     for (tag, traces, window_s) in [
@@ -483,7 +483,7 @@ fn scene_rescans(snap: &mut Snap) {
     let tp = arrival(&m, &q, wpl, Phase::P);
     let near_pick = ml_pick(wpl, Phase::P, tp - 0.05, 0.42);
     let sure_pick = ml_pick(wpl, Phase::P, tp + 0.35, 0.95);
-    let cfg = AutoLocateConfig::default();
+    let cfg = recorded_config();
     let lcfg = cfg.likelihood_config();
     let model = h14_model();
     for (tag, order) in [
@@ -595,7 +595,7 @@ fn scene_network(snap: &mut Snap) {
         picks.push(ml_pick(st, phase, t, (0.4 + 0.3 * rng.uniform()) as f32));
     }
     picks.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let cfg = AutoLocateConfig::default();
+    let cfg = recorded_config();
     let lcfg = cfg.likelihood_config();
     let model = h14_model();
     let ev = EvidenceSource::from_traces(&traces, &idx, t0 + 300.0, &picks, 600.0, 600.0, &lcfg);
@@ -654,6 +654,16 @@ struct Doc {
     picks: Vec<GoPick>,
 }
 
+/// The defaults with the vote floor the golden file was recorded with
+/// (`min_prob` 0.4, the S threshold then): since the picker's thresholds
+/// became recall-first the default floor follows them (0.2), which lets
+/// gdms-eq's 0.3–0.4 picks vote; the snapshot keeps pinning the code.
+fn recorded_config() -> AutoLocateConfig {
+    let mut cfg = AutoLocateConfig::default();
+    cfg.assoc.min_prob = 0.4;
+    cfg
+}
+
 /// gdms-eq's own picks on the M5.0 fixture (real records, RESP responses),
 /// the 1-D model with station terms.
 fn scene_gdms(snap: &mut Snap) {
@@ -687,7 +697,7 @@ fn scene_gdms(snap: &mut Snap) {
     let model = ModelRegistry::new(assets().join("traveltime"))
         .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")).with_terms(true))
         .unwrap();
-    let cfg = AutoLocateConfig::default();
+    let cfg = recorded_config();
     let lcfg = cfg.likelihood_config();
     let span = doc.window[1] - doc.window[0];
     let ev = EvidenceSource::from_traces(

@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::grouping::Instrument;
 
+/// How an instrument the waveform QC leaves out is reported
+/// ([`StationPicks::error`], the live monitor's log): this, `": "` and the
+/// issue.
+pub(crate) const QC_EXCLUDED: &str = "QC excluded";
+
 /// Auto-picking options.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -232,18 +237,19 @@ pub fn auto_pick_with(
                 }
             };
             let rate_supported = inst.components.z.rate >= 20.0;
-            // A vertical recording a distant earthquake's long-period waves is
-            // healthy and is picked for now; picking during the surface-wave
-            // train is still being studied.
+            // Only a dead or clipped vertical is left out
+            // (`QcIssue::excludes_picks`): one recording a distant
+            // earthquake's long-period waves is healthy, and one the QC reads
+            // as drifting is picked too (a near quake's shaking reads so).
             let one = if rate_supported
                 && let Some(issue) = crate::qc::check_instrument_qc(inst)
-                && issue.is_fault()
+                && issue.excludes_picks()
             {
                 StationPicks {
                     station: inst.station.clone(),
                     instrument: inst.id(),
                     picks: Vec::new(),
-                    error: Some(format!("QC excluded: {}", issue.label())),
+                    error: Some(format!("{QC_EXCLUDED}: {}", issue.label())),
                     seconds: 0.0,
                     curves: None,
                 }

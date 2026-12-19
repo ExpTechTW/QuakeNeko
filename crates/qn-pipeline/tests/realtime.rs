@@ -13,6 +13,9 @@
 //! - Synthetic noise (seeded) through PhaseNet: no event.
 //! - A synthetic quake through PhaseNet: one event near the truth; streams
 //!   that restart on gaps and when time goes backwards; too few stations.
+//! - A weak synthetic quake: its clear but low-probability P onsets are
+//!   picked at the recall-first thresholds (and were missed at the former
+//!   P 0.5 / S 0.4); a clipped vertical is left out by the QC.
 //! - Persistence: JSON round trip and restore.
 //! - A teleseism (synthetic, IASP91 times): its P across the network make a
 //!   ghost unless the sentinel, fed by distant stations, detects it first;
@@ -188,11 +191,12 @@ fn check_ids(monitor: &Monitor, changes: &[(f64, EventChange)]) {
 ///
 /// Against `process_window` over the whole 120 s (same picker, model,
 /// stations and magnitudes): the monitor's grid windows fall elsewhere, so
-/// its picks differ slightly and it keeps one more P (22 P 9 S against
-/// 21 P 9 S). Measured: Δlat 0.0058°, Δlon 0.0091° (1.13 km), Δdepth
-/// 0.02 km, Δt0 0.121 s; ML 5.198 against 5.180 (it was 0.63 km, Δt0
-/// 0.051 s with 23 P 11 S against 22 P 11 S before the 0.5/0.4 thresholds,
-/// the SNR gate and the grid).
+/// its picks differ slightly (22 P 10 S against 22 P 11 S). Measured at
+/// the recall-first P 0.25 / S 0.2: Δlat 0.0001°, Δlon 0.0020° (0.21 km),
+/// Δdepth 0.10 km, Δt0 0.001 s; ML 5.198 against 5.181 (1.13 km, Δt0
+/// 0.121 s with 22 P 9 S against 21 P 9 S at P 0.5 / S 0.4; 0.63 km, Δt0
+/// 0.051 s with 23 P 11 S against 22 P 11 S before those thresholds, the
+/// SNR gate and the grid).
 #[test]
 fn gdms_m5_replay_matches_the_batch_pipeline() {
     let (w0, w1) = window();
@@ -395,7 +399,8 @@ fn add_glitches(traces: &mut [Trace], per_station: usize, amp: f64, seed: u64) {
 
 /// Five and a half minutes of seeded noise (σ 20 counts plus a 0.2 Hz
 /// microseism at 14 stations) with incoherent glitches at every station:
-/// PhaseNet picks some of them, and they never make an event.
+/// PhaseNet, at its recall-first thresholds, picks many of them, and the
+/// association's likelihood never makes an event of them.
 #[test]
 fn noise_makes_no_event() {
     let (sts, idx) = network();
@@ -840,12 +845,15 @@ fn phasenet_picks_do_not_depend_on_the_cycle() {
 /// Two synthetic quakes (+100 s and +200 s) at 14 stations; the data stop
 /// at +80 s and start again at +106 s, inside the first quake's arrivals.
 /// The stream restarts at each start of data and its first window begins
-/// 20 s into it, so nothing is picked within 5 s of a cut start (nor in the
-/// first 20 s after the gap), while the second quake is picked whole. (When
-/// every cycle re-ran its newest data, a cut start inside a coda made a pick
-/// right at it.)
+/// 20 s into it, so nothing is picked within 5 s of a cut start. The gap's
+/// hole is picked once the data after it are in: the first quake's P that
+/// arrive after +108.5 s (the gap's end plus the model's 2.5 s blinding)
+/// are picked, which before the holes were picked never were; nothing
+/// within 2.5 s of either side of the gap. The second quake is picked
+/// whole. (When every cycle re-ran its newest data, a cut start inside a
+/// coda made a pick right at it.)
 #[test]
-fn phasenet_picks_nothing_near_a_cut_start_or_after_a_gap() {
+fn phasenet_picks_nothing_near_a_cut_start_and_picks_the_gaps_hole() {
     let (sts, idx) = network();
     let m = h14();
     let t0 = 1_800_000_000.0;
@@ -876,11 +884,31 @@ fn phasenet_picks_nothing_near_a_cut_start_or_after_a_gap() {
     for (sta, phase, t) in &picks {
         assert!(*t >= t0 + 5.0, "{sta} {phase} at +{:.2} s", t - t0);
         assert!(
-            *t < hole0 || *t >= hole1 + 20.0,
-            "{sta} {phase} at +{:.2} s, within 20 s of the restart at +106 s",
+            *t < hole0 - 2.5 || *t >= hole1 + 2.5,
+            "{sta} {phase} at +{:.2} s, within 2.5 s of the gap (+80 to +106 s)",
             t - t0
         );
     }
+    // The first quake's P after the gap, in its hole (the stream's own
+    // first window after the restart starts at +126 s).
+    let in_hole: Vec<&Station> = sts
+        .iter()
+        .filter(|st| {
+            let tp = arrival(&m, &quakes[0], st, qn_core::Phase::P);
+            tp >= hole1 + 2.5 && tp < hole1 + 20.0
+        })
+        .collect();
+    let found = in_hole
+        .iter()
+        .filter(|st| {
+            let tp = arrival(&m, &quakes[0], st, qn_core::Phase::P);
+            picks
+                .iter()
+                .any(|(sta, phase, t)| sta == &st.id.sta && phase == "P" && (t - tp).abs() < 0.5)
+        })
+        .count();
+    assert!(in_hole.len() >= 5, "{} stations", in_hole.len());
+    assert_eq!(found, in_hole.len(), "{picks:?}");
     // The second quake: a P at 13 of the 14 stations (not at LAY, the
     // farthest).
     let second: BTreeSet<&str> = picks
@@ -1109,4 +1137,134 @@ fn wave_passage_waits_for_online_stations_and_ignores_offline_ones() {
         r.changes
     );
     assert_eq!(monitor.events()[0].status, EventStatus::Final);
+}
+
+/// A PhaseNet with the thresholds before they were made recall-first (P 0.5,
+/// S 0.4), and the associator's vote floor that went with them.
+fn strict_phasenet() -> (PhaseNet, MonitorConfig) {
+    let pn = PhaseNet::from_path(
+        assets().join("models/phasenet_ethz_100hz.onnx"),
+        PhaseNetConfig {
+            p_threshold: 0.5,
+            s_threshold: 0.4,
+            ..PhaseNetConfig::default()
+        },
+    )
+    .unwrap();
+    let mut cfg = MonitorConfig::default();
+    cfg.locate.assoc.min_prob = 0.4;
+    (pn, cfg)
+}
+
+/// The stations whose P is in `monitor`'s pool within 0.5 s of `q`'s.
+fn p_picked(monitor: &Monitor, sts: &[Station], q: &Quake) -> BTreeSet<String> {
+    let picks = pool_picks(monitor);
+    let m = h14();
+    sts.iter()
+        .filter(|st| {
+            let tp = arrival(&m, q, st, qn_core::Phase::P);
+            picks
+                .iter()
+                .any(|(s, ph, t)| s == &st.id.sta && ph == "P" && (t - tp).abs() < 0.5)
+        })
+        .map(|st| st.id.sta.clone())
+        .collect()
+}
+
+/// A weak quake (a tenth of `synthetic_quake_through_phasenet`'s) in seeded
+/// noise, streamed live: beyond 50 km its P onsets are clear (1–8 Hz SNR 5
+/// to 10) but PhaseNet gives them only 0.25–0.6. The recall-first defaults
+/// pick the P at all 13 stations within 110 km (not at LAY, 200 km, where
+/// it is at the noise); the former thresholds missed 4 of them (ECB, EHP,
+/// STY, YUS). Both find the event; the extra picks join it.
+#[test]
+fn weak_onsets_are_picked_at_the_recall_first_thresholds() {
+    let (sts, idx) = network();
+    let m = h14();
+    let t0 = 1_800_000_000.0;
+    let q = Quake {
+        lat: 23.85,
+        lon: 121.45,
+        depth_km: 12.0,
+        time: t0 + 100.0,
+        amp: 400.0,
+    };
+    let traces = records(&m, &sts, &[q], t0, 420.0, 7);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
+    let (strict, strict_cfg) = strict_phasenet();
+    let mut found = Vec::new();
+    for (name, pn, cfg) in [
+        ("recall-first", phasenet(), MonitorConfig::default()),
+        ("strict", strict, strict_cfg),
+    ] {
+        let mut monitor = Monitor::new(cfg).unwrap();
+        eprintln!("weak quake, {name} thresholds:");
+        let steps = replay(&mut monitor, &traces, (t0, t0 + 420.0), &idx, &pn, &model);
+        check_ids(&monitor, &all_changes(&steps));
+        assert_eq!(monitor.events().len(), 1, "{name}: {:#?}", monitor.events());
+        let e = &monitor.events()[0];
+        assert_eq!(e.status, EventStatus::Final);
+        let o = e.event.origin.as_ref().unwrap();
+        let dh = km_between(o.hypo.lat, o.hypo.lon, q.lat, q.lon);
+        let picked = p_picked(&monitor, &sts, &q);
+        eprintln!(
+            "{name}: P at {} stations {picked:?}, event Δh {dh:.2} km Δz {:.2} km, {} arrivals",
+            picked.len(),
+            (o.hypo.depth_km - q.depth_km).abs(),
+            o.arrivals.len()
+        );
+        assert!(dh < 3.0 && (o.hypo.depth_km - q.depth_km).abs() < 5.0);
+        found.push(picked);
+    }
+    let (recall_first, strict) = (&found[0], &found[1]);
+    assert!(strict.is_subset(recall_first));
+    assert!(recall_first.len() >= 12, "{recall_first:?}");
+    assert!(recall_first.len() >= strict.len() + 3, "{strict:?}");
+}
+
+/// A vertical pinned at its rails (QC: clipped) is not picked live, as the
+/// desk's auto-pick leaves it out: PhaseNet runs no window on it, while the
+/// other 13 stations still make the event.
+#[test]
+fn a_clipped_vertical_is_not_picked_live() {
+    let (sts, idx) = network();
+    let m = h14();
+    let t0 = 1_800_000_000.0;
+    let q = Quake {
+        lat: 23.85,
+        lon: 121.45,
+        depth_km: 12.0,
+        time: t0 + 100.0,
+        amp: 3000.0,
+    };
+    let mut traces = records(&m, &sts, &[q], t0, 420.0, 7);
+    let z = traces
+        .iter_mut()
+        .find(|t| t.nslc.sta == "ESL" && t.nslc.cha == "HHZ")
+        .unwrap();
+    for v in z.data.iter_mut() {
+        *v = (*v * 10.0).clamp(-200.0, 200.0);
+    }
+    assert_eq!(
+        qn_pipeline::qc::check_trace_qc(z),
+        Some(qn_pipeline::qc::QcIssue::Clipped)
+    );
+    let model = resolve(bundled("taiwan_h14_1d"), false);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    let steps = replay(
+        &mut monitor,
+        &traces,
+        (t0, t0 + 420.0),
+        &idx,
+        &phasenet(),
+        &model,
+    );
+    assert!(steps.iter().all(|(_, r)| r.instruments == sts.len()));
+    let most = steps.iter().map(|(_, r)| r.instruments_picked).max();
+    assert_eq!(most, Some(sts.len() - 1));
+    let picks = pool_picks(&monitor);
+    assert!(picks.iter().all(|(sta, _, _)| sta != "ESL"), "{picks:?}");
+    assert_eq!(monitor.events().len(), 1, "{:#?}", monitor.events());
+    let o = monitor.events()[0].event.origin.as_ref().unwrap();
+    assert!(km_between(o.hypo.lat, o.hypo.lon, q.lat, q.lon) < 3.0);
 }

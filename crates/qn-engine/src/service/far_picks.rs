@@ -437,9 +437,17 @@ fn guided_pick(z: &Trace, target: &FarTarget, tp: Epoch, cfg: &GuidedConfig) -> 
 
 /// PhaseNet's most probable P within [`PHASENET_ACCEPT_S`] of `tp`
 /// (`target`'s predicted P, shifted), on `z` alone (Z copied into the
-/// horizontals) over [`PHASENET_HALF_S`] either side.
+/// horizontals) over [`PHASENET_HALF_S`] either side. The picker's
+/// thresholds and gates are the auto-pick's (recall first); a record the
+/// waveform QC finds dead or clipped is not picked, as the auto-pick leaves
+/// such a channel out ([`qn_pipeline::qc::QcIssue::excludes_picks`]), and
+/// the desk's locate weighs and gates what is picked.
 fn phasenet_pick(picker: &PhaseNet, z: &Trace, target: &FarTarget, tp: Epoch) -> Option<Pick> {
     let record = z.slice(tp - PHASENET_HALF_S, tp + PHASENET_HALF_S)?;
+    if qn_pipeline::qc::check_trace_qc(&record).is_some_and(|issue| issue.excludes_picks()) {
+        log::debug!("far picks: {} QC excluded", target.nslc);
+        return None;
+    }
     let out = picker.run(&ThreeComponent::vertical_only(record)).ok()?;
     out.picks
         .into_iter()
@@ -718,6 +726,54 @@ mod tests {
         assert!(actor.session.view().pending.is_none());
         assert!(analysis.try_recv().is_err(), "nothing relocated");
         assert!(stages(&events).iter().any(|s| s == STAGE));
+    }
+
+    /// A station under 1000 km: PhaseNet picks the clear onset at its
+    /// predicted P in seeded noise, and nothing once the record is pinned
+    /// at its rails (the QC's clipped, which the auto-pick leaves out too).
+    #[test]
+    fn a_near_station_is_picked_unless_its_record_is_clipped() {
+        let picker = load_picker().expect("the model");
+        let tp = 1_800_000_000.0;
+        let (rate, start) = (100.0, tp - 90.0);
+        let mut seed = 0x5eed_u64;
+        let mut noise = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 60.0
+        };
+        let data: Vec<f32> = (0..(180.0 * rate) as usize)
+            .map(|i| {
+                let t = start + i as f64 / rate;
+                let onset = if t >= tp {
+                    let dt = t - tp;
+                    1500.0 * (-dt / 1.5).exp() * (std::f64::consts::TAU * 5.0 * dt).sin()
+                } else {
+                    0.0
+                };
+                (noise() + onset) as f32
+            })
+            .collect();
+        let nslc = Nslc::new("XX", "NEAR", "", "BHZ");
+        let z = Trace::new(nslc.clone(), start, rate, data);
+        let target = FarTarget {
+            nslc,
+            tp,
+            guided: false,
+        };
+        let pick = phasenet_pick(&picker, &z, &target, tp).expect("a pick");
+        assert!((pick.time - tp).abs() < 0.5, "{pick:?}");
+        let mut clipped = z.clone();
+        for v in clipped.data.iter_mut() {
+            *v = (*v * 20.0).clamp(-300.0, 300.0);
+        }
+        let record = clipped.slice(tp - PHASENET_HALF_S, tp + PHASENET_HALF_S);
+        assert_eq!(
+            record.as_ref().and_then(qn_pipeline::qc::check_trace_qc),
+            Some(qn_pipeline::qc::QcIssue::Clipped)
+        );
+        assert!(phasenet_pick(&picker, &clipped, &target, tp).is_none());
     }
 
     /// An event without an origin, or a scope without distant stations,

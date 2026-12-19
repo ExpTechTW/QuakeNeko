@@ -144,14 +144,23 @@ fn picks_do_not_depend_on_the_cadence() {
             assert!(f64::from(p.snr.expect("snr")) >= cfg.min_snr, "{p:?}");
         }
         // The batch run over the whole record finds the same arrivals (its
-        // windows lie elsewhere, so an emergent peak may move a little).
+        // windows lie elsewhere, so an emergent peak may move a little, and
+        // a weak one near the threshold may be in one run only: at 40 Hz the
+        // stream picks the 470.8 s P at 0.44, which the batch's windows
+        // leave below its gates). Every stream pick is an arrival.
         let batch = net.pick(&tc).expect("batch");
         println!("{rate} Hz, batch: {:?}", summary(&batch, T0));
         for p in &five {
+            let in_batch = batch
+                .iter()
+                .any(|b| b.phase == p.phase && (b.time - p.time).abs() < 0.3);
+            let arrival = EVENTS.iter().any(|&(tp, _)| {
+                let t = if p.phase == Phase::P { tp } else { tp + 5.5 };
+                (p.time - T0 - t).abs() < 0.3
+            });
+            assert!(arrival, "{rate} Hz: stream pick {p:?} is not an arrival");
             assert!(
-                batch
-                    .iter()
-                    .any(|b| b.phase == p.phase && (b.time - p.time).abs() < 0.3),
+                in_batch || p.probability.unwrap() < 0.5,
                 "{rate} Hz: stream pick {p:?} not in the batch run"
             );
         }
@@ -159,7 +168,7 @@ fn picks_do_not_depend_on_the_cadence() {
 }
 
 #[test]
-fn nothing_is_picked_near_a_cut_start_and_gaps_restart() {
+fn nothing_is_picked_near_a_cut_start_and_a_gaps_hole_is_picked() {
     let net = phasenet();
     let mut tc = record(100.0, 560.0, T0, 3);
     // A 7 s hole in N at 180 s: after the 121.9 s event, before the 190.2 s one.
@@ -170,21 +179,103 @@ fn nothing_is_picked_near_a_cut_start_and_gaps_restart() {
     println!("{:?}", summary(&picks, T0));
     assert!(!picks.is_empty());
     for p in &picks {
-        // Not within 20 s of the data's start, nor of the gap's end.
+        // Not within 20 s of the data's start, nor in the gap or the
+        // model's blinded 2.5 s after it.
         assert!(p.time >= T0 + STREAM_PREROLL_S + 2.5, "{p:?}");
-        assert!(
-            !(gap_end..gap_end + STREAM_PREROLL_S + 2.5).contains(&p.time),
-            "{p:?}"
-        );
-        assert!(!(T0 + 180.0..gap_end).contains(&p.time), "{p:?}");
+        assert!(!(T0 + 180.0..gap_end + 2.5).contains(&p.time), "{p:?}");
     }
-    // The 190.2 s P is 3.2 s after the gap: the restart skips it; the
-    // 395.55 s event is found.
-    assert!(!picks.iter().any(|p| (p.time - T0 - 190.2).abs() < 1.0));
+    // The 190.2 s P is 3.2 s after the gap, inside the restart's hole: it
+    // is picked once the data past it are in, as the batch run picks it.
+    assert!(
+        picks
+            .iter()
+            .any(|p| p.phase == Phase::P && (p.time - T0 - 190.2).abs() < 0.2)
+    );
+    let batch = net.pick(&tc).unwrap();
+    for p in picks
+        .iter()
+        .filter(|p| (T0 + 180.0..T0 + 215.0).contains(&p.time))
+    {
+        assert!(
+            batch
+                .iter()
+                .any(|b| b.phase == p.phase && (b.time - p.time).abs() < 1e-6),
+            "{p:?} not in the batch's picks"
+        );
+    }
     assert!(picks.iter().any(|p| (p.time - T0 - 395.55).abs() < 0.2));
     // Same with 30 s calls.
     let thirty = run(net, &tc, T0 + 15.0, T0 + 600.0, 30.0);
     same_picks(&picks, &thirty).unwrap();
+}
+
+#[test]
+fn a_late_packet_is_picked_when_it_arrives() {
+    let net = phasenet();
+    let tc = record(100.0, 560.0, T0, 3);
+    // Z, N and E lack 186–195 s until the call at 330 s (a packet delivered
+    // two minutes late): the 190.2 s event lies in it.
+    let late = |now: f64| -> Option<ThreeComponent> {
+        let mut l = live(&tc, now, 300.0)?;
+        if now < T0 + 330.0 {
+            for t in [Some(&mut l.z), l.n.as_mut(), l.e.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                let (a, b) = (T0 + 186.0, T0 + 195.0);
+                for (i, v) in t.data.iter_mut().enumerate() {
+                    let ti = t.start + i as f64 / t.rate;
+                    if (a..b).contains(&ti) {
+                        *v = f32::NAN;
+                    }
+                }
+            }
+        }
+        Some(l)
+    };
+    let mut state = StreamState::new();
+    let mut picks = Vec::new();
+    let mut now = T0 + 15.0;
+    while now <= T0 + 600.0 {
+        if let Some(l) = late(now) {
+            picks.extend(
+                net.pick_stream(&mut state, &l, &|| {}, &|_| {})
+                    .unwrap()
+                    .picks,
+            );
+            if now < T0 + 330.0 && now > T0 + 250.0 {
+                assert!(!state.holes().is_empty(), "the hole waits for its data");
+            }
+        }
+        now += 15.0;
+    }
+    println!("{:?}", summary(&picks, T0));
+    assert!(
+        state
+            .holes()
+            .iter()
+            .all(|h| h.1 < T0 + 186.0 || h.0 > T0 + 195.0)
+    );
+    let p190 = picks
+        .iter()
+        .find(|p| p.phase == Phase::P && (p.time - T0 - 190.2).abs() < 0.2)
+        .expect("the late packet's P");
+    // Picked from the data round it, as the batch run picks it.
+    let batch = net.pick(&tc).unwrap();
+    assert!(
+        batch
+            .iter()
+            .any(|b| b.phase == p190.phase && (b.time - p190.time).abs() < 0.05)
+    );
+    // Each arrival once.
+    for (i, p) in picks.iter().enumerate() {
+        for q in &picks[i + 1..] {
+            assert!(
+                !(p.phase == q.phase && (p.time - q.time).abs() < 0.5),
+                "{p:?} twice"
+            );
+        }
+    }
 }
 
 #[test]

@@ -78,9 +78,10 @@ impl QualityGate {
 /// likelihood's acceptance (`docs/ASSOCIATION.md`). The grid's vote minima
 /// are the likelihood's structural floor (2 P, 4 picks, 3 stations), its
 /// sites the likelihood's (co-located stations count once), and every pick
-/// the picker emits votes (`min_prob` 0.4, the S threshold), so any
-/// candidate that could pass reaches the likelihood; whether it is an
-/// earthquake is the likelihood's to say.
+/// the picker emits votes (`min_prob` = [`picker_vote_floor`], the lower of
+/// the picker's default P and S thresholds), so any candidate that could
+/// pass reaches the likelihood; whether it is an earthquake is the
+/// likelihood's to say.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoLocateConfig {
@@ -98,6 +99,15 @@ pub struct AutoLocateConfig {
     pub likelihood: LikelihoodConfig,
 }
 
+/// The lowest probability the picker emits with its default settings (the
+/// lower of [`qn_picker::PhaseNetConfig`]'s P and S thresholds): the
+/// associator's vote floor, so that every pick it is given votes and the
+/// likelihood, not a second threshold, rejects the noise among them.
+pub fn picker_vote_floor() -> f64 {
+    let pick = qn_picker::PhaseNetConfig::default();
+    pick.p_threshold.min(pick.s_threshold)
+}
+
 impl Default for AutoLocateConfig {
     fn default() -> Self {
         let likelihood = LikelihoodConfig::default();
@@ -106,7 +116,7 @@ impl Default for AutoLocateConfig {
                 min_p: likelihood.min_p,
                 min_picks: likelihood.min_phases,
                 min_sta: likelihood.min_stations,
-                min_prob: 0.4,
+                min_prob: picker_vote_floor(),
                 site_radius_km: likelihood.site_radius_km,
                 site_elev_m: likelihood.site_elev_m,
                 ..AssocConfig::default()
@@ -790,7 +800,7 @@ mod tests {
         o.hypo.lat = f64::NAN;
         assert!(!g.passes(&o));
         // The grid's vote minima are the likelihood's structural floor, and
-        // every pick the picker emits (S ≥ 0.4) votes.
+        // every pick the picker emits votes.
         let d = AutoLocateConfig::default();
         let l = &d.likelihood;
         assert_eq!(
@@ -798,7 +808,9 @@ mod tests {
             (l.min_p, l.min_phases, l.min_stations)
         );
         assert_eq!((l.min_p, l.min_phases, l.min_stations), (2, 4, 3));
-        assert_eq!(d.assoc.min_prob, 0.4);
+        let pick = qn_picker::PhaseNetConfig::default();
+        assert_eq!(d.assoc.min_prob, pick.p_threshold.min(pick.s_threshold));
+        assert_eq!(d.assoc.min_prob, picker_vote_floor());
         // The grid's sites are the likelihood's (co-located stations once).
         assert_eq!(
             (d.assoc.site_radius_km, d.assoc.site_elev_m),

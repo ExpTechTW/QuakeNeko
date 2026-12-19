@@ -162,7 +162,7 @@ pub fn validate_replay(t0: Epoch, t1: Epoch, speed: f64) -> Result<(), String> {
 /// The pipeline settings for `settings`: the design's defaults, the event
 /// panel's magnitudes (ML first), no picker curves kept, and a pick pool at
 /// least as long as the window.
-fn monitor_config(settings: &MonitorSettings) -> MonitorConfig {
+pub(crate) fn monitor_config(settings: &MonitorSettings) -> MonitorConfig {
     let base = MonitorConfig::default();
     MonitorConfig {
         step_s: settings.step_s,

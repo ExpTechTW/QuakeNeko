@@ -70,6 +70,18 @@ impl QcIssue {
     pub fn is_fault(self) -> bool {
         !matches!(self, Self::TeleseismicInterference)
     }
+
+    /// Whether PhaseNet leaves the channel out: a dead or rail-clipped
+    /// channel, whose transients no earthquake made. The live monitor, the
+    /// desk's auto-pick and the global stations' picks share this rule.
+    /// Baseline drift does not exclude: judged on a short record, a near
+    /// quake's strong shaking reads as drift (SHUL in the 2026-09-28 M5's
+    /// fixture, over its first 75–90 s), and a drifting sensor, high-passed
+    /// at 1 Hz, makes few picks, which the association's likelihood rejects
+    /// (recall first).
+    pub fn excludes_picks(self) -> bool {
+        matches!(self, Self::DeadChannel | Self::Clipped)
+    }
 }
 
 /// Detailed quantitative waveform QC diagnostics for a single trace.
@@ -1098,6 +1110,19 @@ mod tests {
         assert_eq!(m.issue, Some(QcIssue::BaselineDrift));
         let (_, _, crossings, r2) = tele_features(&m);
         assert!(crossings < 6 && r2 > 0.9, "{crossings} {r2}");
+    }
+
+    #[test]
+    fn only_dead_and_clipped_channels_are_left_out_of_picking() {
+        for (issue, excluded) in [
+            (QcIssue::DeadChannel, true),
+            (QcIssue::Clipped, true),
+            (QcIssue::BaselineDrift, false),
+            (QcIssue::TeleseismicInterference, false),
+        ] {
+            assert_eq!(issue.excludes_picks(), excluded, "{issue:?}");
+            assert!(!excluded || issue.is_fault());
+        }
     }
 
     #[test]

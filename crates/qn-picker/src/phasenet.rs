@@ -17,7 +17,7 @@
 //! 3. windows of 3001 samples overlapping by 1500 plus a final end-aligned one,
 //!    blinded 250 samples at each edge, averaged per sample (SeisBench
 //!    `annotate`, stacking "avg");
-//! 4. picks: `trigger_onset(thr, thr/2)` on each curve (P 0.5, S 0.4), the
+//! 4. picks: `trigger_onset(thr, thr/2)` on each curve (P 0.25, S 0.2), the
 //!    peak of each triggered run refined to sub-sample by a parabola.
 //!
 //! QuakeNeko then gates the peaks (docs/ASSOCIATION.md, "Picks feeding the
@@ -58,18 +58,22 @@ pub enum Stacking {
 }
 
 /// PhaseNet settings. The defaults are gdms-eq's service settings (`ETHZ100`
-/// behind a 1 Hz high-pass) with QuakeNeko's thresholds and gates: P 0.5,
-/// S 0.4, SNR ≥ 2, one pick per transient (docs/ASSOCIATION.md). gdms-eq's
-/// own thresholds were 0.3 / 0.3 with no gate.
+/// behind a 1 Hz high-pass) with QuakeNeko's thresholds and gates: P 0.25,
+/// S 0.2, SNR ≥ 2, one pick per transient (docs/ASSOCIATION.md). The
+/// thresholds are recall-first: a clear arrival must be picked, and the
+/// extra noise picks a low threshold lets through are the associator's
+/// likelihood and the QC's to reject. Every caller (live monitor, review
+/// desk, global stations) uses them. gdms-eq's own were 0.3 / 0.3 with no
+/// gate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhaseNetConfig {
     /// Causal 4-pole Butterworth high-pass corner, Hz, applied after
     /// detrending; 0 disables it (how SeisBench runs the model). Default 1.
     pub high_pass_hz: f64,
-    /// P trigger threshold on the probability curve (off at half). Default 0.5.
+    /// P trigger threshold on the probability curve (off at half). Default 0.25.
     pub p_threshold: f64,
-    /// S trigger threshold (off at half). Default 0.4.
+    /// S trigger threshold (off at half). Default 0.2.
     pub s_threshold: f64,
     /// The lowest pick SNR kept ([`crate::snr::arrival_snr`]: 1–8 Hz RMS of
     /// the 3 s after the pick over the 9.5 s before it, P on Z, S on the
@@ -106,8 +110,8 @@ impl Default for PhaseNetConfig {
     fn default() -> Self {
         Self {
             high_pass_hz: 1.0,
-            p_threshold: 0.5,
-            s_threshold: 0.4,
+            p_threshold: 0.25,
+            s_threshold: 0.2,
             min_snr: 2.0,
             s_near_p_s: 1.0,
             blinding: 250,
@@ -486,7 +490,7 @@ impl PhaseNet {
         self.run_impl(tc, true, on_progress)
     }
 
-    fn run_impl(
+    pub(crate) fn run_impl(
         &self,
         tc: &ThreeComponent,
         keep_curves: bool,
@@ -954,7 +958,7 @@ mod tests {
         assert_eq!(d, PhaseNetConfig::default());
         let p: PhaseNetConfig = serde_json::from_str(r#"{"p_threshold":0.6}"#).expect("de");
         assert_eq!(p.p_threshold, 0.6);
-        assert_eq!(p.s_threshold, 0.4);
+        assert_eq!(p.s_threshold, 0.2);
         // A config saved with the removed `edge_s` still reads.
         let old: PhaseNetConfig = serde_json::from_str(r#"{"edge_s":2.0}"#).expect("de");
         assert_eq!(old, PhaseNetConfig::default());
@@ -963,7 +967,7 @@ mod tests {
     #[test]
     fn defaults_are_the_association_thresholds_and_gates() {
         let c = PhaseNetConfig::default();
-        assert_eq!((c.p_threshold, c.s_threshold), (0.5, 0.4));
+        assert_eq!((c.p_threshold, c.s_threshold), (0.25, 0.2));
         assert_eq!((c.min_snr, c.s_near_p_s), (2.0, 1.0));
     }
 

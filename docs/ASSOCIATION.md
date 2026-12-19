@@ -43,7 +43,8 @@ The methods we follow decide with a likelihood instead:
   files with count fields still parse).
 - **REAL votes:** the grid's own minima are lowered to the structural floor
   (`min_p` 2, `min_picks` 4, `min_sta` 3) and every emitted pick votes
-  (`min_prob` 0.4 = the S threshold), so the grid proposes every candidate the
+  (`min_prob` = `workflow::picker_vote_floor`, the lower picker threshold, 0.2),
+  so the grid proposes every candidate the
   likelihood may accept. Its sites are the likelihood's (`site_radius_km` 1 km):
   co-located stations vote once per phase and count once toward `min_p` and
   `min_sta`. Candidate generation is otherwise unchanged: `assoc_parity` runs its
@@ -88,6 +89,13 @@ Decisions:
      `commit_to`; otherwise it waits for the next cycle;
    - then `commit_from = commit_to`. A data gap or time going backwards restarts at the
      new data, plus 20 s.
+   - the *hole* a restart leaves (the old data's tail, the gap, the new data's
+     pre-roll) is kept and picked as a batch run once its data are in (20 s before
+     and after it in one gap-free run, or 30 s after it for the side next to data
+     that never came). A late packet is picked when it arrives; around a real gap
+     only the model's 2.5 s blinding at each data edge stays unseen. (Added
+     2026-12-20: before, every lost or late packet left 40–60 s never picked, the
+     largest loss of clear arrivals in the replay below.)
 
    Picks then do not depend on the cycle cadence (5 s or 30 s give the same picks), and
    no pick sits at a cut edge.
@@ -95,7 +103,8 @@ Decisions:
    monitor (`realtime` fallback pool) and from the workbench (the service's sparse
    fallback). The likelihood replaces what it tried to do.
 3. **Thresholds and SNR gate.**
-   - P ≥ 0.5 and S ≥ 0.4 (configurable).
+   - P ≥ 0.25 and S ≥ 0.2 (configurable; P 0.5 / S 0.4 until 2026-12-20, see
+     "Recall-first picking" below).
    - Every pick must have SNR ≥ 2: the 1–8 Hz peak-amplitude ratio of `[t, t + 3 s]`
      over `[t − 10 s, t − 0.5 s]`, P on Z, S on the N/E vector sum. The SNR is stored on
      the pick.
@@ -104,6 +113,49 @@ Decisions:
 
    Expected, from the study: noise picks down about 75%, catalogue P recall 95% → 93%,
    S recall limited by the model either way.
+4. **Waveform QC.** PhaseNet leaves out an instrument whose vertical the QC finds dead
+   or clipped (`QcIssue::excludes_picks`), in the monitor (each cycle, its stream
+   paused), the desk's auto-pick and the global stations' picks alike. Baseline drift
+   does not exclude: on a short record a near quake's shaking reads as drift (SHUL in
+   the 2026-09-28 M5 fixture over its first 75–90 s), and a drifting sensor's few
+   picks are the likelihood's to reject.
+
+### Recall-first picking (2026-12-20)
+
+Obvious earthquakes went without picks in live mode. A clear arrival on a healthy
+station must be picked; the extra noise picks are the likelihood's and the QC's to
+reject, not a strict picker threshold's. Measured by replaying public EarthScope data
+(7 TW BH, IU.TATO, JP/PS stations; 11 USGS/EMSC M3.7–5.3 events of 2026-10/11 near
+Taiwan, 3 quiet hours of 2026-12) through the live chain as the engine feeds it
+(miniSEED records in arrival order, 30–60 s latency), the desk's auto-pick and
+加入全球測站's PhaseNet pick (`qn_engine` test `live_replay`, `#[ignore]`).
+A clear arrival: 1–8 Hz SNR ≥ 5 at the TW-H14 1-D P (94 P, 46 S). Location error
+against the catalogue.
+
+| | before (P 0.5 / S 0.4, vote 0.4) | after (P 0.25 / S 0.2, holes, QC) |
+|---|---|---|
+| live, clear P picked | 80/94 (85%) | 87/94 (93%) |
+| live, clear S picked | 10/46 | 23/46 |
+| live, clear P in the declared event | 78/94 | 84/94 |
+| live, events declared | 11/11 | 11/11 |
+| live, location error median / mean / max | 5.5 / 12.1 / 39.3 km | 7.6 / 10.5 / 27.5 km |
+| live, lossy feed (1% records lost, 2% late): clear P / declared | 41/94 / 7 of 11 | 82/94 / 11 of 11 |
+| desk, clear P picked / in the event | 83/94 / 79 | 87/94 / 83 |
+| desk, clear S picked | 9/46 | 21/46 |
+| desk, location error median / mean / max | 5.6 / 11.4 / 36.1 km | 5.6 / 8.2 / 18.0 km |
+| global stations under 1000 km (PhaseNet, Z only): clear P / other picks | 79/94 / 7 | 83/94 / 8 |
+| quiet hours, picks per station-hour (live / desk) | 0.95 / 1.05 | 1.82 / 1.85 |
+| quiet hours, events (live / desk) | 0 / 1 | 2 / 2 |
+
+The quiet hours' events are the same two in live and desk (12-10 18:51 24.63N
+121.92E 57 km M2.8; 12-12 04:39 22.88N 122.27E M2.9, which the desk found before
+too): P and S at 4–5 stations, RMS 0.14 s; no catalogue that could confirm an M2.8 was
+reachable. P 0.2 picked no clear P that 0.25 missed, and SNR ≥ 1.5 none that 2
+missed, while both added noise picks and a third quiet event; S 0.2 against 0.25
+picked 7 more clear S with the same events (one location, us7000twdk, moved
+15 → 22 km on a real TPUB S that the 1-D model puts 1.9 s late). Live locations: 4
+events closer, 3 farther by 2–7 km, 4 unchanged. The cost is unchanged: the
+same windows run (12 ms a cycle for 13 instruments), plus a batch run over each hole.
 
 ## Inputs (`Evidence`, built once per association run)
 

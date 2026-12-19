@@ -33,6 +33,8 @@ mod workspace;
 mod xy;
 
 #[cfg(test)]
+mod live_replay;
+#[cfg(test)]
 mod regional_check;
 
 pub use auto::{AutoContext, AutoWindow};

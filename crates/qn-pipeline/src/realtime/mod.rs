@@ -73,7 +73,7 @@ pub use tracker::Tracker;
 pub use xml::{auto_event_xml, parse_auto_event_xml};
 
 use crate::assoc::{AssocConfig, AssocGrid, AssocStation};
-use crate::autopick::{AutoPickConfig, PickControl};
+use crate::autopick::{AutoPickConfig, PickControl, QC_EXCLUDED};
 use crate::error::{PipelineError, Result};
 use crate::grouping::{GroupConfig, Instrument, group_traces};
 use crate::likelihood::EvidenceSource;
@@ -467,6 +467,11 @@ fn segment(inst: &Instrument) -> Option<(Epoch, Epoch)> {
 /// windows run, and the error if it failed. Reports progress to `control`
 /// as [`crate::autopick::auto_pick_with`] does: started when its first new
 /// window runs, the read head at each window's end, finished or failed after.
+///
+/// An instrument whose vertical the waveform QC finds dead or clipped
+/// ([`crate::qc::QcIssue::excludes_picks`]) is not picked this cycle, as
+/// the desk's auto-pick leaves it out; its stream stays where it was and
+/// goes on once the QC passes.
 fn stream_one(
     pn: &PhaseNet,
     inst: &Instrument,
@@ -475,6 +480,16 @@ fn stream_one(
     control: Option<&PickControl<'_>>,
 ) -> (Vec<Pick>, usize, Option<String>) {
     let station = &inst.station;
+    if inst.components.z.rate >= PhaseNet::MIN_RATE
+        && let Some(issue) = crate::qc::check_instrument_qc(inst)
+        && issue.excludes_picks()
+    {
+        let error = format!("{QC_EXCLUDED}: {}", issue.label());
+        if let Some(callback) = control.and_then(|c| c.on_failure) {
+            callback(station, &error);
+        }
+        return (Vec::new(), 0, Some(error));
+    }
     let started = std::cell::Cell::new(false);
     let on_start = || {
         started.set(true);
@@ -728,8 +743,12 @@ impl Monitor {
             })
             .collect();
         for (key, inst, state, (picks, windows, error)) in streamed {
-            if let Some(e) = error {
-                log::warn!("monitor: {} not picked: {e}", inst.id());
+            match error {
+                Some(e) if e.starts_with(QC_EXCLUDED) => {
+                    log::debug!("monitor: {} not picked: {e}", inst.id());
+                }
+                Some(e) => log::warn!("monitor: {} not picked: {e}", inst.id()),
+                None => {}
             }
             if windows > 0 {
                 instruments_picked += 1;

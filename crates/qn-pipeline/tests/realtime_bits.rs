@@ -139,16 +139,24 @@ fn scene_gdms() -> String {
     let resp = RespSet::load_dir(fixtures().join("resp")).unwrap();
     attach_responses(&mut all, &resp);
     let idx = StationIndex::new(all);
+    // The thresholds and vote floor the snapshot was recorded with (P 0.5,
+    // S 0.4, votes from 0.4), not the recall-first defaults, so that it
+    // goes on pinning the code.
     let pn = PhaseNet::from_path(
         assets().join("models/phasenet_ethz_100hz.onnx"),
-        PhaseNetConfig::default(),
+        PhaseNetConfig {
+            p_threshold: 0.5,
+            s_threshold: 0.4,
+            ..PhaseNetConfig::default()
+        },
     )
     .unwrap();
     let model = resolve(bundled("taiwan_h14_1d"), true);
-    let cfg = MonitorConfig {
+    let mut cfg = MonitorConfig {
         magnitude: Some(magnitudes()),
         ..MonitorConfig::default()
     };
+    cfg.locate.assoc.min_prob = 0.4;
     let mut monitor = Monitor::new(cfg).unwrap();
     replay(&mut monitor, &tr, (w0, w0 + 330.0), &idx, &pn, &model)
 }

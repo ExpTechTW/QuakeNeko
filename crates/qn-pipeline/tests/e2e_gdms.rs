@@ -98,9 +98,10 @@ fn stations() -> (Vec<Station>, StationIndex) {
 }
 
 /// PhaseNet as gdms-eq picks: thresholds 0.3/0.3, no SNR gate, no S-near-P
-/// rule. QuakeNeko's defaults (0.5/0.4, SNR ≥ 2, docs/ASSOCIATION.md) still
-/// make the one event here, but with fewer phases than gdms-eq's pick pool:
-/// measured on its grid, 22 P 7 S at 22 stations against 23 P 13 S at 23.
+/// rule. QuakeNeko's defaults (P 0.25 / S 0.2, SNR ≥ 2, docs/ASSOCIATION.md)
+/// differ by the gates; its former P 0.5 / S 0.4 still made the one event
+/// here, but with fewer phases than gdms-eq's pick pool: measured on its
+/// grid, 22 P 7 S at 22 stations against 23 P 13 S at 23.
 fn phasenet() -> PhaseNet {
     PhaseNet::from_path(
         assets().join("models/phasenet_ethz_100hz.onnx"),

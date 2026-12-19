@@ -25,6 +25,19 @@
 //! cut. A gap, data ending before the commit point (time went backwards) or
 //! a rate change restarts at the new data: the first window starts at least
 //! 20 s into it.
+//!
+//! A restart after a gap leaves a *hole*: from the commit point to where
+//! the new track's curve starts (the old data's tail, the gap, the new
+//! data's pre-roll). Live feeds lose packets and deliver some late, so the
+//! stream keeps its holes and picks each one as a batch run does
+//! ([`PhaseNet::pick`]) once its data are in: when one gap-free run of data
+//! holds it with [`HOLE_PRE_S`] before and [`HOLE_POST_S`] after, or, for
+//! the parts next to data that never came, once the newest data lie
+//! [`HOLE_SETTLE_S`] past it. A late packet filling the gap is then picked
+//! when it arrives, and an arrival just before or after a real gap is
+//! picked like the desk picks it (only the model's blinded edge, 2.5 s, of
+//! each run of data stays unseen). Hole picks lie outside the committed
+//! span. On data without gaps nothing changes.
 
 use std::collections::BTreeMap;
 
@@ -46,6 +59,16 @@ pub const STREAM_WIDTH_REACH_S: f64 = 5.0;
 const RESAMPLE_MARGIN_S: f64 = 1.0;
 /// Slack on sample positions, in samples.
 const GRID_TOL: f64 = 0.1;
+/// A hole is picked from data this long before it (the grid's pre-roll), s …
+pub const HOLE_PRE_S: f64 = STREAM_PREROLL_S;
+/// … and this long after it, s.
+pub const HOLE_POST_S: f64 = 20.0;
+/// The parts of a hole next to data that have not come are picked with the
+/// data there are once the newest data lie this far past the hole, s (not
+/// less than [`HOLE_POST_S`], so the picks do not depend on the cadence).
+pub const HOLE_SETTLE_S: f64 = 30.0;
+/// Holes kept per instrument (the newest).
+const MAX_HOLES: usize = 32;
 
 /// One instrument's place in the stream: where it is anchored, what is
 /// committed, and the windows it may still need. Start with
@@ -53,6 +76,8 @@ const GRID_TOL: f64 = 0.1;
 #[derive(Clone, Debug, Default)]
 pub struct StreamState {
     track: Option<Track>,
+    /// Spans restarts left unpicked, `[from, to)` epoch s, by time.
+    holes: Vec<(Epoch, Epoch)>,
 }
 
 impl StreamState {
@@ -77,9 +102,15 @@ impl StreamState {
         self.track.as_ref().map_or(0, |t| t.windows.len())
     }
 
+    /// The spans restarts left that are not picked yet, `[from, to)`.
+    pub fn holes(&self) -> &[(Epoch, Epoch)] {
+        &self.holes
+    }
+
     /// Forgets everything: the next call starts afresh.
     pub fn reset(&mut self) {
         self.track = None;
+        self.holes.clear();
     }
 }
 
@@ -222,6 +253,11 @@ impl PhaseNet {
                 && t.resampled == resampled
                 && newest >= back_to - GRID_TOL / t.rate
         });
+        if old.is_none() {
+            // Everything again: the holes were in data that are gone.
+            state.holes.clear();
+        }
+        let mut holes = std::mem::take(&mut state.holes);
         let (mut i, mut track) = match old {
             Some(t) => match self.continuing(&t, segs) {
                 Some(i) => (i, t),
@@ -232,7 +268,9 @@ impl PhaseNet {
                         .iter()
                         .position(|s| seg_end(s) > at)
                         .unwrap_or(segs.len() - 1);
-                    (i, start(&segs[i], Some(at)))
+                    let new = start(&segs[i], Some(at));
+                    note_hole(&mut holes, at, new.time_of(new.curve_from));
+                    (i, new)
                 }
             },
             None => {
@@ -251,7 +289,9 @@ impl PhaseNet {
             if !self.advance(&mut track, tc, seg, horiz, &begin, on_progress, &mut out)? {
                 // A window to run lacks its pre-roll (a hole before the
                 // commit point): start over on this segment from there.
-                track = start(seg, Some(track.time_of(track.commit_from)));
+                let at = track.time_of(track.commit_from);
+                track = start(seg, Some(at));
+                note_hole(&mut holes, at, track.time_of(track.curve_from));
                 out.restarts += 1;
                 self.advance(&mut track, tc, seg, horiz, &begin, on_progress, &mut out)?;
             }
@@ -259,16 +299,95 @@ impl PhaseNet {
                 break;
             }
             i += 1;
-            track = start(&segs[i], Some(track.time_of(track.commit_from)));
+            let at = track.time_of(track.commit_from);
+            track = start(&segs[i], Some(at));
+            note_hole(&mut holes, at, track.time_of(track.curve_from));
             out.restarts += 1;
         }
         if let Some(j0) = track.j0(&segs[i]) {
             track.seen_to = j0 + segs[i].len() as i64 - 1;
         }
+        state.track = Some(track);
+        self.fill_holes(&mut holes, tc, &aligned, newest, &begin, &mut out)?;
+        state.holes = holes;
         out.picks
             .sort_by(|a, b| a.time.total_cmp(&b.time).then(a.phase.cmp(&b.phase)));
-        state.track = Some(track);
         Ok(out)
+    }
+
+    /// Picks the parts of `holes` the data now allow (see the module docs):
+    /// each part lying in one gap-free run of `aligned` with
+    /// [`HOLE_PRE_S`] of it before and [`HOLE_POST_S`] after, or any part
+    /// once `newest` lies [`HOLE_SETTLE_S`] past its hole, read as a batch
+    /// run over that much of its run of data. What the batch curve reaches
+    /// (not a run's blinded edge, nor a run shorter than one window) leaves
+    /// the holes; holes before the data are dropped, and at most
+    /// [`MAX_HOLES`] (the newest) are kept.
+    fn fill_holes(
+        &self,
+        holes: &mut Vec<(Epoch, Epoch)>,
+        tc: &ThreeComponent,
+        aligned: &crate::input::Aligned,
+        newest: Epoch,
+        begin: &dyn Fn(),
+        out: &mut StreamOutput,
+    ) -> Result<()> {
+        let segs = &aligned.segments;
+        let Some(first) = segs.first() else {
+            return Ok(());
+        };
+        let oldest = first.start;
+        holes.retain(|h| h.1 > oldest);
+        if holes.is_empty() {
+            return Ok(());
+        }
+        let rate = aligned.rate;
+        let blind = self.config().blinding as f64 / Self::RATE;
+        let window = (self.window_len() - 1) as f64 / Self::RATE;
+        let mut left = Vec::new();
+        for &(hs, he) in holes.iter() {
+            let settled = newest - he >= HOLE_SETTLE_S;
+            let mut rest = vec![(hs, he)];
+            for seg in segs {
+                let (s0, s1) = (seg.start, seg.start + (seg.len() - 1) as f64 / rate);
+                let (a, b) = (hs.max(s0), he.min(s1));
+                if b <= a {
+                    continue;
+                }
+                if !settled && (a - s0 < HOLE_PRE_S || s1 - b < HOLE_POST_S) {
+                    continue;
+                }
+                let span = ((a - HOLE_PRE_S).max(s0), (b + HOLE_POST_S).min(s1));
+                if span.1 - span.0 < window {
+                    continue;
+                }
+                // The batch curve stops short of the run's own ends.
+                let lo = if span.0 <= s0 { a.max(s0 + blind) } else { a };
+                let hi = if span.1 >= s1 { b.min(s1 - blind) } else { b };
+                if hi <= lo || !rest.iter().any(|r| r.0 < hi && r.1 > lo) {
+                    continue;
+                }
+                let Some(cut) = cut_span(tc, span) else {
+                    continue;
+                };
+                begin();
+                let res = self.run_impl(&cut, false, &|_| {})?;
+                out.windows += res.stats.windows;
+                out.picks.extend(res.picks.into_iter().filter(|p| {
+                    p.time >= lo
+                        && p.time < hi
+                        && rest.iter().any(|r| p.time >= r.0 && p.time < r.1)
+                }));
+                rest = subtract(&rest, (lo, hi));
+            }
+            left.extend(rest);
+        }
+        left.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if left.len() > MAX_HOLES {
+            left.drain(..left.len() - MAX_HOLES);
+        }
+        *holes = left;
+        Ok(())
     }
 
     /// A track anchored at `seg`'s first sample: its first window is the
@@ -528,5 +647,118 @@ impl PhaseNet {
         let keep_from = t.curve_from.max(t.commit_from - reach);
         t.windows.retain(|_, win| win.g0 + w - blind > keep_from);
         Ok(true)
+    }
+}
+
+/// Adds `[from, to)` to `holes` (by time, overlapping ones joined); an
+/// empty span adds nothing.
+fn note_hole(holes: &mut Vec<(Epoch, Epoch)>, from: Epoch, to: Epoch) {
+    if !(from.is_finite() && to.is_finite() && to > from) {
+        return;
+    }
+    holes.push((from, to));
+    holes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut joined: Vec<(Epoch, Epoch)> = Vec::with_capacity(holes.len());
+    for &(a, b) in holes.iter() {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    *holes = joined;
+}
+
+/// `spans` without `[lo, hi)`.
+fn subtract(spans: &[(Epoch, Epoch)], (lo, hi): (Epoch, Epoch)) -> Vec<(Epoch, Epoch)> {
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    for &(a, b) in spans {
+        if b <= lo || a >= hi {
+            out.push((a, b));
+            continue;
+        }
+        if a < lo {
+            out.push((a, lo));
+        }
+        if b > hi {
+            out.push((hi, b));
+        }
+    }
+    out
+}
+
+/// `tc`'s components over `[t0, t1]`.
+fn cut_span(tc: &ThreeComponent, (t0, t1): (Epoch, Epoch)) -> Option<ThreeComponent> {
+    let z = tc.z.slice(t0, t1)?;
+    let n = tc.n.as_ref().and_then(|t| t.slice(t0, t1));
+    let e = tc.e.as_ref().and_then(|t| t.slice(t0, t1));
+    // A horizontal the cut misses would change the station's kind.
+    if tc.n.is_some() != n.is_some() || tc.e.is_some() != e.is_some() {
+        return None;
+    }
+    Some(ThreeComponent::new(z, n, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qn_core::{Nslc, Trace};
+
+    #[test]
+    fn holes_merge_when_they_touch_and_skip_empty_spans() {
+        let mut holes = Vec::new();
+        note_hole(&mut holes, 100.0, 120.0);
+        note_hole(&mut holes, 300.0, 310.0);
+        note_hole(&mut holes, 115.0, 140.0);
+        note_hole(&mut holes, 140.0, 150.0);
+        assert_eq!(holes, vec![(100.0, 150.0), (300.0, 310.0)]);
+        note_hole(&mut holes, 200.0, 200.0);
+        note_hole(&mut holes, 210.0, 205.0);
+        note_hole(&mut holes, f64::NAN, 220.0);
+        assert_eq!(holes, vec![(100.0, 150.0), (300.0, 310.0)]);
+        note_hole(&mut holes, 50.0, 400.0);
+        assert_eq!(holes, vec![(50.0, 400.0)]);
+    }
+
+    #[test]
+    fn subtracting_a_span_keeps_what_is_left_either_side() {
+        let spans = [(0.0, 10.0), (20.0, 30.0), (40.0, 50.0)];
+        assert_eq!(
+            subtract(&spans, (5.0, 25.0)),
+            vec![(0.0, 5.0), (25.0, 30.0), (40.0, 50.0)]
+        );
+        assert_eq!(subtract(&spans, (42.0, 45.0)).len(), 4);
+        assert_eq!(subtract(&spans, (-1.0, 60.0)), vec![]);
+        assert_eq!(subtract(&spans, (10.0, 20.0)), spans.to_vec());
+    }
+
+    #[test]
+    fn a_cut_keeps_the_station_kind() {
+        let tr = |cha: &str, start: f64, secs: f64| {
+            Trace::new(
+                Nslc::new("XX", "CUT", "", cha),
+                start,
+                100.0,
+                vec![0.0; (secs * 100.0) as usize],
+            )
+        };
+        let full = ThreeComponent::new(
+            tr("HHZ", 0.0, 100.0),
+            Some(tr("HHN", 0.0, 100.0)),
+            Some(tr("HHE", 0.0, 100.0)),
+        );
+        let cut = cut_span(&full, (20.0, 50.0)).expect("cut");
+        assert_eq!(cut.z.start, 20.0);
+        assert!(cut.n.is_some() && cut.e.is_some());
+        // A horizontal that ends before the span would make the station
+        // vertical-only: no cut.
+        let short = ThreeComponent::new(
+            tr("HHZ", 0.0, 100.0),
+            Some(tr("HHN", 0.0, 10.0)),
+            Some(tr("HHE", 0.0, 100.0)),
+        );
+        assert!(cut_span(&short, (20.0, 50.0)).is_none());
+        let vertical = ThreeComponent::new(tr("HHZ", 0.0, 100.0), None, None);
+        let cut = cut_span(&vertical, (20.0, 50.0)).expect("cut");
+        assert!(cut.n.is_none() && cut.e.is_none());
     }
 }
