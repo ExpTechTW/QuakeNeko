@@ -902,6 +902,29 @@ export interface MapSettings {
   intensity_scale: IntensityScaleId
 }
 
+/**
+ * A model of the engine's travel-time catalogue
+ * (`qn_engine::config::VelocityModelView`, `assets/traveltime/catalog.toml`).
+ */
+export interface VelocityModelView {
+  /** The catalogue id: what `locate.model` stores and `locate` sends. */
+  id: string
+  /**
+   * The display name; an origin located in it reports this as its
+   * `velocity_model` (with ` + station terms` when they were added).
+   */
+  name: string
+  scope: "global" | "regional" | "generic"
+  /** Where it belongs: `taiwan`, `japan`, …, `global`, `generic`. */
+  region: string
+  /** `grid3d`: its station tables are built in the background. */
+  kind: "layers" | "table" | "grid3d"
+  /** A locate can be asked for it; the global tables are tried beside it. */
+  locatable: boolean
+  /** It has station terms to add. */
+  station_terms: boolean
+}
+
 /** What every window sees of the settings (docs/STATE.md 3.5). */
 export interface ConfigView {
   /** The store's revision; a mirror drops an older view. */
@@ -929,6 +952,8 @@ export interface ConfigView {
   /** What the engine accepted. */
   monitor: MonitorSettings
   locate: { model: string; station_terms: boolean }
+  /** The travel-time catalogue's models, in manifest order. */
+  velocity_models: VelocityModelView[]
   display: DisplaySettings
   /** Keyed by NSLC, upper-case, with an empty location as `--`. */
   channel_prefs: Record<string, ChannelPrefs>
@@ -1201,6 +1226,43 @@ export interface SettingsArchive {
 }
 
 /**
+ * The bundled travel-time catalogue as the engine lists it
+ * (`config.velocity_models`, from `assets/traveltime/catalog.toml`; a test
+ * keeps them equal). The engine owns it; the first frame, the MockEngine
+ * and tests use this copy.
+ */
+export const BUNDLED_VELOCITY_MODELS: readonly VelocityModelView[] = (
+  [
+    ["iasp91", "IASP91", "global", "global", "table", false],
+    ["ak135", "AK135", "global", "global", "table", false],
+    ["taiwan_1d", "Taiwan 1-D", "regional", "taiwan", "layers", true],
+    ["taiwan_h14_1d", "Taiwan H14 1-D", "regional", "taiwan", "layers", true],
+    ["tw_ps_h14", "TW-PS-H14 3-D", "regional", "taiwan", "grid3d", true],
+    ["jma2001", "JMA2001", "regional", "japan", "table", false],
+    ["jma2020a", "JMA2020A", "regional", "japan", "table", false],
+    ["jma2020b", "JMA2020B", "regional", "japan", "table", false],
+    ["jma2020c", "JMA2020C", "regional", "japan", "table", false],
+    ["neic_wus", "NEIC WUS", "regional", "usa", "table", false],
+    ["neic_cus", "NEIC CUS", "regional", "usa", "table", false],
+    ["neic_ogs", "NEIC OGS", "regional", "usa", "table", false],
+    ["scsn_hk", "SCSN Hadley-Kanamori", "regional", "usa", "layers", false],
+    ["neic_cia", "NEIC CIA", "regional", "italy", "table", false],
+    ["ncs_india", "NCS India", "regional", "india", "layers", false],
+    ["ncs_delhi", "NCS Delhi", "regional", "india", "layers", false],
+    ["ncs_chamoli", "NCS Chamoli", "regional", "india", "layers", false],
+    ["swarm_default", "Swarm default", "generic", "generic", "layers", false],
+  ] as const
+).map(([id, name, scope, region, kind, stationTerms]) => ({
+  id,
+  name,
+  scope,
+  region,
+  kind,
+  locatable: scope !== "global",
+  station_terms: stationTerms,
+}))
+
+/**
  * The built-in sources of a new store, as `defaults-v1.json`
  * (`crates/qn-engine/tests/fixtures/settings`) holds them. The engine owns
  * them; the MockEngine and tests use this copy.
@@ -1312,6 +1374,7 @@ export function defaultConfigView(): ConfigView {
     stations: { history_selection: [], picker_mode: "map", favourites: [] },
     monitor: { ...DEFAULT_MONITOR_SETTINGS, exclude: [] },
     locate: { model: "taiwan_h14_1d", station_terms: true },
+    velocity_models: BUNDLED_VELOCITY_MODELS.map((model) => ({ ...model })),
     display: {
       density: "compact",
       pick_display: "all",

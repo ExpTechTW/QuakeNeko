@@ -979,17 +979,59 @@ fn autopick_waits_for_stations_while_discovery_runs() {
 
 /// A network outside the Taiwan models (stations 170–800 km west of a
 /// source east of Hokkaido, all on one side, their times in AK135): the
-/// chosen Taiwan model is no candidate there, the desk locates in AK135
-/// alone and says why, with AK135's misfit. The nearest station is too far
-/// to resolve the 40 km depth: it is held at 33 km
+/// chosen Taiwan model is no candidate there; JMA2001, Japan's model whose
+/// box holds the stations, and AK135 are, and AK135, in which the times
+/// were made, fits them more than 10 % better: the desk keeps it and says
+/// so, with both misfits. The nearest station is too far to resolve the
+/// 40 km depth: it is held at 33 km
 /// (`qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM`) and marked fixed.
 #[test]
 fn locate_outside_taiwan_uses_ak135() {
-    let table = qn_engine::assets::global_travel_times(qn_velocity::BundledModel::with_role(
-        qn_velocity::Role::DeskGlobal,
-    ))
-    .expect("AK135");
-    let (lat0, lon0, depth0, time0) = (44.0, 147.6, 40.0, 1_000.0);
+    let timing = qn_velocity::BundledModel::with_role(qn_velocity::Role::DeskGlobal);
+    let (lat0, lon0, time0) = (44.0, 147.6, 1_000.0);
+    let (located, n) = locate_east_of_hokkaido(timing, 40.0);
+    let why = format!("{:?}", located.message);
+    let origin = located.origin.clone().expect(&why);
+    assert_eq!(origin.velocity_model, "AK135");
+    let note = located.message.as_ref().expect("a note");
+    assert_eq!(note.key, "event.global_model");
+    assert_eq!(note.args.get("model").map(String::as_str), Some("AK135"));
+    assert_eq!(
+        note.args.get("regional").map(String::as_str),
+        Some("JMA2001")
+    );
+    assert_eq!(
+        note.args.get("chosen_model").map(String::as_str),
+        Some("Taiwan H14 1-D + station terms")
+    );
+    let misfit: f64 = note.args["misfit"].parse().expect("misfit");
+    let regional: f64 = note.args["regional_misfit"].parse().expect("misfit");
+    assert!(misfit < 0.1, "{note:?}");
+    assert!(
+        misfit < qn_pipeline::locate::GLOBAL_MISFIT_RATIO * regional,
+        "{note:?}"
+    );
+    assert!(!located.fallback_1d);
+    let (lat, lon) = (origin.lat.unwrap(), origin.lon.unwrap());
+    let off = qn_core::geo::distance_km(lat, lon, lat0, lon0);
+    assert!(off < 2.0, "{off} km: {origin:?}");
+    assert!(origin.depth_fixed, "{origin:?}");
+    assert_eq!(
+        origin.depth_km,
+        Some(qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM)
+    );
+    assert!((origin.time.unwrap() - time0).abs() < 0.5, "{origin:?}");
+    // Every pick is used, the farthest 800 km away.
+    assert_eq!(origin.arrivals.iter().filter(|a| a.used).count(), n);
+}
+
+/// Places P picks on eight stations 170–800 km west of a source at
+/// 44.0 N 147.6 E (S on every third), timed in `timing` for a source at
+/// `depth0` km and t0 = 1000 s, then locates them on the Taiwan H14 1-D
+/// model with station terms. Returns the settled view and the pick count.
+fn locate_east_of_hokkaido(timing: qn_velocity::BundledModel, depth0: f64) -> (EventView, usize) {
+    let table = qn_engine::assets::global_travel_times(timing).expect("a travel-time table");
+    let (lat0, lon0, time0) = (44.0, 147.6, 1_000.0);
     let mut text = String::new();
     let mut channels = Vec::new();
     let mut picks = Vec::new();
@@ -1062,33 +1104,46 @@ fn locate_outside_taiwan_uses_ak135() {
     .unwrap();
     let located = wait_view(&events, Duration::from_secs(20), |view| {
         view.origin.is_some()
-            || view
-                .message
-                .as_ref()
-                .is_some_and(|m| m.key != "event.global_model_outside")
+            || view.message.as_ref().is_some_and(|m| {
+                !m.key.starts_with("event.global_model") && !m.key.starts_with("event.other_model")
+            })
     });
+    eng.shutdown();
+    (located, n)
+}
+
+/// The same network with times made in JMA2001 for a source at 33 km:
+/// the chosen Taiwan model is no candidate, Japan's JMA2001 fits the picks
+/// and AK135 does not fit them 10 % better, so the desk keeps JMA2001 and
+/// says it used another region's model because the chosen one does not
+/// cover the stations.
+#[test]
+fn locate_outside_taiwan_uses_another_regions_model() {
+    let timing = qn_velocity::BundledModel::get("jma2001").expect("JMA2001");
+    let (lat0, lon0, time0) = (44.0, 147.6, 1_000.0);
+    let (located, n) = locate_east_of_hokkaido(timing, 33.0);
     let why = format!("{:?}", located.message);
     let origin = located.origin.clone().expect(&why);
-    assert_eq!(origin.velocity_model, "AK135");
+    assert_eq!(origin.velocity_model, "JMA2001");
     let note = located.message.as_ref().expect("a note");
-    assert_eq!(note.key, "event.global_model_outside");
-    assert_eq!(note.args.get("model").map(String::as_str), Some("AK135"));
+    assert_eq!(note.key, "event.other_model_outside");
+    assert_eq!(note.args.get("model").map(String::as_str), Some("JMA2001"));
+    assert_eq!(
+        note.args.get("chosen_model").map(String::as_str),
+        Some("Taiwan H14 1-D + station terms")
+    );
     let misfit: f64 = note.args["misfit"].parse().expect("misfit");
     assert!(misfit < 0.1, "{note:?}");
-    assert!(!note.args.contains_key("chosen"), "{note:?}");
     assert!(!located.fallback_1d);
     let (lat, lon) = (origin.lat.unwrap(), origin.lon.unwrap());
     let off = qn_core::geo::distance_km(lat, lon, lat0, lon0);
     assert!(off < 2.0, "{off} km: {origin:?}");
-    assert!(origin.depth_fixed, "{origin:?}");
     assert_eq!(
         origin.depth_km,
         Some(qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM)
     );
     assert!((origin.time.unwrap() - time0).abs() < 0.5, "{origin:?}");
-    // Every pick is used, the farthest 800 km away.
     assert_eq!(origin.arrivals.iter().filter(|a| a.used).count(), n);
-    eng.shutdown();
 }
 
 #[test]

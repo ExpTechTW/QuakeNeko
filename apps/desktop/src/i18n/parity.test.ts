@@ -4,15 +4,16 @@ import { fileURLToPath } from "node:url"
 import { parseSync } from "vite"
 import { expect, it } from "vitest"
 
-import type {
-  ChannelSourceMode,
-  GeneralSettings,
-  ImportMode,
-  JobStage,
-  MonitorView,
-  QcReason,
-  ResponseMatchStatus,
-  SectionName,
+import {
+  BUNDLED_VELOCITY_MODELS,
+  type ChannelSourceMode,
+  type GeneralSettings,
+  type ImportMode,
+  type JobStage,
+  type MonitorView,
+  type QcReason,
+  type ResponseMatchStatus,
+  type SectionName,
 } from "@/engine/client.ts"
 import type { SourceProtocol, SourceStatusView } from "@/engine/sources.ts"
 import type { HealthLevel } from "@/shell/stationHealth.ts"
@@ -206,6 +207,12 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
       `${kind}_one`,
       `${kind}_other`,
     ]),
+  },
+  // Every bundled travel-time model's name (src/event/panel.ts modelName):
+  // the catalogue's own name never shows for a shipped model.
+  {
+    prefix: "velocity.model.",
+    values: BUNDLED_VELOCITY_MODELS.map((model) => model.id),
   },
   {
     prefix: "backup.mode_",

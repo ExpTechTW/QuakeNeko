@@ -55,8 +55,17 @@ the regional tables here have no `fallback` but a velocity `profile` (the
 structure or model the table comes from), and their 1-D model is that
 profile averaged into layers (`qn_velocity::VelocityProfile::layered`,
 named "<name> 1-D"). Choosing a model by its id works for every model
-above (settings take any catalogue id); how the review desk picks among
-regions is not decided by the catalogue.
+above (settings take any catalogue id). The review desk also tries up to
+two models of other regions whose validity box holds the picked stations
+and reaches the start, the smallest box first (JMA2020A, B or C before
+JMA2001; 3-D models left out), and keeps one only when the picks fit it
+more than 10 % better than the chosen model, or the chosen model's box
+does not hold them (`qn_pipeline::models::other_region_models`,
+`qn_pipeline::locate::locate_desk`). The event's magnitudes then take
+their windows within 1000 km from the 1-D model of the regional model the
+origin was located in (JMA2001's "JMA2001 1-D", say), and from AK135
+beyond (`qn_pipeline::magnitude::located_regionally`); an origin in a
+global table, Swarm's default or a custom model uses the `default` model's.
 
 The three Taiwan models share `regional/taiwan/station_terms.csv.gz` and the
 validity box of TW-PS-H14's grid (21.3–26.1° N, 119–125° E, stations within
@@ -113,15 +122,21 @@ Put its file, gzip-compressed with
 `cargo run -p qn-velocity --example gzip_asset -- <in> <out.gz>`, under the
 folder of its scope and region, and add a `[[model]]` entry to
 `catalog.toml` (a regional model needs its validity box; give `source`,
-`licence` and `citation`, and add it to the table above). Nothing else is
-needed when its format is one the catalogue reads (`layers` in `vel` or
+`licence` and `citation`, and add it to the table above). Nothing else in
+the engine is needed when its format is one the catalogue reads (`layers` in `vel` or
 `swarm` format, `table` in QuakeNeko's `qn` or JMA's `jma` format,
 `grid3d`; a table's `profile` in JMA's or NEIC's format); a new format is a
 new `format` or `kind` and its loader in `qn_velocity::catalog`. A table
 computed from a profile (QuakeNeko's format, with a `profile`) is written
 by `cargo run --release -p qn-velocity --example iasp91_table -- <id>`
-(see the regional tables below). The page's model menu
-(`apps/desktop/src/event/panel.ts`) lists models by id.
+(see the regional tables below). The page's model menu lists the models
+the engine serves from the catalogue (`config.velocity_models`), grouped by
+region, under each model's name in the page's language. A new model needs
+that name in every locale (`velocity.model.<id>` in
+`apps/desktop/src/i18n/locales/*.json`) and its line in the page's copy of
+the catalogue for the first frame (`BUNDLED_VELOCITY_MODELS` in
+`apps/desktop/src/engine/client.ts`), which the page's tests check; a new
+region needs its label (`apps/desktop/src/event/panel.ts`, `REGION_KEYS`).
 
 ## The global tables (`global/`)
 
@@ -130,10 +145,11 @@ to a receiver at the surface 0–100° away, in two global 1-D models
 (`qn_velocity::GlobalTravelTimes`, bilinear in distance and depth):
 
 - `iasp91.tt.gz`: IASP91. The automatic monitor's teleseismic check reads it.
-- `ak135.tt.gz`: AK135. The review desk locates every event in the chosen
-  model and in AK135 and keeps the AK135 solution when the picks fit it
-  clearly better, or in AK135 alone when the stations lie outside the chosen
-  regional model's area (`qn_pipeline::locate::locate_chosen_or_global`).
+- `ak135.tt.gz`: AK135. The review desk locates every event in AK135 beside
+  the regional models (the chosen one, other regions' that hold the
+  stations) and keeps the AK135 solution when the picks fit it more than
+  10 % better than the best regional one, or when no regional model holds
+  the stations (`qn_pipeline::locate::locate_desk`).
 
 Grid (both): distance every 0.5° (201 values); 39 source depths, every 5 km
 through the crust and denser around IASP91's first-order changes (20, 35,

@@ -48,7 +48,7 @@ import {
 import { PicksTabView } from "@/event/PicksSection.tsx"
 import { EventsTab } from "@/shell/EventsTab.tsx"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
-import { useSection } from "@/state/config.ts"
+import { useSection, useVelocityModels } from "@/state/config.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
   useActions,
@@ -119,6 +119,7 @@ export function EventPane() {
     (state) => state.savedRows !== null || state.savedWindow !== null
   )
   const view = event ?? WAITING
+  const models = useVelocityModels()
   const scrollRef = useRef<HTMLDivElement>(null)
 
   // A one-shot request to show a section (an auto-pick's 4 定位): once it is
@@ -352,7 +353,7 @@ export function EventPane() {
       {/* The engine's last message, above every section so it is never missed */}
       {view.message ? (
         <div className="shrink-0 border-b bg-raised/35 px-2.5 py-1.5">
-          <MessageLine message={view.message} t={t} />
+          <MessageLine message={view.message} t={t} models={models} />
         </div>
       ) : null}
 
@@ -489,13 +490,14 @@ function LocateBody({
   const events = useEventActions()
   // The engine keeps them for every window (docs/STATE.md P12).
   const { model, station_terms: stationTerms } = useSection("locate")
+  const models = useVelocityModels()
   const locked = event.pending !== null
   const blocked = event.prerequisites.locate
   const reason = disabledReason("locate", event.pending, blocked, t)
   // Now, not after the automatic locate's settle, which it cancels: the
   // inputs it sends count as attempted (src/event/autoLocate.ts).
   const relocate = () =>
-    locateNow(autoLocateStore, event, model, stationTerms, (cmd) =>
+    locateNow(autoLocateStore, event, model, stationTerms, models, (cmd) =>
       events.command(cmd)
     )
   return (

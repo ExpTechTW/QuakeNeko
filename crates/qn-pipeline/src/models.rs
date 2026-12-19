@@ -26,11 +26,12 @@
 //! ([`ModelRegistry::validity`], carried by the resolved model as
 //! [`ResolvedModel::validity`]; the Taiwan models' is TW-PS-H14's grid).
 //! The global tables hold everywhere and resolve on their own
-//! ([`ModelRegistry::resolve_global`]): the review desk locates in its
-//! global table ([`Role::DeskGlobal`], AK135) alone when an event's picks
-//! lie outside the chosen model's validity, and otherwise in both, keeping
-//! the one its picks fit better
-//! ([`crate::locate::locate_chosen_or_global`]).
+//! ([`ModelRegistry::resolve_global`]). The review desk locates in the
+//! chosen model where its validity holds the event, in up to two models of
+//! other regions whose validity does ([`other_region_models`],
+//! [`ModelRegistry::resolve_other_regions`]) and in its global table
+//! ([`Role::DeskGlobal`], AK135), keeping the solution its picks fit
+//! clearly better ([`crate::locate::locate_desk`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -43,8 +44,8 @@ use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use qn_core::{Phase, Station};
 use qn_velocity::catalog::ValidityBox;
 use qn_velocity::{
-    BuildParams, BundledModel, GlobalTravelTimes, Kind, LayeredModel, Model3D, Role, Station3D,
-    StationTerms, TableCache, TableSet, WithStationTerms,
+    BuildParams, BundledModel, GlobalTravelTimes, Kind, LayeredModel, Model3D, Role, Scope,
+    Station3D, StationTerms, TableCache, TableSet, WithStationTerms,
 };
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +213,18 @@ impl Validity {
             && lon <= self.lon_max + m
     }
 
+    /// The box's area, km²: its latitude span times its longitude span at
+    /// its middle latitude.
+    pub fn area_km2(&self) -> f64 {
+        let mid = 0.5 * (self.lat_min + self.lat_max);
+        let km = qn_core::geo::KM_PER_DEG;
+        (self.lat_max - self.lat_min)
+            * km
+            * (self.lon_max - self.lon_min)
+            * km
+            * mid.to_radians().cos()
+    }
+
     /// The great-circle distance from (`lat`, `lon`) to the box's nearest
     /// point, km (0 inside).
     pub fn distance_km(&self, lat: f64, lon: f64) -> f64 {
@@ -248,6 +261,55 @@ impl Default for ModelChoice {
     fn default() -> Self {
         Self::new(BundledModel::with_role(Role::Default))
     }
+}
+
+/// How many models of other regions the review desk tries beside the
+/// chosen one, at most ([`other_region_models`]).
+pub const OTHER_REGION_CANDIDATES: usize = 2;
+
+/// The bundled regional models of regions other than `chosen`'s that hold
+/// an event with picks at `stations` (latitude, longitude) and, when
+/// known, its source near `source`: those the event does not leave
+/// ([`Validity::leaves`]), smallest box first ([`Validity::area_km2`],
+/// equals in catalogue order), at most [`OTHER_REGION_CANDIDATES`]. Where
+/// boxes overlap the most local model comes first: JMA2020A, B or C before
+/// JMA2001.
+///
+/// Left out: the models of `chosen`'s own region (the user chose among
+/// them), the 3-D models (their tables are built for the chosen model
+/// alone; without them a 3-D model is its 1-D fallback), and every model
+/// when no picked station's position is known (a box then says nothing).
+/// A custom model, Swarm's default model and a global table belong to no
+/// region: every region is another.
+pub fn other_region_models(
+    chosen: &ModelId,
+    stations: &[(f64, f64)],
+    source: Option<(f64, f64)>,
+) -> Vec<BundledModel> {
+    if !stations
+        .iter()
+        .any(|(la, lo)| la.is_finite() && lo.is_finite())
+    {
+        return Vec::new();
+    }
+    let region = match chosen {
+        ModelId::Bundled(b) if b.scope() == Scope::Regional => Some(b.entry().region.as_str()),
+        _ => None,
+    };
+    let mut held: Vec<(f64, BundledModel)> = BundledModel::locatable()
+        .filter(|b| b.scope() == Scope::Regional && b.kind() != Kind::Grid3d)
+        .filter(|b| Some(b.entry().region.as_str()) != region)
+        .filter_map(|b| {
+            let v = Validity::of_box(b.validity()?);
+            (!v.leaves(stations, source)).then(|| (v.area_km2(), b))
+        })
+        .collect();
+    // Stable: equal areas keep the catalogue's order.
+    held.sort_by(|a, b| a.0.total_cmp(&b.0));
+    held.into_iter()
+        .take(OTHER_REGION_CANDIDATES)
+        .map(|(_, b)| b)
+        .collect()
 }
 
 /// A model ready to use: the travel-time model the locator calls, and the
@@ -930,6 +992,48 @@ impl ModelRegistry {
         })
     }
 
+    /// The 1-D model of `model` alone ([`Self::layered`]: its layers, a
+    /// table's velocity profile cut into layers, a 3-D model's fallback),
+    /// without station terms or tables: the regional part of the
+    /// magnitudes' travel times for an origin located in `model`
+    /// ([`crate::magnitude::located_regionally`]).
+    pub fn resolve_1d_of(&self, model: BundledModel) -> Result<ResolvedModel> {
+        let choice = ModelChoice::new(model);
+        let layered = self.layered(&choice.model)?;
+        let validity = self.validity(&choice.model);
+        Ok(ResolvedModel {
+            choice,
+            layered: layered.clone(),
+            tables: None,
+            terms: None,
+            model: Arc::new(Base::Layered(ArcModel(layered))),
+            global: false,
+            validity,
+        })
+    }
+
+    /// The models of other regions the review desk tries beside `choice`
+    /// for an event with picks at `stations` and its source near `source`
+    /// ([`other_region_models`]), each resolved without station terms
+    /// ([`Self::resolve`]); one that cannot be read is left out.
+    pub fn resolve_other_regions(
+        &self,
+        choice: &ModelChoice,
+        stations: &[(f64, f64)],
+        source: Option<(f64, f64)>,
+    ) -> Vec<ResolvedModel> {
+        other_region_models(&choice.model, stations, source)
+            .into_iter()
+            .filter_map(|b| {
+                self.resolve(&ModelChoice::new(b))
+                    .inspect_err(|err| {
+                        log::warn!("{} left out of the desk's models: {err}", b.id())
+                    })
+                    .ok()
+            })
+            .collect()
+    }
+
     /// The model for `choice`, now, by its catalogue [`Kind`]: flat layers;
     /// a first-arrival table; or a 3-D model's tables, where stations whose
     /// tables are not ready (or were never requested) use the 1-D fallback.
@@ -1217,6 +1321,167 @@ mod tests {
             assert_eq!(held.count(), 0, "{b:?}");
             assert!(v.leaves(&stations, Some((23.5, 121.0))), "{b:?}");
         }
+    }
+
+    fn ids(models: &[BundledModel]) -> Vec<&'static str> {
+        models.iter().map(|b| b.id()).collect()
+    }
+
+    /// Other regions' models the desk tries: those whose box holds the
+    /// picked stations (and reaches the source), never the chosen model's
+    /// region, the smallest box first, at most two.
+    #[test]
+    fn other_regions_smallest_box_first_at_most_two() {
+        let taiwan = ModelId::from(bundled("taiwan_h14_1d"));
+        // Northern Honshu's coast: inside JMA2020A's box (and JMA2001's),
+        // west of JMA2020B's.
+        let tohoku = [
+            (38.3, 140.9),
+            (39.0, 141.5),
+            (40.5, 141.3),
+            (37.8, 140.5),
+            (39.7, 141.1),
+        ];
+        let off_tohoku = Some((38.5, 142.5));
+        assert_eq!(
+            ids(&other_region_models(&taiwan, &tohoku, off_tohoku)),
+            ["jma2020a", "jma2001"]
+        );
+        // Off the coast, where JMA2020A's and B's boxes overlap: B's is the
+        // smaller, and JMA2001 is the third, left out.
+        let offshore = [(38.0, 143.2), (38.8, 143.6), (39.5, 143.4), (40.2, 144.0)];
+        let held: Vec<BundledModel> = ["jma2020a", "jma2020b", "jma2001"]
+            .into_iter()
+            .map(bundled)
+            .collect();
+        let area = |b: &BundledModel| Validity::of_box(b.validity().unwrap()).area_km2();
+        assert!(area(&held[1]) < area(&held[0]) && area(&held[0]) < area(&held[2]));
+        assert!(held.iter().all(|b| {
+            !Validity::of_box(b.validity().unwrap()).leaves(&offshore, Some((39.0, 143.5)))
+        }));
+        assert_eq!(
+            ids(&other_region_models(
+                &taiwan,
+                &offshore,
+                Some((39.0, 143.5))
+            )),
+            ["jma2020b", "jma2020a"]
+        );
+        // Kyushu–Shikoku: JMA2020C, then JMA2001.
+        let kyushu = [(33.6, 130.4), (32.8, 131.0), (33.8, 132.8), (33.2, 131.6)];
+        assert_eq!(
+            ids(&other_region_models(&taiwan, &kyushu, None)),
+            ["jma2020c", "jma2001"]
+        );
+        // A source beyond JMA2020A's 300 km reach leaves it out.
+        let far = Some((44.0, 147.6));
+        assert!(Validity::of_box(held[0].validity().unwrap()).distance_km(44.0, 147.6) > 300.0);
+        assert_eq!(
+            ids(&other_region_models(&taiwan, &tohoku, far)),
+            ["jma2001"]
+        );
+        // Japan's models are the chosen region's: no other region holds it.
+        let jma = ModelId::from(bundled("jma2001"));
+        assert!(other_region_models(&jma, &tohoku, off_tohoku).is_empty());
+        let jma_a = ModelId::from(bundled("jma2020a"));
+        assert!(other_region_models(&jma_a, &offshore, None).is_empty());
+        // Taiwan's network for a chosen Japanese model: Taiwan's two 1-D
+        // models (one box, catalogue order), not the 3-D one.
+        let taiwan_net = [(23.5, 121.0), (24.0, 121.3), (22.0, 120.8), (25.1, 121.5)];
+        assert_eq!(
+            ids(&other_region_models(&jma, &taiwan_net, None)),
+            ["taiwan_1d", "taiwan_h14_1d"]
+        );
+        // A model of no region (Swarm's default, a custom one): every region
+        // is another.
+        for chosen in [
+            ModelId::from(bundled("swarm_default")),
+            ModelId::Custom("mine".into()),
+        ] {
+            assert_eq!(
+                ids(&other_region_models(&chosen, &tohoku, off_tohoku)),
+                ["jma2020a", "jma2001"]
+            );
+        }
+        // Nowhere a regional model holds, or no known position: none.
+        let atlantic = [(10.0, -30.0), (12.0, -28.0)];
+        assert!(other_region_models(&taiwan, &atlantic, None).is_empty());
+        assert!(other_region_models(&taiwan, &[], off_tohoku).is_empty());
+        assert!(other_region_models(&taiwan, &[(f64::NAN, 141.0)], off_tohoku).is_empty());
+        // California's network: SCSN's box before NEIC WUS's.
+        let socal = [
+            (34.0, -118.2),
+            (33.5, -116.5),
+            (35.4, -119.0),
+            (32.8, -115.6),
+        ];
+        assert_eq!(
+            ids(&other_region_models(&taiwan, &socal, None)),
+            ["scsn_hk", "neic_wus"]
+        );
+    }
+
+    /// The registry resolves those models by their catalogue kind, without
+    /// station terms, under their display names.
+    #[test]
+    fn other_regions_resolve_without_terms() {
+        let r = ModelRegistry::new(assets());
+        let choice = ModelChoice::new(bundled("taiwan_h14_1d")).with_terms(true);
+        let tohoku = [(38.3, 140.9), (39.0, 141.5), (40.5, 141.3)];
+        let got = r.resolve_other_regions(&choice, &tohoku, Some((38.5, 142.5)));
+        let names: Vec<&str> = got.iter().map(ResolvedModel::name).collect();
+        assert_eq!(names, ["JMA2020A", "JMA2001"]);
+        for m in &got {
+            assert!(m.terms.is_none() && !m.global && m.validity.is_some());
+            assert!(!m.choice.station_terms);
+        }
+        // A registry without the files leaves them out.
+        let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
+        assert!(
+            empty
+                .resolve_other_regions(&choice, &tohoku, Some((38.5, 142.5)))
+                .is_empty()
+        );
+    }
+
+    /// A model's 1-D model alone: JMA2001's profile cut into layers (its
+    /// times within a second of JMA's table at 300 km), TW-PS-H14's 1-D
+    /// fallback; never station terms or tables.
+    #[test]
+    fn the_1d_model_of_a_table_or_3d_model() {
+        let r = ModelRegistry::new(assets());
+        let src = Source {
+            lat: 39.0,
+            lon: 142.0,
+            depth_km: 30.0,
+        };
+        let rcv = Receiver {
+            id: "XX.FAR".into(),
+            lat: 41.5,
+            lon: 140.5,
+            elev_km: 0.0,
+        };
+        let jma = bundled("jma2001");
+        let one_d = r.resolve_1d_of(jma).unwrap();
+        assert_eq!(one_d.choice, ModelChoice::new(jma));
+        assert!(one_d.terms.is_none() && one_d.tables.is_none() && !one_d.global);
+        assert!(one_d.validity.is_some());
+        let layered = r.layered(&ModelId::Bundled(jma)).unwrap();
+        assert!(Arc::ptr_eq(&one_d.layered, &layered));
+        let table = r.resolve(&ModelChoice::new(jma)).unwrap();
+        for phase in [Phase::P, Phase::S] {
+            let got = one_d.model.travel_time(phase, &src, &rcv).expect("1-D");
+            let want = layered.travel_time(phase, &src, &rcv).expect("layers");
+            assert_eq!(got.time, want.time);
+            let tab = table.model.travel_time(phase, &src, &rcv).expect("table");
+            assert!(
+                (got.time - tab.time).abs() < 1.0,
+                "{phase:?} {got:?} {tab:?}"
+            );
+        }
+        let h14 = r.resolve_1d_of(bundled("tw_ps_h14")).unwrap();
+        assert_eq!(h14.name(), "Taiwan H14 1-D");
+        assert!(h14.tables.is_none() && h14.terms.is_none());
     }
 
     /// Every bundled regional model resolves by its id and gives finite P

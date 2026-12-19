@@ -274,6 +274,8 @@ Location choices. Auto-pick always runs the automatic picker, so there is no pic
 
 **Unknown values:** a `model` this build does not know fails validation with
 `invalid_value`. The section then cannot be imported, and the local value stays.
+A stored `model` this build does not bundle reads back as the default model
+(the next write stores it).
 
 ### 4.8 `display`
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
+  BUNDLED_VELOCITY_MODELS,
   emptyEventView,
   type EventCommand,
   type EventView,
@@ -18,6 +19,9 @@ import {
   shouldAutoLocate,
   type AutoLocateStore,
 } from "./autoLocate.ts"
+
+/** The engine's travel-time catalogue (`config.velocity_models`). */
+const M = BUNDLED_VELOCITY_MODELS
 
 function pick(
   id: string,
@@ -52,11 +56,11 @@ describe("auto-locate decision", () => {
       ],
       prerequisites: { locate: null, autopick: null, magnitudes: null },
     })
-    const res = shouldAutoLocate(ev, "taiwan_h14_1d", true, null)
+    const res = shouldAutoLocate(ev, "taiwan_h14_1d", true, null, M)
     expect(res.run).toBe(true)
     if (res.run) {
       // Does not loop if the same inputs were already attempted (e.g. failed locate)
-      expect(shouldAutoLocate(ev, "taiwan_h14_1d", true, res.key).run).toBe(
+      expect(shouldAutoLocate(ev, "taiwan_h14_1d", true, res.key, M).run).toBe(
         false
       )
     }
@@ -74,7 +78,7 @@ describe("auto-locate decision", () => {
       origin_stale: true,
       prerequisites: { locate: null, autopick: null, magnitudes: null },
     })
-    const k1 = locateInputKey(base, "taiwan_h14_1d", true)
+    const k1 = locateInputKey(base, "taiwan_h14_1d", true, M)
     const moved = {
       ...base,
       picks: [
@@ -84,7 +88,7 @@ describe("auto-locate decision", () => {
         pick("p4", "KMNB", "S", 110),
       ],
     }
-    expect(shouldAutoLocate(moved, "taiwan_h14_1d", true, k1).run).toBe(true)
+    expect(shouldAutoLocate(moved, "taiwan_h14_1d", true, k1, M).run).toBe(true)
   })
 
   it("stays idle while pending, blocked by prerequisites, or already clean", () => {
@@ -115,15 +119,18 @@ describe("auto-locate decision", () => {
       origin_stale: false,
       prerequisites: { locate: null, autopick: null, magnitudes: null },
     })
-    expect(shouldAutoLocate(clean, "taiwan_h14_1d", true, null).run).toBe(false)
+    expect(shouldAutoLocate(clean, "taiwan_h14_1d", true, null, M).run).toBe(
+      false
+    )
     // Changing velocity model triggers re-locate even when origin_stale is false
-    expect(shouldAutoLocate(clean, "iasp91", false, null).run).toBe(true)
+    expect(shouldAutoLocate(clean, "iasp91", false, null, M).run).toBe(true)
     expect(
       shouldAutoLocate(
         { ...clean, pending: "autopick", origin_stale: true },
         "taiwan_h14_1d",
         true,
-        null
+        null,
+        M
       ).run
     ).toBe(false)
     expect(
@@ -139,7 +146,8 @@ describe("auto-locate decision", () => {
         },
         "taiwan_h14_1d",
         true,
-        null
+        null,
+        M
       ).run
     ).toBe(false)
   })
@@ -192,23 +200,23 @@ const LOCATE: EventCommand = {
 
 describe("the model an origin was located in", () => {
   it("matches the id, the engine's name with or without terms, and a global model", () => {
-    expect(locatedWith("taiwan_h14_1d", "taiwan_h14_1d", true)).toBe(true)
+    expect(locatedWith("taiwan_h14_1d", "taiwan_h14_1d", true, M)).toBe(true)
     expect(
-      locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", true)
+      locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", true, M)
     ).toBe(true)
-    expect(locatedWith("Taiwan H14 1-D", "taiwan_h14_1d", false)).toBe(true)
+    expect(locatedWith("Taiwan H14 1-D", "taiwan_h14_1d", false, M)).toBe(true)
     expect(
-      locatedWith("TW-PS-H14 3-D + station terms", "tw_ps_h14", true)
+      locatedWith("TW-PS-H14 3-D + station terms", "tw_ps_h14", true, M)
     ).toBe(true)
-    expect(locatedWith("Taiwan 1-D", "taiwan_1d", false)).toBe(true)
-    expect(locatedWith("Swarm default", "swarm_default", false)).toBe(true)
+    expect(locatedWith("Taiwan 1-D", "taiwan_1d", false, M)).toBe(true)
+    expect(locatedWith("Swarm default", "swarm_default", false, M)).toBe(true)
     // Another model, or the same one with other terms, is another solver.
-    expect(locatedWith("Taiwan H14 1-D", "taiwan_h14_1d", true)).toBe(false)
+    expect(locatedWith("Taiwan H14 1-D", "taiwan_h14_1d", true, M)).toBe(false)
     expect(
-      locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", false)
+      locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", false, M)
     ).toBe(false)
-    expect(locatedWith("Taiwan H14 1-D", "taiwan_1d", false)).toBe(false)
-    expect(locatedWith("", "taiwan_h14_1d", true)).toBe(false)
+    expect(locatedWith("Taiwan H14 1-D", "taiwan_1d", false, M)).toBe(false)
+    expect(locatedWith("", "taiwan_h14_1d", true, M)).toBe(false)
     // A global model (AK135, or IASP91 before it) is the engine's
     // stand-in for any chosen model.
     for (const global of ["AK135", "IASP91"]) {
@@ -218,13 +226,50 @@ describe("the model an origin was located in", () => {
         "tw_ps_h14",
         "swarm_default",
       ]) {
-        expect(locatedWith(global, model, true)).toBe(true)
-        expect(locatedWith(global, model, false)).toBe(true)
+        expect(locatedWith(global, model, true, M)).toBe(true)
+        expect(locatedWith(global, model, false, M)).toBe(true)
       }
     }
     // Only those: another name is another solver.
-    expect(locatedWith("ak135", "taiwan_h14_1d", true)).toBe(false)
-    expect(locatedWith("PREM", "taiwan_h14_1d", true)).toBe(false)
+    expect(locatedWith("ak135", "taiwan_h14_1d", true, M)).toBe(false)
+    expect(locatedWith("PREM", "taiwan_h14_1d", true, M)).toBe(false)
+  })
+
+  it("another region's model is the engine's stand-in, the chosen region's own are not", () => {
+    // The engine tries other regions' models beside the chosen one and
+    // keeps one that fits clearly better, or covers stations it does not.
+    for (const name of ["JMA2001", "JMA2020A", "NEIC WUS", "NCS India"]) {
+      expect(locatedWith(name, "taiwan_h14_1d", true, M)).toBe(true)
+      expect(locatedWith(name, "tw_ps_h14", false, M)).toBe(true)
+      expect(locatedWith(name, "swarm_default", false, M)).toBe(true)
+    }
+    expect(locatedWith("Taiwan H14 1-D", "jma2001", false, M)).toBe(true)
+    expect(locatedWith("Taiwan 1-D", "jma2020c", false, M)).toBe(true)
+    // The chosen region's other models are another solver.
+    expect(locatedWith("JMA2001", "jma2020a", false, M)).toBe(false)
+    expect(locatedWith("JMA2020B", "jma2001", false, M)).toBe(false)
+    expect(locatedWith("Taiwan 1-D", "taiwan_h14_1d", false, M)).toBe(false)
+    // Never with station terms, never 3-D, never a generic model.
+    expect(
+      locatedWith("Taiwan H14 1-D + station terms", "jma2001", false, M)
+    ).toBe(false)
+    expect(locatedWith("TW-PS-H14 3-D", "jma2001", false, M)).toBe(false)
+    expect(locatedWith("Swarm default", "taiwan_h14_1d", false, M)).toBe(false)
+    // Without the catalogue only the id itself matches.
+    expect(locatedWith("JMA2001", "taiwan_h14_1d", true, [])).toBe(false)
+    expect(locatedWith("taiwan_1d", "taiwan_1d", false, [])).toBe(true)
+  })
+
+  it("an origin in another region's model is not a model change", () => {
+    const elsewhere: EventView = {
+      ...staleEvent(),
+      origin: { ...staleEvent().origin!, velocity_model: "JMA2001" },
+      origin_stale: false,
+    }
+    expect(shouldAutoLocate(elsewhere, MODEL, true, null, M).run).toBe(false)
+    expect(shouldAutoLocate(elsewhere, "jma2020a", false, null, M).run).toBe(
+      true
+    )
   })
 
   it("a global (AK135 or IASP91) location is not a model change", () => {
@@ -236,13 +281,13 @@ describe("the model an origin was located in", () => {
     for (const name of ["AK135", "IASP91"]) {
       for (const model of [MODEL, "taiwan_1d", "tw_ps_h14"]) {
         expect(
-          shouldAutoLocate(global(name, false), model, true, null).run
+          shouldAutoLocate(global(name, false), model, true, null, M).run
         ).toBe(false)
       }
       // Its picks edited: located again.
-      expect(shouldAutoLocate(global(name, true), MODEL, true, null).run).toBe(
-        true
-      )
+      expect(
+        shouldAutoLocate(global(name, true), MODEL, true, null, M).run
+      ).toBe(true)
     }
   })
 
@@ -255,9 +300,9 @@ describe("the model an origin was located in", () => {
       },
       origin_stale: false,
     }
-    expect(shouldAutoLocate(named, MODEL, true, null).run).toBe(false)
-    expect(shouldAutoLocate(named, MODEL, false, null).run).toBe(true)
-    expect(shouldAutoLocate(named, "taiwan_1d", true, null).run).toBe(true)
+    expect(shouldAutoLocate(named, MODEL, true, null, M).run).toBe(false)
+    expect(shouldAutoLocate(named, MODEL, false, null, M).run).toBe(true)
+    expect(shouldAutoLocate(named, "taiwan_1d", true, null, M).run).toBe(true)
   })
 })
 
@@ -270,7 +315,7 @@ describe("auto-locate settle", () => {
   const drive = (event: EventView | null, active = true) =>
     driveAutoLocate(
       store,
-      { active, event, model: MODEL, stationTerms: true },
+      { active, event, model: MODEL, stationTerms: true, models: M },
       send
     )
 
@@ -297,7 +342,7 @@ describe("auto-locate settle", () => {
     expect(sent).toEqual([LOCATE])
     expect(store.deadline()).toBeNull()
     expect(store.lastAttemptKey()).toBe(
-      locateInputKey(staleEvent(), MODEL, true)
+      locateInputKey(staleEvent(), MODEL, true, M)
     )
     // Listeners hear the deadline come and go.
     expect(seen).toEqual([start + LOCATE_SETTLE_MS, null])
@@ -322,7 +367,7 @@ describe("auto-locate settle", () => {
     vi.advanceTimersByTime(1)
     expect(sent).toEqual([LOCATE])
     expect(performance.now() - start).toBe(8_000)
-    expect(store.lastAttemptKey()).toBe(locateInputKey(moved, MODEL, true))
+    expect(store.lastAttemptKey()).toBe(locateInputKey(moved, MODEL, true, M))
   })
 
   it("waits for nothing while a job runs, and settles again after it when the inputs changed", () => {
@@ -373,7 +418,7 @@ describe("auto-locate settle", () => {
   it("重新定位 locates now, cancels the wait, and its inputs are not located again", () => {
     drive(staleEvent())
     vi.advanceTimersByTime(2_000)
-    locateNow(store, staleEvent(), MODEL, true, send)
+    locateNow(store, staleEvent(), MODEL, true, M, send)
     expect(sent).toEqual([LOCATE])
     expect(store.deadline()).toBeNull()
     vi.advanceTimersByTime(LOCATE_SETTLE_MS * 3)
@@ -413,15 +458,22 @@ describe("auto-locate settle", () => {
     expect(store.deadline()).toBeNull()
     driveAutoLocate(
       store,
-      { active: true, event: located, model: "taiwan_1d", stationTerms: true },
+      {
+        active: true,
+        event: located,
+        model: "taiwan_1d",
+        stationTerms: true,
+        models: M,
+      },
       send
     )
     expect(sent).toHaveLength(1)
     vi.advanceTimersByTime(LOCATE_SETTLE_MS)
+    // The catalogue gives Taiwan 1-D the Taiwan station terms too.
     expect(sent.at(-1)).toEqual({
       type: "locate",
       model: "taiwan_1d",
-      station_terms: false,
+      station_terms: true,
     })
   })
 })

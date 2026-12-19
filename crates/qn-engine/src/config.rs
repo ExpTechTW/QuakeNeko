@@ -245,6 +245,11 @@ pub trait ConfigSection: JsonDocument + Clone + PartialEq + Debug {
     /// Bring a valid value to its stored form. Idempotent.
     fn normalize(&mut self) {}
 
+    /// Repair a stored value as it is read: a field that names something
+    /// this build does not have takes its default (no rule then blocks the
+    /// next write of the section). Idempotent.
+    fn repair(&mut self) {}
+
     /// Resolve references against other sections before a write (and in a
     /// preview). Returns warnings such as `dropped_reference`.
     fn resolve(&mut self, _conn: &Connection) -> Result<Vec<Problem>, StoreError> {
@@ -341,12 +346,15 @@ impl<T: ConfigSection> Stored<T> {
         };
         let raw = into_object(data);
         Ok(match decode::<T>(&raw) {
-            Ok(value) => Stored {
-                raw,
-                value,
-                revision,
-                newer: None,
-            },
+            Ok(mut value) => {
+                value.repair();
+                Stored {
+                    raw,
+                    value,
+                    revision,
+                    newer: None,
+                }
+            }
             Err(_) => fallback(raw, None),
         })
     }
@@ -1390,12 +1398,60 @@ pub fn model_ids() -> Vec<&'static str> {
     BundledModel::locatable().map(BundledModel::id).collect()
 }
 
+/// A model of the travel-time catalogue as the page lists it
+/// (`config.velocity_models`, [`velocity_models`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VelocityModelView {
+    /// The catalogue id: what `locate.model` stores and `locate` sends.
+    pub id: String,
+    /// The display name; an origin located in it reports this
+    /// (`velocity_model`, with ` + station terms` when they were added).
+    pub name: String,
+    /// `global`, `regional` or `generic`.
+    pub scope: String,
+    /// Where it belongs: `taiwan`, `japan`, …, `global`, `generic`.
+    pub region: String,
+    /// The data format: `layers`, `table` or `grid3d` (whose station tables
+    /// are built in the background).
+    pub kind: String,
+    /// A locate can be asked for it ([`model_ids`]); the global tables are
+    /// tried beside the chosen model instead.
+    pub locatable: bool,
+    /// It has station terms to add.
+    pub station_terms: bool,
+}
+
+/// Every model of the bundled travel-time catalogue, in manifest order.
+pub fn velocity_models() -> Vec<VelocityModelView> {
+    BundledModel::all()
+        .map(|b| {
+            let entry = b.entry();
+            VelocityModelView {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                scope: entry.scope.to_string(),
+                region: entry.region.clone(),
+                kind: entry.kind.to_string(),
+                locatable: entry.scope != qn_velocity::Scope::Global,
+                station_terms: entry.station_terms.is_some(),
+            }
+        })
+        .collect()
+}
+
 impl JsonDocument for LocateSettings {
     const NAME: &'static str = "locate";
     const SCHEMA: u32 = 1;
 }
 
 impl ConfigSection for LocateSettings {
+    /// A stored model this build does not bundle reads as the default one.
+    fn repair(&mut self) {
+        if !model_ids().contains(&self.model.as_str()) {
+            self.model = LocateSettings::default().model;
+        }
+    }
+
     fn backup_summary(&self) -> SectionSummary {
         SectionSummary::Locate {
             model: self.model.clone(),
@@ -2143,6 +2199,9 @@ pub struct ConfigView {
     pub stations: StationsSettings,
     pub monitor: MonitorSettings,
     pub locate: LocateSettings,
+    /// The travel-time catalogue's models ([`velocity_models`]): the page's
+    /// model menu and the names origins report.
+    pub velocity_models: Vec<VelocityModelView>,
     pub display: DisplaySettings,
     pub channel_prefs: BTreeMap<String, ChannelPrefs>,
     pub map: MapSettings,
@@ -2693,6 +2752,7 @@ fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreErr
         stations,
         monitor,
         locate,
+        velocity_models: velocity_models(),
         display,
         channel_prefs,
         map,

@@ -5,6 +5,7 @@ import type {
   MagnitudeDiagnosticView,
   MessageView,
   TimeWindow,
+  VelocityModelView,
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
@@ -33,17 +34,74 @@ export type Translate = (key: string) => string
 const DASH = "—"
 const BUSY = "event.busy"
 
-/** Velocity models the engine registers (it has no command that lists them). */
-export const MODELS = [
-  { value: "taiwan_h14_1d", labelKey: "event.model_taiwan_h14_1d" },
-  { value: "taiwan_1d", labelKey: "event.model_taiwan_1d" },
-  { value: "swarm_default", labelKey: "event.model_swarm_default" },
-  { value: "tw_ps_h14", labelKey: "event.model_tw_ps_h14" },
-] as const
+/** The label of each region of the travel-time catalogue (`VelocityModelView.region`). */
+const REGION_KEYS: Readonly<Record<string, string>> = {
+  taiwan: "event.region_taiwan",
+  japan: "event.region_japan",
+  usa: "event.region_usa",
+  italy: "event.region_italy",
+  india: "event.region_india",
+  global: "event.region_global",
+  generic: "event.region_generic",
+}
 
-/** The models as a menu lists them, in the page's language. */
-export function modelChoices(t: Translate): { value: string; label: string }[] {
-  return MODELS.map((item) => ({ value: item.value, label: t(item.labelKey) }))
+/** A region's name in the page's language, or the catalogue's word for one the page does not know. */
+export function regionLabel(region: string, t: Translate): string {
+  const key = REGION_KEYS[region]
+  return key === undefined ? region : t(key)
+}
+
+/**
+ * A catalogue model's name in the page's language (`velocity.model.<id>`),
+ * or the engine's catalogue name for a model the page has no name for.
+ */
+export function modelName(
+  model: Pick<VelocityModelView, "id" | "name">,
+  t: Translate
+): string {
+  const key = `velocity.model.${model.id}`
+  const text = t(key)
+  return text === key ? model.name : text
+}
+
+/** One region's models in the model menu. */
+export interface ChoiceGroup {
+  label: string
+  choices: { value: string; label: string }[]
+}
+
+/**
+ * The model menu: the engine's catalogue models a locate can be asked for
+ * (`locatable`; the global tables are tried beside every choice), under
+ * their names in the page's language ([`modelName`]), grouped by region in
+ * catalogue order — a region where its first model is — with the region's
+ * name in the page's language.
+ */
+export function modelGroups(
+  models: readonly VelocityModelView[],
+  t: Translate
+): ChoiceGroup[] {
+  const groups = new Map<string, ChoiceGroup>()
+  for (const model of models) {
+    if (!model.locatable) {
+      continue
+    }
+    let group = groups.get(model.region)
+    if (group === undefined) {
+      group = { label: regionLabel(model.region, t), choices: [] }
+      groups.set(model.region, group)
+    }
+    group.choices.push({ value: model.id, label: modelName(model, t) })
+  }
+  return [...groups.values()]
+}
+
+/** The catalogue model with id `id`. */
+export function velocityModel(
+  models: readonly VelocityModelView[],
+  id: string
+): VelocityModelView | undefined {
+  return models.find((model) => model.id === id)
 }
 
 /** Localized label for a pick method: `auto` is the automatic picker. */
@@ -58,20 +116,78 @@ export function formatPickMethod(method: string, t: Translate): string {
   return method
 }
 
-/** The 3-D model, whose travel-time tables are built in the background. */
-export const TABLE_MODEL = "tw_ps_h14"
-
-const TERM_MODELS = new Set<string>(["taiwan_h14_1d", "tw_ps_h14"])
-
-/** Station terms exist only for these models; the checkbox shows only for them. */
-export function hasStationTerms(model: string): boolean {
-  return TERM_MODELS.has(model)
+/**
+ * Whether `model` (a catalogue id) is a 3-D model, whose travel-time tables
+ * are built in the background.
+ */
+export function buildsTables(
+  model: string,
+  models: readonly VelocityModelView[]
+): boolean {
+  return velocityModel(models, model)?.kind === "grid3d"
 }
 
-/** A model's name, or its id when the page does not know it. */
-export function modelLabel(model: string, t: Translate): string {
-  const known = MODELS.find((item) => item.value === model)
-  return known ? t(known.labelKey) : model
+/** Station terms exist only for the models that have them; the checkbox shows only for them. */
+export function hasStationTerms(
+  model: string,
+  models: readonly VelocityModelView[]
+): boolean {
+  return velocityModel(models, model)?.station_terms === true
+}
+
+/** Appended to a model's name when station terms were applied (`qn_velocity::terms`). */
+export const TERMS_SUFFIX = " + station terms"
+
+/** The catalogue model an origin's `velocity_model` names (its name, with or without the terms suffix, or its id). */
+export function originModel(
+  velocityModelName: string,
+  models: readonly VelocityModelView[]
+): VelocityModelView | undefined {
+  const name = velocityModelName.endsWith(TERMS_SUFFIX)
+    ? velocityModelName.slice(0, -TERMS_SUFFIX.length)
+    : velocityModelName
+  return models.find((model) => model.name === name || model.id === name)
+}
+
+/**
+ * The model an origin's `velocity_model` (or an engine note) names, in the
+ * page's language ([`modelName`]), with station terms when the name has
+ * them; the name itself when the catalogue does not know it.
+ */
+export function localModelName(
+  velocityModelName: string,
+  models: readonly VelocityModelView[],
+  t: Translate
+): string {
+  const known = originModel(velocityModelName, models)
+  if (known === undefined) {
+    return velocityModelName
+  }
+  const name = modelName(known, t)
+  return velocityModelName.endsWith(TERMS_SUFFIX)
+    ? fill(t("event.model_with_terms"), { model: name })
+    : name
+}
+
+/**
+ * An origin's velocity model as the details show it: its name in the
+ * page's language ([`localModelName`]) and the model's region
+ * (`JMA2001 · Japan`), or the name alone when the catalogue does not know
+ * it.
+ */
+export function modelLabel(
+  velocityModelName: string,
+  models: readonly VelocityModelView[],
+  t: Translate
+): string {
+  const known = originModel(velocityModelName, models)
+  if (known === undefined) {
+    return velocityModelName
+  }
+  return fill(t("event.model_in_region"), {
+    model: localModelName(velocityModelName, models, t),
+    region: regionLabel(known.region, t),
+  })
 }
 
 /** The section whose job is running. Only `pending` decides. */
@@ -440,6 +556,9 @@ const LOCATE_KEYS = new Set([
   "event.global_model",
   "event.global_model_only",
   "event.global_model_outside",
+  "event.other_model",
+  "event.other_model_only",
+  "event.other_model_outside",
   "event.unknown_model",
   "event.building_tables",
   "event.no_stations_for_tables",
@@ -499,15 +618,43 @@ export function isFailure(key: string): boolean {
   return FAILURE_KEYS.has(key)
 }
 
-/** A message as text, or null when it has none. */
+/** The notes that name the models a locate used and passed over (`desk_note` in the engine). */
+const MODEL_NOTE_KEYS = new Set([
+  "event.global_model",
+  "event.global_model_only",
+  "event.global_model_outside",
+  "event.other_model",
+  "event.other_model_only",
+  "event.other_model_outside",
+])
+
+/** The arguments of those notes that carry a model's catalogue name. */
+const MODEL_ARGS = ["model", "chosen_model", "regional"] as const
+
+/**
+ * A message as text, or null when it has none. With the engine's catalogue
+ * `models`, a note naming the models a locate used names them in the
+ * page's language ([`localModelName`]).
+ */
 export function messageText(
   message: MessageView | null,
-  t: Translate
+  t: Translate,
+  models: readonly VelocityModelView[] = []
 ): string | null {
   if (!message) {
     return null
   }
-  const text = fill(t(message.key), message.args)
+  let args = message.args
+  if (MODEL_NOTE_KEYS.has(message.key) && models.length > 0) {
+    args = { ...args }
+    for (const arg of MODEL_ARGS) {
+      const name = args[arg]
+      if (name !== undefined) {
+        args[arg] = localModelName(name, models, t)
+      }
+    }
+  }
+  const text = fill(t(message.key), args)
   return text === "" ? null : text
 }
 

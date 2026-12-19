@@ -591,7 +591,7 @@ fn phasenet_on_the_whole_hour_matches_gdms_eq() {
 #[test]
 fn the_desk_keeps_the_taiwan_model_for_the_m5() {
     use qn_locate::LocateConfig;
-    use qn_pipeline::locate::{locate_chosen_or_global, locate_regional, locate_with_model};
+    use qn_pipeline::locate::{DeskModels, locate_desk, locate_regional, locate_with_model};
 
     let d = doc();
     let (_, idx) = stations();
@@ -625,17 +625,22 @@ fn the_desk_keeps_the_taiwan_model_for_the_m5() {
         f();
         t.elapsed().as_secs_f64() * 1e3
     };
+    // No other region's model holds Taiwan's network: the desk weighs the
+    // chosen model against AK135 alone.
+    let picked = qn_pipeline::locate::picked_positions(&event, &idx);
+    assert!(
+        registry
+            .resolve_other_regions(&choice, &picked, None)
+            .is_empty()
+    );
+    let models = DeskModels {
+        chosen: &chosen,
+        validity: chosen.validity.as_ref(),
+        others: &[],
+        global: &global,
+    };
     let own = locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap();
-    let desk = locate_chosen_or_global(
-        &event,
-        &idx,
-        &chosen,
-        chosen.validity.as_ref(),
-        &global,
-        &cfg,
-        None,
-    )
-    .unwrap();
+    let desk = locate_desk(&event, &idx, &models, &cfg, None).unwrap();
     let (c, g) = (desk.chosen_misfit.unwrap(), desk.global_misfit.unwrap());
     let ms_chosen = time(&|| {
         locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap();
@@ -644,16 +649,7 @@ fn the_desk_keeps_the_taiwan_model_for_the_m5() {
         locate_regional(&event, &idx, &global, &cfg, None).unwrap();
     });
     let ms_desk = time(&|| {
-        locate_chosen_or_global(
-            &event,
-            &idx,
-            &chosen,
-            chosen.validity.as_ref(),
-            &global,
-            &cfg,
-            None,
-        )
-        .unwrap();
+        locate_desk(&event, &idx, &models, &cfg, None).unwrap();
     });
     eprintln!(
         "M5.0: misfit {} {c:.3} s, AK135 {g:.3} s; chosen {ms_chosen:.1} ms, AK135 {ms_global:.1} ms, \
@@ -664,7 +660,7 @@ fn the_desk_keeps_the_taiwan_model_for_the_m5() {
             .hypo
     );
     assert!(chosen.validity.is_some());
-    assert!(!desk.global && !desk.outside, "chosen {c} s, AK135 {g} s");
+    assert!(!desk.global() && !desk.outside, "chosen {c} s, AK135 {g} s");
     assert_eq!(desk.origin, own);
     assert!((c - 0.962).abs() < 0.01, "{c}");
     assert!((g - 0.949).abs() < 0.01, "{g}");

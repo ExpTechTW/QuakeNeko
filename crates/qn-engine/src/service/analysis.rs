@@ -21,10 +21,12 @@ use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{
-    DeskLocation, locate_chosen_or_global, locate_with_model, theoretical_arrivals,
+    DeskLocation, DeskModels, Kept, locate_desk, locate_with_model, picked_positions,
+    theoretical_arrivals,
 };
 use qn_pipeline::magnitude::{
     MagnitudeOutcome, MagnitudeTravelTimes, compute_magnitudes_full, located_globally,
+    located_regionally,
 };
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
@@ -120,11 +122,15 @@ pub(super) struct LocateJob {
     traces: Vec<Trace>,
     /// The chosen model.
     model: ResolvedModel,
-    /// The global model tried beside it ([`locate_chosen_or_global`]); the
+    /// The models of other regions whose validity holds the event, tried
+    /// beside it ([`locate_desk`]).
+    others: Vec<ResolvedModel>,
+    /// The global model tried beside it ([`locate_desk`]); the
     /// magnitudes' windows beyond the regional reach, or everywhere when the
     /// global solution is kept ([`MagnitudeTravelTimes`]).
     global: Option<Box<ResolvedModel>>,
-    /// The magnitudes' regional model (the catalogue's default 1-D).
+    /// The magnitudes' regional model when the origin names no bundled
+    /// regional model (the catalogue's default 1-D; [`magnitude_regional`]).
     mag_model: Option<Box<ResolvedModel>>,
     data_dir: Option<PathBuf>,
     start: Option<Hypocenter>,
@@ -136,7 +142,9 @@ pub(super) struct MagnitudeJob {
     event: Event,
     stations: Vec<Station>,
     traces: Vec<Trace>,
-    /// The regional model (the catalogue's default 1-D).
+    /// The regional model ([`Actor::magnitude_1d`]: the 1-D model of the
+    /// regional model the origin was located in, else the catalogue's
+    /// default 1-D).
     model: ResolvedModel,
     /// The desk's global table (AK135): the windows beyond the regional
     /// reach, or every station's when the origin was located in a global
@@ -156,7 +164,8 @@ pub(super) struct Located {
     origin: Origin,
     arrivals: Vec<(String, ArrivalMark)>,
     fallback_1d: bool,
-    /// The note when the global model's solution was kept.
+    /// The note when another model's solution than the chosen one's was
+    /// kept ([`desk_note`]).
     global: Option<MessageView>,
     magnitudes: MagnitudeOutcome,
 }
@@ -255,12 +264,29 @@ impl Actor {
         self.start_magnitudes(missing, &spans);
     }
 
+    /// The magnitudes' regional model for an event located in `origin`: the
+    /// 1-D model of the bundled regional model the origin names
+    /// ([`located_regionally`]: the chosen model, or another region's the
+    /// desk kept in its place), so its windows follow the model that fit
+    /// the picks; else (a global table, Swarm's default, a custom model, no
+    /// origin) the catalogue's default 1-D ([`Self::resolve_1d`]).
+    pub(super) fn magnitude_1d(
+        &self,
+        origin: Option<&Origin>,
+    ) -> qn_pipeline::Result<ResolvedModel> {
+        match origin.and_then(located_regionally) {
+            Some(model) => self.registry.resolve_1d_of(model),
+            None => self.resolve_1d(),
+        }
+    }
+
     /// Each scope vertical's record for the teleseismic magnitudes
     /// ([`qn_magnitude::required_span`] with the job's settings) at a station
     /// 2° or more from the current event's epicentre: P its earliest P pick,
     /// else the magnitudes' travel times ([`MagnitudeTravelTimes`]: the
-    /// default 1-D model out to 1000 km and the desk's global table beyond,
-    /// or that table for every station when the origin was located in it).
+    /// regional 1-D model ([`Self::magnitude_1d`]) out to 1000 km and the
+    /// desk's global table beyond, or that table for every station when the
+    /// origin was located in it).
     /// Nearer stations, horizontal and acceleration channels (the
     /// teleseismic scales read vertical seismometers), stations without
     /// coordinates and an event without an origin have none.
@@ -283,7 +309,7 @@ impl Actor {
         if channels.is_empty() {
             return spans;
         }
-        let regional = self.resolve_1d().ok();
+        let regional = self.magnitude_1d(Some(origin)).ok();
         let choice = regional.as_ref().map_or_else(
             || ModelChoice::new(BundledModel::with_role(Role::Default)),
             |model| model.choice.clone(),
@@ -897,6 +923,15 @@ impl Actor {
         let fallback_1d = choice.is_3d() && resolved.tables_ready() == 0;
         let event = self.session.event();
         let stations = self.stations.clone();
+        // Other regions' models whose validity holds the picked stations
+        // (and the start), tried beside the chosen one.
+        let others = if global.is_some() {
+            let picked = picked_positions(&event, &StationIndex::new(stations.clone()));
+            self.registry
+                .resolve_other_regions(&choice, &picked, start.map(|h| (h.lat, h.lon)))
+        } else {
+            Vec::new()
+        };
         let traces = self.locate_traces(&event, &Spans::new());
         let mag_model = self.resolve_1d().ok().map(Box::new);
         let data_dir = self.cfg.data_dir.clone();
@@ -908,6 +943,7 @@ impl Actor {
             stations,
             traces,
             model: resolved,
+            others,
             global,
             mag_model,
             data_dir,
@@ -974,12 +1010,14 @@ impl Actor {
 
     /// [`Self::compute_magnitudes`] has checked the prerequisites; nothing can
     /// change them while the data loads because edits are refused then.
-    /// The windows come from the catalogue's default 1-D model out to
-    /// [`qn_pipeline::magnitude::REGIONAL_TT_MAX_KM`] and AK135 beyond, or
-    /// AK135 everywhere for an origin located in a global table. The job
-    /// reads each channel's teleseismic span in `spans` with the scope.
+    /// The windows come from the regional 1-D model ([`Self::magnitude_1d`])
+    /// out to [`qn_pipeline::magnitude::REGIONAL_TT_MAX_KM`] and AK135
+    /// beyond, or AK135 everywhere for an origin located in a global table.
+    /// The job reads each channel's teleseismic span in `spans` with the
+    /// scope.
     fn start_magnitudes(&mut self, missing: Vec<Nslc>, spans: &Spans) {
-        let resolved = match self.resolve_1d() {
+        let event = self.session.event();
+        let resolved = match self.magnitude_1d(event.origin.as_ref()) {
             Ok(model) => model,
             Err(err) => {
                 self.fail(error_text(err));
@@ -994,7 +1032,6 @@ impl Actor {
             .inspect_err(|err| log::warn!("teleseismic magnitude windows off: {err}"))
             .ok()
             .map(Box::new);
-        let event = self.session.event();
         let stations = self.stations.clone();
         let traces = self.locate_traces(&event, spans);
         self.session.mark_pending("magnitudes");
@@ -1216,40 +1253,43 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
     }
     let stations = StationIndex::new(job.stations.clone());
     let cfg = LocateConfig::default();
-    // The chosen model and the global one, the solution the picks fit
-    // better kept — the global one alone outside the chosen model's
-    // validity; the chosen model alone when the global table is missing.
-    let located =
-        match job.global.as_deref() {
-            Some(global) => locate_chosen_or_global(
-                &job.event,
-                &stations,
-                &job.model,
-                job.model.validity.as_ref(),
+    // The chosen model (where its validity holds the event), other regions'
+    // models and the global one, the solution the picks fit clearly better
+    // kept; the chosen model alone when the global table is missing.
+    let others: Vec<&dyn TravelTimeModel> = job
+        .others
+        .iter()
+        .map(|m| m as &dyn TravelTimeModel)
+        .collect();
+    let located = match job.global.as_deref() {
+        Some(global) => locate_desk(
+            &job.event,
+            &stations,
+            &DeskModels {
+                chosen: &job.model,
+                validity: job.model.validity.as_ref(),
+                others: &others,
                 global,
-                &cfg,
-                job.start,
-            ),
-            None => locate_with_model(&job.event, &stations, &job.model, &cfg, job.start).map(
-                |origin| DeskLocation {
-                    origin,
-                    global: false,
-                    outside: false,
-                    chosen_misfit: None,
-                    global_misfit: None,
-                },
-            ),
-        };
+            },
+            &cfg,
+            job.start,
+        ),
+        None => locate_with_model(&job.event, &stations, &job.model, &cfg, job.start)
+            .map(DeskLocation::chosen_only),
+    };
     if stopped(tx, head) {
         return;
     }
     match located {
         Ok(desk) => {
-            let note = global_note(&desk);
-            let kept = match (job.global.as_deref(), desk.global) {
-                (Some(global), true) => global,
-                _ => &job.model,
+            let other_names: Vec<&str> = job.others.iter().map(ResolvedModel::name).collect();
+            let note = desk_note(&desk, job.model.name(), &other_names);
+            let kept = match desk.kept {
+                Kept::Global => job.global.as_deref().unwrap_or(&job.model),
+                Kept::Other(i) => job.others.get(i).unwrap_or(&job.model),
+                Kept::Chosen => &job.model,
             };
+            let global_kept = desk.global();
             let origin = desk.origin;
             let arrivals = theoretical_arrivals(kept, &origin.hypo, &stations)
                 .into_iter()
@@ -1270,13 +1310,11 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                 enrich_stations_from_response_db(&mut mag_stations, origin.hypo.time);
                 let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
                 let tt = MagnitudeTravelTimes::new(
-                    job.mag_model
-                        .as_deref()
-                        .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+                    magnitude_regional(&origin, kept, job.mag_model.as_deref()),
                     job.global
                         .as_deref()
                         .map(|m| m as &dyn qn_velocity::TravelTimeModel),
-                    desk.global,
+                    global_kept,
                 );
                 compute_magnitudes_full(
                     &located_event,
@@ -1299,7 +1337,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                 AnalysisResult::Locate(Ok(Box::new(Located {
                     origin,
                     arrivals,
-                    fallback_1d: job.fallback_1d && !desk.global,
+                    fallback_1d: job.fallback_1d && desk.kept == Kept::Chosen,
                     global: note,
                     magnitudes,
                 }))),
@@ -1309,28 +1347,69 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
     }
 }
 
-/// What the desk says when it kept the global model's solution: that the
-/// event lies outside the chosen model's area, so the global model alone
-/// was tried (`event.global_model_outside`, with its misfit); the model and
-/// both misfits, s (`event.global_model`); or the model and its misfit when
-/// the chosen model found no solution (`event.global_model_only`). `None`
-/// when the chosen model's solution was kept (a kept global solution always
-/// has a misfit).
-fn global_note(desk: &DeskLocation) -> Option<MessageView> {
-    if !desk.global {
-        return None;
-    }
-    let seconds = |m: f64| format!("{m:.2}");
-    let note = if desk.outside {
-        MessageView::new("event.global_model_outside")
-    } else if let Some(chosen) = desk.chosen_misfit {
-        MessageView::new("event.global_model").arg("chosen", seconds(chosen))
+/// The regional part of a just-located event's magnitude windows: the kept
+/// model's 1-D model when the origin names a bundled regional model (the
+/// chosen one or another region's; [`Actor::magnitude_1d`] for a later
+/// magnitude job), else `default`, the catalogue's default 1-D.
+fn magnitude_regional<'a>(
+    origin: &Origin,
+    kept: &'a ResolvedModel,
+    default: Option<&'a ResolvedModel>,
+) -> Option<&'a dyn TravelTimeModel> {
+    if located_regionally(origin).is_some() {
+        Some(kept.layered.as_ref())
     } else {
-        MessageView::new("event.global_model_only")
+        default.map(|m| m as &dyn TravelTimeModel)
+    }
+}
+
+/// What the desk says when it kept another solution than the chosen
+/// model's (`chosen`, its name; `others`, the other regions' models' names
+/// in [`DeskModels::others`] order), and why. Every note names the model
+/// used (`model`), its misfit (`misfit`, s) and the chosen model
+/// (`chosen_model`).
+///
+/// Another region's model: it fit the picks better than the chosen one
+/// (`event.other_model`, with `chosen_misfit`); the stations lie outside the
+/// chosen model's area (`event.other_model_outside`); or the chosen model
+/// found no solution (`event.other_model_only`).
+///
+/// The global table: it fit better than the best regional solution
+/// (`event.global_model`, with that model as `regional` and its
+/// `regional_misfit`); the stations lie outside the chosen model's area and
+/// no other region's model holds them (`event.global_model_outside`); or
+/// no regional model found a solution (`event.global_model_only`).
+///
+/// `None` when the chosen model's solution was kept (a kept solution always
+/// has a misfit).
+fn desk_note(desk: &DeskLocation, chosen: &str, others: &[&str]) -> Option<MessageView> {
+    let seconds = |m: f64| format!("{m:.2}");
+    let name = |kept: Kept| match kept {
+        Kept::Chosen => Some(chosen),
+        Kept::Other(i) => others.get(i).copied(),
+        Kept::Global => None,
+    };
+    let note = match desk.kept {
+        Kept::Chosen => return None,
+        Kept::Other(_) if desk.outside => MessageView::new("event.other_model_outside"),
+        Kept::Other(_) => match desk.chosen_misfit {
+            Some(c) => MessageView::new("event.other_model").arg("chosen_misfit", seconds(c)),
+            None => MessageView::new("event.other_model_only"),
+        },
+        Kept::Global => match desk.regional() {
+            Some((kept, misfit)) => MessageView::new("event.global_model")
+                .arg("regional", name(kept)?)
+                .arg("regional_misfit", seconds(misfit)),
+            None if desk.outside && desk.other_misfits.is_empty() => {
+                MessageView::new("event.global_model_outside")
+            }
+            None => MessageView::new("event.global_model_only"),
+        },
     };
     Some(
         note.arg("model", &desk.origin.velocity_model)
-            .arg("misfit", seconds(desk.global_misfit?)),
+            .arg("misfit", seconds(desk.kept_misfit()?))
+            .arg("chosen_model", chosen),
     )
 }
 
@@ -1577,6 +1656,7 @@ mod tests {
                 stations: Vec::new(),
                 traces: Vec::new(),
                 model: model(),
+                others: Vec::new(),
                 global: None,
                 mag_model: None,
                 data_dir: None,
@@ -1658,6 +1738,7 @@ mod tests {
                 stations: Vec::new(),
                 traces: Vec::new(),
                 model: model(),
+                others: Vec::new(),
                 global: None,
                 mag_model: None,
                 data_dir: None,
@@ -1669,40 +1750,200 @@ mod tests {
         assert_eq!(sent(&rx), [("locate failed event.error".to_string(), 5)]);
     }
 
-    /// The note names the kept global model and both misfits, or says the
-    /// chosen model found no solution, or that the event lies outside it;
-    /// nothing when the chosen one is kept.
-    #[test]
-    fn the_global_note_gives_both_misfits() {
-        let desk = |global: bool, chosen: Option<f64>| DeskLocation {
-            origin: Origin {
-                velocity_model: "AK135".into(),
-                ..Origin::default()
-            },
-            global,
-            outside: false,
-            chosen_misfit: chosen,
-            global_misfit: Some(0.8412),
+    fn origin_in(model: &str) -> Origin {
+        Origin {
+            velocity_model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The P time `model` gives 400 km from a 20 km deep source off
+    /// Hokkaido.
+    fn p_far(model: &dyn TravelTimeModel) -> f64 {
+        let src = TtSource {
+            lat: 44.0,
+            lon: 147.6,
+            depth_km: 20.0,
         };
-        let note = global_note(&desk(true, Some(3.2051))).unwrap();
+        let (lat, lon) = geo::destination(44.0, 147.6, 240.0, 400.0);
+        let rcv = TtReceiver {
+            id: "JP.R".into(),
+            lat,
+            lon,
+            elev_km: 0.0,
+        };
+        model.travel_time(Phase::P, &src, &rcv).expect("P").time
+    }
+
+    /// A magnitude job after a locate on another region's model takes its
+    /// regional windows from that model's 1-D model, as one on the chosen
+    /// regional model does from its own; a global origin, a custom model or
+    /// no origin keeps the default 1-D (AK135 beyond 1000 km either way).
+    #[test]
+    fn magnitudes_follow_the_regional_model_the_origin_names() {
+        let (actor, _rx) = actor();
+        let default = ModelChoice::new(BundledModel::with_role(Role::Default));
+        let jma = BundledModel::get("jma2001").expect("JMA2001");
+        let one_d = actor
+            .magnitude_1d(Some(&origin_in("JMA2001")))
+            .expect("JMA2001's 1-D model");
+        assert_eq!(one_d.choice, ModelChoice::new(jma));
+        assert!(one_d.terms.is_none() && one_d.tables.is_none());
+        let layers = actor
+            .registry
+            .layered(&ModelChoice::new(jma).model)
+            .expect("JMA2001 layers");
+        assert_eq!(p_far(&one_d), p_far(layers.as_ref()));
+        let taiwan = actor
+            .magnitude_1d(Some(&origin_in("Taiwan 1-D + station terms")))
+            .expect("Taiwan 1-D");
+        assert_eq!(
+            taiwan.choice,
+            ModelChoice::new(BundledModel::get("taiwan_1d").expect("taiwan_1d"))
+        );
+        assert!(taiwan.terms.is_none());
+        for origin in [
+            Some(origin_in("AK135")),
+            Some(origin_in("my custom model")),
+            None,
+        ] {
+            let got = actor.magnitude_1d(origin.as_ref()).expect("default 1-D");
+            assert_eq!(got.choice, default, "{origin:?}");
+        }
+        let default_1d = actor.resolve_1d().expect("default 1-D");
+        assert_ne!(p_far(&one_d), p_far(&default_1d));
+        // The magnitudes' travel times: JMA2001's layers within 1000 km.
+        let global = actor
+            .registry
+            .resolve_global(&default, BundledModel::with_role(Role::DeskGlobal))
+            .expect("AK135");
+        let tt = MagnitudeTravelTimes::new(Some(&one_d), Some(&global), false);
+        assert_eq!(p_far(&tt), p_far(layers.as_ref()));
+    }
+
+    /// The magnitudes measured right after a locate: the kept model's 1-D
+    /// model when the origin names a regional model (JMA2001's layers, not
+    /// its table), else the default.
+    #[test]
+    fn a_located_events_magnitudes_use_the_kept_models_1d_model() {
+        let (actor, _rx) = actor();
+        let jma = BundledModel::get("jma2001").expect("JMA2001");
+        let kept = actor
+            .registry
+            .resolve(&ModelChoice::new(jma))
+            .expect("JMA2001's table");
+        let default = actor.resolve_1d().expect("default 1-D");
+        let regional = magnitude_regional(&origin_in("JMA2001"), &kept, Some(&default))
+            .expect("a regional model");
+        assert_eq!(p_far(regional), p_far(kept.layered.as_ref()));
+        assert_ne!(p_far(regional), p_far(&default));
+        for name in ["AK135", "my custom model"] {
+            let regional =
+                magnitude_regional(&origin_in(name), &kept, Some(&default)).expect("the default");
+            assert_eq!(p_far(regional), p_far(&default), "{name}");
+        }
+        assert!(magnitude_regional(&origin_in("AK135"), &kept, None).is_none());
+    }
+
+    /// The note says which model was used instead of the chosen one and
+    /// why: another region's model fit better, the chosen model does not
+    /// cover the stations, or found no solution; the global table fit
+    /// better than the best regional solution, no regional model covers the
+    /// stations, or none found a solution. Nothing when the chosen one is
+    /// kept.
+    #[test]
+    fn the_desk_note_names_the_model_used_and_why() {
+        let desk =
+            |model: &str, kept: Kept, chosen: Option<f64>, others: Vec<Option<f64>>| DeskLocation {
+                origin: Origin {
+                    velocity_model: model.into(),
+                    ..Origin::default()
+                },
+                kept,
+                outside: false,
+                chosen_misfit: chosen,
+                other_misfits: others,
+                global_misfit: Some(0.8412),
+            };
+        let chosen = "Taiwan H14 1-D + station terms";
+        let others = ["JMA2020A", "JMA2001"];
+        // Another region's model fit better than the chosen one.
+        let better = desk(
+            "JMA2001",
+            Kept::Other(1),
+            Some(3.2051),
+            vec![Some(0.9), Some(0.4321)],
+        );
+        let note = desk_note(&better, chosen, &others).unwrap();
+        assert_eq!(note.key, "event.other_model");
+        assert_eq!(note.args["model"], "JMA2001");
+        assert_eq!(note.args["misfit"], "0.43");
+        assert_eq!(note.args["chosen_model"], chosen);
+        assert_eq!(note.args["chosen_misfit"], "3.21");
+        // The chosen model does not cover the stations.
+        let outside = DeskLocation {
+            outside: true,
+            ..desk("JMA2001", Kept::Other(1), None, vec![None, Some(0.4321)])
+        };
+        let note = desk_note(&outside, chosen, &others).unwrap();
+        assert_eq!(note.key, "event.other_model_outside");
+        assert_eq!(note.args["misfit"], "0.43");
+        assert_eq!(note.args["chosen_model"], chosen);
+        assert!(!note.args.contains_key("chosen_misfit"));
+        // The chosen model found no solution.
+        let failed = desk("JMA2020A", Kept::Other(0), None, vec![Some(0.5), None]);
+        let note = desk_note(&failed, chosen, &others).unwrap();
+        assert_eq!(note.key, "event.other_model_only");
+        assert_eq!(note.args["model"], "JMA2020A");
+        assert_eq!(note.args["misfit"], "0.50");
+        // The global table fit better than the best regional solution: the
+        // chosen model's, or the other region's that replaced it.
+        let global = desk("AK135", Kept::Global, Some(3.2051), vec![]);
+        let note = desk_note(&global, chosen, &others).unwrap();
         assert_eq!(note.key, "event.global_model");
         assert_eq!(note.args["model"], "AK135");
         assert_eq!(note.args["misfit"], "0.84");
-        assert_eq!(note.args["chosen"], "3.21");
-        let only = global_note(&desk(true, None)).unwrap();
-        assert_eq!(only.key, "event.global_model_only");
-        assert_eq!(only.args["misfit"], "0.84");
-        assert!(!only.args.contains_key("chosen"));
-        assert_eq!(global_note(&desk(false, Some(0.2))), None);
-        let outside = global_note(&DeskLocation {
+        assert_eq!(note.args["regional"], chosen);
+        assert_eq!(note.args["regional_misfit"], "3.21");
+        let global = DeskLocation {
             outside: true,
-            ..desk(true, None)
-        })
-        .unwrap();
-        assert_eq!(outside.key, "event.global_model_outside");
-        assert_eq!(outside.args["model"], "AK135");
-        assert_eq!(outside.args["misfit"], "0.84");
-        assert!(!outside.args.contains_key("chosen"));
+            ..desk("AK135", Kept::Global, None, vec![Some(1.5), Some(1.2)])
+        };
+        let note = desk_note(&global, chosen, &others).unwrap();
+        assert_eq!(note.key, "event.global_model");
+        assert_eq!(note.args["regional"], "JMA2001");
+        assert_eq!(note.args["regional_misfit"], "1.20");
+        // No regional model covers the stations.
+        let alone = DeskLocation {
+            outside: true,
+            ..desk("AK135", Kept::Global, None, vec![])
+        };
+        let note = desk_note(&alone, chosen, &[]).unwrap();
+        assert_eq!(note.key, "event.global_model_outside");
+        assert_eq!(note.args["model"], "AK135");
+        assert_eq!(note.args["misfit"], "0.84");
+        assert_eq!(note.args["chosen_model"], chosen);
+        assert!(!note.args.contains_key("regional"));
+        // No regional model found a solution.
+        let none = desk("AK135", Kept::Global, None, vec![None]);
+        let note = desk_note(&none, chosen, &others[..1]).unwrap();
+        assert_eq!(note.key, "event.global_model_only");
+        assert_eq!(note.args["misfit"], "0.84");
+        let none = DeskLocation {
+            outside: true,
+            ..desk("AK135", Kept::Global, None, vec![None])
+        };
+        assert_eq!(
+            desk_note(&none, chosen, &others[..1]).unwrap().key,
+            "event.global_model_only"
+        );
+        // The chosen model's solution: nothing to say.
+        let kept = desk("Taiwan H14 1-D", Kept::Chosen, Some(0.2), vec![Some(0.5)]);
+        assert_eq!(desk_note(&kept, chosen, &others), None);
+        assert_eq!(
+            desk_note(&DeskLocation::chosen_only(Origin::default()), chosen, &[]),
+            None
+        );
     }
 
     #[test]

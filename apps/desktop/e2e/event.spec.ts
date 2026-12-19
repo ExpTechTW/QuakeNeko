@@ -937,13 +937,35 @@ test("locating follows the model and station terms, shows terms for models that 
       station_terms: stationTerms,
     })
   await expect(model).toHaveText("台灣 H14 1-D")
+  // The menu is the engine's travel-time catalogue, grouped by region
+  // (`config.velocity_models`, src/event/panel.ts `modelGroups`).
+  await model.click()
+  const groups = page.locator("[data-choice-group]")
+  await expect(groups).toHaveCount(6)
+  await expect(groups.nth(0)).toContainText("台灣")
+  await expect(groups.nth(1)).toContainText("日本")
+  await expect(groups.nth(2)).toContainText("美國")
+  await expect(groups.nth(5)).toContainText("通用")
+  await expect(groups.nth(1).locator("[data-choice-item=jma2001]")).toHaveText(
+    "JMA2001"
+  )
+  await expect(groups.nth(1).locator("[data-choice-item=jma2020c]")).toHaveText(
+    "JMA2020C 南海海槽"
+  )
+  await expect(
+    groups.nth(5).locator("[data-choice-item=swarm_default]")
+  ).toHaveText("Swarm 預設")
+  await page.keyboard.press("Escape")
+  await expect(groups).toHaveCount(0)
   await expect(terms).toBeChecked()
   await expect(tables).toHaveCount(0)
   await terms.uncheck()
   await relocated("taiwan_h14_1d", false)
 
+  // Taiwan 1-D has the Taiwan station terms too (the catalogue's).
   await choose("taiwan_1d")
-  await expect(terms).toHaveCount(0)
+  await expect(terms).toBeVisible()
+  await expect(terms).not.toBeChecked()
   await relocated("taiwan_1d", false)
   await choose("swarm_default")
   await expect(terms).toHaveCount(0)

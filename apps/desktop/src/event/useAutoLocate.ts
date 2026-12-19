@@ -7,7 +7,11 @@ import {
   nextTickMs,
   secondsLeft,
 } from "@/event/autoLocate.ts"
-import { useConfigState, useSection } from "@/state/config.ts"
+import {
+  useConfigState,
+  useSection,
+  useVelocityModels,
+} from "@/state/config.ts"
 import {
   useAppMode,
   useEventActions,
@@ -28,6 +32,7 @@ export function useAutoLocate(): void {
   // The engine's `locate` section (docs/STATE.md P12). Until its first
   // view arrives the window would locate with the defaults (D23).
   const { model, station_terms: stationTerms } = useSection("locate")
+  const models = useVelocityModels()
   const ready = useConfigState((state) => state.ready)
 
   // A change with the same inputs keeps the waiting deadline, so this
@@ -35,10 +40,16 @@ export function useAutoLocate(): void {
   useEffect(() => {
     driveAutoLocate(
       autoLocateStore,
-      { active: mode === "manual" && ready, event, model, stationTerms },
+      {
+        active: mode === "manual" && ready,
+        event,
+        model,
+        stationTerms,
+        models,
+      },
       (cmd) => events.command(cmd)
     )
-  }, [event, events, mode, model, ready, stationTerms])
+  }, [event, events, mode, model, models, ready, stationTerms])
 
   useEffect(() => () => autoLocateStore.cancel(), [])
 }

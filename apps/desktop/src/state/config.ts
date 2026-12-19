@@ -12,6 +12,7 @@ import {
   type ResponseInventorySummary,
   type SectionName,
   type SetSection,
+  type VelocityModelView,
 } from "@/engine/client.ts"
 import type {
   DataSourceConfig,
@@ -492,6 +493,13 @@ export function useResponsesSummary(
     }
   }, [engine, missing, mirror])
   return held?.summary ?? null
+}
+
+/** The travel-time catalogue's models, as the engine lists them. */
+export function useVelocityModels(
+  mirror: ConfigMirror = configMirror
+): VelocityModelView[] {
+  return useConfig((view) => view.velocity_models, mirror)
 }
 
 /** The sources History can query, derived by the engine (decision C1). */

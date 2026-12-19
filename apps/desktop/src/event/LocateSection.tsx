@@ -8,7 +8,7 @@ import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
-import { useSection } from "@/state/config.ts"
+import { useSection, useVelocityModels } from "@/state/config.ts"
 import { usePrefsActions } from "@/state/prefs.ts"
 import { useActions } from "@/state/provider.tsx"
 import { stationOf } from "@/state/workspace.ts"
@@ -28,12 +28,12 @@ import {
 } from "./format.ts"
 import {
   arrivalRows,
+  buildsTables,
   hasStationTerms,
-  modelChoices,
+  modelGroups,
   modelLabel,
   runningSection,
   staleBanners,
-  TABLE_MODEL,
   type Section,
   type Translate,
 } from "./panel.ts"
@@ -488,9 +488,10 @@ export function LocateDetailsCard({
 }) {
   // The engine keeps them for every window (docs/STATE.md P12).
   const { model, station_terms: stationTerms } = useSection("locate")
+  const models = useVelocityModels()
   const prefs = usePrefsActions()
   const locked = event.pending !== null
-  const terms = hasStationTerms(model)
+  const terms = hasStationTerms(model, models)
   const origin = event.origin
   const stale = staleBanners(event).origin
 
@@ -532,7 +533,7 @@ export function LocateDetailsCard({
         { label: t("inspector.quality"), value: qualityText(origin) },
         {
           label: t("inspector.velocity_model"),
-          value: modelLabel(origin.velocity_model, t),
+          value: modelLabel(origin.velocity_model, models, t),
         },
       ]
     : []
@@ -583,7 +584,7 @@ export function LocateDetailsCard({
             <ChoiceMenu
               data="model"
               value={model}
-              choices={modelChoices(t)}
+              groups={modelGroups(models, t)}
               disabled={locked}
               onChange={(value) => void prefs.setLocate({ model: value })}
             />
@@ -608,7 +609,7 @@ export function LocateDetailsCard({
               </label>
             ) : null}
           </div>
-          {model === TABLE_MODEL ? (
+          {buildsTables(model, models) ? (
             <TablesLine
               event={event}
               t={t}

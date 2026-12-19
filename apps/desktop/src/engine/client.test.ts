@@ -7,6 +7,7 @@ import { expect, it } from "vitest"
 
 import {
   BUILTIN_SOURCES,
+  BUNDLED_VELOCITY_MODELS,
   defaultConfigView,
   emptyEventView,
   FrameDrawnReports,
@@ -952,6 +953,43 @@ it("starts from a pushed view without the workspace fields", async () => {
     ["current", 1],
     ["e1", 2],
   ])
+})
+
+/**
+ * Every `[[model]]` of the bundled travel-time catalogue
+ * (`assets/traveltime/catalog.toml`): the fields the engine lists.
+ */
+function catalogModels(): Record<string, string | boolean>[] {
+  const text = readFileSync(
+    resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../../assets/traveltime/catalog.toml"
+    ),
+    "utf8"
+  )
+  return text
+    .split(/^\[\[model\]\]$/m)
+    .slice(1)
+    .map((block) => {
+      const field = (name: string) =>
+        new RegExp(`^${name} = "([^"]*)"`, "m").exec(block)?.[1] ?? null
+      return {
+        id: field("id") ?? "",
+        name: field("name") ?? "",
+        scope: field("scope") ?? "",
+        region: field("region") ?? "",
+        kind: field("kind") ?? "",
+        locatable: field("scope") !== "global",
+        station_terms: field("station_terms") !== null,
+      }
+    })
+}
+
+it("the first frame's velocity models are the engine's catalogue", () => {
+  const catalogue = catalogModels()
+  expect(catalogue.length).toBeGreaterThan(10)
+  expect(BUNDLED_VELOCITY_MODELS).toEqual(catalogue)
+  expect(defaultConfigView().velocity_models).toEqual(catalogue)
 })
 
 function settingsFixture(): Record<

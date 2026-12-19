@@ -3,10 +3,19 @@
 //! us7000u727) go through what the desk does — import
 //! ([`crate::waveform_io`]), auto-pick, associate and locate
 //! ([`crate::auto::integrate`]), then the desk's own locate (the `Locate`
-//! command's job: `locate_chosen_or_global` with the default settings from
-//! the event's start — AK135 alone, the stations being outside the chosen
-//! Taiwan model's area) — and every pick is printed against the USGS
-//! solution.
+//! command's job: `locate_desk` with the default settings from the event's
+//! start — the stations lie outside the chosen Taiwan model's area, so
+//! Japan's models whose boxes hold them compete with AK135) — and every
+//! pick is printed against the USGS solution, with each candidate's
+//! misfit.
+//!
+//! On 2026-12-19 (50 picks on 49 stations): JMA2001 holds every picked
+//! station; JMA2020A holds 11 of 49 (and the start lies 304 km from its
+//! box, beyond its 300 km reach), JMA2020B and C none, so JMA2001 is the
+//! only other region's model. Its misfit is 0.821 s, AK135's 1.057 s (not
+//! 10 % better): kept JMA2001, 47 of 50 picks used, 54.6 km from USGS, the
+//! depth held at 33 km (the nearest station about 170 km away). AK135
+//! alone, as the desk kept before, was 57.1 km from USGS.
 //!
 //! `#[ignore]`: the records are not in the repository. Run with
 //!
@@ -23,11 +32,11 @@ use qn_locate::LocateConfig;
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
-use qn_pipeline::locate::{locate_chosen_or_global, locate_with_model};
+use qn_pipeline::locate::{DeskModels, Kept, locate_desk, locate_with_model, picked_positions};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
-use qn_velocity::{BundledModel, Role, Scope};
+use qn_velocity::{BundledModel, Role};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::workspace::Workspace;
@@ -83,6 +92,7 @@ fn report(
     index: &StationIndex,
     traces: &[Trace],
     model: &dyn TravelTimeModel,
+    regional_window: bool,
 ) {
     let h = origin.hypo;
     let off = geo::distance_km(h.lat, h.lon, USGS.lat, USGS.lon);
@@ -142,11 +152,9 @@ fn report(
     let k = cfg.near_stations.min(dists.len()).max(1) - 1;
     let xnear = cfg.x_near.max(dists.get(k).copied().unwrap_or(0.0));
     let mut xfar = cfg.x_far.max(xnear + 50.0);
-    // The regional window: the desk's global locate (`locate_regional`).
-    let regional = BundledModel::all()
-        .filter(|m| m.scope() == Scope::Global)
-        .any(|m| m.name() == origin.velocity_model);
-    if regional && dists.first().is_some_and(|&d| d > cfg.x_far) {
+    // The regional window: the desk's locate in a global table or another
+    // region's model (`locate_regional`).
+    if regional_window && dists.first().is_some_and(|&d| d > cfg.x_far) {
         xfar = xfar.max(xnear * cfg.x_far / cfg.x_near);
     }
     eprintln!("   distance window at the solution: XNEAR {xnear:.0} km, XFAR {xfar:.0} km");
@@ -423,6 +431,7 @@ fn hokkaido_20261218_through_the_desk() {
             &index,
             &traces,
             &monitor,
+            false,
         );
     }
 
@@ -440,41 +449,125 @@ fn hokkaido_20261218_through_the_desk() {
     // starts (as the desk located without a global model).
     for (label, from) in [("before, event start", start), ("before, no start", None)] {
         match locate_with_model(&event, &index, &chosen, &LocateConfig::default(), from) {
-            Ok(origin) => report(label, &origin, &event, &index, &traces, &chosen),
+            Ok(origin) => report(label, &origin, &event, &index, &traces, &chosen, false),
             Err(err) => eprintln!("{label} failed: {err}"),
         }
     }
     for (label, from) in [("desk locate", start), ("desk locate, no start", None)] {
+        // The other regions' models the desk tries: those whose box holds
+        // the picked stations and reaches the start.
+        let picked = picked_positions(&event, &index);
+        let source = from.map(|h| (h.lat, h.lon));
+        for b in BundledModel::locatable().filter(|b| b.entry().region == "japan") {
+            let Some(v) = registry.validity(&b.into()) else {
+                continue;
+            };
+            let held = picked
+                .iter()
+                .filter(|&&(la, lo)| v.holds_station(la, lo))
+                .count();
+            eprintln!(
+                "   {label}: {} holds {held} of {} picked stations, start {} → {}",
+                b.name(),
+                picked.len(),
+                source.map_or("unknown".to_owned(), |(la, lo)| format!(
+                    "{:.0} km from its box",
+                    v.distance_km(la, lo)
+                )),
+                if v.leaves(&picked, source) {
+                    "no candidate"
+                } else {
+                    "a candidate"
+                }
+            );
+        }
+        let others = registry.resolve_other_regions(&choice, &picked, source);
+        let other_models: Vec<&dyn TravelTimeModel> =
+            others.iter().map(|m| m as &dyn TravelTimeModel).collect();
         let begun = std::time::Instant::now();
-        let desk = locate_chosen_or_global(
+        let desk = locate_desk(
             &event,
             &index,
-            &chosen,
-            chosen.validity.as_ref(),
-            &global,
+            &DeskModels {
+                chosen: &chosen,
+                validity: chosen.validity.as_ref(),
+                others: &other_models,
+                global: &global,
+            },
             &LocateConfig::default(),
             from,
         );
         let ms = begun.elapsed().as_secs_f64() * 1e3;
         match desk {
             Ok(desk) => {
-                let kept: &ResolvedModel = if desk.global { &global } else { &chosen };
+                let kept: &ResolvedModel = match desk.kept {
+                    Kept::Chosen => &chosen,
+                    Kept::Other(i) => &others[i],
+                    Kept::Global => &global,
+                };
                 let fmt = |m: Option<f64>| m.map_or("failed".to_owned(), |m| format!("{m:.3} s"));
                 let chosen_misfit = if desk.outside {
                     "not a candidate (stations outside its area)".to_owned()
                 } else {
                     fmt(desk.chosen_misfit)
                 };
+                let other_misfits: Vec<String> = others
+                    .iter()
+                    .zip(&desk.other_misfits)
+                    .map(|(m, &misfit)| format!("{} {}", m.name(), fmt(misfit)))
+                    .collect();
+                let h = desk.origin.hypo;
                 eprintln!(
-                    "\n== {label}: misfit {} {chosen_misfit}, {} {} → kept {} ({ms:.0} ms)",
+                    "\n== {label}: misfit {} {chosen_misfit}, other regions [{}], {} {} → kept {} \
+                     ({ms:.0} ms): {:.1} km from USGS, depth {:.1} km{}",
                     chosen.name(),
+                    other_misfits.join(", "),
                     global.name(),
                     fmt(desk.global_misfit),
-                    kept.name()
+                    kept.name(),
+                    geo::distance_km(h.lat, h.lon, USGS.lat, USGS.lon),
+                    h.depth_km,
+                    if desk.origin.depth_fixed {
+                        " (held)"
+                    } else {
+                        ""
+                    },
                 );
-                report(label, &desk.origin, &event, &index, &traces, kept);
+                report(
+                    label,
+                    &desk.origin,
+                    &event,
+                    &index,
+                    &traces,
+                    kept,
+                    desk.kept != Kept::Chosen,
+                );
             }
             Err(err) => eprintln!("{label} failed: {err}"),
+        }
+        // Each other region's model alone, as the desk locates it.
+        for m in &others {
+            match qn_pipeline::locate::locate_regional(
+                &event,
+                &index,
+                m,
+                &LocateConfig::default(),
+                from,
+            ) {
+                Ok(origin) => {
+                    let h = origin.hypo;
+                    eprintln!(
+                        "   {label}, {} alone: {:.4} N {:.4} E depth {:.1} km{}, {:.1} km from USGS",
+                        m.name(),
+                        h.lat,
+                        h.lon,
+                        h.depth_km,
+                        if origin.depth_fixed { " (held)" } else { "" },
+                        geo::distance_km(h.lat, h.lon, USGS.lat, USGS.lon),
+                    );
+                }
+                Err(err) => eprintln!("   {label}, {} alone failed: {err}", m.name()),
+            }
         }
     }
 }

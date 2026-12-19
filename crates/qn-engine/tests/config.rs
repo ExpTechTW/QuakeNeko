@@ -190,6 +190,110 @@ fn defaults_fixture_equals_the_default_impls() {
     assert_eq!(not_default, ["window"]);
 }
 
+/// The page's velocity-model menu comes from the engine: every model of the
+/// travel-time catalogue, in manifest order, with its name, scope, region,
+/// kind, whether a locate can be asked for it and whether it has station
+/// terms.
+#[test]
+fn the_view_lists_the_travel_time_catalogue() {
+    let view = store().view().expect("view");
+    let models = &view.velocity_models;
+    assert_eq!(models, &config::velocity_models());
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    let bundled: Vec<&str> = qn_velocity::BundledModel::all().map(|b| b.id()).collect();
+    assert_eq!(ids, bundled);
+    let locatable: Vec<&str> = models
+        .iter()
+        .filter(|m| m.locatable)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(locatable, config::model_ids());
+    let mut regions: Vec<&str> = models.iter().map(|m| m.region.as_str()).collect();
+    regions.dedup();
+    assert_eq!(
+        regions,
+        [
+            "global", "taiwan", "japan", "usa", "italy", "india", "generic"
+        ]
+    );
+    let model = |id: &str| {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let jma = model("jma2001");
+    assert_eq!(
+        (jma.name.as_str(), jma.scope.as_str(), jma.region.as_str()),
+        ("JMA2001", "regional", "japan")
+    );
+    assert_eq!(jma.kind, "table");
+    assert!(jma.locatable && !jma.station_terms);
+    let ak135 = model("ak135");
+    assert_eq!(
+        (ak135.scope.as_str(), ak135.region.as_str()),
+        ("global", "global")
+    );
+    assert!(!ak135.locatable);
+    let tw3d = model("tw_ps_h14");
+    assert_eq!(
+        (tw3d.kind.as_str(), tw3d.region.as_str()),
+        ("grid3d", "taiwan")
+    );
+    assert!(tw3d.station_terms && model("taiwan_h14_1d").station_terms);
+    let swarm = model("swarm_default");
+    assert_eq!(
+        (swarm.scope.as_str(), swarm.region.as_str()),
+        ("generic", "generic")
+    );
+    assert_eq!(model("scsn_hk").kind, "layers");
+    // What the page reads.
+    let json = serde_json::to_value(&view).expect("json");
+    assert_eq!(
+        json["velocity_models"][2],
+        json!({
+            "id": "taiwan_1d",
+            "name": "Taiwan 1-D",
+            "scope": "regional",
+            "region": "taiwan",
+            "kind": "layers",
+            "locatable": true,
+            "station_terms": true,
+        })
+    );
+}
+
+/// A stored model id this build does not bundle reads as the default
+/// model, and the section stays writable; a `set` naming one is still
+/// refused.
+#[test]
+fn an_unknown_stored_model_reads_as_the_default() {
+    let cs = store();
+    cs.store()
+        .write(|tx| {
+            tx.put_section(
+                "locate",
+                1,
+                &json!({ "model": "taiwan_3d_v0", "station_terms": false }),
+            )
+        })
+        .expect("seed");
+    let view = cs.view().expect("view");
+    assert_eq!(view.locate.model, "taiwan_h14_1d");
+    assert!(!view.locate.station_terms);
+    let view = set(&cs, "locate", json!({ "station_terms": true })).expect("set");
+    assert_eq!(view.locate.model, "taiwan_h14_1d");
+    assert!(view.locate.station_terms);
+    assert_eq!(stored(&cs, "locate")["model"], "taiwan_h14_1d");
+    assert!(matches!(
+        set(&cs, "locate", json!({ "model": "taiwan_3d_v0" })),
+        Err(ConfigError::Invalid(_))
+    ));
+    // Japan's model is a bundled one.
+    let view = set(&cs, "locate", json!({ "model": "jma2020b" })).expect("jma");
+    assert_eq!(view.locate.model, "jma2020b");
+}
+
 #[test]
 fn limits_monitor_equals_monitor_settings_validate() {
     let ok = |s: MonitorSettings| s.validate().is_ok();

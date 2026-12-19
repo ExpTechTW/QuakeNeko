@@ -22,6 +22,7 @@ import { PicksTabView } from "@/event/PicksSection.tsx"
 import { fill } from "@/i18n/index.ts"
 import { countText, originStamp } from "@/monitor/format.ts"
 import { statusChipClass } from "@/shell/EventsTab.tsx"
+import { useVelocityModels } from "@/state/config.ts"
 import {
   useEventActions,
   useLocale,
@@ -98,6 +99,7 @@ export function EventSummaryCard({
     (state) => state.savedRows !== null || state.savedWindow !== null
   )
   const openManual = useOpenInManual()
+  const models = useVelocityModels()
   const summary = eventSummary(event, items)
   const review = () => openManual(event)
   const canExit =
@@ -198,7 +200,7 @@ export function EventSummaryCard({
         </div>
         {event.message ? (
           <div className="min-w-0">
-            <MessageLine message={event.message} t={t} />
+            <MessageLine message={event.message} t={t} models={models} />
           </div>
         ) : null}
         <div className="mt-0.5 flex min-w-0 items-center gap-1.5">

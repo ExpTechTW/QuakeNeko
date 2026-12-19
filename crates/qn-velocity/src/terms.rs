@@ -211,6 +211,10 @@ impl StationTerms {
     }
 }
 
+/// Appended to a model's name when station terms are added to it
+/// ([`WithStationTerms`]): the name an origin located with them reports.
+pub const NAME_SUFFIX: &str = " + station terms";
+
 /// A model with station terms added to its travel times; derivatives and
 /// take-off angles are the inner model's (the terms are piecewise constant).
 #[derive(Clone, Debug)]
@@ -223,7 +227,7 @@ pub struct WithStationTerms<M: TravelTimeModel> {
 impl<M: TravelTimeModel> WithStationTerms<M> {
     /// Wraps `inner`.
     pub fn new(inner: M, terms: impl Into<Arc<StationTerms>>) -> Self {
-        let name = format!("{} + station terms", inner.name());
+        let name = format!("{}{NAME_SUFFIX}", inner.name());
         Self {
             inner,
             terms: terms.into(),

@@ -1,5 +1,9 @@
-import type { EventCommand, EventView } from "@/engine/client.ts"
-import { hasStationTerms } from "@/event/panel.ts"
+import type {
+  EventCommand,
+  EventView,
+  VelocityModelView,
+} from "@/engine/client.ts"
+import { hasStationTerms, TERMS_SUFFIX, velocityModel } from "@/event/panel.ts"
 
 /**
  * How long the locate inputs must stay unchanged before the review desk
@@ -15,61 +19,53 @@ export const LOCATE_SETTLE_MS = 5_000
 export function locateInputKey(
   event: EventView,
   model: string,
-  stationTerms: boolean
+  stationTerms: boolean,
+  models: readonly VelocityModelView[]
 ): string {
   const pickSig = event.picks
     .map((p) => `${p.id}:${p.nslc}:${p.phase}:${p.time.toFixed(4)}:${p.weight}`)
     .sort()
     .join(",")
-  const terms = hasStationTerms(model) && stationTerms ? "1" : "0"
+  const terms = hasStationTerms(model, models) && stationTerms ? "1" : "0"
   return `${event.current_id}|${model}|${terms}|${pickSig}`
 }
 
 /**
- * The global models an origin may be located in instead of the chosen one:
- * the engine tries AK135 beside every chosen model and keeps it when the
- * picks fit it better (`event.global_model`), and locates in AK135 alone
- * when the stations lie outside the chosen model's area
- * (`event.global_model_outside`); IASP91, the other bundled
- * global table, is what an origin saved by an earlier version may name.
- */
-export const GLOBAL_MODELS: readonly string[] = ["AK135", "IASP91"]
-
-/**
- * What the engine names each model an origin is located in (its
- * `velocity_model`; `qn_velocity::BundledModel::name`), by the model id
- * the page sends.
- */
-const ENGINE_MODEL_NAMES: Readonly<Record<string, string>> = {
-  taiwan_h14_1d: "Taiwan H14 1-D",
-  taiwan_1d: "Taiwan 1-D",
-  swarm_default: "Swarm default",
-  tw_ps_h14: "TW-PS-H14 3-D",
-}
-
-/** Appended to the name when station terms were applied (`qn_velocity::terms`). */
-const TERMS_SUFFIX = " + station terms"
-
-/**
  * Whether an origin located in `originModel` (its `velocity_model`) is what
- * locating with `model` and `stationTerms` (already effective) gives: the
- * model id itself, the engine's name for it (with ` + station terms` when
- * they apply), or a global model (`GLOBAL_MODELS`) — the engine's own
- * stand-in for whichever model is chosen when the picks fit it better, so
- * the choice does not change it.
+ * locating with `model` and `stationTerms` (already effective) gives, by the
+ * engine's catalogue `models`: the model id itself; its name (with
+ * ` + station terms` when they apply); or a model the engine itself puts in
+ * place of the chosen one when the picks fit it clearly better or the
+ * chosen model does not cover the stations (`event.global_model`,
+ * `event.other_model`…): a global table, or a regional model of a region
+ * other than the chosen one's (the engine tries those beside the chosen
+ * model), so the choice does not change it.
  */
 export function locatedWith(
   originModel: string,
   model: string,
-  stationTerms: boolean
+  stationTerms: boolean,
+  models: readonly VelocityModelView[]
 ): boolean {
-  if (GLOBAL_MODELS.includes(originModel) || originModel === model) {
+  if (originModel === model) {
     return true
   }
-  const name = ENGINE_MODEL_NAMES[model]
+  const chosen = velocityModel(models, model)
+  if (
+    chosen !== undefined &&
+    originModel ===
+      (stationTerms ? `${chosen.name}${TERMS_SUFFIX}` : chosen.name)
+  ) {
+    return true
+  }
+  // The engine's stand-ins carry no station terms and are never 3-D.
+  const located = models.find((item) => item.name === originModel)
+  if (located === undefined || located.kind === "grid3d") {
+    return false
+  }
   return (
-    name !== undefined &&
-    originModel === (stationTerms ? `${name}${TERMS_SUFFIX}` : name)
+    located.scope === "global" ||
+    (located.scope === "regional" && located.region !== chosen?.region)
   )
 }
 
@@ -82,21 +78,22 @@ export function shouldAutoLocate(
   event: EventView | null,
   model: string,
   stationTerms: boolean,
-  lastAttemptKey: string | null
+  lastAttemptKey: string | null,
+  models: readonly VelocityModelView[]
 ): { run: false } | { run: true; key: string; stationTerms: boolean } {
   if (!event || event.pending !== null || event.prerequisites.locate !== null) {
     return { run: false }
   }
-  const effectiveTerms = hasStationTerms(model) && stationTerms
+  const effectiveTerms = hasStationTerms(model, models) && stationTerms
   const solverChanged =
     event.origin !== null &&
-    !locatedWith(event.origin.velocity_model, model, effectiveTerms)
+    !locatedWith(event.origin.velocity_model, model, effectiveTerms, models)
   const needsLocate =
     event.origin === null || event.origin_stale || solverChanged
   if (!needsLocate) {
     return { run: false }
   }
-  const key = locateInputKey(event, model, effectiveTerms)
+  const key = locateInputKey(event, model, effectiveTerms, models)
   if (key === lastAttemptKey) {
     return { run: false }
   }
@@ -203,6 +200,8 @@ export interface AutoLocateInputs {
   event: EventView | null
   model: string
   stationTerms: boolean
+  /** The engine's travel-time catalogue (`config.velocity_models`). */
+  models: readonly VelocityModelView[]
 }
 
 /**
@@ -224,7 +223,8 @@ export function driveAutoLocate(
     inputs.event,
     inputs.model,
     inputs.stationTerms,
-    store.lastAttemptKey()
+    store.lastAttemptKey(),
+    inputs.models
   )
   if (!decision.run) {
     store.cancel()
@@ -245,10 +245,11 @@ export function locateNow(
   event: EventView,
   model: string,
   stationTerms: boolean,
+  models: readonly VelocityModelView[],
   send: (cmd: EventCommand) => void
 ): void {
-  const terms = hasStationTerms(model) && stationTerms
-  store.attempted(locateInputKey(event, model, terms))
+  const terms = hasStationTerms(model, models) && stationTerms
+  store.attempted(locateInputKey(event, model, terms, models))
   send({ type: "locate", model, station_terms: terms })
 }
 

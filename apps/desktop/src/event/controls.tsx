@@ -2,28 +2,52 @@ import type { ReactNode } from "react"
 import { Menu } from "@base-ui/react/menu"
 import { CheckIcon, ChevronDownIcon } from "lucide-react"
 
-import type { MessageView } from "@/engine/client.ts"
-import { MENU_ITEM, MENU_POPUP } from "@/shell/menu.ts"
+import type { MessageView, VelocityModelView } from "@/engine/client.ts"
+import { MENU_ITEM, MENU_LABEL, MENU_POPUP } from "@/shell/menu.ts"
 import { cn } from "cn"
 import { isFailure, messageText, type Translate } from "./panel.ts"
 
-/** A compact single-choice menu with a check on the current value. */
+interface Choice {
+  value: string
+  label: string
+}
+
+/**
+ * A compact single-choice menu with a check on the current value: the
+ * `choices`, or the `groups`, each under its label.
+ */
 export function ChoiceMenu({
   value,
-  choices,
+  choices = [],
+  groups = [],
   disabled,
   title,
   data,
   onChange,
 }: {
   value: string
-  choices: readonly { value: string; label: string }[]
+  choices?: readonly Choice[]
+  groups?: readonly { label: string; choices: readonly Choice[] }[]
   disabled: boolean
   title?: string
   data?: string
   onChange: (value: string) => void
 }) {
-  const label = choices.find((choice) => choice.value === value)?.label ?? value
+  const every = [...choices, ...groups.flatMap((group) => group.choices)]
+  const label = every.find((choice) => choice.value === value)?.label ?? value
+  const item = (choice: Choice) => (
+    <Menu.Item
+      key={choice.value}
+      data-choice-item={choice.value}
+      className={MENU_ITEM}
+      onClick={() => onChange(choice.value)}
+    >
+      <span className="flex w-3 justify-center">
+        {choice.value === value ? <CheckIcon className="size-3" /> : null}
+      </span>
+      {choice.label}
+    </Menu.Item>
+  )
   return (
     <Menu.Root>
       <Menu.Trigger
@@ -39,21 +63,17 @@ export function ChoiceMenu({
       </Menu.Trigger>
       <Menu.Portal>
         <Menu.Positioner className="z-50" align="start" sideOffset={2}>
-          <Menu.Popup className={MENU_POPUP}>
-            {choices.map((choice) => (
-              <Menu.Item
-                key={choice.value}
-                data-choice-item={choice.value}
-                className={MENU_ITEM}
-                onClick={() => onChange(choice.value)}
-              >
-                <span className="flex w-3 justify-center">
-                  {choice.value === value ? (
-                    <CheckIcon className="size-3" />
-                  ) : null}
-                </span>
-                {choice.label}
-              </Menu.Item>
+          <Menu.Popup
+            className={cn(MENU_POPUP, "max-h-[70vh] overflow-y-auto")}
+          >
+            {choices.map(item)}
+            {groups.map((group) => (
+              <Menu.Group key={group.label} data-choice-group={group.label}>
+                <Menu.GroupLabel className={MENU_LABEL}>
+                  {group.label}
+                </Menu.GroupLabel>
+                {group.choices.map(item)}
+              </Menu.Group>
             ))}
           </Menu.Popup>
         </Menu.Positioner>
@@ -70,11 +90,14 @@ export function ChoiceMenu({
 export function MessageLine({
   message,
   t,
+  models,
 }: {
   message: MessageView | null
   t: Translate
+  /** The engine's catalogue: notes name its models in the page's language. */
+  models?: readonly VelocityModelView[]
 }) {
-  const text = messageText(message, t)
+  const text = messageText(message, t, models)
   if (!message || text === null) {
     return null
   }

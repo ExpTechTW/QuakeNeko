@@ -4,11 +4,11 @@
 //! [`locate_with_model`] turns an [`Event`]'s picks into the locator's
 //! observations (stations from a [`StationIndex`], a-priori weights from the
 //! HYPO71 weight codes) and runs `qn_locate`; [`ModelRegistry::locate_event`]
-//! does the same with a model chosen by name. [`locate_chosen_or_global`] is
-//! the review desk's: the chosen model and a global one
-//! ([`locate_regional`]), the solution the picks fit better kept
-//! ([`pick_misfit`]) — or the global one alone when the event lies outside
-//! the chosen model's validity.
+//! does the same with a model chosen by name. [`locate_desk`] is the review
+//! desk's: the chosen model where its validity holds the event, up to two
+//! models of other regions whose validity does, and a global table
+//! ([`locate_regional`]), the solution the picks fit clearly better kept
+//! ([`pick_misfit`], [`desk_keep`]).
 //!
 //! [`rescan`] is gdms-eq's pipeline step (`pipeline.go`, `associate`): after
 //! a location, look at every station for an arrival near the time the
@@ -31,7 +31,7 @@ use qn_velocity::LayeredModel;
 use serde::{Deserialize, Serialize};
 
 use crate::autopick::StationCurves;
-use crate::error::Result;
+use crate::error::{PipelineError, Result};
 use crate::models::{ModelChoice, ModelRegistry, Validity};
 use crate::stations::{SITE_ELEV_M, SITE_RADIUS_KM, Sites, StationIndex, receiver_of};
 
@@ -242,7 +242,8 @@ pub const REGIONAL_DEPTH_CONTROL_KM: f64 = 100.0;
 pub const REGIONAL_FIXED_DEPTH_KM: f64 = 33.0;
 
 /// Locates `event` in a model for regional and distant earthquakes (a
-/// global table, [`locate_chosen_or_global`]): [`locate_with_model`] with
+/// global table, or another region's model, [`locate_desk`]):
+/// [`locate_with_model`] with
 /// the regional distance window
 /// ([`LocateConfig::regional_window`]) from `start` and from
 /// [`regional_start`], keeping the solution with the lower truncated
@@ -305,11 +306,19 @@ fn locate_from_starts(
 /// no more.
 pub const MISFIT_CAP_S: f64 = 3.0;
 
-/// [`locate_chosen_or_global`] keeps the global solution only when its
-/// misfit is below this fraction of the chosen model's: where the chosen
-/// (regional) model applies it is the better one, and a near tie must not
-/// flip the model from one locate to the next.
+/// [`locate_desk`] keeps the global solution only when its misfit is below
+/// this fraction of the regional result's (the chosen model's, or the other
+/// region's that replaced it): where a regional model applies it is the
+/// better one, and a near tie must not flip the model from one locate to
+/// the next.
 pub const GLOBAL_MISFIT_RATIO: f64 = 0.9;
+
+/// [`locate_desk`] keeps another region's solution in place of the chosen
+/// model's only when its misfit is below this fraction of the chosen one's:
+/// the user's choice stands unless another region's model fits clearly
+/// better, and a near tie must not flip the model from one locate to the
+/// next.
+pub const OTHER_REGION_MISFIT_RATIO: f64 = 0.9;
 
 /// How well `hypo` in `model` fits `obs`, s: `sqrt(mean(min(r², c²)))` over
 /// every observation with a non-zero a-priori weight and a finite time,
@@ -351,24 +360,123 @@ pub fn pick_misfit(
     (n > 0).then(|| (sum / n as f64).sqrt())
 }
 
-/// The review desk's location ([`locate_chosen_or_global`]): the solution
-/// kept and how well each model's fit the picks.
+/// Whose solution the review desk kept ([`locate_desk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// The chosen model's.
+    Chosen,
+    /// The model of another region at this index of [`DeskModels::others`].
+    Other(usize),
+    /// The global table's.
+    Global,
+}
+
+/// The regional result the review desk weighs the global table against
+/// ([`desk_keep`]), from each candidate's misfit ([`pick_misfit`]; `None`:
+/// not tried, or its locate failed): the chosen model's solution, unless
+/// the best of `others` (the lowest misfit, the first of equals) is below
+/// [`OTHER_REGION_MISFIT_RATIO`] times its misfit or the chosen model has
+/// none — then that best other. With its misfit; `None` when no regional
+/// candidate has a solution.
+pub fn regional_keep(chosen: Option<f64>, others: &[Option<f64>]) -> Option<(Kept, f64)> {
+    let best = others
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.map(|m| (i, m)))
+        .fold(None, |best: Option<(usize, f64)>, (i, m)| match best {
+            Some((_, b)) if b <= m => best,
+            _ => Some((i, m)),
+        });
+    match (chosen, best) {
+        (Some(c), Some((i, o))) if o < OTHER_REGION_MISFIT_RATIO * c => Some((Kept::Other(i), o)),
+        (Some(c), _) => Some((Kept::Chosen, c)),
+        (None, Some((i, o))) => Some((Kept::Other(i), o)),
+        (None, None) => None,
+    }
+}
+
+/// Which solution the review desk keeps, from each candidate's misfit
+/// ([`pick_misfit`]; `None`: not tried, or its locate failed): the regional
+/// result ([`regional_keep`]), unless the global table's misfit is below
+/// [`GLOBAL_MISFIT_RATIO`] times its own, or there is none. `None` when no
+/// candidate has a solution.
+pub fn desk_keep(chosen: Option<f64>, others: &[Option<f64>], global: Option<f64>) -> Option<Kept> {
+    match (regional_keep(chosen, others), global) {
+        (Some((_, r)), Some(g)) if g < GLOBAL_MISFIT_RATIO * r => Some(Kept::Global),
+        (Some((kept, _)), _) => Some(kept),
+        (None, Some(_)) => Some(Kept::Global),
+        (None, None) => None,
+    }
+}
+
+/// The models the review desk locates in ([`locate_desk`]).
+#[derive(Clone, Copy)]
+pub struct DeskModels<'a> {
+    /// The chosen model.
+    pub chosen: &'a dyn TravelTimeModel,
+    /// Where it holds; `None`: everywhere.
+    pub validity: Option<&'a Validity>,
+    /// Models of other regions whose validity holds the event
+    /// ([`crate::models::other_region_models`]); the caller checks it.
+    pub others: &'a [&'a dyn TravelTimeModel],
+    /// The global table.
+    pub global: &'a dyn TravelTimeModel,
+}
+
+/// The review desk's location ([`locate_desk`]): the solution kept, whose
+/// it is, and how well each candidate's fit the picks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeskLocation {
     /// The solution kept.
     pub origin: Origin,
-    /// `origin` is the global model's.
-    pub global: bool,
+    /// Whose solution `origin` is.
+    pub kept: Kept,
     /// The chosen model was no candidate: the event lies outside its
-    /// [`Validity`] ([`Validity::leaves`]), and only the global model was
-    /// tried.
+    /// [`Validity`] ([`Validity::leaves`]).
     pub outside: bool,
     /// The chosen model's solution's [`pick_misfit`], s; `None` when that
     /// locate failed or was not tried ([`Self::outside`]).
     pub chosen_misfit: Option<f64>,
-    /// The global model's solution's [`pick_misfit`], s; `None` when that
-    /// locate failed.
+    /// Each other region's model's solution's [`pick_misfit`], s, in the
+    /// order of [`DeskModels::others`]; `None` for a failed locate.
+    pub other_misfits: Vec<Option<f64>>,
+    /// The global table's solution's [`pick_misfit`], s; `None` when that
+    /// locate failed or was not tried.
     pub global_misfit: Option<f64>,
+}
+
+impl DeskLocation {
+    /// `origin`, the chosen model's, with nothing else tried.
+    pub fn chosen_only(origin: Origin) -> Self {
+        Self {
+            origin,
+            kept: Kept::Chosen,
+            outside: false,
+            chosen_misfit: None,
+            other_misfits: Vec::new(),
+            global_misfit: None,
+        }
+    }
+
+    /// Whether the global table's solution was kept.
+    pub fn global(&self) -> bool {
+        self.kept == Kept::Global
+    }
+
+    /// The kept solution's [`pick_misfit`], s.
+    pub fn kept_misfit(&self) -> Option<f64> {
+        match self.kept {
+            Kept::Chosen => self.chosen_misfit,
+            Kept::Other(i) => self.other_misfits.get(i).copied().flatten(),
+            Kept::Global => self.global_misfit,
+        }
+    }
+
+    /// The regional result the global table's solution was weighed
+    /// against ([`regional_keep`]), with its misfit, s.
+    pub fn regional(&self) -> Option<(Kept, f64)> {
+        regional_keep(self.chosen_misfit, &self.other_misfits)
+    }
 }
 
 /// The positions (latitude, longitude) of the stations `event`'s picks are
@@ -384,87 +492,107 @@ pub fn picked_positions(event: &Event, stations: &StationIndex) -> Vec<(f64, f64
         .collect()
 }
 
-/// The review desk's locate of `event`: the chosen model and a global one
-/// are the candidates, unless the event lies outside the chosen model's
-/// `validity` ([`Validity::leaves`] over [`picked_positions`] and `start`;
-/// `None`: the model holds everywhere) — a regional model is not applied
-/// where it does not describe the Earth, however well it fits — and then
-/// the global model alone is ([`locate_regional`]: a grid-search start, the
-/// regional distance window, an unresolvable depth held; its error when it
-/// fails).
+/// A scoped thread's result; its panic goes on.
+fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The review desk's locate of `event` in `models`, every candidate at
+/// once on a thread of its own:
 ///
-/// Both candidates are located at once, on two threads: the chosen model
-/// with [`locate_with_model`] from `start` (as the desk always has), the
-/// global table with [`locate_regional`]. Both solutions are scored on the
-/// same footing, [`pick_misfit`] over every pick of the event with a
-/// non-zero a-priori weight in that solution's own model, and the global
-/// one is kept only when its misfit is below [`GLOBAL_MISFIT_RATIO`] times
-/// the chosen one's — or when the chosen locate fails. Errors with the
-/// chosen locate's error when both fail.
-pub fn locate_chosen_or_global(
+/// - the chosen model, with [`locate_with_model`] from `start` (as the
+///   desk always has) — unless the event lies outside its validity
+///   ([`Validity::leaves`] over [`picked_positions`] and `start`; `None`:
+///   the model holds everywhere): a regional model is not applied where it
+///   does not describe the Earth, however well it fits;
+/// - each model of another region ([`DeskModels::others`]), with
+///   [`locate_regional`]: the event may lie anywhere relative to `start`
+///   (a solution in the chosen model, or a monitor's), so a grid-search
+///   start, the regional distance window, an unresolvable depth held;
+/// - the global table, with [`locate_regional`] too.
+///
+/// Every solution is scored on the same footing, [`pick_misfit`] over every
+/// pick of the event with a non-zero a-priori weight in that solution's
+/// own model, and [`desk_keep`] decides: another region's model replaces
+/// the chosen one only when its misfit is below
+/// [`OTHER_REGION_MISFIT_RATIO`] times the chosen one's (or the chosen
+/// model has no solution), the global table's replaces the regional result
+/// only when below [`GLOBAL_MISFIT_RATIO`] times its misfit (or there is
+/// none). When every locate fails, errors with the chosen model's error,
+/// or else the first other region's, or else the global table's.
+pub fn locate_desk(
     event: &Event,
     stations: &StationIndex,
-    chosen: &dyn TravelTimeModel,
-    validity: Option<&Validity>,
-    global: &dyn TravelTimeModel,
+    models: &DeskModels<'_>,
     cfg: &LocateConfig,
     start: Option<Hypocenter>,
 ) -> Result<DeskLocation> {
     let obs = observations(&event.picks, stations);
+    // A solution without a misfit (it cannot happen: a locate needs
+    // weighted picks) loses to any scored one.
     let score = |model: &dyn TravelTimeModel, origin: &Result<Origin>| {
         origin
             .as_ref()
             .ok()
-            .and_then(|o| pick_misfit(model, &obs, &o.hypo))
+            .map(|o| pick_misfit(model, &obs, &o.hypo).unwrap_or(f64::INFINITY))
     };
-    let outside = validity.is_some_and(|v| {
+    let outside = models.validity.is_some_and(|v| {
         v.leaves(
             &picked_positions(event, stations),
             start.map(|h| (h.lat, h.lon)),
         )
     });
-    if outside {
-        let origin = locate_regional(event, stations, global, cfg, start);
-        let global_misfit = score(global, &origin);
-        return Ok(DeskLocation {
-            origin: origin?,
-            global: true,
-            outside: true,
-            chosen_misfit: None,
-            global_misfit,
-        });
-    }
-    let (chosen_origin, global_origin) = std::thread::scope(|scope| {
-        let far = scope.spawn(|| locate_regional(event, stations, global, cfg, start));
-        let near = locate_with_model(event, stations, chosen, cfg, start);
-        let far = far
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (near, far)
+    let (chosen, others, global) = std::thread::scope(|scope| {
+        let global = scope.spawn(|| locate_regional(event, stations, models.global, cfg, start));
+        let others: Vec<_> = models
+            .others
+            .iter()
+            .map(|&model| scope.spawn(move || locate_regional(event, stations, model, cfg, start)))
+            .collect();
+        let chosen =
+            (!outside).then(|| locate_with_model(event, stations, models.chosen, cfg, start));
+        let others: Vec<Result<Origin>> = others.into_iter().map(joined).collect();
+        (chosen, others, joined(global))
     });
-    let chosen_misfit = score(chosen, &chosen_origin);
-    let global_misfit = score(global, &global_origin);
-    let prefer_global = match (chosen_misfit, global_misfit) {
-        (Some(c), Some(g)) => g < GLOBAL_MISFIT_RATIO * c,
-        _ => false,
-    };
-    let (origin, global) = match (chosen_origin, global_origin) {
-        (Ok(c), Ok(g)) => {
-            if prefer_global {
-                (g, true)
-            } else {
-                (c, false)
-            }
+    let chosen_misfit = chosen.as_ref().and_then(|o| score(models.chosen, o));
+    let other_misfits: Vec<Option<f64>> = models
+        .others
+        .iter()
+        .zip(&others)
+        .map(|(&model, origin)| score(model, origin))
+        .collect();
+    let global_misfit = score(models.global, &global);
+    let kept = desk_keep(chosen_misfit, &other_misfits, global_misfit);
+    let origin = match kept {
+        Some(Kept::Chosen) => chosen.and_then(Result::ok),
+        Some(Kept::Other(i)) => others.into_iter().nth(i).and_then(Result::ok),
+        Some(Kept::Global) => global.ok(),
+        None => {
+            return Err(match chosen {
+                Some(Err(e)) => e,
+                _ => match others.into_iter().find_map(Result::err) {
+                    Some(e) => e,
+                    None => match global {
+                        Err(e) => e,
+                        Ok(_) => PipelineError::InvalidInput("no model located the event".into()),
+                    },
+                },
+            });
         }
-        (Ok(c), Err(_)) => (c, false),
-        (Err(_), Ok(g)) => (g, true),
-        (Err(e), Err(_)) => return Err(e),
+    };
+    let (Some(origin), Some(kept)) = (origin, kept) else {
+        return Err(PipelineError::InvalidInput(
+            "the kept solution is missing".into(),
+        ));
     };
     Ok(DeskLocation {
         origin,
-        global,
-        outside: false,
+        kept,
+        outside,
         chosen_misfit,
+        other_misfits,
         global_misfit,
     })
 }
@@ -1455,14 +1583,13 @@ mod tests {
         let (truth, idx, event) = taiwan_net(&chosen, &chosen, &[]);
         let cfg = LocateConfig::default();
         let tw = taiwan_validity();
-        let d =
-            locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &ak135, &cfg, None).unwrap();
+        let d = locate_desk(&event, &idx, &desk(&chosen, Some(&tw), &ak135), &cfg, None).unwrap();
         let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
         eprintln!(
             "taiwan: chosen {c:.3} s, global {g:.3} s, {:?}",
             d.origin.hypo
         );
-        assert!(!d.global && !d.outside);
+        assert!(!d.global() && !d.outside);
         assert_eq!(d.origin.velocity_model, chosen.name());
         assert!(off_km(&d.origin.hypo, &truth) < 2.0, "{:?}", d.origin.hypo);
         // The kept solution is the chosen model's own.
@@ -1480,13 +1607,13 @@ mod tests {
         let ak135 = global_table("ak135");
         let (truth, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
         let cfg = LocateConfig::default();
-        let d = locate_chosen_or_global(&event, &idx, &chosen, None, &ak135, &cfg, None).unwrap();
+        let d = locate_desk(&event, &idx, &desk(&chosen, None, &ak135), &cfg, None).unwrap();
         let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
         eprintln!(
             "outside: chosen {c:.3} s, global {g:.3} s, {:?}",
             d.origin.hypo
         );
-        assert!(d.global && !d.outside);
+        assert!(d.global() && !d.outside);
         assert!(g < GLOBAL_MISFIT_RATIO * c, "{g} vs {c}");
         assert_eq!(d.origin.velocity_model, "AK135");
         assert!(off_km(&d.origin.hypo, &truth) < 3.0, "{:?}", d.origin.hypo);
@@ -1509,9 +1636,8 @@ mod tests {
         // Hokkaido's stations: every one outside the box.
         let (truth, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
         assert!(tw.leaves(&picked_positions(&event, &idx), None));
-        let d =
-            locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &ak135, &cfg, None).unwrap();
-        assert!(d.global && d.outside, "{d:?}");
+        let d = locate_desk(&event, &idx, &desk(&chosen, Some(&tw), &ak135), &cfg, None).unwrap();
+        assert!(d.global() && d.outside, "{d:?}");
         assert_eq!(d.chosen_misfit, None);
         let own = locate_regional(&event, &idx, &ak135, &cfg, None).unwrap();
         assert_eq!(d.origin, own);
@@ -1528,26 +1654,36 @@ mod tests {
             lon: 140.0,
             depth_km: 10.0,
         };
-        let d = locate_chosen_or_global(
+        let d = locate_desk(
             &event,
             &idx,
-            &chosen,
-            Some(&tw),
-            &ak135,
+            &desk(&chosen, Some(&tw), &ak135),
             &cfg,
             Some(far_start),
         )
         .unwrap();
-        assert!(d.global && d.outside);
+        assert!(d.global() && d.outside);
         // The same start without a box: both are candidates again.
-        let d = locate_chosen_or_global(&event, &idx, &chosen, None, &ak135, &cfg, Some(far_start))
-            .unwrap();
+        let d = locate_desk(
+            &event,
+            &idx,
+            &desk(&chosen, None, &ak135),
+            &cfg,
+            Some(far_start),
+        )
+        .unwrap();
         assert!(!d.outside && d.chosen_misfit.is_some());
         // Outside, a global model that cannot locate is the error.
         let (_, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
         assert!(
-            locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &Nothing, &cfg, None)
-                .is_err()
+            locate_desk(
+                &event,
+                &idx,
+                &desk(&chosen, Some(&tw), &Nothing),
+                &cfg,
+                None
+            )
+            .is_err()
         );
     }
 
@@ -1581,15 +1717,15 @@ mod tests {
         assert_eq!(beyond.count(), 3);
         for k in 1..=far.len() {
             let (truth, idx, event) = taiwan_net(&chosen, &ak135, &far[..k]);
-            let d = locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &ak135, &cfg, None)
-                .unwrap();
+            let d =
+                locate_desk(&event, &idx, &desk(&chosen, Some(&tw), &ak135), &cfg, None).unwrap();
             assert!(!d.outside);
             let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
             let what = format!(
                 "{k} distant: chosen {c:.3} s, AK135 {g:.3} s, {:?}",
                 d.origin.hypo
             );
-            assert_eq!(d.global, k >= 3, "{what}");
+            assert_eq!(d.global(), k >= 3, "{what}");
             assert!(
                 (c - [0.372, 0.537, 0.685, 0.742, 0.861, 0.953][k - 1]).abs() < 0.01,
                 "{what}"
@@ -1616,12 +1752,212 @@ mod tests {
         let cfg = LocateConfig::default();
         let tw = Some(taiwan_validity());
         let tw = tw.as_ref();
-        let d = locate_chosen_or_global(&event, &idx, &Nothing, tw, &ak135, &cfg, None).unwrap();
-        assert!(d.global && !d.outside);
+        let d = locate_desk(&event, &idx, &desk(&Nothing, tw, &ak135), &cfg, None).unwrap();
+        assert!(d.global() && !d.outside);
         assert!(d.chosen_misfit.is_none() && d.global_misfit.is_some());
         assert_eq!(d.origin.velocity_model, "AK135");
-        let d = locate_chosen_or_global(&event, &idx, &chosen, tw, &Nothing, &cfg, None).unwrap();
-        assert!(!d.global && d.chosen_misfit.is_some() && d.global_misfit.is_none());
-        assert!(locate_chosen_or_global(&event, &idx, &Nothing, tw, &Nothing, &cfg, None).is_err());
+        let d = locate_desk(&event, &idx, &desk(&chosen, tw, &Nothing), &cfg, None).unwrap();
+        assert!(!d.global() && d.chosen_misfit.is_some() && d.global_misfit.is_none());
+        assert!(locate_desk(&event, &idx, &desk(&Nothing, tw, &Nothing), &cfg, None).is_err());
+    }
+
+    /// The desk's models without other regions.
+    fn desk<'a>(
+        chosen: &'a dyn TravelTimeModel,
+        validity: Option<&'a Validity>,
+        global: &'a dyn TravelTimeModel,
+    ) -> DeskModels<'a> {
+        DeskModels {
+            chosen,
+            validity,
+            others: &[],
+            global,
+        }
+    }
+
+    /// Which solution the desk keeps, from the misfits alone: another
+    /// region's replaces the chosen one only below 90 % of its misfit (or
+    /// when the chosen one has none: outside its validity, or failed), the
+    /// best other first; the global table's replaces the regional result
+    /// only below 90 % of that.
+    #[test]
+    fn desk_keep_weighs_other_regions_then_the_global_table() {
+        use Kept::{Chosen, Global, Other};
+        // Another region's model better by more than 10 %: it wins.
+        assert_eq!(desk_keep(Some(1.0), &[Some(0.85)], None), Some(Other(0)));
+        assert_eq!(
+            regional_keep(Some(1.0), &[Some(0.85)]),
+            Some((Other(0), 0.85))
+        );
+        // Within 10 % (or exactly 90 %): the chosen model stays.
+        assert_eq!(desk_keep(Some(1.0), &[Some(0.95)], None), Some(Chosen));
+        assert_eq!(desk_keep(Some(1.0), &[Some(0.9)], None), Some(Chosen));
+        assert_eq!(desk_keep(Some(1.0), &[Some(1.4)], Some(1.2)), Some(Chosen));
+        // The best of the others is the one weighed; equals: the first.
+        assert_eq!(
+            desk_keep(Some(1.0), &[Some(0.88), Some(0.5), None], None),
+            Some(Other(1))
+        );
+        assert_eq!(
+            desk_keep(Some(1.0), &[Some(0.5), Some(0.5)], None),
+            Some(Other(0))
+        );
+        // The chosen model outside its validity (or failed): the best valid
+        // other region's model, however close the two are.
+        assert_eq!(
+            desk_keep(None, &[Some(2.0), Some(1.5)], None),
+            Some(Other(1))
+        );
+        assert_eq!(
+            desk_keep(None, &[None, Some(3.0)], Some(2.8)),
+            Some(Other(1))
+        );
+        assert_eq!(
+            regional_keep(None, &[Some(2.0), Some(1.5)]),
+            Some((Other(1), 1.5))
+        );
+        // The global table better than the best regional result by more
+        // than 10 %: global; within: the regional result.
+        assert_eq!(desk_keep(Some(1.0), &[Some(0.8)], Some(0.71)), Some(Global));
+        assert_eq!(
+            desk_keep(Some(1.0), &[Some(0.8)], Some(0.73)),
+            Some(Other(0))
+        );
+        assert_eq!(desk_keep(Some(1.0), &[], Some(0.89)), Some(Global));
+        assert_eq!(desk_keep(Some(1.0), &[], Some(0.9)), Some(Chosen));
+        assert_eq!(desk_keep(None, &[Some(1.0)], Some(0.89)), Some(Global));
+        // No regional result: the global table; nothing at all: none.
+        assert_eq!(desk_keep(None, &[None], Some(5.0)), Some(Global));
+        assert_eq!(desk_keep(None, &[], None), None);
+        assert_eq!(desk_keep(None, &[None, None], None), None);
+        assert_eq!(regional_keep(None, &[]), None);
+        // An unscored solution loses to any scored one.
+        let lost = f64::INFINITY;
+        assert_eq!(desk_keep(Some(lost), &[Some(9.0)], None), Some(Other(0)));
+        assert_eq!(desk_keep(Some(lost), &[], Some(9.0)), Some(Global));
+        assert_eq!(desk_keep(Some(lost), &[Some(lost)], None), Some(Chosen));
+    }
+
+    /// [`regional_net`]'s event read in JMA2001 (the stations east of
+    /// Hokkaido, all inside JMA2001's box): with the chosen Taiwan model
+    /// outside its validity, JMA2001 — another region's model — is the
+    /// regional result, and AK135 does not fit those picks 10 % better.
+    /// Without a box the chosen Taiwan 1-D model is a candidate, and
+    /// JMA2001's solution fits far better: it replaces it.
+    #[test]
+    fn another_regions_model_replaces_the_chosen_one() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table("ak135");
+        let jma = bundled("jma2001").load_table(&velocity_dir()).unwrap();
+        let (truth, idx, event) = regional_net(&jma, 40.0, (150.0, 700.0), |_| 0.0);
+        let positions = picked_positions(&event, &idx);
+        let jma_box = Validity::of_box(bundled("jma2001").validity().unwrap());
+        assert!(!jma_box.leaves(&positions, None));
+        let tw = taiwan_validity();
+        let cfg = LocateConfig::default();
+        let others: [&dyn TravelTimeModel; 1] = [&jma];
+        let models = DeskModels {
+            chosen: &chosen,
+            validity: Some(&tw),
+            others: &others,
+            global: &ak135,
+        };
+        let d = locate_desk(&event, &idx, &models, &cfg, None).unwrap();
+        let (o, g) = (d.other_misfits[0].unwrap(), d.global_misfit.unwrap());
+        eprintln!(
+            "JMA2001 picks: JMA2001 {o:.3} s, AK135 {g:.3} s, {:?}",
+            d.origin.hypo
+        );
+        assert!(d.outside && d.chosen_misfit.is_none());
+        assert_eq!(d.kept, Kept::Other(0));
+        assert_eq!(d.kept_misfit(), Some(o));
+        assert_eq!(d.regional(), Some((Kept::Other(0), o)));
+        assert!(g >= GLOBAL_MISFIT_RATIO * o, "{g} vs {o}");
+        assert_eq!(d.origin.velocity_model, "JMA2001");
+        assert!(off_km(&d.origin.hypo, &truth) < 3.0, "{:?}", d.origin.hypo);
+        // The other region's solution is its regional locate's own.
+        let own = locate_regional(&event, &idx, &jma, &cfg, None).unwrap();
+        assert_eq!(d.origin, own);
+        assert!(d.origin.depth_fixed, "150 km from the nearest station");
+
+        // The chosen model without a box: a candidate, beaten by > 10 %.
+        let d = locate_desk(
+            &event,
+            &idx,
+            &DeskModels {
+                validity: None,
+                ..models
+            },
+            &cfg,
+            None,
+        )
+        .unwrap();
+        let (c, o) = (d.chosen_misfit.unwrap(), d.other_misfits[0].unwrap());
+        assert!(!d.outside);
+        assert_eq!(d.kept, Kept::Other(0), "chosen {c} s, JMA2001 {o} s");
+        assert!(o < OTHER_REGION_MISFIT_RATIO * c, "{o} vs {c}");
+        assert_eq!(d.origin, own);
+    }
+
+    /// A Taiwan event with a poorer model of another region beside the
+    /// chosen one keeps the chosen model's solution and reports both
+    /// misfits; an other region's failed locate is recorded as such, and
+    /// takes over when the chosen one fails.
+    #[test]
+    fn the_chosen_model_stays_unless_another_region_fits_clearly_better() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table("ak135");
+        let swarm = bundled("swarm_default")
+            .load_layered(&velocity_dir())
+            .unwrap();
+        let (truth, idx, event) = taiwan_net(&chosen, &chosen, &[]);
+        let tw = taiwan_validity();
+        let cfg = LocateConfig::default();
+        let others: [&dyn TravelTimeModel; 2] = [&swarm, &Nothing];
+        let models = DeskModels {
+            chosen: &chosen,
+            validity: Some(&tw),
+            others: &others,
+            global: &ak135,
+        };
+        let d = locate_desk(&event, &idx, &models, &cfg, None).unwrap();
+        let (c, o) = (d.chosen_misfit.unwrap(), d.other_misfits[0].unwrap());
+        eprintln!("taiwan: chosen {c:.3} s, Swarm default {o:.3} s");
+        assert_eq!(d.kept, Kept::Chosen);
+        assert_eq!(d.other_misfits.len(), 2);
+        assert_eq!(d.other_misfits[1], None);
+        assert!(o >= OTHER_REGION_MISFIT_RATIO * c, "{o} vs {c}");
+        assert_eq!(
+            d.origin,
+            locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap()
+        );
+        assert!(off_km(&d.origin.hypo, &truth) < 2.0);
+        // The chosen model fails: the best other region's model it is.
+        let d = locate_desk(
+            &event,
+            &idx,
+            &DeskModels {
+                chosen: &Nothing,
+                ..models
+            },
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert!(!d.outside && d.chosen_misfit.is_none());
+        assert!(
+            matches!(d.kept, Kept::Other(0) | Kept::Global),
+            "{:?}",
+            d.kept
+        );
+        // Every model fails: an error.
+        let nothing: [&dyn TravelTimeModel; 1] = [&Nothing];
+        let none = DeskModels {
+            chosen: &Nothing,
+            validity: Some(&tw),
+            others: &nothing,
+            global: &Nothing,
+        };
+        assert!(locate_desk(&event, &idx, &none, &cfg, None).is_err());
     }
 }

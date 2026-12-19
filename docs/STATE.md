@@ -889,6 +889,7 @@ interface ConfigView {
   stations: { history_selection: string[]; picker_mode: "map" | "list"; favourites: string[] }
   monitor: MonitorSettings                                 // what the engine accepted
   locate: { method: string; model: string; station_terms: boolean }
+  velocity_models: VelocityModelView[]                     // the travel-time catalogue (id, name, scope, region, kind, locatable, station_terms), the model menu
   display: DisplaySettings
   channel_prefs: Record<string, ChannelPrefs>
   map: MapSettings

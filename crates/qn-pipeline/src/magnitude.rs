@@ -159,6 +159,22 @@ pub fn located_globally(origin: &Origin) -> bool {
         .is_some_and(|m| m.scope() == qn_velocity::Scope::Global)
 }
 
+/// The bundled regional model `origin` was located in: the one its
+/// `velocity_model` names, with or without station terms
+/// ([`qn_velocity::terms::NAME_SUFFIX`]) — the chosen model, or another
+/// region's the review desk kept in its place. Its magnitudes take the
+/// windows within [`REGIONAL_TT_MAX_KM`] from that model's 1-D model
+/// ([`crate::models::ModelRegistry::resolve_1d_of`]) instead of the default
+/// 1-D. `None` for a global table, Swarm's default model, a custom model or
+/// no name.
+pub fn located_regionally(origin: &Origin) -> Option<qn_velocity::BundledModel> {
+    let name = &origin.velocity_model;
+    let name = name
+        .strip_suffix(qn_velocity::terms::NAME_SUFFIX)
+        .unwrap_or(name);
+    qn_velocity::BundledModel::from_name(name).filter(|m| m.scope() == qn_velocity::Scope::Regional)
+}
+
 /// Filters out traces with a basic waveform QC fault (per-channel or when all
 /// vertical channels on a station have one): `traces` themselves when none
 /// did. A channel recording a distant earthquake's long-period waves
@@ -664,6 +680,30 @@ mod tests {
         assert!(!located("TW-PS-H14 3-D"));
         assert!(!located("my custom model"));
         assert!(!located(""));
+    }
+
+    /// The regional model an origin names, station terms or not; none for
+    /// a global table, Swarm's default, a custom model or no name.
+    #[test]
+    fn origins_located_in_a_regional_model() {
+        let located = |name: &str| {
+            located_regionally(&Origin {
+                velocity_model: name.into(),
+                ..Default::default()
+            })
+            .map(qn_velocity::BundledModel::id)
+        };
+        assert_eq!(located("JMA2001"), Some("jma2001"));
+        assert_eq!(located("JMA2020A"), Some("jma2020a"));
+        assert_eq!(located("Taiwan 1-D + station terms"), Some("taiwan_1d"));
+        assert_eq!(located("Taiwan H14 1-D"), Some("taiwan_h14_1d"));
+        assert_eq!(located("TW-PS-H14 3-D + station terms"), Some("tw_ps_h14"));
+        assert_eq!(located("NEIC WUS"), Some("neic_wus"));
+        assert_eq!(located("AK135"), None);
+        assert_eq!(located("IASP91"), None);
+        assert_eq!(located("Swarm default"), None);
+        assert_eq!(located("my custom model"), None);
+        assert_eq!(located(""), None);
     }
 
     /// The Taiwan box of the association grid, edges included.

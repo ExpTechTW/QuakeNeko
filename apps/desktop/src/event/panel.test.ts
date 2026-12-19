@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  BUNDLED_VELOCITY_MODELS,
   emptyEventView,
   type EventView,
   type MagnitudeDiagnosticView,
@@ -10,11 +11,13 @@ import { translate } from "@/i18n/index.ts"
 import {
   arrivalRows,
   autoPickCommand,
+  buildsTables,
   disabledReason,
   hasStationTerms,
   headerChip,
   isFailure,
   isManual,
+  localModelName,
   magnitudeDeepSource,
   magnitudeDiagnosticText,
   magnitudeNotes,
@@ -23,8 +26,10 @@ import {
   magnitudeValueText,
   magnitudeValueTip,
   messagePlace,
-  modelChoices,
+  messageText,
+  modelGroups,
   modelLabel,
+  modelName,
   nextPolarity,
   nextWeight,
   originSummary,
@@ -528,6 +533,9 @@ describe("messages", () => {
     expect(messagePlace("event.global_model", "picks")).toBe("locate")
     expect(messagePlace("event.global_model_only", "picks")).toBe("locate")
     expect(messagePlace("event.global_model_outside", "picks")).toBe("locate")
+    expect(messagePlace("event.other_model", "picks")).toBe("locate")
+    expect(messagePlace("event.other_model_only", "picks")).toBe("locate")
+    expect(messagePlace("event.other_model_outside", "picks")).toBe("locate")
     expect(messagePlace("event.no_magnitude", "picks")).toBe("magnitude")
     expect(messagePlace("event.no_such_event", "picks")).toBe("events")
     expect(messagePlace("event.no_such_pick", "locate")).toBe("picks")
@@ -740,22 +748,266 @@ describe("auto-pick command", () => {
   })
 })
 
-it("names the velocity models through their locale keys", () => {
+describe("the velocity-model menu", () => {
   const named = (key: string) => `<${key}>`
-  expect(modelChoices(named)).toEqual([
-    { value: "taiwan_h14_1d", label: "<event.model_taiwan_h14_1d>" },
-    { value: "taiwan_1d", label: "<event.model_taiwan_1d>" },
-    { value: "swarm_default", label: "<event.model_swarm_default>" },
-    { value: "tw_ps_h14", label: "<event.model_tw_ps_h14>" },
-  ])
-  expect(modelLabel("tw_ps_h14", named)).toBe("<event.model_tw_ps_h14>")
-  // A model the page does not know keeps its id.
-  expect(modelLabel("iasp91", named)).toBe("iasp91")
+  const models = BUNDLED_VELOCITY_MODELS
+
+  it("groups the engine's locatable models by region, in catalogue order", () => {
+    // Without a name in the page's language, the catalogue's.
+    const bare = (key: string) =>
+      key.startsWith("velocity.model.") ? key : named(key)
+    expect(modelGroups(models, bare)).toEqual([
+      {
+        label: "<event.region_taiwan>",
+        choices: [
+          { value: "taiwan_1d", label: "Taiwan 1-D" },
+          { value: "taiwan_h14_1d", label: "Taiwan H14 1-D" },
+          { value: "tw_ps_h14", label: "TW-PS-H14 3-D" },
+        ],
+      },
+      {
+        label: "<event.region_japan>",
+        choices: [
+          { value: "jma2001", label: "JMA2001" },
+          { value: "jma2020a", label: "JMA2020A" },
+          { value: "jma2020b", label: "JMA2020B" },
+          { value: "jma2020c", label: "JMA2020C" },
+        ],
+      },
+      {
+        label: "<event.region_usa>",
+        choices: [
+          { value: "neic_wus", label: "NEIC WUS" },
+          { value: "neic_cus", label: "NEIC CUS" },
+          { value: "neic_ogs", label: "NEIC OGS" },
+          { value: "scsn_hk", label: "SCSN Hadley-Kanamori" },
+        ],
+      },
+      {
+        label: "<event.region_italy>",
+        choices: [{ value: "neic_cia", label: "NEIC CIA" }],
+      },
+      {
+        label: "<event.region_india>",
+        choices: [
+          { value: "ncs_india", label: "NCS India" },
+          { value: "ncs_delhi", label: "NCS Delhi" },
+          { value: "ncs_chamoli", label: "NCS Chamoli" },
+        ],
+      },
+      {
+        label: "<event.region_generic>",
+        choices: [{ value: "swarm_default", label: "Swarm default" }],
+      },
+    ])
+    // The region and model names in the page's language.
+    const twGroups = modelGroups(models, (key) => translate("zh-TW", key))
+    expect(twGroups.map((g) => g.label)).toEqual([
+      "台灣",
+      "日本",
+      "美國",
+      "義大利",
+      "印度",
+      "通用",
+    ])
+    expect(twGroups[0]!.choices.map((c) => c.label)).toEqual([
+      "台灣 1-D",
+      "台灣 H14 1-D",
+      "TW-PS-H14 3-D",
+    ])
+    expect(twGroups[1]!.choices.map((c) => c.label)).toEqual([
+      "JMA2001",
+      "JMA2020A 東北太平洋外海",
+      "JMA2020B 東北外緣隆起",
+      "JMA2020C 南海海槽",
+    ])
+    expect(twGroups[5]!.choices).toEqual([
+      { value: "swarm_default", label: "Swarm 預設" },
+    ])
+    expect(
+      modelGroups(models, (key) => translate("ja", key))[0]!.choices[1]
+    ).toEqual({ value: "taiwan_h14_1d", label: "台湾 H14 1-D" })
+    expect(
+      modelGroups(models, (key) => translate("en", key)).map((g) => g.label)
+    ).toEqual(["Taiwan", "Japan", "USA", "Italy", "India", "Generic"])
+    // A region the page does not know keeps the catalogue's word; nothing
+    // listed, no menu.
+    const extra = {
+      ...models[2]!,
+      id: "nz_1d",
+      name: "NZ 1-D",
+      region: "new_zealand",
+    }
+    expect(modelGroups([extra], bare)).toEqual([
+      { label: "new_zealand", choices: [{ value: "nz_1d", label: "NZ 1-D" }] },
+    ])
+    expect(modelGroups([], named)).toEqual([])
+  })
+
+  it("every bundled model has a name in every language", () => {
+    for (const locale of ["zh-TW", "zh-CN", "en", "ja"] as const) {
+      const t = (key: string) => translate(locale, key)
+      for (const model of models) {
+        const key = `velocity.model.${model.id}`
+        expect(translate(locale, key), `${locale} ${model.id}`).not.toBe(key)
+        expect(modelName(model, t)).toBe(translate(locale, key))
+      }
+    }
+    // A model the page has no name for: the engine's.
+    expect(modelName({ id: "nz_1d", name: "NZ 1-D" }, named)).toBe(
+      "<velocity.model.nz_1d>"
+    )
+    const en = (key: string) => translate("en", key)
+    expect(modelName({ id: "nz_1d", name: "NZ 1-D" }, en)).toBe("NZ 1-D")
+  })
+
+  it("names an origin's model with its region, the global tables included", () => {
+    expect(modelLabel("JMA2001", models, named)).toBe("<event.model_in_region>")
+    const en = (key: string) => translate("en", key)
+    const tw = (key: string) => translate("zh-TW", key)
+    expect(modelLabel("JMA2001", models, en)).toBe("JMA2001 (Japan)")
+    expect(modelLabel("JMA2020C", models, tw)).toBe("JMA2020C 南海海槽（日本）")
+    expect(modelLabel("AK135", models, en)).toBe("AK135 (Global)")
+    expect(modelLabel("AK135", models, tw)).toBe("AK135（全球）")
+    expect(modelLabel("Taiwan H14 1-D + station terms", models, tw)).toBe(
+      "台灣 H14 1-D + 測站校正（台灣）"
+    )
+    expect(modelLabel("Taiwan H14 1-D + station terms", models, en)).toBe(
+      "Taiwan H14 1-D + station terms (Taiwan)"
+    )
+    expect(localModelName("Taiwan 1-D", models, tw)).toBe("台灣 1-D")
+    expect(localModelName("PREM + station terms", models, tw)).toBe(
+      "PREM + station terms"
+    )
+    // An origin naming its model by id shows the model's name.
+    expect(modelLabel("tw_ps_h14", models, en)).toBe("TW-PS-H14 3-D (Taiwan)")
+    expect(modelLabel("taiwan_h14_1d", models, tw)).toBe("台灣 H14 1-D（台灣）")
+    // A model the catalogue does not know keeps its name.
+    expect(modelLabel("PREM", models, en)).toBe("PREM")
+    expect(modelLabel("JMA2001", [], en)).toBe("JMA2001")
+  })
+
+  it("offers station terms and 3-D tables only for models that have them", () => {
+    expect(hasStationTerms("taiwan_h14_1d", models)).toBe(true)
+    expect(hasStationTerms("tw_ps_h14", models)).toBe(true)
+    expect(hasStationTerms("taiwan_1d", models)).toBe(true)
+    expect(hasStationTerms("swarm_default", models)).toBe(false)
+    expect(hasStationTerms("jma2001", models)).toBe(false)
+    expect(hasStationTerms("nope", models)).toBe(false)
+    expect(buildsTables("tw_ps_h14", models)).toBe(true)
+    expect(buildsTables("taiwan_h14_1d", models)).toBe(false)
+    expect(buildsTables("jma2001", models)).toBe(false)
+    expect(buildsTables("tw_ps_h14", [])).toBe(false)
+  })
 })
 
-it("offers station terms only for models that have them", () => {
-  expect(hasStationTerms("taiwan_h14_1d")).toBe(true)
-  expect(hasStationTerms("tw_ps_h14")).toBe(true)
-  expect(hasStationTerms("taiwan_1d")).toBe(false)
-  expect(hasStationTerms("swarm_default")).toBe(false)
+describe("the note when the engine used another model", () => {
+  const note = (key: string, args: Record<string, string>) => ({ key, args })
+  const chosen = "Taiwan H14 1-D + station terms"
+  const models = BUNDLED_VELOCITY_MODELS
+
+  it("says which model was used and why, in every language", () => {
+    const en = (key: string) => translate("en", key)
+    const tw = (key: string) => translate("zh-TW", key)
+    const better = note("event.other_model", {
+      model: "JMA2001",
+      misfit: "0.43",
+      chosen_model: chosen,
+      chosen_misfit: "3.21",
+    })
+    expect(messageText(better, en)).toBe(
+      "Located in JMA2001, another region's model, which fits the picks better: misfit 0.43 s (Taiwan H14 1-D + station terms 3.21 s)"
+    )
+    expect(messageText(better, tw)).toBe(
+      "改以其他地區的模型 JMA2001 定位，它更符合這些挑選：誤差 0.43 s（Taiwan H14 1-D + station terms 3.21 s）"
+    )
+    // With the engine's catalogue, the models' names in the page's language.
+    expect(messageText(better, tw, models)).toBe(
+      "改以其他地區的模型 JMA2001 定位，它更符合這些挑選：誤差 0.43 s（台灣 H14 1-D + 測站校正 3.21 s）"
+    )
+    expect(
+      messageText(
+        note("event.other_model", {
+          model: "JMA2020C",
+          misfit: "0.43",
+          chosen_model: "Taiwan 1-D",
+          chosen_misfit: "3.21",
+        }),
+        (key) => translate("ja", key),
+        models
+      )
+    ).toContain("JMA2020C 南海トラフ")
+    // A message that is not such a note keeps its arguments.
+    expect(
+      messageText(
+        note("event.unknown_model", { name: "Taiwan 1-D" }),
+        en,
+        models
+      )
+    ).toBe("Unknown velocity model: Taiwan 1-D")
+    const outside = note("event.other_model_outside", {
+      model: "JMA2001",
+      misfit: "0.43",
+      chosen_model: chosen,
+    })
+    expect(messageText(outside, en)).toBe(
+      "The stations lie outside the area of Taiwan H14 1-D + station terms; located in JMA2001, the model of their region (misfit 0.43 s)"
+    )
+    const global = note("event.global_model", {
+      model: "AK135",
+      misfit: "0.84",
+      chosen_model: chosen,
+      regional: "JMA2001",
+      regional_misfit: "1.20",
+    })
+    expect(messageText(global, en)).toBe(
+      "Located in the global table AK135, which fits the picks better: misfit 0.84 s (JMA2001 1.20 s)"
+    )
+    expect(messageText(global, tw)).toBe(
+      "改以全球走時表 AK135 定位，它更符合這些挑選：誤差 0.84 s（JMA2001 1.20 s）"
+    )
+    expect(
+      messageText(
+        note("event.global_model", {
+          ...global.args,
+          regional: "Taiwan H14 1-D + station terms",
+        }),
+        tw,
+        models
+      )
+    ).toBe(
+      "改以全球走時表 AK135 定位，它更符合這些挑選：誤差 0.84 s（台灣 H14 1-D + 測站校正 1.20 s）"
+    )
+    const outsideTw = messageText(outside, tw, models)
+    expect(outsideTw).toContain("台灣 H14 1-D + 測站校正")
+    expect(outsideTw).not.toContain("Taiwan")
+    // Every placeholder filled in every language.
+    for (const locale of ["zh-TW", "zh-CN", "en", "ja"] as const) {
+      for (const message of [
+        better,
+        outside,
+        global,
+        note("event.other_model_only", {
+          model: "JMA2001",
+          misfit: "0.43",
+          chosen_model: chosen,
+        }),
+        note("event.global_model_only", {
+          model: "AK135",
+          misfit: "0.84",
+          chosen_model: chosen,
+        }),
+        note("event.global_model_outside", {
+          model: "AK135",
+          misfit: "0.84",
+          chosen_model: chosen,
+        }),
+      ]) {
+        const text = messageText(message, (key) => translate(locale, key))
+        expect(text, `${locale} ${message.key}`).not.toMatch(/[{}]/)
+        expect(text).toContain(message.args.model)
+        expect(text).toContain(message.args.misfit)
+      }
+    }
+  })
 })
