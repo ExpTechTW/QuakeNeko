@@ -292,11 +292,29 @@ async function settledLocate(page: Page, expected: EventCommand) {
 /**
  * Stops the page clock where it is: timers, the automatic locate's and its
  * countdown's included, run only with `page.clock.runFor`.
+ *
+ * The installed clock keeps running until it is paused, and `pauseAt`
+ * refuses a time it has already passed, so it aims a few milliseconds
+ * ahead of the page's clock and reads the clock again when the round trip
+ * took longer than that.
  */
 async function pauseClock(page: Page) {
-  const now = await page.evaluate(() => Date.now())
-  await page.clock.pauseAt(now + 1)
+  for (let attempt = 1; ; attempt += 1) {
+    const now = await page.evaluate(() => Date.now())
+    try {
+      await page.clock.pauseAt(now + PAUSE_AHEAD_MS)
+      return
+    } catch (error) {
+      const passed = String(error).includes("Cannot fast-forward to the past")
+      if (!passed || attempt >= PAUSE_ATTEMPTS) throw error
+    }
+  }
 }
+
+/** How far ahead of the page's clock {@link pauseClock} pauses it. */
+const PAUSE_AHEAD_MS = 5
+/** How often {@link pauseClock} tries before it gives up. */
+const PAUSE_ATTEMPTS = 5
 
 async function menuItem(page: Page, id: string): Promise<Locator> {
   const popup = page.locator("[data-event-menu-popup]")
