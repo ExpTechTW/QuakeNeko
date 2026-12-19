@@ -591,8 +591,8 @@ pub struct MagnitudeView {
     pub deep_source: bool,
     /// Why `lower_bound` is set (`spectral_saturation`, `corner_below_band`,
     /// `pd_saturation`, `ml_saturation`, `mj_saturation`, `mb_saturation`,
-    /// `mb_bb_saturation`, `ms_20_saturation`, `ms_bb_saturation`); `None`
-    /// otherwise.
+    /// `mb_bb_saturation`, `ms_20_saturation`, `ms_bb_saturation`,
+    /// `mwp_saturation`); `None` otherwise.
     pub bound_reason: Option<String>,
 }
 

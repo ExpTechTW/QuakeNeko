@@ -119,6 +119,8 @@ fn parse_mag_type(s: &str) -> Option<MagType> {
         "mB_BB" => Some(MagType::MbBb),
         "Ms_20" => Some(MagType::Ms20),
         "Ms_BB" => Some(MagType::MsBb),
+        "Mwp" => Some(MagType::Mwp),
+        "Mwpd" => Some(MagType::Mwpd),
         _ => None,
     }
 }
@@ -2252,6 +2254,8 @@ mod tests {
             MagType::MbBb,
             MagType::Ms20,
             MagType::MsBb,
+            MagType::Mwp,
+            MagType::Mwpd,
         ] {
             assert_eq!(parse_mag_type(&t.to_string()), Some(t));
         }

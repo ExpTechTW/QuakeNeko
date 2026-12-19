@@ -284,6 +284,7 @@ describe("magnitude table", () => {
       "mb_bb_saturation",
       "ms_20_saturation",
       "ms_bb_saturation",
+      "mwp_saturation",
     ] as const) {
       expect(tip({ bound_reason: reason })).toBe(
         tw(`event.mag_bound_${reason}`)

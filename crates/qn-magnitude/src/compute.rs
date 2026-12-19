@@ -212,20 +212,32 @@ pub struct MagnitudeReport {
     pub ms_20: Option<TeleResult>,
     /// Ms_BB (IASPEI broadband surface-wave magnitude).
     pub ms_bb: Option<TeleResult>,
+    /// Mwp (P-wave moment magnitude, Tsuboi et al. 1995; [`crate::mwp`]).
+    pub mwp: Option<TeleResult>,
+    /// Mwpd (duration–amplitude moment magnitude, Lomax & Michelini 2009;
+    /// [`crate::mwpd`]).
+    pub mwpd: Option<TeleResult>,
 }
 
 impl MagnitudeReport {
     /// The teleseismic results that were computed, in report order (mb,
-    /// mB_BB, Ms_20, Ms_BB).
+    /// mB_BB, Ms_20, Ms_BB, Mwp, Mwpd).
     pub fn teleseismic(&self) -> impl Iterator<Item = &TeleResult> {
-        [&self.mb, &self.mb_bb, &self.ms_20, &self.ms_bb]
-            .into_iter()
-            .flatten()
+        [
+            &self.mb,
+            &self.mb_bb,
+            &self.ms_20,
+            &self.ms_bb,
+            &self.mwp,
+            &self.mwpd,
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// The network magnitudes that could be determined, in gdms-eq's order
     /// (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`), then `Mj`, `mb`, `mB_BB`,
-    /// `Ms_20`, `Ms_BB`.
+    /// `Ms_20`, `Ms_BB`, `Mwp`, `Mwpd`.
     pub fn magnitudes(&self) -> Vec<Magnitude> {
         [
             self.ml
@@ -536,6 +548,8 @@ impl MagnitudeReport {
                 TeleScale::MbBb => &self.mb_bb,
                 TeleScale::Ms20 => &self.ms_20,
                 TeleScale::MsBb => &self.ms_bb,
+                TeleScale::Mwp => &self.mwp,
+                TeleScale::Mwpd => &self.mwpd,
             };
             match result {
                 Some(r) => out.extend(r.diagnostic(has_traces)),
@@ -794,6 +808,8 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
     report.mb_bb = tele.mb_bb;
     report.ms_20 = tele.ms_20;
     report.ms_bb = tele.ms_bb;
+    report.mwp = tele.mwp;
+    report.mwpd = tele.mwpd;
     report
 }
 

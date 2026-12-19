@@ -56,12 +56,19 @@
 //! short-period sensor (E, S) its poles and zeros. Every station with
 //! vertical records is a candidate, picked or not; the network magnitude
 //! combines the stations by the configured rule (median).
+//!
+//! The P-wave moment magnitude **Mwp** ([`crate::mwp`]) and the
+//! duration–amplitude **Mwpd** ([`crate::mwpd`]) are measured on the same
+//! sites and reported alike ([`TeleScale::Mwp`], [`TeleScale::Mwpd`]):
+//! broadband verticals 5°–105° (Mwpd: 5°–90°) away, the peak of the
+//! integrated P displacement (Mwpd: the area of its absolute value over the
+//! rupture's duration T0, measured on the high-frequency P envelope).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 use num_complex::Complex64;
-use qn_core::traveltime::{Receiver, Source};
+use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{
     Epoch, Hypocenter, MagType, Magnitude, Phase, ResponseUnits, Station, StationId,
     StationMagnitude, geo,
@@ -72,6 +79,7 @@ use serde::{Deserialize, Serialize};
 use crate::compute::{MagnitudeDiagnostic, MagnitudeInput};
 use crate::config::{MagnitudeConfig, TeleConfig};
 use crate::input::{ChannelResponse, Component, Instrument3C, cut, finite_runs, group_channels};
+use crate::mwp::{MWP_LOWER_BOUND, MWP_MIN_WINDOW_S, MWP_WINDOW_S, PP_GUARD_S};
 use crate::network::{combine_values, spread};
 use crate::q_table::q_pz;
 use crate::qualifier::{
@@ -87,6 +95,10 @@ pub const MB_WINDOW_S: f64 = 60.0;
 pub const MB_BB_WINDOW_S: f64 = 120.0;
 /// The body-wave windows end at the latest this long before S, s.
 pub const S_GUARD_S: f64 = 5.0;
+/// Without an S time, S's travel time is taken as at most this many times
+/// P's (Mwpd's window and record): AK135's ratio is 1.79–1.83 from 5° to
+/// 90°.
+pub const S_OVER_P_BOUND: f64 = 1.9;
 /// The surface-wave window opens at this group velocity, km/s (and never
 /// before S).
 pub const SURFACE_FAST_KM_S: f64 = 4.5;
@@ -113,7 +125,8 @@ pub const BODY_MIN_RATE_HZ: f64 = 10.0;
 /// nm per metre.
 const NM_PER_M: f64 = 1e9;
 
-/// One of the four IASPEI teleseismic scales.
+/// One of the four IASPEI teleseismic scales, Mwp ([`crate::mwp`]) or Mwpd
+/// ([`crate::mwpd`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeleScale {
@@ -125,11 +138,23 @@ pub enum TeleScale {
     Ms20,
     /// Ms_BB.
     MsBb,
+    /// Mwp, the P-wave moment magnitude (Tsuboi et al. 1995).
+    Mwp,
+    /// Mwpd, the duration–amplitude moment magnitude (Lomax & Michelini
+    /// 2009).
+    Mwpd,
 }
 
 impl TeleScale {
-    /// All four, in the order the report lists them.
-    pub const ALL: [TeleScale; 4] = [Self::Mb, Self::MbBb, Self::Ms20, Self::MsBb];
+    /// All of them, in the order the report lists them.
+    pub const ALL: [TeleScale; 6] = [
+        Self::Mb,
+        Self::MbBb,
+        Self::Ms20,
+        Self::MsBb,
+        Self::Mwp,
+        Self::Mwpd,
+    ];
 
     /// The magnitude type.
     pub fn mag_type(self) -> MagType {
@@ -138,7 +163,19 @@ impl TeleScale {
             Self::MbBb => MagType::MbBb,
             Self::Ms20 => MagType::Ms20,
             Self::MsBb => MagType::MsBb,
+            Self::Mwp => MagType::Mwp,
+            Self::Mwpd => MagType::Mwpd,
         }
+    }
+
+    /// Whether a reading has a period (not Mwp and Mwpd, which read areas).
+    pub fn has_period(self) -> bool {
+        !self.is_moment()
+    }
+
+    /// Mwp or Mwpd.
+    pub fn is_moment(self) -> bool {
+        matches!(self, Self::Mwp | Self::Mwpd)
     }
 
     /// Ms_20 or Ms_BB.
@@ -146,45 +183,54 @@ impl TeleScale {
         matches!(self, Self::Ms20 | Self::MsBb)
     }
 
-    /// The standard's distance range, degrees.
+    /// The standard's distance range, degrees (Mwp: 5°–105°; Mwpd: 5°–90°,
+    /// Early-est's).
     pub fn standard_distance_deg(self) -> (f64, f64) {
         match self {
             Self::Mb | Self::MbBb => (20.0, 100.0),
             Self::Ms20 => (20.0, 160.0),
             Self::MsBb => (2.0, 160.0),
+            Self::Mwp => (5.0, 105.0),
+            Self::Mwpd => (5.0, 90.0),
         }
     }
 
-    /// Whether a measured period `t` (s) is in the scale's range.
+    /// Whether a measured period `t` (s) is in the scale's range (any, for
+    /// Mwp and Mwpd).
     pub fn period_ok(self, t: f64) -> bool {
         match self {
             Self::Mb => t > 0.0 && t < MB_MAX_PERIOD_S,
             Self::MbBb => t > MB_BB_PERIOD_S.0 && t < MB_BB_PERIOD_S.1,
             Self::Ms20 => (MS_20_PERIOD_S.0..=MS_20_PERIOD_S.1).contains(&t),
             Self::MsBb => t > MS_BB_PERIOD_S.0 && t < MS_BB_PERIOD_S.1,
+            Self::Mwp | Self::Mwpd => true,
         }
     }
 
     /// The period range as the diagnostics write it: `<3 s`, `0.2–30 s`,
-    /// `18–22 s`, `3–60 s`.
+    /// `18–22 s`, `3–60 s` (Mwp, Mwpd: none).
     pub fn period_text(self) -> String {
         match self {
             Self::Mb => format!("<{MB_MAX_PERIOD_S} s"),
             Self::MbBb => format!("{}–{} s", MB_BB_PERIOD_S.0, MB_BB_PERIOD_S.1),
             Self::Ms20 => format!("{}–{} s", MS_20_PERIOD_S.0, MS_20_PERIOD_S.1),
             Self::MsBb => format!("{}–{} s", MS_BB_PERIOD_S.0, MS_BB_PERIOD_S.1),
+            Self::Mwp | Self::Mwpd => String::new(),
         }
     }
 
     /// The saturation flag of a network value: mb from
     /// [`MB_LOWER_BOUND`], mB_BB from [`MB_BB_LOWER_BOUND`], Ms_20 and Ms_BB
-    /// from [`MS_LOWER_BOUND`].
+    /// from [`MS_LOWER_BOUND`], Mwp from [`MWP_LOWER_BOUND`]; Mwpd never
+    /// (it grows with the rupture's duration).
     pub fn bound_reason(self, value: f64) -> Option<BoundReason> {
         let (limit, reason) = match self {
             Self::Mb => (MB_LOWER_BOUND, BoundReason::MbSaturation),
             Self::MbBb => (MB_BB_LOWER_BOUND, BoundReason::MbBbSaturation),
             Self::Ms20 => (MS_LOWER_BOUND, BoundReason::Ms20Saturation),
             Self::MsBb => (MS_LOWER_BOUND, BoundReason::MsBbSaturation),
+            Self::Mwp => (MWP_LOWER_BOUND, BoundReason::MwpSaturation),
+            Self::Mwpd => return None,
         };
         (value.is_finite() && value >= limit).then_some(reason)
     }
@@ -195,7 +241,7 @@ impl TeleScale {
         match self {
             Self::Mb => Some(Wwssn::ShortPeriod),
             Self::Ms20 => Some(Wwssn::LongPeriod),
-            Self::MbBb | Self::MsBb => None,
+            Self::MbBb | Self::MsBb | Self::Mwp | Self::Mwpd => None,
         }
     }
 
@@ -213,6 +259,10 @@ impl TeleScale {
             Self::Ms20 => ([1.0 / 500.0, 1.0 / 250.0], top(1.0, 2.0)),
             // Flat over 3–60 s.
             Self::MsBb => ([1.0 / 120.0, 1.0 / 60.0], top(1.0 / 3.0, 2.0 / 3.0)),
+            Self::Mwp | Self::Mwpd => {
+                let [f1, f2, f3, f4] = crate::mwp::band(fs);
+                ([f1, f2], [f3, f4])
+            }
         };
         [f1, f2, f3, f4]
     }
@@ -258,6 +308,9 @@ pub struct TeleSite<'a> {
     pub tp: Option<Epoch>,
     /// The model's S arrival.
     pub ts: Option<Epoch>,
+    /// The model's PP arrival (Mwp's window ends before it); `None`: not
+    /// known.
+    pub tpp: Option<Epoch>,
 }
 
 /// Why a station (or instrument) gave no reading.
@@ -348,12 +401,16 @@ pub struct TeleReading {
     pub delta_deg: f64,
     /// Epicentral distance, km.
     pub delta_km: f64,
-    /// Ground amplitude: displacement in nm (mb, Ms_20) or velocity in
-    /// nm/s (mB_BB, Ms_BB).
+    /// Ground amplitude: displacement in nm (mb, Ms_20), velocity in nm/s
+    /// (mB_BB, Ms_BB), the peak of the integrated displacement in nm·s
+    /// (Mwp), or the larger area of the positive and negative displacement
+    /// in nm·s (Mwpd).
     pub amplitude: f64,
-    /// Period, s.
+    /// Period, s (Mwp: the time from P to the peak; Mwpd: the station's
+    /// source duration T0).
     pub period: f64,
-    /// The zero crossing between the peak and trough read (epoch).
+    /// The zero crossing between the peak and trough read (Mwp: the peak's
+    /// time; Mwpd: the integration's end), epoch.
     pub time: Epoch,
     /// Signal over noise amplitude.
     pub snr: f64,
@@ -386,12 +443,16 @@ pub struct TeleResult {
     pub config: TeleConfig,
     /// The origin time, which the `no_data_in_window` detail counts from.
     pub origin_time: Epoch,
+    /// The event's source duration T0, s: Mwpd's median station T0
+    /// ([`crate::mwpd`]); `NaN` for the other scales or below
+    /// `min_stations` T0s.
+    pub duration_s: f64,
 }
 
 impl TeleResult {
     /// An empty result for `scale` under `config`, for an event at
     /// `origin_time`.
-    fn new(scale: TeleScale, config: TeleConfig, origin_time: Epoch) -> Self {
+    pub(crate) fn new(scale: TeleScale, config: TeleConfig, origin_time: Epoch) -> Self {
         Self {
             scale,
             value: f64::NAN,
@@ -403,6 +464,7 @@ impl TeleResult {
             too_deep: false,
             config,
             origin_time,
+            duration_s: f64::NAN,
         }
     }
 
@@ -439,8 +501,9 @@ impl TeleResult {
             .then(|| MagnitudeQualifier::new(self.scale.mag_type(), self.bound_reason(), false))
     }
 
-    /// As a network [`Magnitude`]: amplitude in nm or nm/s, the period, the
-    /// epicentral distance in km; `None` without a value.
+    /// As a network [`Magnitude`]: amplitude in nm, nm/s or nm·s, the
+    /// period (none for Mwp), the epicentral distance in km; `None` without
+    /// a value.
     pub fn to_magnitude(&self) -> Option<Magnitude> {
         let mag_type = self.scale.mag_type();
         self.value.is_finite().then(|| Magnitude {
@@ -456,7 +519,7 @@ impl TeleResult {
                     mag_type,
                     value: r.value,
                     amplitude: r.amplitude,
-                    period: Some(r.period),
+                    period: self.scale.has_period().then_some(r.period),
                     distance_km: r.delta_km,
                     used: r.used,
                 })
@@ -659,11 +722,13 @@ pub fn peak_to_trough(y: &[f64], t0: Epoch, fs: f64, from: Epoch, to: Epoch) -> 
 type Window = (Epoch, Epoch);
 
 /// The signal and noise windows of `scale` at a station `delta_km` from
-/// `hypo`, P at `tp` and S at `ts` ([`TeleSite`]), or why there are none.
-fn windows(
+/// `hypo`, P at `tp`, S at `ts` and PP at `tpp` ([`TeleSite`]), or why there
+/// are none.
+pub(crate) fn windows(
     scale: TeleScale,
     tp: Option<Epoch>,
     ts: Option<Epoch>,
+    tpp: Option<Epoch>,
     delta_km: f64,
     hypo: &Hypocenter,
 ) -> Result<(Window, Window), SkipReason> {
@@ -677,6 +742,23 @@ fn windows(
         let fast = hypo.time + delta_km / SURFACE_FAST_KM_S;
         let from = ts.map_or(fast, |s| fast.max(s));
         let to = hypo.time + delta_km / SURFACE_SLOW_KM_S + SURFACE_TAIL_S;
+        (from, to.max(from))
+    } else if scale == TeleScale::Mwp {
+        let mut to = p_ref + MWP_WINDOW_S;
+        if let Some(pp) = tpp {
+            to = to.min((pp - PP_GUARD_S).max(p_ref + MWP_MIN_WINDOW_S));
+        }
+        if let Some(s) = ts {
+            to = to.min(s - S_GUARD_S);
+        }
+        let from = p_ref - crate::mwp::MWP_LEAD_S;
+        (from, to.max(from))
+    } else if scale == TeleScale::Mwpd {
+        // To S (Early-est stops the integration there), or without S its
+        // bound; never past the longest duration.
+        let s = ts.unwrap_or(hypo.time + S_OVER_P_BOUND * (p_ref - hypo.time).max(0.0));
+        let to = s.min(p_ref + crate::mwpd::T0_MAX_S);
+        let from = p_ref - crate::mwp::MWP_LEAD_S;
         (from, to.max(from))
     } else {
         let len = if scale == TeleScale::Mb {
@@ -736,7 +818,7 @@ pub fn required_span(
         {
             continue;
         }
-        let Ok((signal, noise)) = windows(scale, tp, None, delta_km, hypo) else {
+        let Ok((signal, noise)) = windows(scale, tp, None, None, delta_km, hypo) else {
             continue;
         };
         let (from, to) = (noise.0 - c.taper_s, signal.1 + c.taper_s);
@@ -751,7 +833,7 @@ pub fn required_span(
 /// when the metadata has a usable set, else the scalar sensitivity. Its
 /// input motion; accelerometers and unknown units are refused.
 #[allow(clippy::type_complexity)]
-fn instrument(
+pub(crate) fn instrument(
     resp: &ChannelResponse,
 ) -> Result<(GroundMotion, Box<dyn Fn(f64) -> Complex64>), SkipReason> {
     let paz = resp.paz.as_ref().filter(|p| {
@@ -791,6 +873,8 @@ fn band_rank(scale: TeleScale, band: &str) -> usize {
         // The 1 Hz channel of a broadband sensor holds the surface waves
         // and is the cheapest to process.
         &["LH", "MH", "BH", "HH"]
+    } else if scale.is_moment() {
+        &["BH", "HH", "MH", "LH"]
     } else {
         &["BH", "HH", "SH", "EH", "MH"]
     };
@@ -805,6 +889,12 @@ fn tele_one(
     hypo: &Hypocenter,
     cfg: &TeleConfig,
 ) -> Result<TeleReading, SkipReason> {
+    if scale == TeleScale::Mwp {
+        return crate::mwp::mwp_one(site, inst, hypo, cfg);
+    }
+    if scale == TeleScale::Mwpd {
+        return crate::mwpd::mwpd_one(site, inst, hypo, cfg);
+    }
     let band = inst.band().as_bytes();
     let (band_code, inst_code) = match band {
         [b, i] => (*b, *i),
@@ -840,7 +930,7 @@ fn tele_one(
             ));
         }
     }
-    let (signal, noise) = windows(scale, site.tp, site.ts, site.delta_km, hypo)?;
+    let (signal, noise) = windows(scale, site.tp, site.ts, site.tpp, site.delta_km, hypo)?;
     let need_start = noise.0 - cfg.taper_s;
     let need_end = signal.1 + cfg.taper_s;
     let tolerance = 1.0 / fs;
@@ -929,6 +1019,8 @@ fn tele_one(
         TeleScale::MbBb => mb_bb_of(amplitude, site.delta_deg, depth),
         TeleScale::Ms20 => Some(ms_20_of(amplitude, t, site.delta_deg)),
         TeleScale::MsBb => Some(ms_bb_of(amplitude, site.delta_deg)),
+        // Measured by `crate::mwp::mwp_one` and `crate::mwpd::mwpd_one` above.
+        TeleScale::Mwp | TeleScale::Mwpd => None,
     }
     .filter(|v| v.is_finite())
     .ok_or_else(|| SkipReason::Failed("outside the Q table".into()))?;
@@ -1010,18 +1102,23 @@ pub fn measure_tele(
             }),
         }
     }
+    if scale == TeleScale::Mwpd {
+        crate::mwpd::correct(&mut res, hypo.depth_km);
+    }
     res.combine();
     res
 }
 
-/// The four scales' results ([`crate::MagnitudeReport`]'s `mb`, `mb_bb`,
-/// `ms_20`, `ms_bb`), `None` for those not configured.
+/// The scales' results ([`crate::MagnitudeReport`]'s `mb`, `mb_bb`,
+/// `ms_20`, `ms_bb`, `mwp`, `mwpd`), `None` for those not configured.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TeleResults {
     pub(crate) mb: Option<TeleResult>,
     pub(crate) mb_bb: Option<TeleResult>,
     pub(crate) ms_20: Option<TeleResult>,
     pub(crate) ms_bb: Option<TeleResult>,
+    pub(crate) mwp: Option<TeleResult>,
+    pub(crate) mwpd: Option<TeleResult>,
 }
 
 /// The receiver of a station for the travel-time model.
@@ -1034,12 +1131,53 @@ fn receiver(s: &Station) -> Receiver {
     }
 }
 
+/// The bounce points [`pp_time`] tries, as fractions of the way from the
+/// epicentre: PP's surface reflection lies near the middle, a little nearer
+/// the source for a deep focus.
+const PP_BOUNCE: (f64, f64, usize) = (0.35, 0.65, 25);
+
+/// The PP arrival time after the origin at `rcv` from `src` by `model`'s
+/// first-arrival P: the quickest P from the focus to a surface point on the
+/// great circle between them plus P from that point on (a surface source),
+/// over the bounce points of [`PP_BOUNCE`]. `None` when the model has no
+/// time for some leg tried, or the two coincide.
+pub fn pp_time(model: &dyn TravelTimeModel, src: &Source, rcv: &Receiver) -> Option<f64> {
+    let (km, az, _) = geo::distance_azimuth(src.lat, src.lon, rcv.lat, rcv.lon);
+    if km.is_nan() || km <= 0.0 {
+        return None;
+    }
+    let (lo, hi, n) = PP_BOUNCE;
+    let mut best: Option<f64> = None;
+    for k in 0..n {
+        let x = km * (lo + (hi - lo) * k as f64 / (n - 1) as f64);
+        let (lat, lon) = geo::destination(src.lat, src.lon, az, x);
+        let bounce = Receiver {
+            id: String::new(),
+            lat,
+            lon,
+            elev_km: 0.0,
+        };
+        let up = model.travel_time(Phase::P, src, &bounce)?.time;
+        let on = Source {
+            lat,
+            lon,
+            depth_km: 0.0,
+        };
+        let t = up + model.travel_time(Phase::P, &on, rcv)?.time;
+        if t.is_finite() && best.is_none_or(|b| t < b) {
+            best = Some(t);
+        }
+    }
+    best
+}
+
 /// Every configured teleseismic scale for `input`'s located event: the
 /// candidates are the stations with vertical records (picked or not), P
 /// their earliest P pick or the model's, S the model's
 /// (`input.travel_times`; without one the body waves need a pick and the
-/// surface-wave noise window ends before the origin). Only the stations
-/// inside some configured scale's range have their records merged.
+/// surface-wave noise window ends before the origin), PP the model's
+/// ([`pp_time`]) where Mwp measures. Only the stations inside some
+/// configured scale's range have their records merged.
 pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> TeleResults {
     let mut out = TeleResults::default();
     let Some(origin) = input.event.origin.as_ref() else {
@@ -1109,6 +1247,20 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
             .map(|t| h.time + t.time)
             .filter(|t| t.is_finite())
     };
+    let mwp_range = scales
+        .iter()
+        .find(|(s, _)| *s == TeleScale::Mwp)
+        .map(|(_, c)| (c.min_dist_deg, c.max_dist_deg));
+    let pp = |s: &Station, deg: f64| {
+        let (lo, hi) = mwp_range?;
+        if !(deg >= lo && deg <= hi) {
+            return None;
+        }
+        let model = input.travel_times?;
+        pp_time(model, &src, &receiver(s))
+            .map(|t| h.time + t)
+            .filter(|t| t.is_finite())
+    };
     let instruments: Vec<(StationId, Vec<Instrument3C>)> = stations
         .iter()
         .map(|(s, _, _)| (s.id.clone(), groups.remove(&s.id).unwrap_or_default()))
@@ -1128,6 +1280,7 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
                     .copied()
                     .or_else(|| near.then(|| model_time(Phase::P, s)).flatten()),
                 ts: near.then(|| model_time(Phase::S, s)).flatten(),
+                tpp: pp(s, *deg),
             }
         })
         .collect();
@@ -1139,6 +1292,8 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
             TeleScale::MbBb => out.mb_bb = r,
             TeleScale::Ms20 => out.ms_20 = r,
             TeleScale::MsBb => out.ms_bb = r,
+            TeleScale::Mwp => out.mwp = r,
+            TeleScale::Mwpd => out.mwpd = r,
         }
     }
     out
@@ -1314,6 +1469,7 @@ mod tests {
             delta_km: delta_deg * geo::KM_PER_DEG,
             tp: Some(T0 + 370.0),
             ts: Some(T0 + 670.0),
+            tpp: None,
         }
     }
 
@@ -1635,9 +1791,9 @@ mod tests {
 
     /// The record the defaults need, term by term: P − 60 s noise − 60 s
     /// taper to origin + Δkm / 2.5 + 60 s tail + 60 s taper for a shallow
-    /// focus (the surface waves' taper is the longer); the body waves alone
-    /// for a deep one; 160° inside the cap, which only a wider range than
-    /// the standard's reaches; nothing nearer than 2°.
+    /// focus (the surface waves' taper is the longer); the body waves, Mwp
+    /// and Mwpd alone for a deep one; 160° inside the cap, which only a wider
+    /// range than the standard's reaches; nothing nearer than 2°.
     #[test]
     fn required_span_of_the_default_scales() {
         let cfg = MagnitudeConfig::default();
@@ -1697,8 +1853,17 @@ mod tests {
             ),
             Some((T0 + 1_300.0 - 120.0, T0 + SPAN_MAX_AFTER_ORIGIN_S))
         );
-        // A deep focus (no surface waves): mB_BB's 120 s window, 10 s taper.
-        close(span(30.0, Some(T0 + 370.0), 100.0), (300.0, 500.0));
+        // A deep focus (no surface waves): Mwp's and Mwpd's 60 s noise with
+        // their 20 s taper (mB_BB's: 10 s), to Mwpd's end at the S bound,
+        // 1.9 × P's travel time, plus its taper.
+        close(
+            span(30.0, Some(T0 + 370.0), 100.0),
+            (290.0, S_OVER_P_BOUND * 370.0 + 20.0),
+        );
+        // 3°: Mwp and Mwpd start at 5°, so nothing for a deep focus …
+        assert_eq!(span(3.0, Some(T0 + 45.0), 100.0), None);
+        // … and at 102° Mwp alone (Mwpd stops at 90°).
+        close(span(102.0, Some(T0 + 830.0), 100.0), (750.0, 970.0));
         // … and nothing without a P time.
         assert_eq!(span(30.0, None, 100.0), None);
         // Nearer than 2° or beyond 160°: no scale measures the station.
@@ -1710,6 +1875,8 @@ mod tests {
         let body = MagnitudeConfig {
             ms_20: None,
             ms_bb: None,
+            mwp: None,
+            mwpd: None,
             mb: Some(TeleConfig {
                 taper_s: 30.0,
                 ..TeleConfig::default()

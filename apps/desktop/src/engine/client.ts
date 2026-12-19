@@ -296,7 +296,8 @@ export interface MessageView {
  * at 6.5 (`ml_saturation`), the 5 s displacement Mj saturates at 8.0
  * (`mj_saturation`); of the IASPEI teleseismic scales, mb at 6.0
  * (`mb_saturation`), mB_BB, Ms_20 and Ms_BB at 8.0 (`mb_bb_saturation`,
- * `ms_20_saturation`, `ms_bb_saturation`).
+ * `ms_20_saturation`, `ms_bb_saturation`); the P-wave moment magnitude Mwp
+ * at 7.5 (`mwp_saturation`).
  */
 export type MagnitudeBoundReason =
   | "spectral_saturation"
@@ -308,6 +309,7 @@ export type MagnitudeBoundReason =
   | "mb_bb_saturation"
   | "ms_20_saturation"
   | "ms_bb_saturation"
+  | "mwp_saturation"
 
 /**
  * An event's one magnitude (ML when measured, else the preferred one), as

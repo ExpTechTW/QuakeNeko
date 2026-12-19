@@ -8,7 +8,8 @@
 //!
 //! Travel times: [`MagnitudeTravelTimes`] puts the regional model and the
 //! global table together, so the teleseismic scales' windows (mb, mB_BB,
-//! Ms_20, Ms_BB) come from the global table at teleseismic distances.
+//! Ms_20, Ms_BB, Mwp, Mwpd) come from the global table at teleseismic
+//! distances.
 
 use std::borrow::Cow;
 
@@ -256,8 +257,8 @@ pub(crate) fn report_of_clean(
 }
 
 /// The network magnitudes that could be determined (ML, ML*, Mw, Mpd, Md,
-/// Mj, mb, mB_BB, Ms_20, Ms_BB, in that order), as [`magnitude_report`]
-/// measures them.
+/// Mj, mb, mB_BB, Ms_20, Ms_BB, Mwp, Mwpd, in that order), as
+/// [`magnitude_report`] measures them.
 pub fn compute_magnitudes(
     event: &Event,
     stations: &[Station],

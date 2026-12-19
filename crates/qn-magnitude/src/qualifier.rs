@@ -27,6 +27,9 @@
 //!   **mB_BB**, **Ms_20** and **Ms_BB** near 8 ([`MB_BB_LOWER_BOUND`],
 //!   [`MS_LOWER_BOUND`]; Bormann & Dewey 2014, NMSOP-2 IS 3.3). They are
 //!   global scales: no region note.
+//! - **Mwp** (the integrated P displacement within 120 s) underestimates
+//!   from about 7.5 ([`crate::mwp::MWP_LOWER_BOUND`]; Lomax & Michelini
+//!   2009).
 //!
 //! The measured results carry the rules ([`crate::MlResult::bound_reason`],
 //! [`crate::PdResult::bound_reason`], [`crate::MwResult::bound_reason`],
@@ -87,6 +90,8 @@ pub enum BoundReason {
     Ms20Saturation,
     /// Ms_BB: at least [`MS_LOWER_BOUND`].
     MsBbSaturation,
+    /// Mwp: at least [`crate::mwp::MWP_LOWER_BOUND`].
+    MwpSaturation,
 }
 
 impl BoundReason {
@@ -102,6 +107,7 @@ impl BoundReason {
             Self::MbBbSaturation => "mb_bb_saturation",
             Self::Ms20Saturation => "ms_20_saturation",
             Self::MsBbSaturation => "ms_bb_saturation",
+            Self::MwpSaturation => "mwp_saturation",
         }
     }
 }
@@ -352,7 +358,8 @@ mod tests {
         assert!(!qualify_value(MagType::Mj, 8.5, &cfg, &hokkaido).is_flagged());
     }
 
-    /// mb from 6.0, the others from 8.0; global scales, no region note;
+    /// mb from 6.0, Mwp from 7.5, the others from 8.0; global scales, no
+    /// region note;
     /// nothing when the scale is off.
     #[test]
     fn teleseismic_rules() {
@@ -377,6 +384,10 @@ mod tests {
             Some(BoundReason::MsBbSaturation)
         );
         assert!(!q(MagType::MsBb, 7.9, &cfg).is_flagged());
+        assert!(!q(MagType::Mwp, 7.49, &cfg).is_flagged());
+        let mwp = q(MagType::Mwp, 7.5, &cfg);
+        assert_eq!(mwp.bound_reason, Some(BoundReason::MwpSaturation));
+        assert!(mwp.lower_bound && !mwp.out_of_region && mwp.mag_type == "Mwp");
         cfg.mb = None;
         assert!(!q(MagType::Mb, 6.5, &cfg).is_flagged());
     }
@@ -402,6 +413,7 @@ mod tests {
             (BoundReason::MbBbSaturation, "mb_bb_saturation"),
             (BoundReason::Ms20Saturation, "ms_20_saturation"),
             (BoundReason::MsBbSaturation, "ms_bb_saturation"),
+            (BoundReason::MwpSaturation, "mwp_saturation"),
         ] {
             assert_eq!(r.code(), code);
             assert_eq!(serde_json::to_value(r).unwrap(), code);

@@ -119,6 +119,14 @@ pub enum MagType {
     /// peak ground velocity at 3–60 s, 2°–160°.
     #[serde(rename = "Ms_BB")]
     MsBb,
+    /// P-wave moment magnitude (Tsuboi et al. 1995): the peak of the
+    /// integrated vertical P displacement on broadband records, 5°–105°.
+    /// Never the headline magnitude.
+    Mwp,
+    /// Duration–amplitude moment magnitude (Lomax & Michelini 2009): the
+    /// area of the absolute vertical P displacement over the rupture's
+    /// duration, 5°–90°. Never the headline magnitude.
+    Mwpd,
 }
 
 impl MagType {
@@ -187,6 +195,8 @@ impl fmt::Display for MagType {
             MagType::MbBb => "mB_BB",
             MagType::Ms20 => "Ms_20",
             MagType::MsBb => "Ms_BB",
+            MagType::Mwp => "Mwp",
+            MagType::Mwpd => "Mwpd",
         };
         f.write_str(s)
     }
@@ -498,6 +508,31 @@ mod tests {
             assert!(t.is_teleseismic());
         }
         assert!(!MagType::Mj.is_teleseismic() && !MagType::ML.is_teleseismic());
+    }
+
+    /// Mwp and Mwpd keep their names and stay out of the teleseismic
+    /// headline order, so they are listed but never chosen while another
+    /// magnitude exists.
+    #[test]
+    fn mwp_is_listed_not_headlined() {
+        for (t, name) in [(MagType::Mwp, "Mwp"), (MagType::Mwpd, "Mwpd")] {
+            assert_eq!(t.to_string(), name);
+            assert_eq!(serde_json::to_string(&t).unwrap(), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<MagType>(&format!("\"{name}\"")).unwrap(),
+                t
+            );
+            assert!(!t.is_teleseismic());
+        }
+        let e = Event {
+            magnitudes: vec![
+                mag(MagType::Mwpd, 7.4),
+                mag(MagType::Mwp, 7.0),
+                mag(MagType::Mb, 6.1),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::Mb);
     }
 
     /// Below 6 the default order; from 6 (mB_BB or Ms_BB) Ms_BB first for a

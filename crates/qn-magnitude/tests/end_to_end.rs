@@ -439,7 +439,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
         lon: LON,
         depth_km: DEPTH,
     }];
-    // Mj and the teleseismic scales came later: off here, and their
+    // Mj, the teleseismic scales, Mwp and Mwpd came later: off here, and their
     // `None` lines left out of the text, so the snapshot still pins the
     // other magnitudes bit for bit.
     let cfg = MagnitudeConfig {
@@ -449,6 +449,8 @@ fn reports_are_bit_identical_to_the_snapshot() {
         mb_bb: None,
         ms_20: None,
         ms_bb: None,
+        mwp: None,
+        mwpd: None,
         ..Default::default()
     };
     let star = MagnitudeConfig {
@@ -463,6 +465,8 @@ fn reports_are_bit_identical_to_the_snapshot() {
         mb_bb: None,
         ms_20: None,
         ms_bb: None,
+        mwp: None,
+        mwpd: None,
         ..Default::default()
     };
     let cases: [(&str, MagnitudeInput, &MagnitudeConfig, u64); 6] = [
@@ -503,7 +507,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
     for (name, inp, c, want) in cases {
         let report = compute_report(&inp, c);
         let mut text = format!("{report:#?}\n{:#?}\n", report.magnitudes());
-        for later in ["mj", "mb", "mb_bb", "ms_20", "ms_bb"] {
+        for later in ["mj", "mb", "mb_bb", "ms_20", "ms_bb", "mwp", "mwpd"] {
             text = text.replace(&format!("    {later}: None,\n"), "");
         }
         let _ = std::fs::write(dir.join(format!("{name}.txt")), &text);

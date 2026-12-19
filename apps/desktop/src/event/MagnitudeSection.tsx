@@ -42,6 +42,8 @@ const CANONICAL_MAG_TYPES = [
   "mB_BB",
   "Ms_20",
   "Ms_BB",
+  "Mwp",
+  "Mwpd",
 ] as const
 
 /** A row's tooltip explaining how the scale is measured, where it needs one. */
@@ -52,6 +54,8 @@ const MAG_NOTE_KEY: Partial<Record<string, string>> = {
   mB_BB: "event.mag_mb_bb_note",
   Ms_20: "event.mag_ms_20_note",
   Ms_BB: "event.mag_ms_bb_note",
+  Mwp: "event.mag_mwp_note",
+  Mwpd: "event.mag_mwpd_note",
 }
 const CMT_COMP_LABELS = ["N", "E", "Z"] as const
 
@@ -69,7 +73,8 @@ function cmtUnavailableReason(event: EventView, t: Translate): string {
 }
 
 /**
- * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB)
+ * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB,
+ * Mwp, Mwpd)
  * rendered inside the Overview sub-tab once located. Lists every canonical
  * magnitude scale and explains why uncomputed scales were skipped.
  */

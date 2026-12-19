@@ -295,6 +295,7 @@ const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
   mb_bb_saturation: "event.mag_bound_mb_bb_saturation",
   ms_20_saturation: "event.mag_bound_ms_20_saturation",
   ms_bb_saturation: "event.mag_bound_ms_bb_saturation",
+  mwp_saturation: "event.mag_bound_mwp_saturation",
 }
 
 /** The out-of-region warning for a regional scale: Japan for Mj, else Taiwan. */

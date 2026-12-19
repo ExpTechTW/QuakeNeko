@@ -412,9 +412,24 @@ impl Default for TeleConfig {
 
 impl TeleConfig {
     /// The IASPEI (2013) standard of `scale`: its distance range and depth
-    /// limit, SNR 2, the taper, 8·10⁶ counts, one station, the median.
+    /// limit, SNR 2, the taper, 8·10⁶ counts, one station, the median. Mwp
+    /// ([`crate::mwp`]) and Mwpd ([`crate::mwpd`]): 5°–105° (Mwpd 5°–90°),
+    /// every depth, SNR 3, a 20 s taper, four stations (Early-est), the
+    /// median.
     pub fn standard(scale: TeleScale) -> Self {
         let (min_dist_deg, max_dist_deg) = scale.standard_distance_deg();
+        if scale.is_moment() {
+            return Self {
+                min_dist_deg,
+                max_dist_deg,
+                max_depth_km: 700.0,
+                min_snr: 3.0,
+                taper_s: 20.0,
+                clip_counts: 8.0e6,
+                min_stations: 4,
+                combine: Combine::Median,
+            };
+        }
         let surface = scale.is_surface_wave();
         Self {
             min_dist_deg,
@@ -473,6 +488,10 @@ pub struct MagnitudeConfig {
     pub ms_20: Option<TeleConfig>,
     /// Ms_BB, the IASPEI broadband surface-wave magnitude (on by default).
     pub ms_bb: Option<TeleConfig>,
+    /// Mwp, the P-wave moment magnitude (on by default).
+    pub mwp: Option<TeleConfig>,
+    /// Mwpd, the duration–amplitude moment magnitude (on by default).
+    pub mwpd: Option<TeleConfig>,
     /// Location codes treated as borehole sensors (gdms-eq / CWA: `"00"`).
     /// Empty for networks without that convention.
     pub borehole_locations: Vec<String>,
@@ -488,6 +507,8 @@ impl MagnitudeConfig {
             TeleScale::MbBb => self.mb_bb.as_ref(),
             TeleScale::Ms20 => self.ms_20.as_ref(),
             TeleScale::MsBb => self.ms_bb.as_ref(),
+            TeleScale::Mwp => self.mwp.as_ref(),
+            TeleScale::Mwpd => self.mwpd.as_ref(),
         }
     }
 }
@@ -504,6 +525,8 @@ impl Default for MagnitudeConfig {
             mb_bb: Some(TeleConfig::standard(TeleScale::MbBb)),
             ms_20: Some(TeleConfig::standard(TeleScale::Ms20)),
             ms_bb: Some(TeleConfig::standard(TeleScale::MsBb)),
+            mwp: Some(TeleConfig::standard(TeleScale::Mwp)),
+            mwpd: Some(TeleConfig::standard(TeleScale::Mwpd)),
             borehole_locations: vec!["00".to_string()],
             vp_vs: 3f64.sqrt(),
         }
@@ -542,6 +565,12 @@ mod tests {
         assert_eq!(range(TeleScale::MbBb), (20.0, 100.0, 700.0));
         assert_eq!(range(TeleScale::Ms20), (20.0, 160.0, 60.0));
         assert_eq!(range(TeleScale::MsBb), (2.0, 160.0, 60.0));
+        assert_eq!(range(TeleScale::Mwp), (5.0, 105.0, 700.0));
+        assert_eq!(range(TeleScale::Mwpd), (5.0, 90.0, 700.0));
+        for s in [TeleScale::Mwp, TeleScale::Mwpd] {
+            let m = c.tele(s).unwrap();
+            assert_eq!((m.min_snr, m.taper_s, m.min_stations), (3.0, 20.0, 4));
+        }
         let t = c.tele(TeleScale::Mb).unwrap();
         assert_eq!((t.min_snr, t.taper_s, t.min_stations), (2.0, 10.0, 1));
         assert_eq!(c.tele(TeleScale::MsBb).unwrap().taper_s, 60.0);

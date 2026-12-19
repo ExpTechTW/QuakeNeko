@@ -95,6 +95,8 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
         MagType::MbBb => "mB_BB",
         MagType::Ms20 => "Ms_20",
         MagType::MsBb => "Ms_BB",
+        MagType::Mwp => "Mwp",
+        MagType::Mwpd => "Mwpd",
     }
 }
 
@@ -582,6 +584,8 @@ mod tests {
             (MagType::MbBb, "mB_BB"),
             (MagType::Ms20, "Ms_20"),
             (MagType::MsBb, "Ms_BB"),
+            (MagType::Mwp, "Mwp"),
+            (MagType::Mwpd, "Mwpd"),
         ] {
             assert_eq!(mag_type(t), name);
             assert_eq!(t.to_string(), name);

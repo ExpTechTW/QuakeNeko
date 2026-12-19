@@ -9,8 +9,9 @@
 //!   scale bar and north;
 //! - the hypocentre: place, origin time, magnitude and depth (with its error
 //!   or held flag), the other magnitudes (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`,
-//!   `Md`, `Mj`, `mb`, `mB_BB`, `Ms_20`, `Ms_BB`), a CMT beachball, and the
-//!   parameters (ERH, ERZ, RMS, GAP, DMIN, quality, stations, phases, model);
+//!   `Md`, `Mj`, `mb`, `mB_BB`, `Ms_20`, `Ms_BB`, `Mwp`, `Mwpd`), a CMT
+//!   beachball, and the parameters (ERH, ERZ, RMS, GAP, DMIN, quality,
+//!   stations, phases, model);
 //! - vertical waveforms on one time axis (seconds after origin) with picked
 //!   and theoretical P/S, peak amplitudes and the filter;
 //! - the arrivals table (distance, azimuth, residual, weight).

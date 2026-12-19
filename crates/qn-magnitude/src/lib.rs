@@ -23,10 +23,20 @@
 //!   waves on a simulated WWSSN-LP (18–22 s) and broadband velocity
 //!   (3–60 s) with `1.66 log10 Δ + 0.3`, 20°/2°–160°, focus ≤ 60 km
 //!   ([`teleseismic`]).
+//! - **Mwp**: the P-wave moment magnitude of Tsuboi et al. (1995) the way
+//!   Early-est measures it — the peak of the integrated vertical P
+//!   displacement on broadband records 5°–105° away, Bernardi et al.
+//!   (2015)'s distance correction, the median ([`mwp`]).
+//! - **Mwpd**: the duration–amplitude moment magnitude of Lomax & Michelini
+//!   (2009) the way Early-est measures it — the larger area of the positive
+//!   and negative P displacement over the rupture's duration T0 (from the
+//!   1–5 Hz P envelope), 5°–90°, with Early-est's depth and size
+//!   corrections ([`mwpd`]).
 //!
 //! All of them saturate for large earthquakes: [`qualifier`] says when a
 //! value is only a lower bound (ML/ML* ≥ 6.5, Mpd ≥ 6.0, a spectral Mw ≥ 6.0
-//! or a corner below the band, Mj ≥ 8.0, mb ≥ 6.0, mB_BB / Ms ≥ 8.0) or
+//! or a corner below the band, Mj ≥ 8.0, mb ≥ 6.0, mB_BB / Ms ≥ 8.0,
+//! Mwp ≥ 7.5) or
 //! outside its calibration (ML
 //! outside Taiwan; Mj outside Japan or deeper than 60 km), and an Md above
 //! 4.5 or cut short by its records is withheld ([`MdWithheld`]).
@@ -45,6 +55,8 @@ pub mod md;
 pub mod mj;
 pub mod ml;
 pub mod mw;
+pub mod mwp;
+pub mod mwpd;
 pub mod network;
 pub mod pd;
 pub mod q_table;
@@ -82,6 +94,11 @@ pub use mw::{
     DisplacementSpectrum, MwResult, MwSite, MwStation, StationFit, apply_large_event_correction,
     fit_event, large_event_corrected, measure_mw, spreading, station_spectrum,
 };
+pub use mwp::{
+    MWP_LOWER_BOUND, distance_correction as mwp_distance_correction, moment_of_mw, moment_of_peak,
+    mw_of_moment, mwp_of,
+};
+pub use mwpd::{SourceDuration, mwpd_corrected, source_duration};
 pub use network::{Combine, combine_values, median, spread};
 pub use pd::{
     MPD_A, MPD_B, MPD_C, PD_MIN_LEAD_S, PdReading, PdResult, PdSite, combine_pd, measure_pd,
@@ -96,5 +113,6 @@ pub use qualifier::{
 pub use scale::{MlScale, guan2020, hutton_boore1987, iaspei, shin1993};
 pub use teleseismic::{
     PeakTrough, SPAN_MAX_AFTER_ORIGIN_S, SkipReason, TeleReading, TeleResult, TeleScale, TeleSite,
-    TeleSkip, mb_bb_of, mb_of, measure_tele, ms_20_of, ms_bb_of, peak_to_trough, required_span,
+    TeleSkip, mb_bb_of, mb_of, measure_tele, ms_20_of, ms_bb_of, peak_to_trough, pp_time,
+    required_span,
 };
