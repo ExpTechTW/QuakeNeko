@@ -12,10 +12,15 @@
 //!   ([`tt3d`]), with derivatives by central differences and a 1-D fallback.
 //! - [`WithStationTerms`] — adds static and source-specific station terms
 //!   ([`StationTerms`]) to any model.
-//! - [`GlobalTravelTimes`] — IASP91 and AK135 first-arrival P and S times to
-//!   100° for regional and distant sources (the monitor's teleseismic check
-//!   in IASP91, the review desk's global location in AK135), with partials
-//!   from their interpolation.
+//! - [`GlobalTravelTimes`] — first-arrival P and S tables on a
+//!   distance–depth grid, with partials from their interpolation: IASP91
+//!   and AK135 to 100° (the monitor's teleseismic check in IASP91, the
+//!   review desk's global location in AK135), and the regional tables to
+//!   2000 km (JMA's, read in JMA's format, and those computed from the NEIC
+//!   models).
+//! - [`VelocityProfile`] — a 1-D velocity–depth profile (JMA's structures,
+//!   NEIC's `.mod` files): what a regional table was computed from, and,
+//!   averaged into layers, the table's 1-D model.
 //! - [`catalog`] — the travel-time catalogue: one manifest
 //!   (`assets/traveltime/catalog.toml`) describing every bundled model, and
 //!   the loading path it drives; [`BundledModel`] is a handle to one of its
@@ -40,15 +45,17 @@ mod gomath;
 pub mod gz;
 pub mod layered;
 pub mod model3d;
+pub mod profile;
 pub mod registry;
 pub mod terms;
 pub mod tt3d;
 
-pub use catalog::{Catalog, Kind, ModelEntry, Role, Scope};
+pub use catalog::{Catalog, Format, Kind, ModelEntry, Role, Scope};
 pub use error::VelocityError;
 pub use global::{GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated};
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
 pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};
+pub use profile::{ProfileFormat, VelocityProfile};
 pub use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTime, TravelTimeModel};
 pub use registry::{BundledModel, table_cache};
 pub use terms::{StationTerms, WithStationTerms};

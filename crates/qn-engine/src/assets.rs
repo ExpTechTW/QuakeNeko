@@ -176,14 +176,26 @@ fn embedded_table(model: BundledModel) -> Result<GlobalTravelTimes, String> {
             model.kind()
         ));
     }
-    let file = model.entry().file.as_str();
+    let entry = model.entry();
+    let text = embedded_text(&entry.file)?;
+    let profile = match &entry.profile {
+        Some(file) => Some((embedded_text(file)?, file.as_str())),
+        None => None,
+    };
+    let profile = profile.as_ref().map(|(t, o)| (t.as_str(), *o));
+    entry
+        .parse_table(&text, &entry.file, profile)
+        .map_err(|e| e.to_string())
+}
+
+/// The decompressed text of the embedded catalogue file `file`.
+fn embedded_text(file: &str) -> Result<String, String> {
     let (_, gz) = TRAVELTIME
         .iter()
         .find(|(rel, _)| *rel == file)
         .ok_or_else(|| format!("{file} is not embedded"))?;
     let bytes = qn_velocity::gz::decompress(gz).map_err(|e| format!("{file}: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|e| format!("{file}: {e}"))?;
-    GlobalTravelTimes::parse(&text, file).map_err(|e| e.to_string())
+    String::from_utf8(bytes).map_err(|e| format!("{file}: {e}"))
 }
 
 /// The other embedded files, by path under the assets directory.

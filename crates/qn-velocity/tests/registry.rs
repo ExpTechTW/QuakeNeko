@@ -18,8 +18,8 @@ fn bundled(id: &str) -> BundledModel {
 
 #[test]
 fn ids_names_and_files() {
-    // The ids settings and the page use, and the names origins carry: as
-    // before the catalogue.
+    // The ids settings and the page use, and the names origins carry: the
+    // Taiwan models' and Swarm's as before the catalogue.
     let models: Vec<(&str, &str)> = BundledModel::locatable()
         .map(|m| (m.id(), m.name()))
         .collect();
@@ -29,6 +29,18 @@ fn ids_names_and_files() {
             ("taiwan_1d", "Taiwan 1-D"),
             ("taiwan_h14_1d", "Taiwan H14 1-D"),
             ("tw_ps_h14", "TW-PS-H14 3-D"),
+            ("jma2001", "JMA2001"),
+            ("jma2020a", "JMA2020A"),
+            ("jma2020b", "JMA2020B"),
+            ("jma2020c", "JMA2020C"),
+            ("neic_wus", "NEIC WUS"),
+            ("neic_cus", "NEIC CUS"),
+            ("neic_ogs", "NEIC OGS"),
+            ("scsn_hk", "SCSN Hadley-Kanamori"),
+            ("neic_cia", "NEIC CIA"),
+            ("ncs_india", "NCS India"),
+            ("ncs_delhi", "NCS Delhi"),
+            ("ncs_chamoli", "NCS Chamoli"),
             ("swarm_default", "Swarm default"),
         ]
     );
@@ -99,6 +111,90 @@ fn layered_models_load_by_name() {
         bundled("ak135").load_layered(dir()),
         Err(VelocityError::InvalidModel(_))
     ));
+}
+
+/// The 1-D models typed in from their publications (`scsn_hk`, `ncs_*`):
+/// the published tops and P velocities, Vs = Vp / 1.73.
+#[test]
+fn published_layered_models_have_their_published_values() {
+    for (id, name, layers) in [
+        (
+            "scsn_hk",
+            "SCSN Hadley-Kanamori",
+            &[(0.0, 5.5), (5.5, 6.3), (16.0, 6.7), (32.0, 7.8)][..],
+        ),
+        (
+            "ncs_india",
+            "NCS India",
+            &[(0.0, 5.78), (20.0, 6.58), (38.7, 8.19), (100.0, 8.30)][..],
+        ),
+        (
+            "ncs_delhi",
+            "NCS Delhi",
+            &[(0.0, 5.72), (24.0, 6.61), (45.0, 8.22)][..],
+        ),
+        (
+            "ncs_chamoli",
+            "NCS Chamoli",
+            &[
+                (0.0, 3.5),
+                (0.4, 5.0),
+                (1.4, 5.2),
+                (16.4, 6.0),
+                (46.4, 8.33),
+            ][..],
+        ),
+    ] {
+        let m = bundled(id);
+        assert_eq!((m.kind(), m.scope()), (Kind::Layers, Scope::Regional));
+        let l = m.load_layered(dir()).unwrap();
+        assert_eq!(l.name(), name);
+        let got: Vec<(f64, f64, f64)> = l.layers().iter().map(|x| (x.top_km, x.vp, x.vs)).collect();
+        let want: Vec<(f64, f64, f64)> = layers.iter().map(|&(t, vp)| (t, vp, vp / 1.73)).collect();
+        assert_eq!(got, want, "{id}");
+    }
+}
+
+/// A table model with a velocity profile and no fallback (JMA, NEIC) has
+/// the profile averaged into layers as its 1-D model, named after it: the
+/// discontinuities kept, the surface and half-space velocities the
+/// profile's.
+#[test]
+fn profile_tables_have_a_layered_model() {
+    for id in [
+        "jma2001", "jma2020a", "jma2020b", "jma2020c", "neic_wus", "neic_cus", "neic_ogs",
+        "neic_cia",
+    ] {
+        let m = bundled(id);
+        assert_eq!((m.kind(), m.fallback()), (Kind::Table, None));
+        let profile = m.entry().load_profile(dir()).unwrap().expect("a profile");
+        let l = m.load_layered(dir()).unwrap();
+        assert_eq!(l.name(), format!("{} 1-D", m.name()));
+        let layers = l.layers();
+        assert!(layers.len() >= 10, "{id}: {} layers", layers.len());
+        assert_eq!(layers[0].top_km, 0.0);
+        assert!(layers.windows(2).all(|w| w[0].top_km < w[1].top_km), "{id}");
+        // To the 0.1 m/s the layers are rounded to.
+        let last = layers.last().unwrap();
+        let (vp, vs) = profile.at(200.0).unwrap();
+        assert_eq!(last.top_km, 200.0, "{id}");
+        assert!(
+            (last.vp - vp).abs() <= 5e-5 && (last.vs - vs).abs() <= 5e-5,
+            "{id}"
+        );
+        for d in profile.discontinuities().into_iter().filter(|&d| d < 200.0) {
+            assert!(layers.iter().any(|x| x.top_km == d), "{id}: {d} km");
+        }
+        // Every layer is within the profile's velocities over it.
+        for w in layers.windows(2) {
+            let (lo, hi) = (
+                profile.at(w[0].top_km).unwrap().0,
+                profile.at(w[1].top_km - 1e-9).unwrap().0,
+            );
+            let (lo, hi) = (lo.min(hi) - 1e-3, lo.max(hi) + 1e-3);
+            assert!((lo..=hi).contains(&w[0].vp), "{id}: {:?}", w[0]);
+        }
+    }
 }
 
 #[test]

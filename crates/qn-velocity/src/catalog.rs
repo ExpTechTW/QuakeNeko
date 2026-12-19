@@ -9,10 +9,12 @@
 //! a directory the caller gives (the source tree, or the copy the app
 //! extracts), gzip or plain ([`crate::gz`]). What loads a model is its
 //! [`Kind`], never its name: [`Catalog::layered`] gives any model's 1-D model
-//! (its own layers, or its fallback's), [`ModelEntry::load_grid`] a 3-D grid,
-//! [`ModelEntry::load_table`] a first-arrival table, and
-//! [`ModelEntry::load_station_terms`] its station terms. The app finds the
-//! models it needs by [`Role`].
+//! (its own layers, its fallback's, or its velocity profile cut into layers),
+//! [`ModelEntry::load_grid`] a 3-D grid, [`ModelEntry::load_table`] a
+//! first-arrival table (in QuakeNeko's format or JMA's, [`Format`]),
+//! [`ModelEntry::load_profile`] the 1-D velocity profile a table goes with
+//! ([`VelocityProfile`]), and [`ModelEntry::load_station_terms`] its station
+//! terms. The app finds the models it needs by [`Role`].
 //!
 //! Adding a model is its data file and an entry; a data format the catalogue
 //! does not read yet is also a [`Kind`] and its loader here.
@@ -27,6 +29,7 @@ use serde::Deserialize;
 use crate::error::VelocityError;
 use crate::global::GlobalTravelTimes;
 use crate::layered::LayeredModel;
+use crate::profile::{ProfileFormat, VelocityProfile};
 use crate::terms::StationTerms;
 use crate::tt3d::VelocityGrid;
 
@@ -66,10 +69,13 @@ impl fmt::Display for Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// 1-D flat layers ([`LayeredModel`]), in the file's [`LayersFormat`].
+    /// 1-D flat layers ([`LayeredModel`]), in the file's [`Format`]
+    /// ([`Format::Vel`] or [`Format::Swarm`]).
     Layers,
     /// First-arrival P and S times on a distance–depth grid
-    /// ([`GlobalTravelTimes`]).
+    /// ([`GlobalTravelTimes`]), in the file's [`Format`] ([`Format::Qn`] or
+    /// [`Format::Jma`]); a regional table also has a 1-D model, its
+    /// `fallback` or its velocity `profile` cut into layers.
     Table,
     /// A 3-D Vp/Vs grid in the `TWH14` format ([`VelocityGrid`]), located in
     /// through per-station tables built from it, with a 1-D fallback.
@@ -86,16 +92,36 @@ impl fmt::Display for Kind {
     }
 }
 
-/// How a [`Kind::Layers`] file is written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+/// How a model's data file is written (the entry's `format`; each kind has
+/// a default, [`ModelEntry::format`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LayersFormat {
-    /// HYPO71-style `top vp [vs]` lines ([`LayeredModel::from_vel_str`]).
-    #[default]
+pub enum Format {
+    /// [`Kind::Layers`], the default: HYPO71-style `top vp [vs]` lines
+    /// ([`LayeredModel::from_vel_str`]).
     Vel,
-    /// Swarm's `vp top` lines, Vs = Vp / [`ModelEntry::vpvs`]
-    /// ([`LayeredModel::from_swarm_str`]).
+    /// [`Kind::Layers`]: Swarm's `vp top` lines, Vs = Vp /
+    /// [`ModelEntry::vpvs`] ([`LayeredModel::from_swarm_str`]).
     Swarm,
+    /// [`Kind::Table`], the default: QuakeNeko's table text, written by the
+    /// table generator ([`GlobalTravelTimes::parse`]).
+    Qn,
+    /// [`Kind::Table`]: a JMA travel-time table
+    /// ([`GlobalTravelTimes::parse_jma`]); the entry's `profile` (JMA's
+    /// velocity structure) gives the upper crust a station's height is added
+    /// through.
+    Jma,
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Format::Vel => "vel",
+            Format::Swarm => "swarm",
+            Format::Qn => "qn",
+            Format::Jma => "jma",
+        })
+    }
 }
 
 /// What the app uses a model for; each role is on at most one model, and the
@@ -168,18 +194,28 @@ pub struct ModelEntry {
     pub kind: Kind,
     /// The data file, a `/`-separated path in the catalogue directory.
     pub file: String,
-    /// How a [`Kind::Layers`] file is written.
+    /// How the data file is written; `None`: the kind's default
+    /// ([`Self::format`]).
     #[serde(default)]
-    pub format: LayersFormat,
-    /// Vp/Vs of a [`LayersFormat::Swarm`] file.
+    pub format: Option<Format>,
+    /// Vp/Vs of a [`Format::Swarm`] file.
     #[serde(default)]
     pub vpvs: Option<f64>,
+    /// A [`Kind::Table`] model's 1-D velocity profile, a path in the
+    /// catalogue directory: the structure the table was computed in
+    /// ([`Self::load_profile`]).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// How [`Self::profile`] is written.
+    #[serde(default)]
+    pub profile_format: Option<ProfileFormat>,
     /// Static station terms (`station,p,s[,loc]`), a path in the catalogue
     /// directory.
     #[serde(default)]
     pub station_terms: Option<String>,
     /// The id of the [`Kind::Layers`] model a [`Kind::Grid3d`] or
-    /// [`Kind::Table`] model falls back on and associates in.
+    /// [`Kind::Table`] model falls back on and associates in (a table with a
+    /// [`Self::profile`] may instead use the profile, cut into layers).
     #[serde(default)]
     pub fallback: Option<String>,
     /// Where a regional model holds (required for them, absent otherwise).
@@ -213,7 +249,8 @@ impl Catalog {
     /// Parses and checks a manifest; `origin` names it in errors. Ids are
     /// unique lowercase keys (`a-z`, `0-9`, `_`), no id or name stands for two
     /// models (matched in any case), paths stay inside the catalogue, each
-    /// kind has what it needs (a 3-D model its 1-D fallback, a Swarm file
+    /// kind has what it needs (a 3-D model its 1-D fallback, a regional
+    /// table a fallback or a profile, a JMA table its profile, a Swarm file
     /// its Vp/Vs), regional models carry a validity box and only they do,
     /// and each role is on one fitting model.
     pub fn parse(text: &str, origin: &str) -> Result<Self, VelocityError> {
@@ -285,24 +322,33 @@ impl Catalog {
         self.models.iter().filter(|m| m.scope != Scope::Global)
     }
 
-    /// Every file the catalogue reads (data files and station terms), once
-    /// each, in manifest order.
+    /// Every file the catalogue reads (data files, profiles and station
+    /// terms), once each, in manifest order.
     pub fn files(&self) -> Vec<&str> {
         let mut seen = HashSet::new();
         self.models
             .iter()
-            .flat_map(|m| std::iter::once(m.file.as_str()).chain(m.station_terms.as_deref()))
+            .flat_map(|m| {
+                std::iter::once(m.file.as_str())
+                    .chain(m.profile.as_deref())
+                    .chain(m.station_terms.as_deref())
+            })
             .filter(|f| seen.insert(*f))
             .collect()
     }
 
-    /// The 1-D model of `entry`: its own layers, or for a model of another
-    /// kind its fallback's (named after the fallback).
+    /// The 1-D model of `entry`: its own layers; for a model of another
+    /// kind its fallback's (named after the fallback), or else its velocity
+    /// profile cut into layers ([`VelocityProfile::layered`], named
+    /// `"<name> 1-D"`).
     pub fn layered(&self, entry: &ModelEntry, dir: &Path) -> Result<LayeredModel, VelocityError> {
         if entry.kind == Kind::Layers {
             return entry.load_layers(dir);
         }
         let Some(id) = &entry.fallback else {
+            if let Some(profile) = entry.load_profile(dir)? {
+                return profile.layered(format!("{} 1-D", entry.name));
+            }
             return Err(VelocityError::InvalidModel(format!(
                 "{} has no 1-D model",
                 entry.name
@@ -353,7 +399,11 @@ impl Catalog {
             if let Some(t) = &m.station_terms {
                 check_path(t).map_err(|e| format!("{id}: station_terms {t:?}: {e}"))?;
             }
+            if let Some(p) = &m.profile {
+                check_path(p).map_err(|e| format!("{id}: profile {p:?}: {e}"))?;
+            }
             m.check_kind()?;
+            m.check_profile()?;
             m.check_fallback(self)?;
             match (m.scope, &m.validity) {
                 (Scope::Regional, None) => {
@@ -403,6 +453,18 @@ impl ModelEntry {
         self.kind == Kind::Grid3d
     }
 
+    /// How the data file is written: the entry's `format`, or its kind's
+    /// default ([`Format::Vel`] for layers, [`Format::Qn`] for tables;
+    /// `None` for a 3-D grid, which has one format).
+    pub fn format(&self) -> Option<Format> {
+        match (self.format, self.kind) {
+            (Some(f), _) => Some(f),
+            (None, Kind::Layers) => Some(Format::Vel),
+            (None, Kind::Table) => Some(Format::Qn),
+            (None, Kind::Grid3d) => None,
+        }
+    }
+
     /// The model's own layers ([`Kind::Layers`] only), named [`Self::name`]
     /// (any model's 1-D model: [`Catalog::layered`]).
     pub fn load_layers(&self, dir: &Path) -> Result<LayeredModel, VelocityError> {
@@ -410,16 +472,25 @@ impl ModelEntry {
         let path = self.path(dir);
         let text = crate::gz::read_to_string(&path)?;
         let origin = path.display().to_string();
-        let model = match self.format {
-            LayersFormat::Vel => LayeredModel::from_vel_str(origin, &text)?,
-            LayersFormat::Swarm => {
+        let model = match self.format() {
+            Some(Format::Swarm) => {
                 let vpvs = self.vpvs.ok_or_else(|| {
                     VelocityError::Catalog(format!("{}: a Swarm model needs vpvs", self.id))
                 })?;
                 LayeredModel::from_swarm_str(origin, &text, vpvs)?
             }
+            _ => LayeredModel::from_vel_str(origin, &text)?,
         };
         Ok(model.with_name(&self.name))
+    }
+
+    /// The model's 1-D velocity profile ([`Self::profile`]); `None` for a
+    /// model without one.
+    pub fn load_profile(&self, dir: &Path) -> Result<Option<VelocityProfile>, VelocityError> {
+        let (Some(file), Some(format)) = (&self.profile, self.profile_format) else {
+            return Ok(None);
+        };
+        VelocityProfile::load(dir.join(file), format).map(Some)
     }
 
     /// The 3-D grid ([`Kind::Grid3d`] only).
@@ -428,10 +499,53 @@ impl ModelEntry {
         VelocityGrid::load(self.path(dir))
     }
 
-    /// The first-arrival table ([`Kind::Table`] only).
+    /// The first-arrival table ([`Kind::Table`] only), read from the
+    /// catalogue directory `dir` ([`Self::parse_table`]).
     pub fn load_table(&self, dir: &Path) -> Result<GlobalTravelTimes, VelocityError> {
         self.expect(Kind::Table)?;
-        GlobalTravelTimes::load(self.path(dir))
+        let path = self.path(dir);
+        let text = crate::gz::read_to_string(&path)?;
+        // Only a JMA table reads its profile.
+        let profile = match (&self.profile, self.format()) {
+            (Some(file), Some(Format::Jma)) => {
+                let path = dir.join(file);
+                Some((
+                    crate::gz::read_to_string(&path)?,
+                    path.display().to_string(),
+                ))
+            }
+            _ => None,
+        };
+        let profile = profile.as_ref().map(|(t, o)| (t.as_str(), o.as_str()));
+        self.parse_table(&text, &path.display().to_string(), profile)
+    }
+
+    /// The first-arrival table ([`Kind::Table`] only) from the text of its
+    /// file (`origin` names it in errors), in its [`Format`]: a JMA table
+    /// is named [`Self::name`] and takes the surface velocities of its
+    /// profile, `profile` = (text, origin), for the station-height term
+    /// (other tables ignore `profile`).
+    pub fn parse_table(
+        &self,
+        text: &str,
+        origin: &str,
+        profile: Option<(&str, &str)>,
+    ) -> Result<GlobalTravelTimes, VelocityError> {
+        self.expect(Kind::Table)?;
+        if self.format() != Some(Format::Jma) {
+            return GlobalTravelTimes::parse(text, origin);
+        }
+        let table = GlobalTravelTimes::parse_jma(text, origin, &self.name)?;
+        let (Some((profile, profile_origin)), Some(format)) = (profile, self.profile_format) else {
+            return Err(VelocityError::Catalog(format!(
+                "{}: a JMA table needs its profile",
+                self.id
+            )));
+        };
+        let (vp, vs) = VelocityProfile::parse(profile, profile_origin, format)?.surface();
+        table.with_surface_velocity(vp, vs).ok_or_else(|| {
+            VelocityError::InvalidModel(format!("{}: surface velocities {vp} {vs}", self.id))
+        })
     }
 
     /// The model's static station terms, plus the source-specific ones of a
@@ -462,18 +576,41 @@ impl ModelEntry {
 
     fn check_kind(&self) -> Result<(), String> {
         let id = &self.id;
-        match (self.kind, self.format, self.vpvs) {
-            (Kind::Layers, LayersFormat::Swarm, Some(r)) if !(r.is_finite() && r > 1.0) => {
+        let fits = matches!(
+            (self.kind, self.format),
+            (_, None)
+                | (Kind::Layers, Some(Format::Vel | Format::Swarm))
+                | (Kind::Table, Some(Format::Qn | Format::Jma))
+        );
+        if !fits {
+            let f = self.format.map_or(String::new(), |f| f.to_string());
+            return Err(format!("{id}: format {f} is not for {} models", self.kind));
+        }
+        match (self.format, self.vpvs) {
+            (Some(Format::Swarm), Some(r)) if !(r.is_finite() && r > 1.0) => {
                 Err(format!("{id}: vpvs {r} must be a number > 1"))
             }
-            (Kind::Layers, LayersFormat::Swarm, None) => {
-                Err(format!("{id}: a Swarm model needs vpvs"))
-            }
-            (Kind::Layers, LayersFormat::Swarm, Some(_)) | (_, LayersFormat::Vel, None) => Ok(()),
-            (Kind::Layers, LayersFormat::Vel, Some(_)) => {
+            (Some(Format::Swarm), None) => Err(format!("{id}: a Swarm model needs vpvs")),
+            (_, Some(_)) if self.format != Some(Format::Swarm) => {
                 Err(format!("{id}: vpvs is for Swarm files only"))
             }
-            (kind, _, _) => Err(format!("{id}: format and vpvs are for layers, not {kind}")),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_profile(&self) -> Result<(), String> {
+        let id = &self.id;
+        match (&self.profile, self.profile_format) {
+            (None, None) if self.format == Some(Format::Jma) => {
+                Err(format!("{id}: a JMA table needs its profile"))
+            }
+            (None, None) => Ok(()),
+            (Some(_), Some(_)) if self.kind == Kind::Table => Ok(()),
+            (Some(_), Some(_)) => Err(format!(
+                "{id}: a profile is for table models, not {}",
+                self.kind
+            )),
+            _ => Err(format!("{id}: profile and profile_format go together")),
         }
     }
 
@@ -481,6 +618,9 @@ impl ModelEntry {
         let id = &self.id;
         match (&self.fallback, self.kind) {
             (None, Kind::Grid3d) => Err(format!("{id}: a 3-D model needs a 1-D fallback")),
+            (None, Kind::Table) if self.scope == Scope::Regional && self.profile.is_none() => Err(
+                format!("{id}: a regional table needs a 1-D model (a fallback or a profile)"),
+            ),
             (None, _) => Ok(()),
             (Some(_), Kind::Layers) => Err(format!("{id}: a layers model has no fallback")),
             (Some(f), _) => match catalog.get(f) {
@@ -496,7 +636,9 @@ impl ModelEntry {
         let fits = match role {
             Role::Default => {
                 self.scope != Scope::Global
-                    && (self.kind == Kind::Layers || self.fallback.is_some())
+                    && (self.kind == Kind::Layers
+                        || self.fallback.is_some()
+                        || self.profile.is_some())
             }
             Role::Tables => self.kind == Kind::Grid3d,
             Role::DeskGlobal | Role::Teleseism => {
@@ -580,6 +722,18 @@ mod tests {
                 "taiwan_1d",
                 "taiwan_h14_1d",
                 "tw_ps_h14",
+                "jma2001",
+                "jma2020a",
+                "jma2020b",
+                "jma2020c",
+                "neic_wus",
+                "neic_cus",
+                "neic_ogs",
+                "scsn_hk",
+                "neic_cia",
+                "ncs_india",
+                "ncs_delhi",
+                "ncs_chamoli",
                 "swarm_default"
             ]
         );
@@ -595,7 +749,15 @@ mod tests {
                 "{f}: not gz::compress's output"
             );
         }
-        assert_eq!(c.files().len(), 7, "the Taiwan models share one terms file");
+        // 18 data files, 8 profiles and the one terms file the Taiwan
+        // models share.
+        assert_eq!(c.files().len(), 27);
+        for m in c.models() {
+            assert!(c.files().contains(&m.file.as_str()), "{}", m.id);
+            if let Some(p) = &m.profile {
+                assert!(c.files().contains(&p.as_str()), "{}", m.id);
+            }
+        }
         for role in Role::ALL {
             assert!(c.with_role(role).unwrap().has_role(role));
         }
@@ -617,8 +779,27 @@ mod tests {
         let locatable: Vec<&str> = c.locatable().map(|m| m.id.as_str()).collect();
         assert_eq!(
             locatable,
-            ["taiwan_1d", "taiwan_h14_1d", "tw_ps_h14", "swarm_default"]
+            [
+                "taiwan_1d",
+                "taiwan_h14_1d",
+                "tw_ps_h14",
+                "jma2001",
+                "jma2020a",
+                "jma2020b",
+                "jma2020c",
+                "neic_wus",
+                "neic_cus",
+                "neic_ogs",
+                "scsn_hk",
+                "neic_cia",
+                "ncs_india",
+                "ncs_delhi",
+                "ncs_chamoli",
+                "swarm_default"
+            ]
         );
+        assert_eq!(c.find("JMA2020A").unwrap().id, "jma2020a");
+        assert_eq!(c.find("ncs chamoli").unwrap().id, "ncs_chamoli");
     }
 
     #[test]
@@ -642,10 +823,21 @@ mod tests {
                 Kind::Table => {
                     let t = m.load_table(dir).unwrap();
                     assert_eq!(t.name(), m.name);
-                    assert!(matches!(
-                        c.layered(m, dir),
-                        Err(VelocityError::InvalidModel(_))
-                    ));
+                    match m.load_profile(dir).unwrap() {
+                        // Its 1-D model is its profile in layers, and the
+                        // table's surface is the profile's.
+                        Some(p) => {
+                            assert_eq!(t.surface_velocity(), p.surface(), "{}", m.id);
+                            let l = c.layered(m, dir).unwrap();
+                            assert_eq!(l.name(), format!("{} 1-D", m.name));
+                            assert_eq!(l, p.layered(format!("{} 1-D", m.name)).unwrap());
+                        }
+                        None => assert!(matches!(
+                            c.layered(m, dir),
+                            Err(VelocityError::InvalidModel(_))
+                        )),
+                    }
+                    assert!(m.load_layers(dir).is_err() && m.load_grid(dir).is_err());
                 }
             }
             let terms = m.load_station_terms(dir).unwrap();
@@ -660,6 +852,61 @@ mod tests {
         assert!(matches!(
             h14.load_station_terms(missing),
             Err(VelocityError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn formats_profiles_and_parsing_a_table() {
+        let c = Catalog::bundled();
+        let dir = Path::new(DIR);
+        for (id, want) in [
+            ("taiwan_1d", Some(Format::Vel)),
+            ("swarm_default", Some(Format::Swarm)),
+            ("iasp91", Some(Format::Qn)),
+            ("neic_wus", Some(Format::Qn)),
+            ("jma2001", Some(Format::Jma)),
+            ("tw_ps_h14", None),
+        ] {
+            assert_eq!(c.get(id).unwrap().format(), want, "{id}");
+        }
+        let names = [Format::Vel, Format::Swarm, Format::Qn, Format::Jma].map(|f| f.to_string());
+        assert_eq!(names, ["vel", "swarm", "qn", "jma"]);
+        // The profile of a table; none for the others.
+        assert!(c.get("ak135").unwrap().load_profile(dir).unwrap().is_none());
+        let wus = c
+            .get("neic_wus")
+            .unwrap()
+            .load_profile(dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!((wus.name(), wus.max_depth_km()), ("wus", 6371.0));
+        let missing = c
+            .get("jma2001")
+            .unwrap()
+            .load_profile(Path::new("/nonexistent"));
+        assert!(matches!(missing, Err(VelocityError::Io { .. })));
+        // A JMA table from its text takes its structure's surface
+        // velocities; without the structure it is an error.
+        let jma = c.get("jma2001").unwrap();
+        let text = crate::gz::read_to_string(jma.path(dir)).unwrap();
+        let file = jma.profile.as_deref().unwrap();
+        let profile = crate::gz::read_to_string(dir.join(file)).unwrap();
+        let t = jma.parse_table(&text, "t", Some((&profile, "p"))).unwrap();
+        assert_eq!(t, jma.load_table(dir).unwrap());
+        assert_eq!((t.name(), t.surface_velocity()), ("JMA2001", (4.8, 2.844)));
+        assert!(matches!(
+            jma.parse_table(&text, "t", None),
+            Err(VelocityError::Catalog(_))
+        ));
+        // Another table ignores the profile; a non-table is an error.
+        let ak = c.get("ak135").unwrap();
+        let text = crate::gz::read_to_string(ak.path(dir)).unwrap();
+        let with = ak.parse_table(&text, "t", Some(("junk", "p"))).unwrap();
+        assert_eq!(with, ak.load_table(dir).unwrap());
+        let layers = c.get("taiwan_1d").unwrap();
+        assert!(matches!(
+            layers.parse_table(&text, "t", None),
+            Err(VelocityError::InvalidModel(_))
         ));
     }
 
@@ -692,12 +939,29 @@ mod tests {
         let grid = one("").replace("\"layers\"", "\"grid3d\"");
         assert!(err(&grid).contains("1-D fallback"));
         let table = one("").replace("\"layers\"", "\"table\"");
-        assert!(err(&format!("{table}format = \"swarm\"\nvpvs = 1.7")).contains("not table"));
+        assert!(err(&format!("{table}format = \"swarm\"\nvpvs = 1.7")).contains("not for table"));
+        assert!(err(&one("format = \"jma\"")).contains("not for layers"));
+        assert!(err(&format!("{table}format = \"jma\"")).contains("needs its profile"));
+        let profile = "profile = \"m.mod.gz\"\nprofile_format = \"neic\"";
+        assert!(Catalog::parse(&format!("{table}{profile}"), "t").is_ok());
+        assert!(Catalog::parse(&format!("{table}format = \"jma\"\n{profile}"), "t").is_ok());
+        assert!(err(&one(profile)).contains("for table models, not layers"));
+        assert!(err(&format!("{table}profile = \"m.mod.gz\"")).contains("go together"));
+        assert!(err(&format!("{table}profile_format = \"jma\"")).contains("go together"));
+        let outside = profile.replace("m.mod.gz", "../m.mod.gz");
+        assert!(err(&format!("{table}{outside}")).contains("inside"));
+        assert!(err(&format!("{table}profile_format = \"x\"")).contains("profile_format"));
         let regional = one("").replace("\"generic\"\nregion", "\"regional\"\nregion");
         assert!(err(&regional).contains("needs a validity box"));
         let vbox = "validity = { lat = [21.3, 26.1], lon = [119.0, 125.0], \
                     station_margin_deg = 1.0, source_reach_km = 900.0 }";
         assert!(Catalog::parse(&format!("{regional}{vbox}"), "t").is_ok());
+        // A regional table needs a 1-D model: a fallback or a profile.
+        let regional_table = format!("{}{vbox}\n", regional.replace("\"layers\"", "\"table\""));
+        assert!(err(&regional_table).contains("needs a 1-D model"));
+        assert!(Catalog::parse(&format!("{regional_table}{profile}"), "t").is_ok());
+        let with_default = format!("{regional_table}{profile}\nroles = [\"default\"]");
+        assert!(Catalog::parse(&with_default, "t").is_ok());
         assert!(err(&one(vbox)).contains("only a regional"));
         let flipped = vbox.replace("[21.3, 26.1]", "[26.1, 21.3]");
         assert!(err(&format!("{regional}{flipped}")).contains("lat"));

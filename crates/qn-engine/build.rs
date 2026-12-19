@@ -20,7 +20,7 @@ fn main() {
     let mut files = vec!["catalog.toml".to_owned()];
     let models = manifest.get("model").and_then(|m| m.as_array());
     for model in models.into_iter().flatten() {
-        for key in ["file", "station_terms"] {
+        for key in ["file", "profile", "station_terms"] {
             if let Some(file) = model.get(key).and_then(|f| f.as_str())
                 && !files.iter().any(|f| f == file)
             {

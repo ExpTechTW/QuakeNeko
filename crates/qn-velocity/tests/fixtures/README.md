@@ -90,3 +90,17 @@ ObsPy 1.5.2 TauP's first P and S in IASP91 and AK135, against which
 `tests/taup_parity.rs` checks the global tables
 (`assets/traveltime/global/iasp91.tt.gz`, `ak135.tt.gz`). Generator, command and
 grid: `taup/README.md`.
+
+## `jma/jma_elevation.csv`
+
+Rows of JMA's official station-height tables (JMA2001A 0.5, 1, 2 km up and
+0.5 km down; JMA2020A/B/C on the sea floor 1, 3, 6 km down), against which
+`tests/jma_parity.rs` checks the station-height term on the catalogue's JMA
+tables. Source, licence, generator and grid: `jma/README.md`.
+
+## `neic/neic_taup_first_arrivals.csv`, `neic/ak135.mod.gz`
+
+ObsPy 1.5.2 TauP's first P and S through the bundled NEIC regional models,
+against which `tests/neic_parity.rs` checks the NEIC tables, and NEIC's
+AK135 file, which the generator's test traces against the AK135 table.
+Generator, command and grid: `neic/README.md`.

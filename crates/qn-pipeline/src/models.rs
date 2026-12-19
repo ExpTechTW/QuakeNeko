@@ -1075,6 +1075,8 @@ impl ModelRegistry {
 
 #[cfg(test)]
 mod tests {
+    use qn_velocity::Scope;
+
     use super::*;
 
     fn assets() -> PathBuf {
@@ -1157,11 +1159,15 @@ mod tests {
     }
 
     #[test]
-    fn only_the_taiwan_models_carry_a_validity() {
+    fn the_regional_models_carry_their_catalogue_box() {
         let r = ModelRegistry::new(assets());
         let v = taiwan(&r);
         for b in BundledModel::locatable() {
-            let want = (b != bundled("swarm_default")).then_some(v);
+            let want = b.validity().map(Validity::of_box);
+            assert_eq!(want.is_some(), b.scope() == Scope::Regional, "{b:?}");
+            if b.entry().region == "taiwan" {
+                assert_eq!(want, Some(v), "{b:?}");
+            }
             assert_eq!(r.validity(&b.into()), want, "{b:?}");
             // Carried by the resolved model.
             assert_eq!(r.resolve(&ModelChoice::new(b)).unwrap().validity, want);
@@ -1181,6 +1187,72 @@ mod tests {
         let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
         assert_eq!(empty.validity(&bundled("taiwan_h14_1d").into()), Some(v));
         assert_eq!(empty.validity(&bundled("swarm_default").into()), None);
+    }
+
+    /// No other region's box takes Taiwan's network (the GDMS station
+    /// list) for its own: a Taiwan locate never leaves for Japan's tables.
+    #[test]
+    fn no_other_region_holds_taiwans_network() {
+        let csv = std::fs::read_to_string(assets().join("../stations/GDMSstations.csv")).unwrap();
+        let stations: Vec<(f64, f64)> = csv
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split(',').collect();
+                Some((f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?))
+            })
+            .collect();
+        assert!(stations.len() > 100);
+        let r = ModelRegistry::new(assets());
+        // All but Dongsha and Taiping (South China Sea) are Taiwan's.
+        let taiwan = taiwan(&r);
+        let held = stations
+            .iter()
+            .filter(|&&(la, lo)| taiwan.holds_station(la, lo));
+        assert_eq!(held.count(), stations.len() - 2);
+        for b in BundledModel::locatable().filter(|b| b.entry().region != "taiwan") {
+            let Some(v) = r.validity(&b.into()) else {
+                continue;
+            };
+            let held = stations.iter().filter(|&&(la, lo)| v.holds_station(la, lo));
+            assert_eq!(held.count(), 0, "{b:?}");
+            assert!(v.leaves(&stations, Some((23.5, 121.0))), "{b:?}");
+        }
+    }
+
+    /// Every bundled regional model resolves by its id and gives finite P
+    /// and S, S after P, inside its box, through the catalogue's one path
+    /// (tables, layers, and the profile-derived 1-D model of a table).
+    #[test]
+    fn every_regional_model_resolves_inside_its_box() {
+        let r = ModelRegistry::new(assets());
+        for b in BundledModel::locatable().filter(|b| b.scope() == Scope::Regional) {
+            let res = r.resolve(&ModelChoice::new(b)).unwrap();
+            assert_eq!(res.name(), b.name());
+            let v = res.validity.expect("a regional box");
+            let (lat, lon) = (0.5 * (v.lat_min + v.lat_max), 0.5 * (v.lon_min + v.lon_max));
+            let src = Source {
+                lat,
+                lon,
+                depth_km: 10.0,
+            };
+            let rcv = Receiver {
+                id: "XX.NEAR".into(),
+                lat: lat + 0.3,
+                lon: lon + 0.3,
+                elev_km: 0.2,
+            };
+            assert!(v.holds_station(rcv.lat, rcv.lon));
+            for model in [
+                res.model.as_ref(),
+                res.layered.as_ref() as &dyn TravelTimeModel,
+            ] {
+                let p = model.travel_time(Phase::P, &src, &rcv).expect("P");
+                let s = model.travel_time(Phase::S, &src, &rcv).expect("S");
+                assert!(p.time.is_finite() && p.time > 0.0, "{b:?} {p:?}");
+                assert!(s.time.is_finite() && s.time > p.time, "{b:?} {s:?}");
+                assert!(p.dtdz.is_finite() && s.takeoff_deg.is_finite(), "{b:?}");
+            }
+        }
     }
 
     #[test]

@@ -11,9 +11,9 @@ generic/                      models of no particular place
 
 `catalog.toml` is the only place a model is described: its id (what settings
 and the page use), display name (what an origin's `velocity_model` says),
-scope and region, data format (`kind`), file, station terms, 1-D fallback,
-validity box, the roles the app gives it, and its source, licence and
-citation. `qn_velocity::catalog` parses it (compiled in as
+scope and region, data format (`kind`, `format`), file, velocity profile,
+station terms, 1-D fallback, validity box, the roles the app gives it, and
+its source, licence and citation. `qn_velocity::catalog` parses it (compiled in as
 `Catalog::bundled()`) and loads every model by its `kind`;
 `qn_pipeline::models::ModelRegistry` resolves models through it, and the
 desktop app embeds the manifest and every file it names (`crates/qn-engine/build.rs`)
@@ -33,7 +33,30 @@ and compares). The loaders read gzip and plain files alike.
 | `taiwan_1d` | Taiwan 1-D | regional / taiwan | layers | | `regional/taiwan/taiwan_1d.vel.gz` |
 | `taiwan_h14_1d` | Taiwan H14 1-D | regional / taiwan | layers | `default` | `regional/taiwan/taiwan_h14_1d.vel.gz` |
 | `tw_ps_h14` | TW-PS-H14 3-D | regional / taiwan | grid3d (fallback `taiwan_h14_1d`) | `tables` | `regional/taiwan/tw_ps_h14.bin.gz` |
+| `jma2001` | JMA2001 | regional / japan | table (JMA format; profile `vjma2001.gz`) | | `regional/japan/tjma2001.gz` |
+| `jma2020a` | JMA2020A | regional / japan | table (JMA format; profile `vjma2020a.gz`) | | `regional/japan/tjma2020a.gz` |
+| `jma2020b` | JMA2020B | regional / japan | table (JMA format; profile `vjma2020b.gz`) | | `regional/japan/tjma2020b.gz` |
+| `jma2020c` | JMA2020C | regional / japan | table (JMA format; profile `vjma2020c.gz`) | | `regional/japan/tjma2020c.gz` |
+| `neic_wus` | NEIC WUS | regional / usa | table (profile `wus.mod.gz`) | | `regional/usa/neic_wus.tt.gz` |
+| `neic_cus` | NEIC CUS | regional / usa | table (profile `cus.mod.gz`) | | `regional/usa/neic_cus.tt.gz` |
+| `neic_ogs` | NEIC OGS | regional / usa | table (profile `ogs.mod.gz`) | | `regional/usa/neic_ogs.tt.gz` |
+| `scsn_hk` | SCSN Hadley-Kanamori | regional / usa | layers | | `regional/usa/scsn_hk.vel.gz` |
+| `neic_cia` | NEIC CIA | regional / italy | table (profile `cia.mod.gz`) | | `regional/italy/neic_cia.tt.gz` |
+| `ncs_india` | NCS India | regional / india | layers | | `regional/india/ncs_india.vel.gz` |
+| `ncs_delhi` | NCS Delhi | regional / india | layers | | `regional/india/ncs_delhi.vel.gz` |
+| `ncs_chamoli` | NCS Chamoli | regional / india | layers | | `regional/india/ncs_chamoli.vel.gz` |
 | `swarm_default` | Swarm default | generic | layers (Swarm format, Vp/Vs 1.73) | | `generic/swarm_default.txt.gz` |
+
+Every regional model has a validity box; outside Taiwan they are
+approximate (each region's README gives them), and none takes a station of
+Taiwan's network (a test checks the GDMS station list). A regional table
+needs a 1-D model for association, magnitudes and the locator's fallback:
+the regional tables here have no `fallback` but a velocity `profile` (the
+structure or model the table comes from), and their 1-D model is that
+profile averaged into layers (`qn_velocity::VelocityProfile::layered`,
+named "<name> 1-D"). Choosing a model by its id works for every model
+above (settings take any catalogue id); how the review desk picks among
+regions is not decided by the catalogue.
 
 The three Taiwan models share `regional/taiwan/station_terms.csv.gz` and the
 validity box of TW-PS-H14's grid (21.3–26.1° N, 119–125° E, stations within
@@ -56,9 +79,33 @@ Sources, licences and citations:
   J. Int.* 122, 108–124.
 - **Taiwan 1-D, Taiwan H14 1-D, TW-PS-H14 3-D, the Taiwan station terms** —
   see [regional/taiwan/README.md](regional/taiwan/README.md).
+- **JMA2001, JMA2020A/B/C** — 出典：気象庁ホームページ（https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html）.
+  The Japan Meteorological Agency's official travel-time tables and velocity
+  structures, under the Public Data License 1.0 of the Government of Japan
+  (公共データ利用規約 第1.0版, PDL1.0); bundled unchanged (gzip only) and
+  used processed (加工して使用: interpolated, with a station-height term
+  and a layered 1-D model derived from the structure). Ueno, H. et al.
+  (2002), *Quarterly Journal of Seismology* 65, 123–134 (JMA2001). See
+  [regional/japan/README.md](regional/japan/README.md).
+- **NEIC WUS, CUS, OGS, CIA** — the USGS NEIC's regional earth models
+  (https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime), public
+  domain in the United States and CC0 1.0 elsewhere; the tables are
+  computed by QuakeNeko from them (AGPL-3.0-only). See
+  [regional/usa/README.md](regional/usa/README.md),
+  [regional/italy/README.md](regional/italy/README.md).
+- **SCSN Hadley-Kanamori** — Hadley & Kanamori (1977), Hutton et al.
+  (2010), as tabulated on SCECpedia. See
+  [regional/usa/README.md](regional/usa/README.md).
+- **NCS India, Delhi, Chamoli** — the National Center for Seismology's
+  models, as printed in its monthly bulletin; Lienert et al. (1986). See
+  [regional/india/README.md](regional/india/README.md).
 - **Swarm default** — USGS Swarm's HYPO71 crustal model
   (`DefaultVelocityModel.txt`, `vp top` per line), Vs = Vp / 1.73 as Swarm's
   default ratio; public domain (U.S. Geological Survey software).
+
+These credits live here, in each region's README and in each model's
+`licence` field; the desktop app's About view (`apps/desktop/src/shell/AboutSettings.tsx`)
+shows only the version and updates and has no credits or licences section.
 
 ## Adding a model
 
@@ -67,9 +114,13 @@ Put its file, gzip-compressed with
 folder of its scope and region, and add a `[[model]]` entry to
 `catalog.toml` (a regional model needs its validity box; give `source`,
 `licence` and `citation`, and add it to the table above). Nothing else is
-needed when its format is one the catalogue reads (`layers`, `table`,
-`grid3d`); a new format is a new `kind` and its loader in
-`qn_velocity::catalog`. The page's model menu
+needed when its format is one the catalogue reads (`layers` in `vel` or
+`swarm` format, `table` in QuakeNeko's `qn` or JMA's `jma` format,
+`grid3d`; a table's `profile` in JMA's or NEIC's format); a new format is a
+new `format` or `kind` and its loader in `qn_velocity::catalog`. A table
+computed from a profile (QuakeNeko's format, with a `profile`) is written
+by `cargo run --release -p qn-velocity --example iasp91_table -- <id>`
+(see the regional tables below). The page's model menu
 (`apps/desktop/src/event/panel.ts`) lists models by id.
 
 ## The global tables (`global/`)
@@ -153,3 +204,35 @@ The IASP91 table against reference values (`crates/qn-velocity/tests/global.rs`)
 The larger interpolation error below 5° comes from the 0.5° distance step
 on the near-source hyperbola; it stays well inside the teleseismic check's
 6 s pick tolerance.
+
+## The regional tables (`regional/`)
+
+- **Japan** (`regional/japan/`): JMA's official tables, read in JMA's own
+  format (`format = "jma"`: `P tp S ts depth distance` rows on JMA's grid,
+  106 depths to 700 km × 236 distances to 2000 km, 1 ms), with JMA's
+  velocity structures as their profiles. About 0.98 MB compressed for the
+  four models. They are exact at JMA's nodes; traced through JMA's
+  structure in a spherical Earth, linear between its 0.5 km nodes, the
+  example reproduces them to 0.001 s on average (0.005 s P, 0.007 s S at
+  most for JMA2001). QuakeNeko's station-height term is within a few
+  hundredths of a second of JMA's height tables for land stations and
+  0.07–0.15 s on average for sea-floor stations 6 km down: see
+  [regional/japan/README.md](regional/japan/README.md).
+- **USA and Italy** (`regional/usa/`, `regional/italy/`): tables computed
+  by `crates/qn-velocity/examples/iasp91_table.rs` from the NEIC models
+  (`cargo run --release -p qn-velocity --example iasp91_table -- regional`
+  writes all four): first P and S to 2000 km (266 distances, every 2 km to
+  50 km, 5 km to 500 km, 10 km beyond) from sources 0–700 km deep (JMA's
+  106 depths), rays traced exactly through the profile in 0.5 km spherical
+  shells (0.1 km above 10 km), to 1 ms, about 180 KB each. The example's
+  test regenerates their headers and some rows byte for byte. Against
+  ObsPy TauP through the same profiles, at 160 nodes per model, they agree
+  to 0.002 s on average and 0.013 s at most
+  (`crates/qn-velocity/tests/neic_parity.rs`; Sn as a head wave where TauP
+  has none), but for one CIA node in a crustal shadow, where the table is
+  1–2 s earlier. See the regions' READMEs.
+- **India** and southern California's **Hadley-Kanamori** model are flat
+  1-D layers (`kind = "layers"`), the published values typed in.
+
+Adding the regional models added about 1.72 MB of compressed data to the
+catalogue (and so to the desktop app, which embeds it).

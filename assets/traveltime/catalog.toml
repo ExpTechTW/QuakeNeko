@@ -13,15 +13,27 @@
 #                            `top vp [vs]` lines, the default, or "swarm",
 #                            Swarm's `vp top` lines with Vs = Vp / `vpvs`)
 #                    table   first-arrival P and S times on a distance-depth
-#                            grid (`qn_velocity::GlobalTravelTimes`)
+#                            grid (`qn_velocity::GlobalTravelTimes`;
+#                            `format`: "qn", QuakeNeko's table file, the
+#                            default, or "jma", JMA's official
+#                            `P tp S ts depth distance` rows, read as
+#                            published)
 #                    grid3d  a 3-D Vp/Vs grid (`TWH14`), located in through
 #                            per-station tables, with a 1-D `fallback`
 #   file           the data file, a path under this directory, gzip
 #   station_terms  optional: static station terms (`station,p,s[,loc]`),
 #                  gzip; a `station_terms_ssst.csv` beside it, when present,
 #                  adds source-specific terms
+#   profile        tables only, optional: the velocity-depth profile the
+#                  table was computed from, gzip, in `profile_format`:
+#                  "jma" (JMA's `vp vs depth` structure files) or "neic"
+#                  (NEIC's `.mod` radius files). A JMA table takes its
+#                  surface velocities from it, and without a `fallback`
+#                  the model's 1-D layered model is the profile averaged
+#                  into layers (`qn_velocity::VelocityProfile::layered`)
 #   fallback       the 1-D (layers) model a grid3d or table model uses where
-#                  it has no tables, and for association and magnitudes
+#                  it has no tables, and for association and magnitudes; a
+#                  regional table needs a fallback or a profile
 #   validity       required for regional models: the box the model holds
 #                  in (`lat`, `lon`: [min, max] degrees), how far beyond it
 #                  a station still belongs to its network (degrees) and how
@@ -110,6 +122,184 @@ roles = ["tables"]
 source = "IRIS EMC TW-PS-H14.nc, converted to the TWH14 format by gdms-eq tools/export_h14.py (resource/tw_ps_h14.bin)"
 licence = "As distributed by IRIS EMC (Earth Model Collaboration); cite the publication"
 citation = "Huang, H.-H., Wu, Y.-M., Song, X., Chang, C.-H., Lee, S.-J., Chang, T.-M. & Hsieh, H.-H. (2014). Joint Vp and Vs tomography of Taiwan: implications for subduction-collision orogeny. Earth Planet. Sci. Lett. 392, 177-191. doi:10.1016/j.epsl.2014.02.026"
+
+# Regional: Japan (regional/japan/README.md). JMA's official tables, loaded
+# in JMA's own format; their 1-D model is the velocity structure cut into
+# layers. The boxes are approximate (JMA publishes none); JMA2001's keeps
+# Taiwan's network out.
+
+[[model]]
+id = "jma2001"
+name = "JMA2001"
+scope = "regional"
+region = "japan"
+kind = "table"
+format = "jma"
+file = "regional/japan/tjma2001.gz"
+profile = "regional/japan/vjma2001.gz"
+profile_format = "jma"
+validity = { lat = [24.0, 50.0], lon = [122.5, 150.0], station_margin_deg = 0.25, source_reach_km = 900.0 }
+source = "JMA's official JMA2001 travel-time table (tjma2001 in tjma2001.zip, https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html), gzip-compressed only; profile: its velocity structure (vjma2001), gzip-compressed only. JMA's standard table for land stations (station at sea level)."
+licence = "Public Data License 1.0 of the Government of Japan (公共データ利用規約 第1.0版, PDL1.0), the terms of the JMA website. 出典：気象庁ホームページ（https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html）. QuakeNeko uses the table processed: interpolated between its nodes, with station-height terms through the structure's surface velocities and a layered 1-D model cut from the structure (加工して使用)"
+citation = "Ueno, H., Hatakeyama, S., Aketagawa, T., Funasaki, J. & Hamada, N. (2002). Improvement of hypocenter determination procedures in the Japan Meteorological Agency. Quarterly Journal of Seismology 65, 123-134 (in Japanese); Japan Meteorological Agency, travel-time tables and velocity structures, https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html"
+
+[[model]]
+id = "jma2020a"
+name = "JMA2020A"
+scope = "regional"
+region = "japan"
+kind = "table"
+format = "jma"
+file = "regional/japan/tjma2020a.gz"
+profile = "regional/japan/vjma2020a.gz"
+profile_format = "jma"
+validity = { lat = [35.5, 41.5], lon = [141.0, 145.5], station_margin_deg = 0.5, source_reach_km = 300.0 }
+source = "JMA's official JMA2020A travel-time table (tjma2020a/tjma2020a.-00000 in tjma2020a.zip, the station-at-sea-level table, https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html), gzip-compressed only; profile: its velocity structure (vjma2020a), gzip-compressed only. JMA's table for off the Pacific coast of Tohoku (東北太平洋沖用)."
+licence = "Public Data License 1.0 of the Government of Japan (公共データ利用規約 第1.0版, PDL1.0), the terms of the JMA website. 出典：気象庁ホームページ（https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html）. QuakeNeko uses the table processed: interpolated between its nodes, with station-height terms through the structure's surface velocities and a layered 1-D model cut from the structure (加工して使用)"
+citation = "Japan Meteorological Agency, JMA2020A (off the Pacific coast of Tohoku) travel-time table and velocity structure (走時表・射出角表・速度構造データファイル), https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html"
+
+[[model]]
+id = "jma2020b"
+name = "JMA2020B"
+scope = "regional"
+region = "japan"
+kind = "table"
+format = "jma"
+file = "regional/japan/tjma2020b.gz"
+profile = "regional/japan/vjma2020b.gz"
+profile_format = "jma"
+validity = { lat = [35.5, 41.5], lon = [143.0, 147.0], station_margin_deg = 0.5, source_reach_km = 300.0 }
+source = "JMA's official JMA2020B travel-time table (tjma2020b/tjma2020b.-00000 in tjma2020b.zip, the station-at-sea-level table, https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html), gzip-compressed only; profile: its velocity structure (vjma2020b), gzip-compressed only. JMA's table for the Tohoku outer rise (東北アウターライズ用)."
+licence = "Public Data License 1.0 of the Government of Japan (公共データ利用規約 第1.0版, PDL1.0), the terms of the JMA website. 出典：気象庁ホームページ（https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html）. QuakeNeko uses the table processed: interpolated between its nodes, with station-height terms through the structure's surface velocities and a layered 1-D model cut from the structure (加工して使用)"
+citation = "Japan Meteorological Agency, JMA2020B (Tohoku outer rise) travel-time table and velocity structure (走時表・射出角表・速度構造データファイル), https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html"
+
+[[model]]
+id = "jma2020c"
+name = "JMA2020C"
+scope = "regional"
+region = "japan"
+kind = "table"
+format = "jma"
+file = "regional/japan/tjma2020c.gz"
+profile = "regional/japan/vjma2020c.gz"
+profile_format = "jma"
+validity = { lat = [30.5, 35.0], lon = [131.0, 139.0], station_margin_deg = 0.5, source_reach_km = 300.0 }
+source = "JMA's official JMA2020C travel-time table (tjma2020c/tjma2020c.-00000 in tjma2020c.zip, the station-at-sea-level table, https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html), gzip-compressed only; profile: its velocity structure (vjma2020c), gzip-compressed only. JMA's table for the Nankai Trough (南海トラフ用)."
+licence = "Public Data License 1.0 of the Government of Japan (公共データ利用規約 第1.0版, PDL1.0), the terms of the JMA website. 出典：気象庁ホームページ（https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html）. QuakeNeko uses the table processed: interpolated between its nodes, with station-height terms through the structure's surface velocities and a layered 1-D model cut from the structure (加工して使用)"
+citation = "Japan Meteorological Agency, JMA2020C (Nankai Trough) travel-time table and velocity structure (走時表・射出角表・速度構造データファイル), https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html"
+
+# Regional: USA (regional/usa/README.md). NEIC's regional models (crust
+# spliced onto AK135) as tables computed from them; their 1-D model is the
+# model cut into layers. NEIC's own regionalisation is not published with
+# the models: the boxes are approximate.
+
+[[model]]
+id = "neic_wus"
+name = "NEIC WUS"
+scope = "regional"
+region = "usa"
+kind = "table"
+file = "regional/usa/neic_wus.tt.gz"
+profile = "regional/usa/wus.mod.gz"
+profile_format = "neic"
+validity = { lat = [31.0, 50.0], lon = [-125.0, -104.0], station_margin_deg = 1.0, source_reach_km = 900.0 }
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from the USGS NEIC travel-time model wus (models/mwus.mod in https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime, the profile, gzip-compressed only): exact rays through spherical shells (0.5 km, 0.1 km above 10 km), first P and S to 2000 km from sources 0-700 km deep. NEIC's model for U.S. earthquakes west of the Great Plains."
+licence = "Public domain in the United States (USGS) and CC0 1.0 elsewhere (the model, neic-traveltime LICENSE.md); the table AGPL-3.0-only, computed by QuakeNeko"
+citation = "U.S. Geological Survey, National Earthquake Information Center, neic-traveltime earth model wus, https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime"
+
+[[model]]
+id = "neic_cus"
+name = "NEIC CUS"
+scope = "regional"
+region = "usa"
+kind = "table"
+file = "regional/usa/neic_cus.tt.gz"
+profile = "regional/usa/cus.mod.gz"
+profile_format = "neic"
+validity = { lat = [24.0, 50.0], lon = [-104.0, -66.0], station_margin_deg = 1.0, source_reach_km = 900.0 }
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from the USGS NEIC travel-time model cus (models/mcus.mod in https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime, the profile, gzip-compressed only): exact rays through spherical shells (0.5 km, 0.1 km above 10 km), first P and S to 2000 km from sources 0-700 km deep. NEIC's model for U.S. earthquakes east of the Rocky Mountains."
+licence = "Public domain in the United States (USGS) and CC0 1.0 elsewhere (the model, neic-traveltime LICENSE.md); the table AGPL-3.0-only, computed by QuakeNeko"
+citation = "U.S. Geological Survey, National Earthquake Information Center, neic-traveltime earth model cus, https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime"
+
+[[model]]
+id = "neic_ogs"
+name = "NEIC OGS"
+scope = "regional"
+region = "usa"
+kind = "table"
+file = "regional/usa/neic_ogs.tt.gz"
+profile = "regional/usa/ogs.mod.gz"
+profile_format = "neic"
+validity = { lat = [33.6, 37.0], lon = [-103.0, -94.4], station_margin_deg = 0.5, source_reach_km = 300.0 }
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from the USGS NEIC travel-time model ogs (models/mogs.mod in https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime, the profile, gzip-compressed only): exact rays through spherical shells (0.5 km, 0.1 km above 10 km), first P and S to 2000 km from sources 0-700 km deep. The Oklahoma Geological Survey's model, as NEIC distributes it."
+licence = "Public domain in the United States (USGS) and CC0 1.0 elsewhere (the model, neic-traveltime LICENSE.md); the table AGPL-3.0-only, computed by QuakeNeko"
+citation = "U.S. Geological Survey, National Earthquake Information Center, neic-traveltime earth model ogs, https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime"
+
+[[model]]
+id = "scsn_hk"
+name = "SCSN Hadley-Kanamori"
+scope = "regional"
+region = "usa"
+kind = "layers"
+file = "regional/usa/scsn_hk.vel.gz"
+validity = { lat = [32.0, 37.0], lon = [-121.0, -114.0], station_margin_deg = 0.5, source_reach_km = 300.0 }
+source = "The Hadley-Kanamori model of southern California as tabulated on SCECpedia (https://strike.scec.org/scecpedia/Hadley-Kanamori): Vp 5.5, 6.3, 6.7, 7.8 km/s from 0, 5.5, 16, 32 km, Vs = Vp / 1.73. The box is approximate"
+licence = "Factual values from the publications cited (no licence stated by the source); the file AGPL-3.0-only, as the rest of QuakeNeko"
+citation = "Hadley, D. & Kanamori, H. (1977). Seismic structure of the Transverse Ranges, California. Geol. Soc. Am. Bull. 88, 1469-1478; Hutton, K., Woessner, J. & Hauksson, E. (2010). Earthquake monitoring in southern California for seventy-seven years (1932-2008). Bull. Seismol. Soc. Am. 100, 423-446"
+
+# Regional: Italy (regional/italy/README.md). The box is approximate.
+
+[[model]]
+id = "neic_cia"
+name = "NEIC CIA"
+scope = "regional"
+region = "italy"
+kind = "table"
+file = "regional/italy/neic_cia.tt.gz"
+profile = "regional/italy/cia.mod.gz"
+profile_format = "neic"
+validity = { lat = [41.0, 44.5], lon = [11.0, 15.0], station_margin_deg = 0.5, source_reach_km = 300.0 }
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from the USGS NEIC travel-time model cia (models/mcia.mod in https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime, the profile, gzip-compressed only): exact rays through spherical shells (0.5 km, 0.1 km above 10 km), first P and S to 2000 km from sources 0-700 km deep. NEIC's model of the central Italian Apennines."
+licence = "Public domain in the United States (USGS) and CC0 1.0 elsewhere (the model, neic-traveltime LICENSE.md); the table AGPL-3.0-only, computed by QuakeNeko"
+citation = "U.S. Geological Survey, National Earthquake Information Center, neic-traveltime earth model cia, https://code.usgs.gov/ghsc/neic/algorithms/neic-traveltime"
+
+# Regional: India (regional/india/README.md). The boxes are approximate.
+
+[[model]]
+id = "ncs_india"
+name = "NCS India"
+scope = "regional"
+region = "india"
+kind = "layers"
+file = "regional/india/ncs_india.vel.gz"
+validity = { lat = [6.0, 37.0], lon = [68.0, 98.0], station_margin_deg = 1.0, source_reach_km = 900.0 }
+source = "National Center for Seismology (India), the general 1-D model printed in the NCS monthly bulletin (https://seismo.gov.in/sites/default/files/documents/bulletin_July_2024.pdf): Vp 5.78, 6.58, 8.19, 8.30 km/s from 0, 20, 38.7, 100 km, Vs = Vp / 1.73. The box is approximate"
+licence = "Factual values from the NCS bulletin (no licence stated by the source), cited; the file AGPL-3.0-only, as the rest of QuakeNeko"
+citation = "National Center for Seismology, Ministry of Earth Sciences, Government of India, monthly seismological bulletin (July 2024), https://seismo.gov.in/sites/default/files/documents/bulletin_July_2024.pdf; located with HYPOCENTER: Lienert, B. R., Berg, E. & Frazer, L. N. (1986). HYPOCENTER: an earthquake location method using centered, scaled, and adaptively damped least squares. Bull. Seismol. Soc. Am. 76, 771-783"
+
+[[model]]
+id = "ncs_delhi"
+name = "NCS Delhi"
+scope = "regional"
+region = "india"
+kind = "layers"
+file = "regional/india/ncs_delhi.vel.gz"
+validity = { lat = [27.5, 30.0], lon = [76.0, 78.5], station_margin_deg = 0.25, source_reach_km = 200.0 }
+source = "National Center for Seismology (India), the Delhi region 1-D model printed in the NCS monthly bulletin (https://seismo.gov.in/sites/default/files/documents/bulletin_July_2024.pdf): Vp 5.72, 6.61, 8.22 km/s from 0, 24, 45 km, Vs = Vp / 1.73. The box is approximate"
+licence = "Factual values from the NCS bulletin (no licence stated by the source), cited; the file AGPL-3.0-only, as the rest of QuakeNeko"
+citation = "National Center for Seismology, Ministry of Earth Sciences, Government of India, monthly seismological bulletin (July 2024), https://seismo.gov.in/sites/default/files/documents/bulletin_July_2024.pdf; located with HYPOCENTER: Lienert, B. R., Berg, E. & Frazer, L. N. (1986). HYPOCENTER: an earthquake location method using centered, scaled, and adaptively damped least squares. Bull. Seismol. Soc. Am. 76, 771-783"
+
+[[model]]
+id = "ncs_chamoli"
+name = "NCS Chamoli"
+scope = "regional"
+region = "india"
+kind = "layers"
+file = "regional/india/ncs_chamoli.vel.gz"
+validity = { lat = [29.5, 31.0], lon = [78.5, 80.5], station_margin_deg = 0.25, source_reach_km = 200.0 }
+source = "National Center for Seismology (India), the Chamoli region (Garhwal Himalaya) 1-D model printed in the NCS monthly bulletin (https://seismo.gov.in/sites/default/files/documents/bulletin_July_2024.pdf): Vp 3.5, 5.0, 5.2, 6.0, 8.33 km/s from 0, 0.4, 1.4, 16.4, 46.4 km, Vs = Vp / 1.73. The box is approximate"
+licence = "Factual values from the NCS bulletin (no licence stated by the source), cited; the file AGPL-3.0-only, as the rest of QuakeNeko"
+citation = "National Center for Seismology, Ministry of Earth Sciences, Government of India, monthly seismological bulletin (July 2024), https://seismo.gov.in/sites/default/files/documents/bulletin_July_2024.pdf; located with HYPOCENTER: Lienert, B. R., Berg, E. & Frazer, L. N. (1986). HYPOCENTER: an earthquake location method using centered, scaled, and adaptively damped least squares. Bull. Seismol. Soc. Am. 76, 771-783"
 
 # Generic
 
