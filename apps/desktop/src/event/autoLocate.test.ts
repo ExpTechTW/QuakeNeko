@@ -191,7 +191,7 @@ const LOCATE: EventCommand = {
 }
 
 describe("the model an origin was located in", () => {
-  it("matches the id, the engine's name with or without terms, and IASP91", () => {
+  it("matches the id, the engine's name with or without terms, and a global model", () => {
     expect(locatedWith("taiwan_h14_1d", "taiwan_h14_1d", true)).toBe(true)
     expect(
       locatedWith("Taiwan H14 1-D + station terms", "taiwan_h14_1d", true)
@@ -209,26 +209,41 @@ describe("the model an origin was located in", () => {
     ).toBe(false)
     expect(locatedWith("Taiwan H14 1-D", "taiwan_1d", false)).toBe(false)
     expect(locatedWith("", "taiwan_h14_1d", true)).toBe(false)
-    // IASP91 is the engine's stand-in for any chosen model.
-    for (const model of ["taiwan_h14_1d", "taiwan_1d", "tw_ps_h14"]) {
-      expect(locatedWith("IASP91", model, true)).toBe(true)
-      expect(locatedWith("IASP91", model, false)).toBe(true)
+    // A global model (AK135, or IASP91 before it) is the engine's
+    // stand-in for any chosen model.
+    for (const global of ["AK135", "IASP91"]) {
+      for (const model of [
+        "taiwan_h14_1d",
+        "taiwan_1d",
+        "tw_ps_h14",
+        "swarm_default",
+      ]) {
+        expect(locatedWith(global, model, true)).toBe(true)
+        expect(locatedWith(global, model, false)).toBe(true)
+      }
     }
+    // Only those: another name is another solver.
+    expect(locatedWith("ak135", "taiwan_h14_1d", true)).toBe(false)
+    expect(locatedWith("PREM", "taiwan_h14_1d", true)).toBe(false)
   })
 
-  it("a regional (IASP91) location is not a model change", () => {
-    const regional = (stale: boolean): EventView => ({
+  it("a global (AK135 or IASP91) location is not a model change", () => {
+    const global = (velocity_model: string, stale: boolean): EventView => ({
       ...staleEvent(),
-      origin: { ...staleEvent().origin!, velocity_model: "IASP91" },
+      origin: { ...staleEvent().origin!, velocity_model },
       origin_stale: stale,
     })
-    for (const model of [MODEL, "taiwan_1d", "tw_ps_h14"]) {
-      expect(shouldAutoLocate(regional(false), model, true, null).run).toBe(
-        false
+    for (const name of ["AK135", "IASP91"]) {
+      for (const model of [MODEL, "taiwan_1d", "tw_ps_h14"]) {
+        expect(
+          shouldAutoLocate(global(name, false), model, true, null).run
+        ).toBe(false)
+      }
+      // Its picks edited: located again.
+      expect(shouldAutoLocate(global(name, true), MODEL, true, null).run).toBe(
+        true
       )
     }
-    // Its picks edited: located again.
-    expect(shouldAutoLocate(regional(true), MODEL, true, null).run).toBe(true)
   })
 
   it("an origin under the engine's name is clean until the solver changes", () => {

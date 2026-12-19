@@ -1,6 +1,7 @@
 //! Bundled assets the pipeline needs: velocity models (read from a directory by
-//! `qn_pipeline::models::ModelRegistry`), the IASP91 table of the monitor's
-//! teleseismic sentinel, and the PhaseNet model.
+//! `qn_pipeline::models::ModelRegistry`), the global travel-time tables
+//! (IASP91 for the monitor's teleseismic sentinel, AK135 for the desk's
+//! global location), and the PhaseNet model.
 //!
 //! They are embedded in the binary. [`assets_dir`] writes the embedded copies
 //! under the given directory, or under the temporary directory when none is
@@ -10,13 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use qn_magnitude::GfStore;
+use qn_velocity::{GlobalModel, GlobalTravelTimes};
 
 const GF_STORE_FILENAME: &str = "gf_taiwan_reg.bin.zst";
 const REPORT_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"];
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
 static REPORT_FONTS_CACHE: OnceLock<Result<Arc<qn_report::Fonts>, String>> = OnceLock::new();
-static GLOBAL_TT_CACHE: OnceLock<Option<Arc<qn_velocity::GlobalTravelTimes>>> = OnceLock::new();
+static IASP91_CACHE: OnceLock<Option<Arc<GlobalTravelTimes>>> = OnceLock::new();
+static AK135_CACHE: OnceLock<Option<Arc<GlobalTravelTimes>>> = OnceLock::new();
 
 /// Registers the packaged application resource directory (called by the Tauri shell).
 pub fn register_resource_dir(dir: PathBuf) {
@@ -137,18 +140,24 @@ pub const GDMS_STATIONS_CSV: &str = include_str!("../../../assets/stations/GDMSs
 /// IASP91 first-arrival P and S times to 100° (`qn_velocity::GlobalTravelTimes`).
 pub const IASP91_TT: &str = include_str!("../../../assets/velocity/iasp91_tt.txt");
 
-/// [`IASP91_TT`], parsed once; `None` (logged) if it does not parse.
-pub fn global_travel_times() -> Option<Arc<qn_velocity::GlobalTravelTimes>> {
-    GLOBAL_TT_CACHE
-        .get_or_init(
-            || match qn_velocity::GlobalTravelTimes::parse(IASP91_TT, "iasp91_tt.txt") {
-                Ok(t) => Some(Arc::new(t)),
-                Err(err) => {
-                    log::warn!("teleseismic sentinel off: {err}");
-                    None
-                }
-            },
-        )
+/// AK135 first-arrival P and S times to 100° (`qn_velocity::GlobalTravelTimes`).
+pub const AK135_TT: &str = include_str!("../../../assets/velocity/ak135_tt.txt");
+
+/// The bundled global table of `model` ([`IASP91_TT`], [`AK135_TT`]),
+/// parsed once; `None` (logged) if it does not parse.
+pub fn global_travel_times(model: GlobalModel) -> Option<Arc<GlobalTravelTimes>> {
+    let (cache, text) = match model {
+        GlobalModel::Iasp91 => (&IASP91_CACHE, IASP91_TT),
+        GlobalModel::Ak135 => (&AK135_CACHE, AK135_TT),
+    };
+    cache
+        .get_or_init(|| match GlobalTravelTimes::parse(text, model.file_name()) {
+            Ok(t) => Some(Arc::new(t)),
+            Err(err) => {
+                log::warn!("{} unavailable: {err}", model.name());
+                None
+            }
+        })
         .clone()
 }
 
@@ -177,6 +186,10 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     (
         "velocity/iasp91_tt.txt",
         include_bytes!("../../../assets/velocity/iasp91_tt.txt"),
+    ),
+    (
+        "velocity/ak135_tt.txt",
+        include_bytes!("../../../assets/velocity/ak135_tt.txt"),
     ),
     (
         "stations/GDMSstations.csv",
@@ -229,8 +242,12 @@ mod tests {
     fn source_tree_assets_are_found_and_extraction_works() {
         assert!(PHASENET_ONNX.len() > 100_000);
         assert!(GDMS_STATIONS_CSV.lines().count() > 100);
-        let tt = global_travel_times().expect("the IASP91 table parses");
-        assert_eq!((tt.max_delta_deg(), tt.max_depth_km()), (100.0, 700.0));
+        for model in GlobalModel::ALL {
+            let tt = global_travel_times(model).expect("the global table parses");
+            assert_eq!(tt.name(), model.name());
+            assert_eq!((tt.max_delta_deg(), tt.max_depth_km()), (100.0, 700.0));
+            assert!(Arc::ptr_eq(&tt, &global_travel_times(model).unwrap()));
+        }
         assert!(is_assets_dir(&assets_dir(None)));
         let dir = std::env::temp_dir().join(format!("qn-assets-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -2123,7 +2123,9 @@ pub(crate) fn new_monitor(settings: &MonitorSettings) -> Monitor {
         Monitor::new(MonitorConfig::default()).expect("the default monitor config is valid")
     });
     monitor.set_gf_store_path(crate::assets::gf_store_path(None));
-    monitor.set_global_travel_times(crate::assets::global_travel_times());
+    monitor.set_global_travel_times(crate::assets::global_travel_times(
+        qn_velocity::GlobalModel::Iasp91,
+    ));
     monitor
 }
 

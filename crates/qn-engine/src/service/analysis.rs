@@ -12,12 +12,14 @@ use qn_magnitude::MagnitudeConfig;
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
-use qn_pipeline::locate::{locate_regional, locate_with_model, theoretical_arrivals};
+use qn_pipeline::locate::{
+    DeskLocation, locate_chosen_or_global, locate_with_model, theoretical_arrivals,
+};
 use qn_pipeline::magnitude::{MagnitudeOutcome, compute_magnitudes_full};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
-use qn_velocity::BundledModel;
+use qn_velocity::{BundledModel, GlobalModel};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::event::{
@@ -96,8 +98,11 @@ pub(super) struct LocateJob {
     event: Event,
     stations: Vec<Station>,
     traces: Vec<Trace>,
+    /// The chosen model.
     model: ResolvedModel,
-    mag_model: Option<ResolvedModel>,
+    /// The global model tried beside it ([`locate_chosen_or_global`]).
+    global: Option<Box<ResolvedModel>>,
+    mag_model: Option<Box<ResolvedModel>>,
     data_dir: Option<PathBuf>,
     start: Option<Hypocenter>,
     fallback_1d: bool,
@@ -123,8 +128,8 @@ pub(super) struct Located {
     origin: Origin,
     arrivals: Vec<(String, ArrivalMark)>,
     fallback_1d: bool,
-    /// Located in IASP91 instead of the chosen Taiwan model.
-    regional: bool,
+    /// The note when the global model's solution was kept.
+    global: Option<MessageView>,
     magnitudes: MagnitudeOutcome,
 }
 
@@ -450,8 +455,8 @@ impl Actor {
                     located.fallback_1d,
                     located.magnitudes,
                 );
-                if located.regional {
-                    self.session.note(MessageView::new("event.regional_model"));
+                if let Some(note) = located.global {
+                    self.session.note(note);
                 }
                 self.viewports.note_event();
                 self.emit_event();
@@ -581,37 +586,40 @@ impl Actor {
             }
         };
         let start = self.session.start();
-        let regional = self.wants_global(&choice, start);
-        if !regional
-            && choice.is_3d()
+        // Stations beyond the 3-D tables' reach are not queued (the
+        // registry counts them `outside`).
+        if choice.is_3d()
             && let Some(registry) = &self.tables
         {
             registry.request_tables(&self.pick_stations());
             let progress = table_view(registry.table_progress());
             self.session.set_tables(progress);
         }
-        let resolved = if regional {
-            self.registry.resolve_global(&choice)
+        let registry = if choice.is_3d() {
+            self.tables.as_ref().unwrap_or(&self.registry)
         } else {
-            let registry = if choice.is_3d() {
-                self.tables.as_ref().unwrap_or(&self.registry)
-            } else {
-                &self.registry
-            };
-            registry.resolve(&choice)
+            &self.registry
         };
-        let resolved = match resolved {
+        let resolved = match registry.resolve(&choice) {
             Ok(model) => model,
             Err(err) => {
                 self.fail(error_text(err));
                 return;
             }
         };
-        let fallback_1d = !regional && choice.is_3d() && resolved.tables_ready() == 0;
+        // The global attempt (`DESK_GLOBAL_MODEL`): without its table the
+        // desk locates in the chosen model alone.
+        let global = self
+            .registry
+            .resolve_global(&choice, DESK_GLOBAL_MODEL)
+            .inspect_err(|err| log::warn!("global location off: {err}"))
+            .ok()
+            .map(Box::new);
+        let fallback_1d = choice.is_3d() && resolved.tables_ready() == 0;
         let event = self.session.event();
         let stations = self.stations.clone();
         let traces = self.locate_traces(&event);
-        let mag_model = self.resolve_1d().ok();
+        let mag_model = self.resolve_1d().ok().map(Box::new);
         let data_dir = self.cfg.data_dir.clone();
         self.session.mark_pending("locating");
         self.update_progress("locating", 0, 0);
@@ -621,32 +629,13 @@ impl Actor {
             stations,
             traces,
             model: resolved,
+            global,
             mag_model,
             data_dir,
             start,
             fallback_1d,
         });
         self.launch(Vec::new(), job);
-    }
-
-    /// Whether the desk locates in IASP91 instead of the chosen Taiwan
-    /// model: the event's picked stations mostly lie outside the Taiwan
-    /// models' coverage, or its start lies beyond their reach
-    /// ([`qn_pipeline::models::ModelRegistry::wants_global`]). A coverage
-    /// that cannot be read keeps the chosen model.
-    fn wants_global(&self, choice: &ModelChoice, start: Option<Hypocenter>) -> bool {
-        let stations: Vec<(f64, f64)> = self
-            .pick_stations()
-            .iter()
-            .map(|s| (s.lat, s.lon))
-            .collect();
-        let source = start.map(|h| (h.lat, h.lon));
-        self.registry
-            .wants_global(choice, &stations, source)
-            .unwrap_or_else(|err| {
-                log::warn!("velocity model coverage: {err}");
-                false
-            })
     }
 
     /// Waveforms for computing magnitudes & CMT: in offline file/history mode,
@@ -938,26 +927,43 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
         return;
     }
     let stations = StationIndex::new(job.stations.clone());
-    // IASP91 (a network outside the Taiwan models) also starts from a grid
-    // search: the event's start may sit among the stations.
-    let locate = if job.model.global {
-        locate_regional
-    } else {
-        locate_with_model
-    };
-    let located = locate(
-        &job.event,
-        &stations,
-        &job.model,
-        &LocateConfig::default(),
-        job.start,
-    );
+    let cfg = LocateConfig::default();
+    // The chosen model and the global one, the solution the picks fit
+    // better kept — the global one alone outside the chosen model's
+    // validity; the chosen model alone when the global table is missing.
+    let located =
+        match job.global.as_deref() {
+            Some(global) => locate_chosen_or_global(
+                &job.event,
+                &stations,
+                &job.model,
+                job.model.validity.as_ref(),
+                global,
+                &cfg,
+                job.start,
+            ),
+            None => locate_with_model(&job.event, &stations, &job.model, &cfg, job.start).map(
+                |origin| DeskLocation {
+                    origin,
+                    global: false,
+                    outside: false,
+                    chosen_misfit: None,
+                    global_misfit: None,
+                },
+            ),
+        };
     if stopped(tx, head) {
         return;
     }
     match located {
-        Ok(origin) => {
-            let arrivals = theoretical_arrivals(&job.model, &origin.hypo, &stations)
+        Ok(desk) => {
+            let note = global_note(&desk);
+            let kept = match (job.global.as_deref(), desk.global) {
+                (Some(global), true) => global,
+                _ => &job.model,
+            };
+            let origin = desk.origin;
+            let arrivals = theoretical_arrivals(kept, &origin.hypo, &stations)
                 .into_iter()
                 .map(|arrival| {
                     (
@@ -980,7 +986,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     &mag_stations,
                     &job.traces,
                     job.mag_model
-                        .as_ref()
+                        .as_deref()
                         .map(|m| m as &dyn qn_velocity::TravelTimeModel),
                     &[],
                     &MagnitudeConfig::default(),
@@ -998,14 +1004,42 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                 AnalysisResult::Locate(Ok(Box::new(Located {
                     origin,
                     arrivals,
-                    fallback_1d: job.fallback_1d,
-                    regional: job.model.global,
+                    fallback_1d: job.fallback_1d && !desk.global,
+                    global: note,
                     magnitudes,
                 }))),
             );
         }
         Err(err) => finish(tx, head.id, AnalysisResult::Locate(Err(error_text(err)))),
     }
+}
+
+/// The global table the desk tries beside the chosen model.
+const DESK_GLOBAL_MODEL: GlobalModel = GlobalModel::Ak135;
+
+/// What the desk says when it kept the global model's solution: that the
+/// event lies outside the chosen model's area, so the global model alone
+/// was tried (`event.global_model_outside`, with its misfit); the model and
+/// both misfits, s (`event.global_model`); or the model and its misfit when
+/// the chosen model found no solution (`event.global_model_only`). `None`
+/// when the chosen model's solution was kept (a kept global solution always
+/// has a misfit).
+fn global_note(desk: &DeskLocation) -> Option<MessageView> {
+    if !desk.global {
+        return None;
+    }
+    let seconds = |m: f64| format!("{m:.2}");
+    let note = if desk.outside {
+        MessageView::new("event.global_model_outside")
+    } else if let Some(chosen) = desk.chosen_misfit {
+        MessageView::new("event.global_model").arg("chosen", seconds(chosen))
+    } else {
+        MessageView::new("event.global_model_only")
+    };
+    Some(
+        note.arg("model", &desk.origin.velocity_model)
+            .arg("misfit", seconds(desk.global_misfit?)),
+    )
 }
 
 fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
@@ -1204,6 +1238,7 @@ mod tests {
                 stations: Vec::new(),
                 traces: Vec::new(),
                 model: model(),
+                global: None,
                 mag_model: None,
                 data_dir: None,
                 start: None,
@@ -1283,6 +1318,7 @@ mod tests {
                 stations: Vec::new(),
                 traces: Vec::new(),
                 model: model(),
+                global: None,
                 mag_model: None,
                 data_dir: None,
                 start: None,
@@ -1291,6 +1327,42 @@ mod tests {
             &tx,
         );
         assert_eq!(sent(&rx), [("locate failed event.error".to_string(), 5)]);
+    }
+
+    /// The note names the kept global model and both misfits, or says the
+    /// chosen model found no solution, or that the event lies outside it;
+    /// nothing when the chosen one is kept.
+    #[test]
+    fn the_global_note_gives_both_misfits() {
+        let desk = |global: bool, chosen: Option<f64>| DeskLocation {
+            origin: Origin {
+                velocity_model: "AK135".into(),
+                ..Origin::default()
+            },
+            global,
+            outside: false,
+            chosen_misfit: chosen,
+            global_misfit: Some(0.8412),
+        };
+        let note = global_note(&desk(true, Some(3.2051))).unwrap();
+        assert_eq!(note.key, "event.global_model");
+        assert_eq!(note.args["model"], "AK135");
+        assert_eq!(note.args["misfit"], "0.84");
+        assert_eq!(note.args["chosen"], "3.21");
+        let only = global_note(&desk(true, None)).unwrap();
+        assert_eq!(only.key, "event.global_model_only");
+        assert_eq!(only.args["misfit"], "0.84");
+        assert!(!only.args.contains_key("chosen"));
+        assert_eq!(global_note(&desk(false, Some(0.2))), None);
+        let outside = global_note(&DeskLocation {
+            outside: true,
+            ..desk(true, None)
+        })
+        .unwrap();
+        assert_eq!(outside.key, "event.global_model_outside");
+        assert_eq!(outside.args["model"], "AK135");
+        assert_eq!(outside.args["misfit"], "0.84");
+        assert!(!outside.args.contains_key("chosen"));
     }
 
     #[test]

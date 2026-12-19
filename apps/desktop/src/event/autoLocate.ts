@@ -26,10 +26,14 @@ export function locateInputKey(
 }
 
 /**
- * The model the engine locates in, in place of the chosen one, when the
- * picked stations lie outside the Taiwan models (`event.regional_model`).
+ * The global models an origin may be located in instead of the chosen one:
+ * the engine tries AK135 beside every chosen model and keeps it when the
+ * picks fit it better (`event.global_model`), and locates in AK135 alone
+ * when the stations lie outside the chosen model's area
+ * (`event.global_model_outside`); IASP91, the other bundled
+ * global table, is what an origin saved by an earlier version may name.
  */
-export const REGIONAL_MODEL = "IASP91"
+export const GLOBAL_MODELS: readonly string[] = ["AK135", "IASP91"]
 
 /**
  * What the engine names each model an origin is located in (its
@@ -50,16 +54,16 @@ const TERMS_SUFFIX = " + station terms"
  * Whether an origin located in `originModel` (its `velocity_model`) is what
  * locating with `model` and `stationTerms` (already effective) gives: the
  * model id itself, the engine's name for it (with ` + station terms` when
- * they apply), or IASP91 — the engine's own stand-in for whichever model is
- * chosen when the stations are outside the Taiwan models, so the choice
- * does not change it.
+ * they apply), or a global model (`GLOBAL_MODELS`) — the engine's own
+ * stand-in for whichever model is chosen when the picks fit it better, so
+ * the choice does not change it.
  */
 export function locatedWith(
   originModel: string,
   model: string,
   stationTerms: boolean
 ): boolean {
-  if (originModel === REGIONAL_MODEL || originModel === model) {
+  if (GLOBAL_MODELS.includes(originModel) || originModel === model) {
     return true
   }
   const name = ENGINE_MODEL_NAMES[model]

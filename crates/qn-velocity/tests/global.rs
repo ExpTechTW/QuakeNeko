@@ -1,17 +1,23 @@
-//! The bundled IASP91 table (`assets/velocity/iasp91_tt.txt`) against
-//! standard and analytic values.
+//! The bundled IASP91 and AK135 tables (`assets/velocity/iasp91_tt.txt`,
+//! `ak135_tt.txt`) against standard and analytic values (against TauP:
+//! `tests/taup_parity.rs`).
 
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{Phase, geo};
 use qn_velocity::{
-    GLOBAL_TT_FILE, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS,
-    load_global_travel_times,
+    GlobalModel, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, load_global_travel_times,
 };
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
 
 fn table() -> GlobalTravelTimes {
-    load_global_travel_times(std::path::Path::new(DIR)).expect("bundled IASP91 table")
+    load_global_travel_times(std::path::Path::new(DIR), GlobalModel::Iasp91)
+        .expect("bundled IASP91 table")
+}
+
+fn ak135() -> GlobalTravelTimes {
+    load_global_travel_times(std::path::Path::new(DIR), GlobalModel::Ak135)
+        .expect("bundled AK135 table")
 }
 
 fn close(got: Option<f64>, want: f64, tol: f64, what: &str) {
@@ -24,13 +30,24 @@ fn close(got: Option<f64>, want: f64, tol: f64, what: &str) {
 
 #[test]
 fn covers_100_degrees_and_700_km() {
-    let t = table();
-    assert_eq!(t.name(), "IASP91");
-    assert_eq!(t.max_delta_deg(), 100.0);
-    assert_eq!(t.max_depth_km(), 700.0);
-    assert_eq!(t.depths_km()[0], 0.0);
-    let same = GlobalTravelTimes::load(format!("{DIR}/{GLOBAL_TT_FILE}")).unwrap();
-    assert_eq!(same, t);
+    for (t, model) in [
+        (table(), GlobalModel::Iasp91),
+        (ak135(), GlobalModel::Ak135),
+    ] {
+        assert_eq!(t.name(), model.name());
+        assert_eq!(t.max_delta_deg(), 100.0);
+        assert_eq!(t.max_depth_km(), 700.0);
+        assert_eq!(t.depths_km()[0], 0.0);
+        let same = GlobalTravelTimes::load(format!("{DIR}/{}", model.file_name())).unwrap();
+        assert_eq!(same, t);
+    }
+    // The same grid; AK135's upper crust has its own S velocity.
+    assert_eq!(table().depths_km(), ak135().depths_km());
+    assert_eq!(
+        table().surface_velocity(),
+        (IASP91_SURFACE_VP, IASP91_SURFACE_VS)
+    );
+    assert_eq!(ak135().surface_velocity(), (5.8, 3.46));
 }
 
 /// The standard IASP91 surface-focus times at 30° (P 370.3 s, S 670.3 s)
@@ -62,13 +79,32 @@ fn vertical_times_are_analytic() {
     // Between the 25 and 30 km nodes the vertical time is linear in depth
     // (one layer, 6.5 km/s), so the interpolation is exact.
     close(t.p(0.0, 27.5), 20.0 / 5.8 + 7.5 / 6.5, 0.06, "P 0° 27.5 km");
+    // AK135's crust: IASP91's P, slower S.
+    let a = ak135();
+    close(
+        a.p(0.0, 35.0),
+        20.0 / 5.8 + 15.0 / 6.5,
+        0.06,
+        "AK135 P 0° 35 km",
+    );
+    close(
+        a.s(0.0, 35.0),
+        20.0 / 3.46 + 15.0 / 3.85,
+        0.06,
+        "AK135 S 0° 35 km",
+    );
 }
 
 /// First arrivals grow with distance, S after P, and deeper sources reach
 /// a distant station sooner.
 #[test]
 fn invariants() {
-    let t = table();
+    for t in [table(), ak135()] {
+        invariants_of(&t);
+    }
+}
+
+fn invariants_of(t: &GlobalTravelTimes) {
     for &z in t.depths_km() {
         let mut prev = (-1.0, -1.0);
         for i in 0..=200 {
@@ -205,18 +241,24 @@ fn partials_match_finite_differences() {
     }
 }
 
-/// A station's height adds its path through IASP91's upper crust at the
+/// A station's height adds its path through the model's upper crust at the
 /// ray's slowness, which for a refracted ray is what the source saves by
 /// sinking as far into that crust (∂t/∂z at the surface, within the
 /// table's 0.1 s rounding over its 5 km step).
 #[test]
 fn station_height_adds_the_upper_crust_path() {
-    let t = table();
+    for t in [table(), ak135()] {
+        station_height_of(&t);
+    }
+}
+
+fn station_height_of(t: &GlobalTravelTimes) {
     let src = Source {
         depth_km: 2.5,
         ..HOKKAIDO
     };
-    for (phase, v0) in [(Phase::P, IASP91_SURFACE_VP), (Phase::S, IASP91_SURFACE_VS)] {
+    let (vp, vs) = t.surface_velocity();
+    for (phase, v0) in [(Phase::P, vp), (Phase::S, vs)] {
         for delta in [3.25, 6.25, 9.75] {
             let low = receiver_at(&src, 250.0, delta);
             let high = Receiver {

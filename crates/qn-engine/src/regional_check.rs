@@ -3,8 +3,10 @@
 //! us7000u727) go through what the desk does — import
 //! ([`crate::waveform_io`]), auto-pick, associate and locate
 //! ([`crate::auto::integrate`]), then the desk's own locate (the `Locate`
-//! command's job: `locate_with_model` with the default settings from the
-//! event's start) — and every pick is printed against the USGS solution.
+//! command's job: `locate_chosen_or_global` with the default settings from
+//! the event's start — AK135 alone, the stations being outside the chosen
+//! Taiwan model's area) — and every pick is printed against the USGS
+//! solution.
 //!
 //! `#[ignore]`: the records are not in the repository. Run with
 //!
@@ -21,11 +23,11 @@ use qn_locate::LocateConfig;
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
-use qn_pipeline::locate::{locate_regional, locate_with_model};
+use qn_pipeline::locate::{locate_chosen_or_global, locate_with_model};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
-use qn_velocity::BundledModel;
+use qn_velocity::{BundledModel, GlobalModel};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::workspace::Workspace;
@@ -121,7 +123,7 @@ fn report(
         event.picks.len(),
         h.time - USGS.time,
     );
-    let iasp = crate::assets::global_travel_times().expect("IASP91");
+    let ak135 = crate::assets::global_travel_times(GlobalModel::Ak135).expect("AK135");
     let usgs_src = Source {
         lat: USGS.lat,
         lon: USGS.lon,
@@ -139,8 +141,10 @@ fn report(
     let k = cfg.near_stations.min(dists.len()).max(1) - 1;
     let xnear = cfg.x_near.max(dists.get(k).copied().unwrap_or(0.0));
     let mut xfar = cfg.x_far.max(xnear + 50.0);
-    // The regional window: the desk's IASP91 locate (`locate_regional`).
-    let regional = origin.velocity_model == "IASP91";
+    // The regional window: the desk's global locate (`locate_regional`).
+    let regional = GlobalModel::ALL
+        .iter()
+        .any(|m| m.name() == origin.velocity_model);
     if regional && dists.first().is_some_and(|&d| d > cfg.x_far) {
         xfar = xfar.max(xnear * cfg.x_far / cfg.x_near);
     }
@@ -153,9 +157,9 @@ fn report(
         "pick UTC",
         "rec−pick",
         "obs tt",
-        "IASP91",
+        "AK135",
         "model",
-        "res91",
+        "resAK",
         "res",
         "w"
     );
@@ -183,7 +187,7 @@ fn report(
             .filter(|t| t.nslc.station_id() == pick.nslc.station_id())
             .map(|t| t.start)
             .fold(f64::INFINITY, f64::min);
-        let tt91 = iasp
+        let tt_ak = ak135
             .time(pick.phase, d / geo::KM_PER_DEG, USGS.depth_km)
             .unwrap_or(f64::NAN);
         let ttm = model
@@ -209,9 +213,9 @@ fn report(
             fmt_t(pick.time),
             start - pick.time,
             obs,
-            tt91,
+            tt_ak,
             ttm,
-            obs - tt91,
+            obs - tt_ak,
             a.residual,
             a.weight,
             reason
@@ -276,7 +280,7 @@ fn hokkaido_20261218_raw_picks() {
     );
     let curves = raw.curves();
     let raw = raw.picks;
-    let iasp = crate::assets::global_travel_times().expect("IASP91");
+    let iasp = crate::assets::global_travel_times(GlobalModel::Iasp91).expect("IASP91");
     let mut rows: Vec<(f64, &Station)> = index
         .stations()
         .iter()
@@ -421,53 +425,54 @@ fn hokkaido_20261218_through_the_desk() {
     }
 
     // The desk's locate (manual mode): the chosen model (default TW-H14
-    // 1-D with station terms) unless the network lies outside the Taiwan
-    // models (then IASP91), the default settings, from the event's start.
+    // 1-D with station terms) and AK135, the default settings, from the
+    // event's start; the solution the picks fit better is kept — or AK135
+    // alone, the stations lying outside the Taiwan models' area.
     let start = ws.event(id).and_then(|e| e.start);
     let choice = ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true);
-    let picked: Vec<(f64, f64)> = event
-        .picks
-        .iter()
-        .filter_map(|p| index.get(&p.nslc.station_id()))
-        .map(|s| (s.lat, s.lon))
-        .collect();
-    let global = registry
-        .wants_global(&choice, &picked, start.map(|h| (h.lat, h.lon)))
-        .unwrap();
-    let desk = if global {
-        registry.resolve_global(&choice).unwrap()
-    } else {
-        registry.resolve(&choice).unwrap()
-    };
-    // Before: the chosen model, HypoGo's window, the locator's own starts
-    // (as the desk located without IASP91).
     let chosen = registry.resolve(&choice).unwrap();
+    let global = registry
+        .resolve_global(&choice, GlobalModel::Ak135)
+        .unwrap();
+    // Before: the chosen model alone, HypoGo's window, the locator's own
+    // starts (as the desk located without a global model).
     for (label, from) in [("before, event start", start), ("before, no start", None)] {
         match locate_with_model(&event, &index, &chosen, &LocateConfig::default(), from) {
             Ok(origin) => report(label, &origin, &event, &index, &traces, &chosen),
             Err(err) => eprintln!("{label} failed: {err}"),
         }
     }
-    let locate = if desk.global {
-        locate_regional
-    } else {
-        locate_with_model
-    };
-    match locate(&event, &index, &desk, &LocateConfig::default(), start) {
-        Ok(origin) => report("desk locate", &origin, &event, &index, &traces, &desk),
-        Err(err) => eprintln!("desk locate failed: {err}"),
-    }
-    // The same without a start (the locator's own starts among the
-    // stations), as when the event's start is missing or poor.
-    match locate(&event, &index, &desk, &LocateConfig::default(), None) {
-        Ok(origin) => report(
-            "desk locate, no start",
-            &origin,
+    for (label, from) in [("desk locate", start), ("desk locate, no start", None)] {
+        let begun = std::time::Instant::now();
+        let desk = locate_chosen_or_global(
             &event,
             &index,
-            &traces,
-            &desk,
-        ),
-        Err(err) => eprintln!("desk locate failed: {err}"),
+            &chosen,
+            chosen.validity.as_ref(),
+            &global,
+            &LocateConfig::default(),
+            from,
+        );
+        let ms = begun.elapsed().as_secs_f64() * 1e3;
+        match desk {
+            Ok(desk) => {
+                let kept: &ResolvedModel = if desk.global { &global } else { &chosen };
+                let fmt = |m: Option<f64>| m.map_or("failed".to_owned(), |m| format!("{m:.3} s"));
+                let chosen_misfit = if desk.outside {
+                    "not a candidate (stations outside its area)".to_owned()
+                } else {
+                    fmt(desk.chosen_misfit)
+                };
+                eprintln!(
+                    "\n== {label}: misfit {} {chosen_misfit}, {} {} → kept {} ({ms:.0} ms)",
+                    chosen.name(),
+                    global.name(),
+                    fmt(desk.global_misfit),
+                    kept.name()
+                );
+                report(label, &desk.origin, &event, &index, &traces, kept);
+            }
+            Err(err) => eprintln!("{label} failed: {err}"),
+        }
     }
 }

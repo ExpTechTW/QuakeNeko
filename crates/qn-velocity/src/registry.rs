@@ -119,9 +119,11 @@ pub fn load_station_terms(velocity_dir: &Path) -> Result<StationTerms, VelocityE
     )
 }
 
-/// The bundled global travel-time table ([`crate::GLOBAL_TT_FILE`]).
+/// The bundled global travel-time table of `model`
+/// ([`crate::GlobalModel::file_name`]).
 pub fn load_global_travel_times(
     velocity_dir: &Path,
+    model: crate::GlobalModel,
 ) -> Result<crate::GlobalTravelTimes, VelocityError> {
-    crate::GlobalTravelTimes::load(velocity_dir.join(crate::GLOBAL_TT_FILE))
+    crate::GlobalTravelTimes::load(velocity_dir.join(model.file_name()))
 }

@@ -39,6 +39,16 @@ struct GoAmp {
     Used: bool,
 }
 
+/// One of the `full` run's located phases.
+#[derive(Deserialize)]
+#[allow(non_snake_case)]
+struct GoPhase {
+    Instrument: String,
+    Phase: String,
+    Time: f64,
+    WeightCode: u8,
+}
+
 #[derive(Deserialize)]
 struct Hypo {
     lat: f64,
@@ -56,6 +66,7 @@ struct Doc {
     solve: BTreeMap<String, Hypo>,
     amplitudes: Vec<GoAmp>,
     picks: Vec<GoPick>,
+    phases: Vec<GoPhase>,
 }
 
 /// gdms-eq picked the hour from 17:54:00 with PhaseNet windows every 1501
@@ -560,4 +571,103 @@ fn phasenet_on_the_whole_hour_matches_gdms_eq() {
         .fold(0.0, f64::max);
     eprintln!("whole hour: worst {worst:.5} s");
     assert!(worst < 0.001);
+}
+
+/// The desk's locate of gdms-eq's 129 phases of the M5.0 (P and S at 70
+/// stations to 335 km, with gdms-eq's weight codes): the chosen model's
+/// solution (H14 1-D with station terms) is kept, exactly as the chosen
+/// model alone gives it.
+///
+/// Only just: measured, its misfit is 0.962 s and AK135's 0.949 s, kept by
+/// [`qn_pipeline::locate::GLOBAL_MISFIT_RATIO`] (AK135 would need < 0.866
+/// s). Both models leave ±1–2.4 s at the 150–335 km stations (the full run
+/// used the 3-D tables and SSST terms); AK135 fits the S of the near
+/// stations worse.
+#[test]
+fn the_desk_keeps_the_taiwan_model_for_the_m5() {
+    use qn_locate::LocateConfig;
+    use qn_pipeline::locate::{locate_chosen_or_global, locate_regional, locate_with_model};
+    use qn_velocity::GlobalModel;
+
+    let d = doc();
+    let (_, idx) = stations();
+    let picks: Vec<Pick> = d
+        .phases
+        .iter()
+        .map(|g| {
+            let parts: Vec<&str> = g.Instrument.split('.').collect();
+            let phase = if g.Phase == "P" { Phase::P } else { Phase::S };
+            let mut p = Pick::manual(
+                qn_core::Nslc::new("TW", parts[0], parts[1], &format!("{}Z", parts[2])),
+                phase,
+                g.Time,
+            );
+            p.weight = g.WeightCode;
+            p
+        })
+        .collect();
+    assert_eq!(picks.len(), 129);
+    let event = Event {
+        picks,
+        ..Default::default()
+    };
+    let registry = ModelRegistry::new(assets().join("velocity"));
+    let choice = ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true);
+    let chosen = registry.resolve(&choice).unwrap();
+    let global = registry
+        .resolve_global(&choice, GlobalModel::Ak135)
+        .unwrap();
+    let cfg = LocateConfig::default();
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        f();
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    let own = locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap();
+    let desk = locate_chosen_or_global(
+        &event,
+        &idx,
+        &chosen,
+        chosen.validity.as_ref(),
+        &global,
+        &cfg,
+        None,
+    )
+    .unwrap();
+    let (c, g) = (desk.chosen_misfit.unwrap(), desk.global_misfit.unwrap());
+    let ms_chosen = time(&|| {
+        locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap();
+    });
+    let ms_global = time(&|| {
+        locate_regional(&event, &idx, &global, &cfg, None).unwrap();
+    });
+    let ms_desk = time(&|| {
+        locate_chosen_or_global(
+            &event,
+            &idx,
+            &chosen,
+            chosen.validity.as_ref(),
+            &global,
+            &cfg,
+            None,
+        )
+        .unwrap();
+    });
+    eprintln!(
+        "M5.0: misfit {} {c:.3} s, AK135 {g:.3} s; chosen {ms_chosen:.1} ms, AK135 {ms_global:.1} ms, \
+         desk {ms_desk:.1} ms; AK135 at {:?}",
+        chosen.name(),
+        locate_regional(&event, &idx, &global, &cfg, None)
+            .unwrap()
+            .hypo
+    );
+    assert!(chosen.validity.is_some());
+    assert!(!desk.global && !desk.outside, "chosen {c} s, AK135 {g} s");
+    assert_eq!(desk.origin, own);
+    assert!((c - 0.962).abs() < 0.01, "{c}");
+    assert!((g - 0.949).abs() < 0.01, "{g}");
+    assert!(
+        g >= qn_pipeline::locate::GLOBAL_MISFIT_RATIO * c,
+        "{g} vs {c}"
+    );
 }

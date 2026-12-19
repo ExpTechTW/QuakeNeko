@@ -4,7 +4,11 @@
 //! [`locate_with_model`] turns an [`Event`]'s picks into the locator's
 //! observations (stations from a [`StationIndex`], a-priori weights from the
 //! HYPO71 weight codes) and runs `qn_locate`; [`ModelRegistry::locate_event`]
-//! does the same with a model chosen by name.
+//! does the same with a model chosen by name. [`locate_chosen_or_global`] is
+//! the review desk's: the chosen model and a global one
+//! ([`locate_regional`]), the solution the picks fit better kept
+//! ([`pick_misfit`]) — or the global one alone when the event lies outside
+//! the chosen model's validity.
 //!
 //! [`rescan`] is gdms-eq's pipeline step (`pipeline.go`, `associate`): after
 //! a location, look at every station for an arrival near the time the
@@ -28,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::autopick::StationCurves;
 use crate::error::Result;
-use crate::models::{ModelChoice, ModelRegistry};
+use crate::models::{ModelChoice, ModelRegistry, Validity};
 use crate::stations::{SITE_ELEV_M, SITE_RADIUS_KM, Sites, StationIndex, receiver_of};
 
 /// Picks of one phase at one site ([`crate::stations::Sites`]: the same
@@ -97,7 +101,8 @@ const REGIONAL_COARSE_DEG: f64 = 0.5;
 /// [`regional_start`]'s fine grid step, degrees, within one coarse step of
 /// the coarse best.
 const REGIONAL_FINE_DEG: f64 = 0.1;
-/// [`regional_start`]'s trial depths, km: crust, the IASP91 Moho, mantle.
+/// [`regional_start`]'s trial depths, km: crust, the global models' Moho
+/// (IASP91's and AK135's, 35 km), mantle.
 const REGIONAL_DEPTHS_KM: &[f64] = &[10.0, 35.0, 100.0];
 /// [`regional_start`]'s residuals count up to this much each, s.
 const REGIONAL_CAP_S: f64 = 3.0;
@@ -236,8 +241,9 @@ pub const REGIONAL_DEPTH_CONTROL_KM: f64 = 100.0;
 /// against the origin time.
 pub const REGIONAL_FIXED_DEPTH_KM: f64 = 33.0;
 
-/// Locates `event` in a regional model (IASP91 for a network outside the
-/// Taiwan models): [`locate_with_model`] with the regional distance window
+/// Locates `event` in a model for regional and distant earthquakes (a
+/// global table, [`locate_chosen_or_global`]): [`locate_with_model`] with
+/// the regional distance window
 /// ([`LocateConfig::regional_window`]) from `start` and from
 /// [`regional_start`], keeping the solution with the lower truncated
 /// misfit ([`qn_locate::Location::misfit`]).
@@ -292,6 +298,175 @@ fn locate_from_starts(
         (Err(_), Ok(b)) => Ok(b.origin),
         (Err(e), Err(_)) => Err(e.into()),
     }
+}
+
+/// Each residual counts up to this much in [`pick_misfit`], s: an arrival
+/// read wrong, or one a model cannot fit, weighs as much as a poor one and
+/// no more.
+pub const MISFIT_CAP_S: f64 = 3.0;
+
+/// [`locate_chosen_or_global`] keeps the global solution only when its
+/// misfit is below this fraction of the chosen model's: where the chosen
+/// (regional) model applies it is the better one, and a near tie must not
+/// flip the model from one locate to the next.
+pub const GLOBAL_MISFIT_RATIO: f64 = 0.9;
+
+/// How well `hypo` in `model` fits `obs`, s: `sqrt(mean(min(r², c²)))` over
+/// every observation with a non-zero a-priori weight and a finite time,
+/// where `r` is its residual (observed − origin time − `model`'s travel
+/// time) and `c` is [`MISFIT_CAP_S`]; an arrival `model` cannot time
+/// counts `c`. Unweighted, so two models' solutions of the same picks are
+/// compared over the same arrivals — unlike the locators' own RMS, which
+/// each takes over the arrivals its distance window and residual cuts
+/// keep. `None` without such observations or for a non-finite `hypo`.
+pub fn pick_misfit(
+    model: &dyn TravelTimeModel,
+    obs: &[Observation],
+    hypo: &Hypocenter,
+) -> Option<f64> {
+    if ![hypo.time, hypo.lat, hypo.lon, hypo.depth_km]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let src = Source {
+        lat: hypo.lat,
+        lon: hypo.lon,
+        depth_km: hypo.depth_km,
+    };
+    let cap2 = MISFIT_CAP_S * MISFIT_CAP_S;
+    let (mut sum, mut n) = (0.0, 0usize);
+    for o in obs.iter().filter(|o| o.weight > 0.0 && o.time.is_finite()) {
+        let r2 = match model.travel_time(o.phase, &src, &o.receiver) {
+            Some(tt) if tt.time.is_finite() => {
+                let r = o.time - hypo.time - tt.time;
+                (r * r).min(cap2)
+            }
+            _ => cap2,
+        };
+        sum += r2;
+        n += 1;
+    }
+    (n > 0).then(|| (sum / n as f64).sqrt())
+}
+
+/// The review desk's location ([`locate_chosen_or_global`]): the solution
+/// kept and how well each model's fit the picks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeskLocation {
+    /// The solution kept.
+    pub origin: Origin,
+    /// `origin` is the global model's.
+    pub global: bool,
+    /// The chosen model was no candidate: the event lies outside its
+    /// [`Validity`] ([`Validity::leaves`]), and only the global model was
+    /// tried.
+    pub outside: bool,
+    /// The chosen model's solution's [`pick_misfit`], s; `None` when that
+    /// locate failed or was not tried ([`Self::outside`]).
+    pub chosen_misfit: Option<f64>,
+    /// The global model's solution's [`pick_misfit`], s; `None` when that
+    /// locate failed.
+    pub global_misfit: Option<f64>,
+}
+
+/// The positions (latitude, longitude) of the stations `event`'s picks are
+/// on, once each, as far as `stations` knows them.
+pub fn picked_positions(event: &Event, stations: &StationIndex) -> Vec<(f64, f64)> {
+    let mut seen = std::collections::BTreeSet::new();
+    event
+        .picks
+        .iter()
+        .map(|p| p.nslc.station_id())
+        .filter(|id| seen.insert(id.clone()))
+        .filter_map(|id| stations.get(&id).map(|s| (s.lat, s.lon)))
+        .collect()
+}
+
+/// The review desk's locate of `event`: the chosen model and a global one
+/// are the candidates, unless the event lies outside the chosen model's
+/// `validity` ([`Validity::leaves`] over [`picked_positions`] and `start`;
+/// `None`: the model holds everywhere) — a regional model is not applied
+/// where it does not describe the Earth, however well it fits — and then
+/// the global model alone is ([`locate_regional`]: a grid-search start, the
+/// regional distance window, an unresolvable depth held; its error when it
+/// fails).
+///
+/// Both candidates are located at once, on two threads: the chosen model
+/// with [`locate_with_model`] from `start` (as the desk always has), the
+/// global table with [`locate_regional`]. Both solutions are scored on the
+/// same footing, [`pick_misfit`] over every pick of the event with a
+/// non-zero a-priori weight in that solution's own model, and the global
+/// one is kept only when its misfit is below [`GLOBAL_MISFIT_RATIO`] times
+/// the chosen one's — or when the chosen locate fails. Errors with the
+/// chosen locate's error when both fail.
+pub fn locate_chosen_or_global(
+    event: &Event,
+    stations: &StationIndex,
+    chosen: &dyn TravelTimeModel,
+    validity: Option<&Validity>,
+    global: &dyn TravelTimeModel,
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+) -> Result<DeskLocation> {
+    let obs = observations(&event.picks, stations);
+    let score = |model: &dyn TravelTimeModel, origin: &Result<Origin>| {
+        origin
+            .as_ref()
+            .ok()
+            .and_then(|o| pick_misfit(model, &obs, &o.hypo))
+    };
+    let outside = validity.is_some_and(|v| {
+        v.leaves(
+            &picked_positions(event, stations),
+            start.map(|h| (h.lat, h.lon)),
+        )
+    });
+    if outside {
+        let origin = locate_regional(event, stations, global, cfg, start);
+        let global_misfit = score(global, &origin);
+        return Ok(DeskLocation {
+            origin: origin?,
+            global: true,
+            outside: true,
+            chosen_misfit: None,
+            global_misfit,
+        });
+    }
+    let (chosen_origin, global_origin) = std::thread::scope(|scope| {
+        let far = scope.spawn(|| locate_regional(event, stations, global, cfg, start));
+        let near = locate_with_model(event, stations, chosen, cfg, start);
+        let far = far
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (near, far)
+    });
+    let chosen_misfit = score(chosen, &chosen_origin);
+    let global_misfit = score(global, &global_origin);
+    let prefer_global = match (chosen_misfit, global_misfit) {
+        (Some(c), Some(g)) => g < GLOBAL_MISFIT_RATIO * c,
+        _ => false,
+    };
+    let (origin, global) = match (chosen_origin, global_origin) {
+        (Ok(c), Ok(g)) => {
+            if prefer_global {
+                (g, true)
+            } else {
+                (c, false)
+            }
+        }
+        (Ok(c), Err(_)) => (c, false),
+        (Err(_), Ok(g)) => (g, true),
+        (Err(e), Err(_)) => return Err(e),
+    };
+    Ok(DeskLocation {
+        origin,
+        global,
+        outside: false,
+        chosen_misfit,
+        global_misfit,
+    })
 }
 
 /// The P and S arrivals `model` predicts at `stations` for `hypo` (station
@@ -885,8 +1060,16 @@ mod tests {
 
     /// The IASP91 table bundled under `assets/velocity`.
     fn iasp91() -> qn_velocity::GlobalTravelTimes {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity");
-        qn_velocity::load_global_travel_times(&dir).unwrap()
+        global_table(qn_velocity::GlobalModel::Iasp91)
+    }
+
+    /// A global table bundled under `assets/velocity`.
+    fn global_table(model: qn_velocity::GlobalModel) -> qn_velocity::GlobalTravelTimes {
+        qn_velocity::load_global_travel_times(&velocity_dir(), model).unwrap()
+    }
+
+    fn velocity_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
     }
 
     /// A source east of Hokkaido at `depth_km` and 24 stations
@@ -1059,5 +1242,383 @@ mod tests {
                 o.hypo
             );
         }
+    }
+
+    /// `inner` without times to the receiver `far`.
+    struct Blind<'a> {
+        inner: &'a dyn TravelTimeModel,
+        far: &'a str,
+    }
+
+    impl TravelTimeModel for Blind<'_> {
+        fn name(&self) -> &str {
+            "blind"
+        }
+        fn travel_time(
+            &self,
+            phase: Phase,
+            src: &Source,
+            rcv: &qn_core::traveltime::Receiver,
+        ) -> Option<qn_core::traveltime::TravelTime> {
+            (rcv.id != self.far)
+                .then(|| self.inner.travel_time(phase, src, rcv))
+                .flatten()
+        }
+    }
+
+    /// A model with no times at all: it cannot locate.
+    struct Nothing;
+
+    impl TravelTimeModel for Nothing {
+        fn name(&self) -> &str {
+            "nothing"
+        }
+        fn travel_time(
+            &self,
+            _: Phase,
+            _: &Source,
+            _: &qn_core::traveltime::Receiver,
+        ) -> Option<qn_core::traveltime::TravelTime> {
+            None
+        }
+    }
+
+    #[test]
+    fn pick_misfit_is_the_capped_rms_over_weighted_picks() {
+        let model = Homogeneous { vp: 6.0, vs: 3.5 };
+        let hypo = Hypocenter {
+            time: 100.0,
+            lat: 24.0,
+            lon: 121.0,
+            depth_km: 10.0,
+        };
+        let mut stations = Vec::new();
+        for (i, (lat, lon)) in [
+            (24.2, 121.0),
+            (23.8, 121.2),
+            (24.0, 120.7),
+            (24.3, 121.3),
+            (23.7, 120.8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            stations.push(Station::new("XX", &format!("S{i}"), lat, lon, 0.0));
+        }
+        let idx = StationIndex::new(stations);
+        let tt = |sta: &str, phase: Phase| {
+            let rcv = idx.receiver(&qn_core::StationId::new("XX", sta)).unwrap();
+            let src = Source {
+                lat: hypo.lat,
+                lon: hypo.lon,
+                depth_km: hypo.depth_km,
+            };
+            model.travel_time(phase, &src, &rcv).unwrap().time
+        };
+        // Residuals 0, +1, −5 (capped at 3) and, on S3, one the blind model
+        // cannot time (the cap); S4's weight-4 pick is left out.
+        let mut picks = Vec::new();
+        for (sta, phase, r) in [
+            ("S0", Phase::P, 0.0),
+            ("S1", Phase::P, 1.0),
+            ("S2", Phase::S, -5.0),
+            ("S3", Phase::P, 0.0),
+            ("S4", Phase::P, 9.0),
+        ] {
+            let mut p = Pick::manual(
+                Nslc::new("XX", sta, "", "HHZ"),
+                phase,
+                hypo.time + tt(sta, phase) + r,
+            );
+            if sta == "S4" {
+                p.weight = 4;
+            }
+            picks.push(p);
+        }
+        let obs = observations(&picks, &idx);
+        let blind = Blind {
+            inner: &model,
+            far: "XX.S3",
+        };
+        let want = ((0.0 + 1.0 + 9.0 + 9.0) / 4.0f64).sqrt();
+        let got = pick_misfit(&blind, &obs, &hypo).unwrap();
+        assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        // In the full model S3 fits: (0 + 1 + 9 + 0) / 4.
+        let got = pick_misfit(&model, &obs, &hypo).unwrap();
+        assert!((got - (10.0f64 / 4.0).sqrt()).abs() < 1e-9, "{got}");
+        // Nothing weighted, or no hypocentre: no misfit.
+        assert_eq!(pick_misfit(&model, &obs[4..], &hypo), None);
+        assert_eq!(pick_misfit(&model, &[], &hypo), None);
+        let lost = Hypocenter {
+            lat: f64::NAN,
+            ..hypo
+        };
+        assert_eq!(pick_misfit(&model, &obs, &lost), None);
+    }
+
+    /// TW-PS-H14's 1-D average, the desk's default model.
+    fn taiwan_h14() -> LayeredModel {
+        qn_velocity::BundledModel::TaiwanH14_1D
+            .load_layered(&velocity_dir())
+            .unwrap()
+    }
+
+    /// Where the Taiwan models hold (TW-PS-H14's grid).
+    fn taiwan_validity() -> Validity {
+        ModelRegistry::new(velocity_dir())
+            .validity(&qn_velocity::BundledModel::TaiwanH14_1D.into())
+            .unwrap()
+            .expect("the Taiwan models have a box")
+    }
+
+    /// 16 stations across Taiwan, and `far` more outside it, with the
+    /// P (S on every other Taiwan station) of a source at 23.8 N 121.5 E,
+    /// 15 km deep: Taiwan's in `near_model`, the far stations' in
+    /// `far_model`, plus up to ±0.1 s of reading error.
+    fn taiwan_net(
+        near_model: &dyn TravelTimeModel,
+        far_model: &dyn TravelTimeModel,
+        far: &[(f64, f64)],
+    ) -> (Hypocenter, StationIndex, Event) {
+        let truth = Hypocenter {
+            time: 1000.0,
+            lat: 23.8,
+            lon: 121.5,
+            depth_km: 15.0,
+        };
+        let taiwan = [
+            (25.10, 121.50),
+            (24.80, 121.00),
+            (24.45, 121.75),
+            (24.15, 120.65),
+            (24.00, 121.60),
+            (23.70, 120.40),
+            (23.50, 121.35),
+            (23.45, 120.95),
+            (23.10, 120.20),
+            (22.95, 121.15),
+            (22.65, 120.55),
+            (22.35, 120.90),
+            (22.00, 120.75),
+            (24.60, 120.80),
+            (23.95, 121.00),
+            (23.30, 121.45),
+        ];
+        let mut stations = Vec::new();
+        for (i, &(lat, lon)) in taiwan.iter().enumerate() {
+            stations.push(Station::new("TW", &format!("T{i:02}"), lat, lon, 0.0));
+        }
+        for (i, &(lat, lon)) in far.iter().enumerate() {
+            stations.push(Station::new("XF", &format!("F{i:02}"), lat, lon, 0.0));
+        }
+        let idx = StationIndex::new(stations);
+        let src = Source {
+            lat: truth.lat,
+            lon: truth.lon,
+            depth_km: truth.depth_km,
+        };
+        let mut picks = Vec::new();
+        for (k, st) in idx.stations().iter().enumerate() {
+            let near = st.id.net == "TW";
+            let model = if near { near_model } else { far_model };
+            let rcv = idx.receiver(&st.id).unwrap();
+            let noise = 0.1 * ((k * 37 % 11) as f64 / 5.0 - 1.0);
+            let i: usize = st.id.sta[1..].parse().unwrap();
+            for phase in [Phase::P, Phase::S] {
+                if phase == Phase::S && !(near && i.is_multiple_of(2)) {
+                    continue;
+                }
+                let t = model.travel_time(phase, &src, &rcv).unwrap().time;
+                let cha = if phase == Phase::P { "HHZ" } else { "HHN" };
+                picks.push(Pick::manual(
+                    Nslc::new(&st.id.net, &st.id.sta, "", cha),
+                    phase,
+                    truth.time + t + noise,
+                ));
+            }
+        }
+        let event = Event {
+            picks,
+            ..Default::default()
+        };
+        (truth, idx, event)
+    }
+
+    /// A Taiwan event read on Taiwan's stations keeps the chosen model.
+    #[test]
+    fn a_taiwan_network_keeps_the_chosen_model() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let (truth, idx, event) = taiwan_net(&chosen, &chosen, &[]);
+        let cfg = LocateConfig::default();
+        let tw = taiwan_validity();
+        let d =
+            locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &ak135, &cfg, None).unwrap();
+        let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
+        eprintln!(
+            "taiwan: chosen {c:.3} s, global {g:.3} s, {:?}",
+            d.origin.hypo
+        );
+        assert!(!d.global && !d.outside);
+        assert_eq!(d.origin.velocity_model, chosen.name());
+        assert!(off_km(&d.origin.hypo, &truth) < 2.0, "{:?}", d.origin.hypo);
+        // The kept solution is the chosen model's own.
+        let own = locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap();
+        assert_eq!(d.origin, own);
+    }
+
+    /// A network all to one side of a distant source, read in AK135, and a
+    /// chosen model without a validity box (one that holds everywhere): the
+    /// misfit decides, and the chosen 1-D model's solution fits those picks
+    /// far worse, so AK135's is kept, with both misfits.
+    #[test]
+    fn without_a_validity_box_the_misfit_decides_far_away_too() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let (truth, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
+        let cfg = LocateConfig::default();
+        let d = locate_chosen_or_global(&event, &idx, &chosen, None, &ak135, &cfg, None).unwrap();
+        let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
+        eprintln!(
+            "outside: chosen {c:.3} s, global {g:.3} s, {:?}",
+            d.origin.hypo
+        );
+        assert!(d.global && !d.outside);
+        assert!(g < GLOBAL_MISFIT_RATIO * c, "{g} vs {c}");
+        assert_eq!(d.origin.velocity_model, "AK135");
+        assert!(off_km(&d.origin.hypo, &truth) < 3.0, "{:?}", d.origin.hypo);
+        assert!(d.origin.depth_fixed);
+        // The kept solution is the global path's own.
+        let own = locate_regional(&event, &idx, &ak135, &cfg, None).unwrap();
+        assert_eq!(d.origin, own);
+    }
+
+    /// Outside the chosen model's validity — most picked stations beyond
+    /// its box, or the start beyond its reach — the chosen model is no
+    /// candidate: the global model alone is tried, and its failure is the
+    /// error.
+    #[test]
+    fn outside_the_chosen_models_validity_only_the_global_model_is_tried() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let tw = taiwan_validity();
+        let cfg = LocateConfig::default();
+        // Hokkaido's stations: every one outside the box.
+        let (truth, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
+        assert!(tw.leaves(&picked_positions(&event, &idx), None));
+        let d =
+            locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &ak135, &cfg, None).unwrap();
+        assert!(d.global && d.outside, "{d:?}");
+        assert_eq!(d.chosen_misfit, None);
+        let own = locate_regional(&event, &idx, &ak135, &cfg, None).unwrap();
+        assert_eq!(d.origin, own);
+        assert_eq!(
+            d.global_misfit,
+            pick_misfit(&ak135, &observations(&event.picks, &idx), &own.hypo)
+        );
+        assert!(off_km(&d.origin.hypo, &truth) < 3.0, "{:?}", d.origin.hypo);
+        // Taiwan's stations, but a start 2000 km away: outside too.
+        let (_, idx, event) = taiwan_net(&chosen, &chosen, &[]);
+        let far_start = Hypocenter {
+            time: 1000.0,
+            lat: 40.0,
+            lon: 140.0,
+            depth_km: 10.0,
+        };
+        let d = locate_chosen_or_global(
+            &event,
+            &idx,
+            &chosen,
+            Some(&tw),
+            &ak135,
+            &cfg,
+            Some(far_start),
+        )
+        .unwrap();
+        assert!(d.global && d.outside);
+        // The same start without a box: both are candidates again.
+        let d = locate_chosen_or_global(&event, &idx, &chosen, None, &ak135, &cfg, Some(far_start))
+            .unwrap();
+        assert!(!d.outside && d.chosen_misfit.is_some());
+        // Outside, a global model that cannot locate is the error.
+        let (_, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
+        assert!(
+            locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &Nothing, &cfg, None)
+                .is_err()
+        );
+    }
+
+    /// A Taiwan event whose picks include distant stations — in Fujian,
+    /// Guangdong, the Ryukyus and Luzon, 250–760 km away, their P through
+    /// the mantle (AK135; three of the six beyond the Taiwan models' box and
+    /// margin, so never more than half the network: both models stay
+    /// candidates). The chosen 1-D model times
+    /// those P about 2 s late (its layers are flat: no Earth curvature) and
+    /// AK135 times Taiwan's S up to 1.5 s off, so the misfit turns with
+    /// the share of distant picks: on 22 Taiwan picks (measured) one or two
+    /// distant P keep the chosen model (0.372 s against AK135's 0.515 s;
+    /// 0.537 against 0.535), three to six keep AK135 (0.685 against 0.548
+    /// … 0.953 against 0.552). Either way the epicentre is within 1.5 km of the
+    /// source and the depth within 3 km.
+    #[test]
+    fn a_taiwan_event_with_distant_stations() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let far = [
+            (26.08, 119.30),
+            (24.48, 118.10),
+            (22.30, 114.17),
+            (24.34, 124.16),
+            (26.21, 127.68),
+            (18.40, 121.00),
+        ];
+        let cfg = LocateConfig::default();
+        let tw = taiwan_validity();
+        let beyond = far.iter().filter(|(la, lo)| !tw.holds_station(*la, *lo));
+        assert_eq!(beyond.count(), 3);
+        for k in 1..=far.len() {
+            let (truth, idx, event) = taiwan_net(&chosen, &ak135, &far[..k]);
+            let d = locate_chosen_or_global(&event, &idx, &chosen, Some(&tw), &ak135, &cfg, None)
+                .unwrap();
+            assert!(!d.outside);
+            let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
+            let what = format!(
+                "{k} distant: chosen {c:.3} s, AK135 {g:.3} s, {:?}",
+                d.origin.hypo
+            );
+            assert_eq!(d.global, k >= 3, "{what}");
+            assert!(
+                (c - [0.372, 0.537, 0.685, 0.742, 0.861, 0.953][k - 1]).abs() < 0.01,
+                "{what}"
+            );
+            assert!(
+                (g - [0.515, 0.535, 0.548, 0.545, 0.547, 0.552][k - 1]).abs() < 0.01,
+                "{what}"
+            );
+            assert!(off_km(&d.origin.hypo, &truth) < 1.5, "{what}");
+            assert!(
+                (d.origin.hypo.depth_km - truth.depth_km).abs() < 3.0,
+                "{what}"
+            );
+        }
+    }
+
+    /// Either locate failing leaves the other; both failing is the chosen
+    /// model's error.
+    #[test]
+    fn a_failed_locate_leaves_the_other() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let (_, idx, event) = taiwan_net(&chosen, &chosen, &[]);
+        let cfg = LocateConfig::default();
+        let tw = Some(taiwan_validity());
+        let tw = tw.as_ref();
+        let d = locate_chosen_or_global(&event, &idx, &Nothing, tw, &ak135, &cfg, None).unwrap();
+        assert!(d.global && !d.outside);
+        assert!(d.chosen_misfit.is_none() && d.global_misfit.is_some());
+        assert_eq!(d.origin.velocity_model, "AK135");
+        let d = locate_chosen_or_global(&event, &idx, &chosen, tw, &Nothing, &cfg, None).unwrap();
+        assert!(!d.global && d.chosen_misfit.is_some() && d.global_misfit.is_none());
+        assert!(locate_chosen_or_global(&event, &idx, &Nothing, tw, &Nothing, &cfg, None).is_err());
     }
 }

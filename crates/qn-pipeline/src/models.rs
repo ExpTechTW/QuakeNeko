@@ -17,10 +17,14 @@
 //! for all of them, and each registry reports the progress of the stations
 //! it asked for.
 //!
-//! The Taiwan models describe the crust of TW-PS-H14's grid
-//! ([`ModelRegistry::coverage`]). A network that mostly lies outside it, or
-//! a source beyond the Taiwan models' reach, is located in IASP91 instead
-//! ([`ModelRegistry::wants_global`], [`ModelRegistry::resolve_global`]).
+//! A regional model holds only where it describes the Earth: its
+//! [`Validity`] ([`ModelRegistry::validity`], carried by the resolved model
+//! as [`ResolvedModel::validity`]; the Taiwan models' is TW-PS-H14's grid).
+//! The global tables ([`qn_velocity::GlobalModel`]) hold everywhere and
+//! resolve on their own ([`ModelRegistry::resolve_global`]): the review
+//! desk locates in AK135 alone when an event's picks lie outside the chosen
+//! model's validity, and otherwise in both, keeping the one its picks fit
+//! better ([`crate::locate::locate_chosen_or_global`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -32,8 +36,8 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use qn_core::{Phase, Station};
 use qn_velocity::{
-    BuildParams, BundledModel, GlobalTravelTimes, LayeredModel, Model3D, Station3D, StationTerms,
-    TableCache, TableSet, WithStationTerms,
+    BuildParams, BundledModel, GlobalModel, GlobalTravelTimes, LayeredModel, Model3D, Station3D,
+    StationTerms, TableCache, TableSet, WithStationTerms,
 };
 use serde::{Deserialize, Serialize};
 
@@ -123,36 +127,29 @@ impl ModelChoice {
     pub fn is_3d(&self) -> bool {
         matches!(&self.model, ModelId::Bundled(b) if b.is_3d())
     }
-
-    /// Whether this is one of the Taiwan models (Taiwan 1-D, TW-PS-H14's
-    /// 1-D average, TW-PS-H14 3-D), which hold only within their
-    /// [`Coverage`].
-    pub fn is_taiwan(&self) -> bool {
-        matches!(
-            &self.model,
-            ModelId::Bundled(
-                BundledModel::Taiwan1D | BundledModel::TaiwanH14_1D | BundledModel::TwPsH14_3D
-            )
-        )
-    }
 }
 
-/// How far beyond TW-PS-H14's grid a station still belongs to the network
-/// the Taiwan models describe, degrees of latitude and longitude: the reach
-/// of the 3-D table builder, beyond which a station never gets tables.
-pub const COVERAGE_STATION_MARGIN_DEG: f64 = 1.0;
+/// How far beyond a regional model's box a station still belongs to the
+/// network the model describes, degrees of latitude and longitude
+/// ([`Validity::of_grid`]): for the Taiwan models, the reach of the 3-D
+/// table builder, beyond which a station never gets tables.
+pub const VALIDITY_STATION_MARGIN_DEG: f64 = 1.0;
 
-/// A source farther than this from TW-PS-H14's grid is beyond the Taiwan
-/// models' reach, km: the associator's ([`crate::assoc::TABLE_MAX_KM`],
-/// the reach of the 1-D tables), which the monitor's teleseismic sentinel
-/// also takes as the edge of a local event.
-pub const COVERAGE_SOURCE_REACH_KM: f64 = crate::assoc::TABLE_MAX_KM;
+/// A source farther than this from a regional model's box is beyond the
+/// model's reach, km ([`Validity::of_grid`]): the associator's
+/// ([`crate::assoc::TABLE_MAX_KM`], the reach of the 1-D tables), which the
+/// monitor's teleseismic sentinel also takes as the edge of a local event.
+pub const VALIDITY_SOURCE_REACH_KM: f64 = crate::assoc::TABLE_MAX_KM;
 
-/// Where the Taiwan models hold: the latitude–longitude box of TW-PS-H14's
-/// grid, which the H14 1-D model averages and the Taiwan 1-D crust covers
-/// too.
+/// Where a regional model holds: a latitude–longitude box, how far beyond
+/// it a station still belongs to the network the model describes, and how
+/// far beyond it a source may lie. A model without one (a global table,
+/// Swarm's default model, a custom model) holds everywhere.
+///
+/// Each regional model brings its own: the Taiwan models' is TW-PS-H14's
+/// grid ([`ModelRegistry::validity`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Coverage {
+pub struct Validity {
     /// Southern edge, degrees.
     pub lat_min: f64,
     /// Northern edge, degrees.
@@ -161,10 +158,15 @@ pub struct Coverage {
     pub lon_min: f64,
     /// Eastern edge, degrees.
     pub lon_max: f64,
+    /// A station within this many degrees of the box belongs to the network.
+    pub station_margin_deg: f64,
+    /// A source within this many km of the box is within reach.
+    pub source_reach_km: f64,
 }
 
-impl Coverage {
-    /// The box of `grid`'s latitude and longitude axes.
+impl Validity {
+    /// The box of `grid`'s latitude and longitude axes, with
+    /// [`VALIDITY_STATION_MARGIN_DEG`] and [`VALIDITY_SOURCE_REACH_KM`].
     pub fn of_grid(grid: &qn_velocity::VelocityGrid) -> Self {
         let edge = |a: &[f64]| (a[0], a[a.len() - 1]);
         let (lat_min, lat_max) = edge(grid.lat());
@@ -174,13 +176,15 @@ impl Coverage {
             lat_max,
             lon_min,
             lon_max,
+            station_margin_deg: VALIDITY_STATION_MARGIN_DEG,
+            source_reach_km: VALIDITY_SOURCE_REACH_KM,
         }
     }
 
-    /// Whether a station at (`lat`, `lon`) belongs to the network the
-    /// models describe: within [`COVERAGE_STATION_MARGIN_DEG`] of the box.
+    /// Whether a station at (`lat`, `lon`) belongs to the network the model
+    /// describes: within [`Self::station_margin_deg`] of the box.
     pub fn holds_station(&self, lat: f64, lon: f64) -> bool {
-        let m = COVERAGE_STATION_MARGIN_DEG;
+        let m = self.station_margin_deg;
         lat >= self.lat_min - m
             && lat <= self.lat_max + m
             && lon >= self.lon_min - m
@@ -195,11 +199,12 @@ impl Coverage {
         qn_core::geo::distance_km(lat, lon, edge_lat, edge_lon)
     }
 
-    /// Whether the paths from `source` to `stations` leave the Taiwan
-    /// models: more than half the stations (with finite coordinates) lie
-    /// outside [`Self::holds_station`], or the source (when given) lies
-    /// farther than [`COVERAGE_SOURCE_REACH_KM`] from the box. Neither
-    /// stations nor a source: `false`.
+    /// Whether an event with picks at `stations` (latitude, longitude) and,
+    /// when known, its source near `source` lies outside the model: more
+    /// than half the stations with finite coordinates lie outside
+    /// [`Self::holds_station`], or the source lies farther than
+    /// [`Self::source_reach_km`] from the box. Neither stations nor a
+    /// source: `false`.
     pub fn leaves(&self, stations: &[(f64, f64)], source: Option<(f64, f64)>) -> bool {
         let known: Vec<&(f64, f64)> = stations
             .iter()
@@ -210,7 +215,7 @@ impl Coverage {
             .filter(|(la, lo)| !self.holds_station(*la, *lo))
             .count();
         let far_source = source.is_some_and(|(la, lo)| {
-            la.is_finite() && lo.is_finite() && self.distance_km(la, lo) > COVERAGE_SOURCE_REACH_KM
+            la.is_finite() && lo.is_finite() && self.distance_km(la, lo) > self.source_reach_km
         });
         2 * outside > known.len() || far_source
     }
@@ -237,9 +242,12 @@ pub struct ResolvedModel {
     pub terms: Option<Arc<StationTerms>>,
     /// Everything combined.
     pub model: Arc<dyn TravelTimeModel>,
-    /// `model` is IASP91 in place of `choice`
+    /// `model` is a global table in place of `choice`
     /// ([`ModelRegistry::resolve_global`]).
     pub global: bool,
+    /// Where `model` holds ([`ModelRegistry::validity`]); `None`:
+    /// everywhere.
+    pub validity: Option<Validity>,
 }
 
 impl fmt::Debug for ResolvedModel {
@@ -250,6 +258,7 @@ impl fmt::Debug for ResolvedModel {
             .field("tables", &self.tables.as_ref().map(TableSet::len))
             .field("terms", &self.terms.as_ref().map(|t| t.len()))
             .field("global", &self.global)
+            .field("validity", &self.validity)
             .finish()
     }
 }
@@ -265,6 +274,7 @@ impl ResolvedModel {
             tables: None,
             terms: None,
             global: false,
+            validity: None,
         }
     }
 
@@ -301,7 +311,7 @@ impl TravelTimeModel for ArcModel {
     }
 }
 
-/// The shared IASP91 table as a travel-time model.
+/// A shared global table as a travel-time model.
 struct ArcGlobal(Arc<GlobalTravelTimes>);
 
 impl TravelTimeModel for ArcGlobal {
@@ -694,8 +704,8 @@ pub struct ModelRegistry {
     velocity_dir: PathBuf,
     layered: Mutex<HashMap<ModelId, Arc<LayeredModel>>>,
     terms: Mutex<Option<Arc<StationTerms>>>,
-    global: Mutex<Option<Arc<GlobalTravelTimes>>>,
-    coverage: Mutex<Option<Coverage>>,
+    global: Mutex<HashMap<GlobalModel, Arc<GlobalTravelTimes>>>,
+    taiwan_validity: Mutex<Option<Validity>>,
     tables: Option<RegistryTables>,
 }
 
@@ -721,7 +731,7 @@ impl ModelRegistry {
             layered: Mutex::default(),
             terms: Mutex::default(),
             global: Mutex::default(),
-            coverage: Mutex::default(),
+            taiwan_validity: Mutex::default(),
             tables: None,
         }
     }
@@ -821,53 +831,54 @@ impl ModelRegistry {
         *self.terms.lock() = Some(Arc::new(terms));
     }
 
-    /// The bundled IASP91 table ([`qn_velocity::GLOBAL_TT_FILE`]), loaded
-    /// once and shared.
-    pub fn global(&self) -> Result<Arc<GlobalTravelTimes>> {
+    /// The bundled global table of `model`
+    /// ([`qn_velocity::GlobalModel::file_name`]), loaded once and shared.
+    pub fn global(&self, model: GlobalModel) -> Result<Arc<GlobalTravelTimes>> {
         let mut g = self.global.lock();
-        if let Some(t) = g.as_ref() {
+        if let Some(t) = g.get(&model) {
             return Ok(t.clone());
         }
-        let t = Arc::new(qn_velocity::load_global_travel_times(&self.velocity_dir)?);
-        *g = Some(t.clone());
+        let t = Arc::new(qn_velocity::load_global_travel_times(
+            &self.velocity_dir,
+            model,
+        )?);
+        g.insert(model, t.clone());
         Ok(t)
     }
 
-    /// Where the Taiwan models hold: TW-PS-H14's grid, read once.
-    pub fn coverage(&self) -> Result<Coverage> {
-        let mut c = self.coverage.lock();
-        if let Some(x) = *c {
-            return Ok(x);
+    /// Where `model` holds, `None` for everywhere: the Taiwan models (Taiwan
+    /// 1-D, TW-PS-H14's 1-D average, TW-PS-H14 3-D) describe the crust of
+    /// TW-PS-H14's grid ([`Validity::of_grid`], read once); Swarm's default
+    /// model and custom models carry no box. Errors when the grid cannot be
+    /// read.
+    pub fn validity(&self, model: &ModelId) -> Result<Option<Validity>> {
+        match model {
+            ModelId::Bundled(
+                BundledModel::Taiwan1D | BundledModel::TaiwanH14_1D | BundledModel::TwPsH14_3D,
+            ) => {
+                let mut v = self.taiwan_validity.lock();
+                if let Some(x) = *v {
+                    return Ok(Some(x));
+                }
+                let grid = BundledModel::TwPsH14_3D.load_grid(&self.velocity_dir)?;
+                let x = Validity::of_grid(&grid);
+                *v = Some(x);
+                Ok(Some(x))
+            }
+            ModelId::Bundled(BundledModel::SwarmDefault) | ModelId::Custom(_) => Ok(None),
         }
-        let grid = BundledModel::TwPsH14_3D.load_grid(&self.velocity_dir)?;
-        let x = Coverage::of_grid(&grid);
-        *c = Some(x);
-        Ok(x)
     }
 
-    /// Whether `choice` should give way to IASP91 for an event with picks
-    /// at `stations` and, when known, its source near `source` (latitude,
-    /// longitude): `choice` is a Taiwan model ([`ModelChoice::is_taiwan`])
-    /// and the paths leave its [`Coverage`] ([`Coverage::leaves`]).
-    /// Errors when the coverage cannot be read.
-    pub fn wants_global(
+    /// The global table `model` in place of `choice`: no station terms
+    /// (theirs are Taiwan's) and no 3-D tables; `layered` stays `choice`'s
+    /// 1-D model for the parts that need one.
+    pub fn resolve_global(
         &self,
         choice: &ModelChoice,
-        stations: &[(f64, f64)],
-        source: Option<(f64, f64)>,
-    ) -> Result<bool> {
-        if !choice.is_taiwan() {
-            return Ok(false);
-        }
-        Ok(self.coverage()?.leaves(stations, source))
-    }
-
-    /// IASP91 in place of `choice` ([`Self::wants_global`]): no station
-    /// terms (theirs are Taiwan's) and no 3-D tables; `layered` stays
-    /// `choice`'s 1-D model for the parts that need one.
-    pub fn resolve_global(&self, choice: &ModelChoice) -> Result<ResolvedModel> {
+        model: GlobalModel,
+    ) -> Result<ResolvedModel> {
         let layered = self.layered(&choice.model)?;
-        let global = self.global()?;
+        let global = self.global(model)?;
         Ok(ResolvedModel {
             choice: choice.clone(),
             layered,
@@ -875,11 +886,14 @@ impl ModelRegistry {
             terms: None,
             model: Arc::new(ArcGlobal(global)),
             global: true,
+            validity: None,
         })
     }
 
     /// The model for `choice`, now. For the 3-D model, stations whose tables
-    /// are not ready (or were never requested) use the 1-D fallback.
+    /// are not ready (or were never requested) use the 1-D fallback. Its
+    /// [`ResolvedModel::validity`] is [`Self::validity`]'s; one that cannot
+    /// be read is logged and left out (the model then holds everywhere).
     pub fn resolve(&self, choice: &ModelChoice) -> Result<ResolvedModel> {
         let layered = self.layered(&choice.model)?;
         let terms = if choice.station_terms {
@@ -904,6 +918,10 @@ impl ModelRegistry {
             Some(t) => Arc::new(WithStationTerms::new(base, t.clone())),
             None => Arc::new(base),
         };
+        let validity = self.validity(&choice.model).unwrap_or_else(|err| {
+            log::warn!("{}: no validity box: {err}", choice.model);
+            None
+        });
         Ok(ResolvedModel {
             choice: choice.clone(),
             layered,
@@ -911,6 +929,7 @@ impl ModelRegistry {
             terms,
             model,
             global: false,
+            validity,
         })
     }
 
@@ -1018,99 +1037,128 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
     }
 
+    /// The Taiwan models' validity ([`ModelRegistry::validity`]).
+    fn taiwan(r: &ModelRegistry) -> Validity {
+        r.validity(&BundledModel::TaiwanH14_1D.into())
+            .unwrap()
+            .expect("a box")
+    }
+
     #[test]
-    fn coverage_is_tw_ps_h14s_grid() {
+    fn the_taiwan_models_hold_on_tw_ps_h14s_grid() {
         let r = ModelRegistry::new(assets());
-        let c = r.coverage().unwrap();
+        let v = taiwan(&r);
         for (got, want) in [
-            (c.lat_min, 21.3),
-            (c.lat_max, 26.1),
-            (c.lon_min, 119.0),
-            (c.lon_max, 125.0),
+            (v.lat_min, 21.3),
+            (v.lat_max, 26.1),
+            (v.lon_min, 119.0),
+            (v.lon_max, 125.0),
+            (v.station_margin_deg, 1.0),
+            (v.source_reach_km, 900.0),
         ] {
-            assert!((got - want).abs() < 1e-6, "{c:?}");
+            assert!((got - want).abs() < 1e-6, "{v:?}");
         }
-        assert_eq!(r.coverage().unwrap(), c, "read once, the same");
+        assert_eq!(taiwan(&r), v, "read once, the same");
         // A station counts within 1° of the box.
-        assert!(c.holds_station(23.5, 121.0));
-        assert!(c.holds_station(27.0, 126.0));
-        assert!(!c.holds_station(27.2, 121.0));
-        assert!(!c.holds_station(23.5, 117.9));
-        assert_eq!(c.distance_km(23.5, 121.0), 0.0);
-        let d = c.distance_km(30.1, 121.0);
+        assert!(v.holds_station(23.5, 121.0));
+        assert!(v.holds_station(27.0, 126.0));
+        assert!(!v.holds_station(27.2, 121.0));
+        assert!(!v.holds_station(23.5, 117.9));
+        assert_eq!(v.distance_km(23.5, 121.0), 0.0);
+        let d = v.distance_km(30.1, 121.0);
         assert!((d - 4.0 * qn_core::geo::KM_PER_DEG).abs() < 1.0, "{d}");
     }
 
     #[test]
-    fn networks_and_sources_outside_taiwan_leave_the_coverage() {
-        let c = ModelRegistry::new(assets()).coverage().unwrap();
+    fn networks_and_sources_outside_taiwan_leave_its_validity() {
+        let v = taiwan(&ModelRegistry::new(assets()));
         let taiwan = [(23.5, 121.0), (24.0, 121.3), (22.0, 120.8), (25.1, 121.5)];
         let hokkaido = [(43.0, 141.3), (42.0, 143.2), (39.7, 140.1), (35.7, 139.7)];
-        assert!(!c.leaves(&taiwan, None));
-        assert!(!c.leaves(&taiwan, Some((23.8, 121.6))));
+        assert!(!v.leaves(&taiwan, None));
+        assert!(!v.leaves(&taiwan, Some((23.8, 121.6))));
         // 434 km north of the box: still within the Taiwan models' reach.
-        assert!(!c.leaves(&taiwan, Some((30.0, 121.0))));
-        assert!(c.leaves(&taiwan, Some((44.0, 147.6))));
-        assert!(c.leaves(&hokkaido, None));
-        assert!(c.leaves(&hokkaido, Some((23.8, 121.6))));
+        assert!(!v.leaves(&taiwan, Some((30.0, 121.0))));
+        assert!(v.leaves(&taiwan, Some((44.0, 147.6))));
+        assert!(v.leaves(&hokkaido, None));
+        assert!(v.leaves(&hokkaido, Some((23.8, 121.6))));
         // More than half the stations outside, not half.
         let half = [taiwan[0], taiwan[1], hokkaido[0], hokkaido[1]];
-        assert!(!c.leaves(&half, None));
+        assert!(!v.leaves(&half, None));
         let most = [taiwan[0], hokkaido[0], hokkaido[1], hokkaido[2]];
-        assert!(c.leaves(&most, None));
+        assert!(v.leaves(&most, None));
         // Unknown positions do not count; nothing known stays.
         let unknown = [(f64::NAN, 121.0), (23.5, f64::INFINITY)];
-        assert!(!c.leaves(&unknown, None));
-        assert!(!c.leaves(&[], Some((f64::NAN, 147.6))));
+        assert!(!v.leaves(&unknown, None));
+        assert!(!v.leaves(&[], Some((f64::NAN, 147.6))));
         let mut padded = taiwan.to_vec();
         padded.extend(unknown);
-        assert!(!c.leaves(&padded, None));
-    }
-
-    #[test]
-    fn only_taiwan_models_give_way_to_iasp91() {
-        let r = ModelRegistry::new(assets());
-        let hokkaido = [(43.0, 141.3), (42.0, 143.2), (39.7, 140.1), (35.7, 139.7)];
-        let taiwan = [(23.5, 121.0), (24.0, 121.3), (22.0, 120.8), (25.1, 121.5)];
-        for b in BundledModel::ALL {
-            let choice = ModelChoice::new(b);
-            let want = b != BundledModel::SwarmDefault;
-            assert_eq!(choice.is_taiwan(), want, "{b:?}");
-            assert_eq!(
-                r.wants_global(&choice, &hokkaido, None).unwrap(),
-                want,
-                "{b:?}"
-            );
-            assert!(!r.wants_global(&choice, &taiwan, None).unwrap(), "{b:?}");
-        }
-        let custom = ModelChoice {
-            model: ModelId::Custom("mine".into()),
-            station_terms: false,
+        assert!(!v.leaves(&padded, None));
+        // Another box, margin and reach: the same rule.
+        let small = Validity {
+            lat_min: 0.0,
+            lat_max: 1.0,
+            lon_min: 0.0,
+            lon_max: 1.0,
+            station_margin_deg: 0.0,
+            source_reach_km: 50.0,
         };
-        assert!(!custom.is_taiwan());
-        assert!(!r.wants_global(&custom, &hokkaido, None).unwrap());
-        // A registry without the 3-D model cannot tell, and says so.
-        let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
-        let h14 = ModelChoice::new(BundledModel::TaiwanH14_1D);
-        assert!(empty.wants_global(&h14, &hokkaido, None).is_err());
+        assert!(small.holds_station(0.5, 1.0) && !small.holds_station(0.5, 1.01));
+        assert!(!small.leaves(&[(0.5, 0.5)], Some((0.5, 1.4))));
+        assert!(small.leaves(&[(0.5, 0.5)], Some((0.5, 1.5))));
     }
 
     #[test]
-    fn resolve_global_is_iasp91_without_terms_or_tables() {
+    fn only_the_taiwan_models_carry_a_validity() {
+        let r = ModelRegistry::new(assets());
+        let v = taiwan(&r);
+        for b in BundledModel::ALL {
+            let want = (b != BundledModel::SwarmDefault).then_some(v);
+            assert_eq!(r.validity(&b.into()).unwrap(), want, "{b:?}");
+            // Carried by the resolved model.
+            assert_eq!(r.resolve(&ModelChoice::new(b)).unwrap().validity, want);
+        }
+        assert_eq!(r.validity(&ModelId::Custom("mine".into())).unwrap(), None);
+        let choice = ModelChoice::new(BundledModel::TwPsH14_3D);
+        for model in GlobalModel::ALL {
+            assert_eq!(r.resolve_global(&choice, model).unwrap().validity, None);
+        }
+        let flat = LayeredModel::new("flat", vec![qn_velocity::Layer::new(0.0, 6.0, 3.5)]);
+        assert_eq!(ResolvedModel::layered_only(flat.unwrap()).validity, None);
+        // A registry without the 3-D grid cannot tell, and says so; its
+        // models then resolve without a box.
+        let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
+        assert!(empty.validity(&BundledModel::TaiwanH14_1D.into()).is_err());
+        assert_eq!(
+            empty.validity(&BundledModel::SwarmDefault.into()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_global_is_the_table_without_terms_or_tables() {
         let r = ModelRegistry::new(assets());
         let choice = ModelChoice::new(BundledModel::TwPsH14_3D).with_terms(true);
-        let m = r.resolve_global(&choice).unwrap();
-        assert!(m.global);
-        assert_eq!(m.name(), "IASP91");
-        assert!(m.terms.is_none() && m.tables.is_none());
-        assert_eq!(m.tables_ready(), 0);
-        assert_eq!(m.layered.name(), "Taiwan H14 1-D");
-        assert_eq!(m.choice, choice);
-        assert!(Arc::ptr_eq(&r.global().unwrap(), &r.global().unwrap()));
+        for model in GlobalModel::ALL {
+            let m = r.resolve_global(&choice, model).unwrap();
+            assert!(m.global);
+            assert_eq!(m.name(), model.name());
+            assert!(m.terms.is_none() && m.tables.is_none());
+            assert_eq!(m.tables_ready(), 0);
+            assert_eq!(m.layered.name(), "Taiwan H14 1-D");
+            assert_eq!(m.choice, choice);
+            assert!(Arc::ptr_eq(
+                &r.global(model).unwrap(),
+                &r.global(model).unwrap()
+            ));
+            assert!(format!("{m:?}").contains("global: true"));
+        }
         assert!(!r.resolve(&choice).unwrap().global);
-        assert!(format!("{m:?}").contains("global: true"));
+        // A registry without the tables says so.
+        let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
+        assert!(empty.global(GlobalModel::Ak135).is_err());
         // The table's time, through the shared model.
-        let table = r.global().unwrap();
+        let m = r.resolve_global(&choice, GlobalModel::Ak135).unwrap();
+        let table = r.global(GlobalModel::Ak135).unwrap();
         let src = Source {
             lat: 44.0,
             lon: 147.6,

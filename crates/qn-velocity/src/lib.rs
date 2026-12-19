@@ -14,10 +14,10 @@
 //!   ([`StationTerms`]) to any model.
 //! - [`BundledModel`] — the bundled models by name, loaded from a directory
 //!   the caller gives.
-//! - [`GlobalTravelTimes`] — IASP91 first-arrival P and S times to 100° for
-//!   regional and distant sources (the monitor's teleseismic check, and the
-//!   locator when a network lies outside the Taiwan models), with partials
-//!   from its interpolation.
+//! - [`GlobalTravelTimes`] — IASP91 and AK135 first-arrival P and S times to
+//!   100° for regional and distant sources ([`GlobalModel`]: the monitor's
+//!   teleseismic check in IASP91, the review desk's global location in
+//!   AK135), with partials from their interpolation.
 //!
 //! Units: km, s, km/s; depth positive down below sea level, receiver
 //! elevation in km above sea level. Per-station data are looked up by
@@ -41,7 +41,7 @@ pub mod tt3d;
 
 pub use error::VelocityError;
 pub use global::{
-    GLOBAL_TT_FILE, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated,
+    GlobalModel, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated,
 };
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
 pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};

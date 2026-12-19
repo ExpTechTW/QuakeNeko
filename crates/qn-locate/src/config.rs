@@ -55,7 +55,8 @@ pub struct LocateConfig {
     /// `x_far`): XFAR is also pushed out to `XNEAR × x_far / x_near`, the
     /// configured window's shape, instead of 50 km past XNEAR, which kept
     /// only the nearest arrivals. Off by default (HypoGo); the regional
-    /// locate (IASP91) turns it on.
+    /// locate in a global model (`qn_pipeline::locate::locate_regional`,
+    /// AK135 on the desk) turns it on.
     pub regional_window: bool,
     /// How many of the nearest **arrivals** (not stations: a station with P
     /// and S counts twice, as in HypoGo) keep full distance weight. Default 6.

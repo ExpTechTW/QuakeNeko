@@ -1,22 +1,27 @@
-//! Global 1-D first-arrival travel times for distant sources: the IASP91
-//! table (`assets/velocity/iasp91_tt.txt`, [`GLOBAL_TT_FILE`]) that the
-//! automatic monitor's teleseismic check uses, with bilinear interpolation
-//! in distance and source depth.
+//! Global 1-D first-arrival travel times for regional and distant sources,
+//! with bilinear interpolation in distance and source depth: the IASP91
+//! table (`assets/velocity/iasp91_tt.txt`) that the automatic monitor's
+//! teleseismic check uses, and the AK135 table
+//! (`assets/velocity/ak135_tt.txt`) the review desk locates in when its
+//! picks fit it better than the chosen model ([`GlobalModel`]).
 //!
 //! The text format (written by `examples/iasp91_table.rs`): `#` comment
-//! lines, then `name <text>`, `delta_step_deg <deg>`, `delta_count <n>`,
-//! `depths_km <z0> <z1> …` (increasing, the first 0), and one row per phase
-//! and depth, `P <depth> <t0> … <t(n−1)>` (P rows, then S rows, each in
-//! the order of `depths_km`): the first-arrival time in seconds at
-//! distances `0, step, 2·step, …` for a receiver at the surface.
+//! lines, then `name <text>`, optionally `surface_velocity_kms <vp> <vs>`
+//! (the upper crust's velocities, IASP91's [`IASP91_SURFACE_VP`] and
+//! [`IASP91_SURFACE_VS`] when absent), `delta_step_deg <deg>`,
+//! `delta_count <n>`, `depths_km <z0> <z1> …` (increasing, the first 0),
+//! and one row per phase and depth, `P <depth> <t0> … <t(n−1)>` (P rows,
+//! then S rows, each in the order of `depths_km`): the first-arrival time
+//! in seconds at distances `0, step, 2·step, …` for a receiver at the
+//! surface.
 //!
-//! The table is also a [`TravelTimeModel`], so the locator can use it for
+//! A table is also a [`TravelTimeModel`], so the locator can use it for
 //! regional and distant earthquakes: the epicentral distance in degrees is
 //! the great-circle distance over [`geo::KM_PER_DEG`], the partials come
 //! from the same bilinear interpolation as the time
 //! ([`GlobalTravelTimes::interpolate`]), and a station's height is added
-//! through IASP91's upper crust ([`IASP91_SURFACE_VP`],
-//! [`IASP91_SURFACE_VS`]).
+//! through the model's upper crust
+//! ([`GlobalTravelTimes::surface_velocity`]).
 
 use std::path::Path;
 
@@ -25,12 +30,43 @@ use qn_core::{Phase, geo};
 
 use crate::error::VelocityError;
 
-/// The bundled table's file name, in the velocity directory.
-pub const GLOBAL_TT_FILE: &str = "iasp91_tt.txt";
+/// The bundled global tables, in the velocity directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlobalModel {
+    /// IASP91 (Kennett & Engdahl 1991): the automatic monitor's
+    /// teleseismic check.
+    Iasp91,
+    /// AK135 (Kennett, Engdahl & Buland 1995): the review desk's global
+    /// location.
+    Ak135,
+}
+
+impl GlobalModel {
+    /// Every bundled global table.
+    pub const ALL: [Self; 2] = [Self::Iasp91, Self::Ak135];
+
+    /// The table's `name`, which the locator reports as the origin's
+    /// velocity model.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Iasp91 => "IASP91",
+            Self::Ak135 => "AK135",
+        }
+    }
+
+    /// The table's file name in the velocity directory.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Iasp91 => "iasp91_tt.txt",
+            Self::Ak135 => "ak135_tt.txt",
+        }
+    }
+}
 
 /// IASP91's upper-crust P velocity (0–20 km), km/s: a station's height
 /// above sea level adds its path through this layer
-/// ([`GlobalTravelTimes`]'s [`TravelTimeModel`]).
+/// ([`GlobalTravelTimes`]'s [`TravelTimeModel`]) unless the table gives
+/// its own (`surface_velocity_kms`).
 pub const IASP91_SURFACE_VP: f64 = 5.8;
 /// IASP91's upper-crust S velocity, km/s ([`IASP91_SURFACE_VP`]).
 pub const IASP91_SURFACE_VS: f64 = 3.36;
@@ -51,6 +87,8 @@ pub struct Interpolated {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalTravelTimes {
     name: String,
+    /// The upper crust's Vp and Vs, km/s.
+    surface: (f64, f64),
     delta_step: f64,
     n_delta: usize,
     depths: Vec<f64>,
@@ -65,6 +103,7 @@ impl GlobalTravelTimes {
     pub fn parse(text: &str, origin: &str) -> Result<Self, VelocityError> {
         let err = |line: usize, msg: String| VelocityError::parse(origin, line, msg);
         let mut name = None;
+        let mut surface = (IASP91_SURFACE_VP, IASP91_SURFACE_VS);
         let mut delta_step = None;
         let mut n_delta = None;
         let mut depths: Option<Vec<f64>> = None;
@@ -90,6 +129,17 @@ impl GlobalTravelTimes {
             };
             match key {
                 "name" => name = Some(fields.collect::<Vec<_>>().join(" ")),
+                "surface_velocity_kms" => {
+                    let vp = number(fields.next().unwrap_or_default())?;
+                    let vs = number(fields.next().unwrap_or_default())?;
+                    if !(vp > 0.0 && vs > 0.0) {
+                        return Err(err(
+                            line_no,
+                            format!("surface velocities {vp} {vs} must be > 0"),
+                        ));
+                    }
+                    surface = (vp, vs);
+                }
                 "delta_step_deg" => {
                     let v = number(fields.next().unwrap_or_default())?;
                     if v <= 0.0 {
@@ -162,6 +212,7 @@ impl GlobalTravelTimes {
         }
         Ok(Self {
             name: name.unwrap_or_default(),
+            surface,
             delta_step,
             n_delta,
             depths,
@@ -177,9 +228,15 @@ impl GlobalTravelTimes {
         Self::parse(&text, &path.display().to_string())
     }
 
-    /// The model's name (`IASP91`).
+    /// The model's name (`IASP91`, `AK135`).
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The upper crust's Vp and Vs, km/s, through which a station's height
+    /// is added ([`TravelTimeModel::travel_time`]).
+    pub fn surface_velocity(&self) -> (f64, f64) {
+        self.surface
     }
 
     /// The largest distance covered, degrees.
@@ -272,7 +329,8 @@ impl TravelTimeModel for GlobalTravelTimes {
     }
 
     /// The table's time over the great-circle distance in degrees, plus the
-    /// station's height through IASP91's upper crust: `elev × η₀`, where
+    /// station's height through the model's upper crust
+    /// ([`Self::surface_velocity`]): `elev × η₀`, where
     /// `η₀ = √(1/v₀² − p²)` is the vertical slowness there for the ray's
     /// horizontal slowness `p` — what a flat model gains by thickening its
     /// top layer under the station, as [`crate::LayeredModel`] does.
@@ -297,8 +355,8 @@ impl TravelTimeModel for GlobalTravelTimes {
         let it = self.interpolate(phase, dist / geo::KM_PER_DEG, src.depth_km)?;
         let p = it.dt_ddelta / geo::KM_PER_DEG;
         let v0 = match phase {
-            Phase::P => IASP91_SURFACE_VP,
-            Phase::S => IASP91_SURFACE_VS,
+            Phase::P => self.surface.0,
+            Phase::S => self.surface.1,
         };
         let eta0 = (1.0 / (v0 * v0) - p * p).max(0.0).sqrt();
         let (dtdx, dtdy) = if dist > 0.0 {
@@ -330,6 +388,7 @@ mod tests {
     fn parses_and_interpolates_bilinearly() {
         let t = GlobalTravelTimes::parse(SMALL, "small").unwrap();
         assert_eq!(t.name(), "Linear");
+        assert_eq!(t.surface_velocity(), (IASP91_SURFACE_VP, IASP91_SURFACE_VS));
         assert_eq!(t.max_delta_deg(), 2.0);
         assert_eq!(t.max_depth_km(), 100.0);
         assert_eq!(t.depths_km(), &[0.0, 100.0]);
@@ -375,6 +434,8 @@ mod tests {
             ("depths_km 0 0\n", "start at 0"),
             ("P 0 1 2\n", "a row before"),
             ("wat 1\n", "unknown key"),
+            ("surface_velocity_kms 5.8\n", "\"\" is not a finite number"),
+            ("surface_velocity_kms 5.8 0\n", "must be > 0"),
         ];
         for (text, want) in bad {
             let e = GlobalTravelTimes::parse(text, "t").unwrap_err().to_string();
@@ -395,6 +456,43 @@ mod tests {
                 .to_string();
             assert!(e.contains(want), "{rows:?}: {e}");
         }
+    }
+
+    /// A table's own upper crust replaces IASP91's for the station height.
+    #[test]
+    fn a_table_may_give_its_surface_velocities() {
+        let text = SMALL.replace("name Linear", "name Linear\nsurface_velocity_kms 5 2.5");
+        let t = GlobalTravelTimes::parse(&text, "small").unwrap();
+        assert_eq!(t.surface_velocity(), (5.0, 2.5));
+        let rcv = |elev_km| Receiver {
+            id: "XX.A".into(),
+            lat: 0.0,
+            lon: 0.0,
+            elev_km,
+        };
+        let src = Source {
+            lat: 0.0,
+            lon: 0.0,
+            depth_km: 50.0,
+        };
+        // The height adds elev × η₀ at the table's slowness, with the
+        // table's v0.
+        for (phase, v0) in [(Phase::P, 5.0), (Phase::S, 2.5)] {
+            let p = t.interpolate(phase, 0.0, 50.0).unwrap().dt_ddelta / geo::KM_PER_DEG;
+            let eta = (1.0 / (v0 * v0) - p * p).sqrt();
+            let low = t.travel_time(phase, &src, &rcv(0.0)).unwrap().time;
+            let high = t.travel_time(phase, &src, &rcv(1.0)).unwrap().time;
+            assert!((high - low - eta).abs() < 1e-12, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn global_models_name_their_files() {
+        assert_eq!(GlobalModel::Iasp91.name(), "IASP91");
+        assert_eq!(GlobalModel::Ak135.name(), "AK135");
+        assert_eq!(GlobalModel::Iasp91.file_name(), "iasp91_tt.txt");
+        assert_eq!(GlobalModel::Ak135.file_name(), "ak135_tt.txt");
+        assert_eq!(GlobalModel::ALL, [GlobalModel::Iasp91, GlobalModel::Ak135]);
     }
 
     #[test]

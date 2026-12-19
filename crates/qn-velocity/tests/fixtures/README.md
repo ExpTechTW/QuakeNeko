@@ -77,3 +77,10 @@ cd /tmp/t && GOARCH=amd64 go build -o gen . \
   ≤ 1e-9 s from the loaded file (observed 2.4e-13 s: Go's and the platform's
   sin/cos/log differ in the last place), ≤ 2 ms (one storage unit) from the
   Rust-built tables.
+
+## `taup/taup_first_arrivals.csv`
+
+ObsPy 1.5.2 TauP's first P and S in IASP91 and AK135, against which
+`tests/taup_parity.rs` checks the global tables
+(`assets/velocity/iasp91_tt.txt`, `ak135_tt.txt`). Generator, command and
+grid: `taup/README.md`.

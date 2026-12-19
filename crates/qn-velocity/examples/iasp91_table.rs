@@ -1,42 +1,80 @@
-//! Writes `assets/velocity/iasp91_tt.txt`: IASP91 first-arrival P and S
-//! travel times for a surface receiver, the table
-//! [`qn_velocity::GlobalTravelTimes`] reads.
+//! Writes the global first-arrival tables [`qn_velocity::GlobalTravelTimes`]
+//! reads: P and S travel times for a surface receiver through a 1-D Earth
+//! model, IASP91 (`assets/velocity/iasp91_tt.txt`, the default) or AK135
+//! (`assets/velocity/ak135_tt.txt`).
 //!
 //! ```text
 //! cargo run --release -p qn-velocity --example iasp91_table > assets/velocity/iasp91_tt.txt
-//! cargo run --release -p qn-velocity --example iasp91_table -- --check
+//! cargo run --release -p qn-velocity --example iasp91_table -- ak135 > assets/velocity/ak135_tt.txt
+//! cargo run --release -p qn-velocity --example iasp91_table -- [ak135] --check
 //! ```
 //!
-//! Rays are traced exactly through IASP91 (Kennett & Engdahl 1991) cut into
-//! 0.5 km spherical shells of constant velocity (the shell's mid-depth
-//! value): a ray of slowness `p` (s/rad) has impact parameter `b = p·v` in a
-//! shell, and crossing it from radius `r1` down to `r2` covers
-//! `acos(b/r1) − acos(b/r2)` rad in `(√(r1²−b²) − √(r2²−b²))/v` s. Both the
-//! up-going and the down-going branch from the source are traced for 30 000
-//! slownesses and the first arrival at a distance is the earliest crossing
-//! of any branch (triplications included). Beyond the ray that grazes the
-//! core–mantle boundary the time continues along that ray's slowness (Pdiff,
-//! Sdiff). No core phases (PKP, SKS).
+//! (The example keeps the name of the first table it wrote, which its
+//! header names.)
+//!
+//! A model is its velocities above the core as a function of depth:
+//! IASP91 (Kennett & Engdahl 1991) from its published polynomials, AK135
+//! (Kennett, Engdahl & Buland 1995) from its velocity–depth nodes, linear
+//! in depth between them ([`AK135_NODES`]); any other model given as nodes
+//! traces the same way ([`Model`]). Rays are traced exactly through the
+//! model cut into 0.5 km spherical shells of constant velocity (the
+//! shell's mid-depth value): a ray of slowness `p` (s/rad) has impact
+//! parameter `b = p·v` in a shell, and crossing it from radius `r1` down to
+//! `r2` covers `acos(b/r1) − acos(b/r2)` rad in `(√(r1²−b²) − √(r2²−b²))/v`
+//! s. Both the up-going and the down-going branch from the source are
+//! traced for 30 000 slownesses and the first arrival at a distance is the
+//! earliest crossing of any branch (triplications included). Beyond the ray
+//! that grazes the core–mantle boundary the time continues along that ray's
+//! slowness (Pdiff, Sdiff). No core phases (PKP, SKS).
 //!
 //! `--check` prints, instead of the table, the tracer's error on a
 //! homogeneous sphere (straight chords) and the table's linear
 //! interpolation error at the midpoints between its nodes.
 
-/// Earth radius, km.
+use rayon::prelude::*;
+
+/// Earth radius, km (both models').
 const R: f64 = 6371.0;
-/// The core–mantle boundary depth, km.
-const CMB: f64 = 2889.0;
 /// Distance step of the table, degrees.
 const DELTA_STEP: f64 = 0.5;
 /// Largest distance of the table, degrees.
 const DELTA_MAX: f64 = 100.0;
 /// The depths of the table, km: every 5 km through the crust, then denser
 /// around IASP91's first-order changes (20, 35, 120, 210, 410, 660 km).
+/// AK135's tables use the same grid.
 const DEPTHS: &[f64] = &[
     0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 120.0,
     135.0, 150.0, 165.0, 180.0, 195.0, 210.0, 230.0, 250.0, 275.0, 300.0, 330.0, 360.0, 385.0,
     410.0, 440.0, 470.0, 500.0, 550.0, 600.0, 630.0, 660.0, 680.0, 700.0,
 ];
+
+/// A 1-D Earth model above the core.
+struct Model {
+    /// The table's `name`.
+    name: &'static str,
+    /// The depth of the core–mantle boundary, km.
+    cmb_km: f64,
+    /// Vp, Vs (km/s) at a depth (km) above the core–mantle boundary.
+    velocity: fn(f64) -> (f64, f64),
+}
+
+/// IASP91 (Kennett & Engdahl 1991).
+const IASP91: Model = Model {
+    name: "IASP91",
+    cmb_km: 2889.0,
+    velocity: iasp91,
+};
+
+/// AK135 (Kennett, Engdahl & Buland 1995).
+const AK135: Model = Model {
+    name: "AK135",
+    cmb_km: 2891.5,
+    velocity: ak135,
+};
+
+/// The upper-crust velocities [`qn_velocity::GlobalTravelTimes`] assumes
+/// when a table does not give its own (`surface_velocity_kms`): IASP91's.
+const DEFAULT_SURFACE: (f64, f64) = (5.8, 3.36);
 
 /// IASP91 Vp, Vs (km/s) at depth `z` km, down to the core–mantle boundary.
 fn iasp91(z: f64) -> (f64, f64) {
@@ -65,6 +103,102 @@ fn iasp91(z: f64) -> (f64, f64) {
     }
 }
 
+/// AK135 (Kennett, Engdahl & Buland 1995, Geophys. J. Int. 122, 108–124)
+/// above the core: depth km, Vp, Vs km/s, linear in depth between nodes; a
+/// depth given twice is a discontinuity (the second line below it). The
+/// values are those of `obspy/taup/data/ak135.tvel` in ObsPy 1.5.2 (TauP's
+/// AK135, the published model), down to the core–mantle boundary at
+/// 2891.5 km; the densities are left out.
+const AK135_NODES: &[(f64, f64, f64)] = &[
+    (0.000, 5.8000, 3.4600),
+    (20.000, 5.8000, 3.4600),
+    (20.000, 6.5000, 3.8500),
+    (35.000, 6.5000, 3.8500),
+    (35.000, 8.0400, 4.4800),
+    (77.500, 8.0450, 4.4900),
+    (120.000, 8.0500, 4.5000),
+    (165.000, 8.1750, 4.5090),
+    (210.000, 8.3000, 4.5180),
+    (210.000, 8.3000, 4.5230),
+    (260.000, 8.4825, 4.6090),
+    (310.000, 8.6650, 4.6960),
+    (360.000, 8.8475, 4.7830),
+    (410.000, 9.0300, 4.8700),
+    (410.000, 9.3600, 5.0800),
+    (460.000, 9.5280, 5.1860),
+    (510.000, 9.6960, 5.2920),
+    (560.000, 9.8640, 5.3980),
+    (610.000, 10.0320, 5.5040),
+    (660.000, 10.2000, 5.6100),
+    (660.000, 10.7900, 5.9600),
+    (710.000, 10.9229, 6.0897),
+    (760.000, 11.0558, 6.2095),
+    (809.500, 11.1353, 6.2426),
+    (859.000, 11.2221, 6.2798),
+    (908.500, 11.3068, 6.3160),
+    (958.000, 11.3896, 6.3512),
+    (1007.500, 11.4705, 6.3854),
+    (1057.000, 11.5495, 6.4187),
+    (1106.500, 11.6269, 6.4510),
+    (1156.000, 11.7026, 6.4828),
+    (1205.500, 11.7766, 6.5138),
+    (1255.000, 11.8491, 6.5439),
+    (1304.500, 11.9200, 6.5727),
+    (1354.000, 11.9895, 6.6008),
+    (1403.500, 12.0577, 6.6285),
+    (1453.000, 12.1245, 6.6555),
+    (1502.500, 12.1912, 6.6815),
+    (1552.000, 12.2550, 6.7073),
+    (1601.500, 12.3185, 6.7326),
+    (1651.000, 12.3819, 6.7573),
+    (1700.500, 12.4426, 6.7815),
+    (1750.000, 12.5031, 6.8052),
+    (1799.500, 12.5631, 6.8286),
+    (1849.000, 12.6221, 6.8515),
+    (1898.500, 12.6804, 6.8742),
+    (1948.000, 12.7382, 6.8972),
+    (1997.500, 12.7956, 6.9194),
+    (2047.000, 12.8526, 6.9418),
+    (2096.500, 12.9096, 6.9627),
+    (2146.000, 12.9668, 6.9855),
+    (2195.500, 13.0222, 7.0063),
+    (2245.000, 13.0783, 7.0281),
+    (2294.500, 13.1336, 7.0500),
+    (2344.000, 13.1894, 7.0720),
+    (2393.500, 13.2465, 7.0931),
+    (2443.000, 13.3018, 7.1144),
+    (2492.500, 13.3585, 7.1369),
+    (2542.000, 13.4156, 7.1586),
+    (2591.500, 13.4741, 7.1807),
+    (2640.000, 13.5312, 7.2031),
+    (2690.000, 13.5900, 7.2258),
+    (2740.000, 13.6494, 7.2490),
+    (2740.000, 13.6494, 7.2490),
+    (2789.670, 13.6530, 7.2597),
+    (2839.330, 13.6566, 7.2704),
+    (2891.500, 13.6602, 7.2811),
+];
+
+/// AK135 Vp, Vs (km/s) at depth `z` km ([`AK135_NODES`]).
+fn ak135(z: f64) -> (f64, f64) {
+    nodes_velocity(AK135_NODES, z)
+}
+
+/// Vp, Vs at depth `z` from velocity–depth `nodes` (depth increasing, a
+/// repeated depth a discontinuity): linear between the two nodes around
+/// `z`, the deeper side at a discontinuity, the last node's below the last.
+fn nodes_velocity(nodes: &[(f64, f64, f64)], z: f64) -> (f64, f64) {
+    for w in nodes.windows(2) {
+        let ((z0, p0, s0), (z1, p1, s1)) = (w[0], w[1]);
+        if z >= z0 && z < z1 {
+            let f = (z - z0) / (z1 - z0);
+            return (p0 + f * (p1 - p0), s0 + f * (s1 - s0));
+        }
+    }
+    let (_, p, s) = nodes[nodes.len() - 1];
+    (p, s)
+}
+
 /// One shell: outer radius, inner radius, velocity.
 type Shell = (f64, f64, f64);
 
@@ -81,17 +215,17 @@ struct Tracer {
 }
 
 impl Tracer {
-    /// IASP91 shells of `dz` km for a source at `zs` km.
-    fn iasp91(zs: f64, s_wave: bool, dz: f64) -> Self {
-        Self::new(zs, dz, |z| {
-            let (vp, vs) = iasp91(z);
+    /// `model`'s shells of `dz` km for a source at `zs` km.
+    fn model(model: &Model, zs: f64, s_wave: bool, dz: f64) -> Self {
+        Self::new(zs, dz, model.cmb_km, |z| {
+            let (vp, vs) = (model.velocity)(z);
             if s_wave { vs } else { vp }
         })
     }
 
-    fn new(zs: f64, dz: f64, velocity: impl Fn(f64) -> f64) -> Self {
-        let mut bounds: Vec<f64> = (0..=(CMB / dz).round() as usize)
-            .map(|i| (i as f64 * dz).min(CMB))
+    fn new(zs: f64, dz: f64, cmb: f64, velocity: impl Fn(f64) -> f64) -> Self {
+        let mut bounds: Vec<f64> = (0..=(cmb / dz).round() as usize)
+            .map(|i| (i as f64 * dz).min(cmb))
             .collect();
         bounds.push(zs);
         bounds.sort_by(f64::total_cmp);
@@ -194,18 +328,18 @@ impl Tracer {
 }
 
 /// The table's row for one depth and wave type.
-fn row(z: f64, s_wave: bool) -> Vec<f64> {
-    let tr = Tracer::iasp91(z, s_wave, 0.5);
+fn row(model: &Model, z: f64, s_wave: bool) -> Vec<f64> {
+    let tr = Tracer::model(model, z, s_wave, 0.5);
     let n = (DELTA_MAX / DELTA_STEP).round() as usize;
     (0..=n)
         .map(|i| tr.first_arrival(i as f64 * DELTA_STEP))
         .collect()
 }
 
-fn check() {
+fn check(model: &Model) {
     // A homogeneous sphere: every ray is a straight chord.
     let v = 8.0;
-    let tr = Tracer::new(0.0, 0.5, |_| v);
+    let tr = Tracer::new(0.0, 0.5, model.cmb_km, |_| v);
     let mut worst: f64 = 0.0;
     for deg in [1.0, 10.0, 30.0, 60.0, 90.0] {
         let chord = 2.0 * R * (f64::to_radians(deg) / 2.0).sin() / v;
@@ -215,8 +349,8 @@ fn check() {
     // Shell thickness: 0.5 km against 0.25 km.
     let mut worst: f64 = 0.0;
     for &(z, s) in &[(0.0, false), (0.0, true), (100.0, false), (600.0, true)] {
-        let a = Tracer::iasp91(z, s, 0.5);
-        let b = Tracer::iasp91(z, s, 0.25);
+        let a = Tracer::model(model, z, s, 0.5);
+        let b = Tracer::model(model, z, s, 0.25);
         for deg in [5.0, 30.0, 60.0, 95.0] {
             worst = worst.max((a.first_arrival(deg) - b.first_arrival(deg)).abs());
         }
@@ -229,7 +363,7 @@ fn check() {
         (0.0, false, 90.0),
         (35.0, false, 0.0),
     ] {
-        let t = Tracer::iasp91(z, s, 0.5).first_arrival(deg);
+        let t = Tracer::model(model, z, s, 0.5).first_arrival(deg);
         eprintln!(
             "{} depth {z} km, {deg}°: {t:.2} s",
             if s { "S" } else { "P" }
@@ -238,8 +372,8 @@ fn check() {
     // Interpolation error at the midpoints between nodes.
     for s_wave in [false, true] {
         let nodes: Vec<Tracer> = DEPTHS
-            .iter()
-            .map(|&z| Tracer::iasp91(z, s_wave, 0.5))
+            .par_iter()
+            .map(|&z| Tracer::model(model, z, s_wave, 0.5))
             .collect();
         let n = (DELTA_MAX / DELTA_STEP).round() as usize;
         let rows: Vec<Vec<f64>> = nodes
@@ -252,7 +386,7 @@ fn check() {
             .collect();
         let (mut near, mut far) = (0.0f64, 0.0f64);
         for (k, w) in DEPTHS.windows(2).enumerate() {
-            let mid = Tracer::iasp91(0.5 * (w[0] + w[1]), s_wave, 0.5);
+            let mid = Tracer::model(model, 0.5 * (w[0] + w[1]), s_wave, 0.5);
             for i in 0..n {
                 for (dd, fz) in [(0.0, 0.5), (0.5, 0.0), (0.5, 0.5)] {
                     let deg = (i as f64 + dd) * DELTA_STEP;
@@ -280,24 +414,44 @@ fn check() {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--check") {
-        check();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut model = &IASP91;
+    for a in &args {
+        match a.as_str() {
+            "iasp91" => model = &IASP91,
+            "ak135" => model = &AK135,
+            "--check" => {}
+            other => {
+                eprintln!("unknown argument {other:?}: expected iasp91, ak135 or --check");
+                std::process::exit(2);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--check") {
+        eprintln!("{}", model.name);
+        check(model);
         return;
     }
+    let name = model.name;
     let n = (DELTA_MAX / DELTA_STEP).round() as usize + 1;
-    println!("# IASP91 first-arrival travel times (s) for a surface receiver.");
+    println!("# {name} first-arrival travel times (s) for a surface receiver.");
     println!("# Written by crates/qn-velocity/examples/iasp91_table.rs (see");
     println!("# assets/velocity/README.md): exact rays through 0.5 km shells, no core");
     println!("# phases, Pdiff/Sdiff beyond the core-grazing ray. One row per phase and");
     println!("# depth: `P|S <depth km>` then the times at 0, 0.5, ... 100 degrees.");
-    println!("name IASP91");
+    println!("name {name}");
+    let surface = (model.velocity)(0.0);
+    if surface != DEFAULT_SURFACE {
+        println!("surface_velocity_kms {} {}", surface.0, surface.1);
+    }
     println!("delta_step_deg {DELTA_STEP}");
     println!("delta_count {n}");
     let depths: Vec<String> = DEPTHS.iter().map(|d| format!("{d}")).collect();
     println!("depths_km {}", depths.join(" "));
     for (phase, s_wave) in [("P", false), ("S", true)] {
-        for &z in DEPTHS {
-            let times: Vec<String> = row(z, s_wave).iter().map(|t| format!("{t:.1}")).collect();
+        let rows: Vec<Vec<f64>> = DEPTHS.par_iter().map(|&z| row(model, z, s_wave)).collect();
+        for (&z, row) in DEPTHS.iter().zip(rows) {
+            let times: Vec<String> = row.iter().map(|t| format!("{t:.1}")).collect();
             println!("{phase} {z} {}", times.join(" "));
         }
     }

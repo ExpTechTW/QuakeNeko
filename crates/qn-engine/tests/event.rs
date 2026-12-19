@@ -978,13 +978,15 @@ fn autopick_waits_for_stations_while_discovery_runs() {
 }
 
 /// A network outside the Taiwan models (stations 170–800 km west of a
-/// source east of Hokkaido, all on one side) is located in IASP91 whatever
-/// Taiwan model is chosen, and the desk says so. The nearest station is too
-/// far to resolve the 40 km depth: it is held at 33 km
+/// source east of Hokkaido, all on one side, their times in AK135): the
+/// chosen Taiwan model is no candidate there, the desk locates in AK135
+/// alone and says why, with AK135's misfit. The nearest station is too far
+/// to resolve the 40 km depth: it is held at 33 km
 /// (`qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM`) and marked fixed.
 #[test]
-fn locate_outside_taiwan_uses_iasp91() {
-    let table = qn_engine::assets::global_travel_times().expect("IASP91");
+fn locate_outside_taiwan_uses_ak135() {
+    let table =
+        qn_engine::assets::global_travel_times(qn_velocity::GlobalModel::Ak135).expect("AK135");
     let (lat0, lon0, depth0, time0) = (44.0, 147.6, 40.0, 1_000.0);
     let mut text = String::new();
     let mut channels = Vec::new();
@@ -1061,15 +1063,17 @@ fn locate_outside_taiwan_uses_iasp91() {
             || view
                 .message
                 .as_ref()
-                .is_some_and(|m| m.key != "event.regional_model")
+                .is_some_and(|m| m.key != "event.global_model_outside")
     });
     let why = format!("{:?}", located.message);
     let origin = located.origin.clone().expect(&why);
-    assert_eq!(origin.velocity_model, "IASP91");
-    assert_eq!(
-        located.message.as_ref().map(|m| m.key.as_str()),
-        Some("event.regional_model")
-    );
+    assert_eq!(origin.velocity_model, "AK135");
+    let note = located.message.as_ref().expect("a note");
+    assert_eq!(note.key, "event.global_model_outside");
+    assert_eq!(note.args.get("model").map(String::as_str), Some("AK135"));
+    let misfit: f64 = note.args["misfit"].parse().expect("misfit");
+    assert!(misfit < 0.1, "{note:?}");
+    assert!(!note.args.contains_key("chosen"), "{note:?}");
     assert!(!located.fallback_1d);
     let (lat, lon) = (origin.lat.unwrap(), origin.lon.unwrap());
     let off = qn_core::geo::distance_km(lat, lon, lat0, lon0);

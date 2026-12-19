@@ -407,7 +407,9 @@ const PICK_KEYS = new Set([
 
 const LOCATE_KEYS = new Set([
   "event.fallback_1d",
-  "event.regional_model",
+  "event.global_model",
+  "event.global_model_only",
+  "event.global_model_outside",
   "event.unknown_model",
   "event.building_tables",
   "event.no_stations_for_tables",
