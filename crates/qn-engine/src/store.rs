@@ -652,6 +652,37 @@ impl ChannelStore {
             })
     }
 
+    /// Whether the archive would owe this channel part of `[t0, t1]` if a
+    /// visible window covered exactly that span: a read for it is in
+    /// flight, or [`Self::next_requests`] would ask for a piece of it (the
+    /// rules of [`Self::archive_pending`]; a span ending after `now` is
+    /// treated as a window that follows now). What a job about to load the
+    /// span would wait for. Never offline.
+    pub fn would_fetch(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> bool {
+        if self.offline {
+            return false;
+        }
+        let Some(end) = query_end(t0, t1, now) else {
+            return false;
+        };
+        let in_flight = self.inflight.values().any(|req| {
+            req.t0 < end - EPS && req.t1 > t0 + EPS && req.nslcs.iter().any(|n| n == nslc)
+        });
+        if in_flight {
+            return true;
+        }
+        if self.policy.max_in_flight == 0 {
+            return false;
+        }
+        let window = VisibleWindow {
+            viewer: ViewerId::new(),
+            nslc: nslc.clone(),
+            t0,
+            t1,
+        };
+        !self.wanted_pieces(&window, now, &self.policy).is_empty()
+    }
+
     /// The chunks of `window` the scheduler would request, before the
     /// in-flight limit and the per-call de-duplication.
     fn wanted_pieces(&self, window: &VisibleWindow, now: Epoch, limits: &FetchLimits) -> Vec<Iv> {
@@ -1868,6 +1899,40 @@ mod tests {
     /// Settled empties, failures in backoff, a live tail inside the grace
     /// period, holes below the minimum, and time no window covers are not
     /// owed, so a job never waits on them.
+    #[test]
+    fn would_fetch_is_what_a_window_over_the_span_would_wait_for() {
+        let limits = FetchLimits::default();
+        let now = 100_000.0;
+        let z = ch("BHZ");
+        let mut store = ChannelStore::new();
+        // Nothing held: a window over it would ask, though none does yet.
+        assert!(store.would_fetch(&z, 1_000.0, 2_000.0, now));
+        assert!(!store.archive_pending(&z, 1_000.0, 2_000.0, now));
+        store.ingest(ones(z.clone(), 1_000.0, 2_000.0));
+        assert!(!store.would_fetch(&z, 1_000.0, 2_000.0, now), "held");
+        // A read in flight over part of it, then an empty answer.
+        store.set_visible(vec![window("wave", z.clone(), 2_000.0, 2_600.0)]);
+        let requests = store.next_requests(now, &limits);
+        assert!(store.would_fetch(&z, 2_100.0, 2_200.0, now));
+        for req in requests {
+            store.apply_fetch_reply(req.id, Vec::new(), now);
+        }
+        assert!(
+            !store.would_fetch(&z, 2_000.0, 2_600.0, now),
+            "settled empty"
+        );
+        // What has not happened yet is not owed.
+        assert!(!store.would_fetch(&z, now + 10.0, now + 100.0, now));
+        // A live channel's tail inside the grace period is the stream's.
+        let mut live = ChannelStore::new();
+        live.set_live([z.clone()]);
+        assert!(!live.would_fetch(&z, now - 100.0, now + 600.0, now));
+        assert!(live.would_fetch(&z, now - 600.0, now + 600.0, now));
+        let mut offline = ChannelStore::new();
+        offline.set_offline(true);
+        assert!(!offline.would_fetch(&z, 1_000.0, 2_000.0, now));
+    }
+
     #[test]
     fn archive_pending_ignores_what_nothing_will_fetch() {
         let limits = FetchLimits::default();

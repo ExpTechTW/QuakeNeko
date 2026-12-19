@@ -1257,6 +1257,11 @@ impl EventSession {
         self.message = Some(MessageView::new("event.cancelled"));
     }
 
+    /// The message shown with the event, if any.
+    pub fn message(&self) -> Option<&MessageView> {
+        self.message.as_ref()
+    }
+
     pub fn set_message(&mut self, message: MessageView) {
         self.message = Some(message);
         self.touch();

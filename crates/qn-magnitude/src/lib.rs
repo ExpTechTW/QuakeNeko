@@ -95,6 +95,6 @@ pub use qualifier::{
 };
 pub use scale::{MlScale, guan2020, hutton_boore1987, iaspei, shin1993};
 pub use teleseismic::{
-    PeakTrough, SkipReason, TeleReading, TeleResult, TeleScale, TeleSite, TeleSkip, mb_bb_of,
-    mb_of, measure_tele, ms_20_of, ms_bb_of, peak_to_trough,
+    PeakTrough, SPAN_MAX_AFTER_ORIGIN_S, SkipReason, TeleReading, TeleResult, TeleScale, TeleSite,
+    TeleSkip, mb_bb_of, mb_of, measure_tele, ms_20_of, ms_bb_of, peak_to_trough, required_span,
 };

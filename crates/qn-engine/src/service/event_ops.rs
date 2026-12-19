@@ -97,7 +97,7 @@ impl Actor {
 
     /// Points the engine's own viewport at the scope, so its data is loaded.
     /// No scope, or no channels, removes it.
-    fn sync_scope(&mut self) {
+    pub(super) fn sync_scope(&mut self) {
         let spec = self
             .session
             .scope()

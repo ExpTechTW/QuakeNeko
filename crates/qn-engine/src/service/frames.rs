@@ -8,8 +8,11 @@ use super::Actor;
 use super::api::{ChannelLatency, EngineEvent, LinkStats, median_latency};
 
 impl Actor {
+    /// Gives the store the viewers' windows at `now`, and while a magnitude
+    /// job waits the teleseismic spans it loads ([`Self::magnitude_windows`]).
     pub(super) fn refresh_viewports(&mut self, now: Epoch) {
-        if self.viewports.is_empty() && self.helicorders.is_empty() {
+        let magnitudes = self.magnitude_windows();
+        if self.viewports.is_empty() && self.helicorders.is_empty() && magnitudes.is_empty() {
             if !self.viewport_windows.is_empty() {
                 self.viewport_windows.clear();
                 self.store.set_visible(Vec::new());
@@ -19,6 +22,7 @@ impl Actor {
         }
         let mut windows = self.viewports.visible_windows(now);
         windows.extend(self.helicorders.visible_windows(now));
+        windows.extend(magnitudes);
         if !windows.is_empty() && windows == self.viewport_windows {
             // The store was given these very windows (every viewer change
             // refreshes, and the page's own windows only apply with no

@@ -1,14 +1,22 @@
 //! Analysis jobs: auto-pick, locate and magnitudes on the analysis thread.
+//!
+//! Auto-pick and magnitudes first wait for the scope's data. A magnitude job
+//! for a distant event also waits for the record each scope vertical needs
+//! for the teleseismic scales ([`Actor::teleseismic_spans`]): the store
+//! loads those spans like a viewer's windows while the job waits
+//! ([`MAGNITUDE_VIEWER`]), and the job reads them with the scope window.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use qn_core::{Epoch, Event, Hypocenter, Nslc, Origin, Station, StationId, Trace};
+use qn_core::traveltime::{Receiver as TtReceiver, Source as TtSource};
+use qn_core::{Epoch, Event, Hypocenter, Nslc, Origin, Phase, Station, StationId, Trace, geo};
 use qn_locate::LocateConfig;
-use qn_magnitude::MagnitudeConfig;
+use qn_magnitude::{MagnitudeConfig, required_span};
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
@@ -21,7 +29,7 @@ use qn_pipeline::magnitude::{
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
-use qn_velocity::{BundledModel, Role};
+use qn_velocity::{BundledModel, Role, TravelTimeModel};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::event::{
@@ -30,10 +38,17 @@ use crate::event::{
 };
 use crate::frame::ArrivalMark;
 use crate::stations::enrich_stations_from_response_db;
-use crate::store::Coverage;
+use crate::store::{Coverage, VisibleWindow};
 use crate::workspace::Workspace;
 
 use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
+
+/// The viewer of the windows a waiting magnitude job has the store load
+/// beyond the scope ([`Actor::magnitude_windows`]).
+pub(super) const MAGNITUDE_VIEWER: &str = "magnitudes";
+
+/// Each channel's extra span, as [`Actor::magnitude_spans`] holds them.
+type Spans = BTreeMap<Nslc, (Epoch, Epoch)>;
 
 pub(super) struct ActiveJob {
     id: u64,
@@ -42,6 +57,9 @@ pub(super) struct ActiveJob {
     missing: Vec<Nslc>,
     /// The event a locate or magnitude job works on.
     target: Option<String>,
+    /// A magnitude job a location started: the location's note, shown
+    /// again when the job ends without a message of its own.
+    note: Option<MessageView>,
 }
 
 impl ActiveJob {
@@ -154,23 +172,63 @@ impl Actor {
     }
 
     /// Magnitudes read the scope's waveforms, so they wait for the window to
-    /// settle like auto-pick does. Without a scope there is nothing to wait for.
+    /// settle like auto-pick does, and for each scope vertical's teleseismic
+    /// span ([`Self::teleseismic_spans`]) where the session fetches from an
+    /// archive. Without a scope there is nothing to wait for.
     pub(super) fn compute_magnitudes(&mut self) {
+        self.magnitude_note = None;
+        let spans = if self.session.magnitude_block().is_none() {
+            self.teleseismic_spans()
+        } else {
+            Spans::new()
+        };
+        self.compute_magnitudes_with(spans);
+    }
+
+    /// [`Self::compute_magnitudes`] with the teleseismic spans worked out.
+    fn compute_magnitudes_with(&mut self, spans: Spans) {
         if let Some(why) = self.session.magnitude_block() {
             self.say(why);
             return;
         }
         if self.session.channels().is_empty() {
-            self.start_magnitudes(Vec::new());
+            self.start_magnitudes(Vec::new(), &Spans::new());
             return;
         }
         self.scope_settled.clear();
+        self.magnitude_spans = spans;
         self.session.magnitudes_waiting = true;
         self.pump_magnitudes();
     }
 
-    /// Channels that settled without samples are left out and named in the
-    /// result's message; they do not stop the computation.
+    /// After a desk location: when the session fetches from an archive and
+    /// some scope vertical's teleseismic span for the new origin is not
+    /// loaded yet (the store would still fetch part of it,
+    /// [`crate::store::ChannelStore::would_fetch`]), the magnitudes are
+    /// computed again exactly as [`crate::EngineCommand::ComputeMagnitudes`]
+    /// does: waiting for the spans, with its progress and messages. With
+    /// every span loaded, or nothing to fetch, the location's own
+    /// magnitudes stand. The location's note comes back when the job
+    /// succeeds ([`Self::magnitude_note`]); a failure's message replaces it.
+    fn magnitudes_after_locate(&mut self) {
+        if !self.fetches_archive() || self.session.is_busy() {
+            return;
+        }
+        let spans = self.teleseismic_spans();
+        let now = self.effective_now();
+        let unloaded = spans
+            .iter()
+            .any(|(nslc, &(t0, t1))| self.store.would_fetch(nslc, t0, t1, now));
+        if unloaded {
+            self.magnitude_note = self.session.message().cloned();
+            self.compute_magnitudes_with(spans);
+        }
+    }
+
+    /// Channels that settled without samples, and channels whose
+    /// teleseismic span the archive did not fill, are named in the result's
+    /// message; they do not stop the computation. Once it starts the store
+    /// no longer loads the spans.
     fn pump_magnitudes(&mut self) {
         if !self.session.magnitudes_waiting || self.active.is_some() {
             return;
@@ -188,10 +246,167 @@ impl Actor {
             WindowData::Missing(channels) => channels,
             WindowData::Ready { missing } => missing,
         };
+        let missing = self.with_unfilled_spans(missing, now);
         self.finish_loading(now);
         self.session.magnitudes_waiting = false;
         self.reset_progress_gate();
-        self.start_magnitudes(missing);
+        let spans = std::mem::take(&mut self.magnitude_spans);
+        self.refresh_viewports(now);
+        self.start_magnitudes(missing, &spans);
+    }
+
+    /// Each scope vertical's record for the teleseismic magnitudes
+    /// ([`qn_magnitude::required_span`] with the job's settings) at a station
+    /// 2° or more from the current event's epicentre: P its earliest P pick,
+    /// else the magnitudes' travel times ([`MagnitudeTravelTimes`]: the
+    /// default 1-D model out to 1000 km and the desk's global table beyond,
+    /// or that table for every station when the origin was located in it).
+    /// Nearer stations, horizontal and acceleration channels (the
+    /// teleseismic scales read vertical seismometers), stations without
+    /// coordinates and an event without an origin have none.
+    fn teleseismic_spans(&self) -> Spans {
+        let mut spans = Spans::new();
+        let event = self.session.event();
+        let Some(origin) = event.origin.as_ref() else {
+            return spans;
+        };
+        let hypo = origin.hypo;
+        if !(hypo.time.is_finite() && hypo.lat.is_finite() && hypo.lon.is_finite()) {
+            return spans;
+        }
+        let channels: Vec<&Nslc> = self
+            .session
+            .channels()
+            .iter()
+            .filter(|nslc| teleseismic_vertical(nslc))
+            .collect();
+        if channels.is_empty() {
+            return spans;
+        }
+        let regional = self.resolve_1d().ok();
+        let choice = regional.as_ref().map_or_else(
+            || ModelChoice::new(BundledModel::with_role(Role::Default)),
+            |model| model.choice.clone(),
+        );
+        let global = self
+            .registry
+            .resolve_global(&choice, BundledModel::with_role(Role::DeskGlobal))
+            .ok();
+        let tt = MagnitudeTravelTimes::new(
+            regional.as_ref().map(|m| m as &dyn TravelTimeModel),
+            global.as_ref().map(|m| m as &dyn TravelTimeModel),
+            located_globally(origin),
+        );
+        let mut picked: BTreeMap<StationId, Epoch> = BTreeMap::new();
+        for pick in event
+            .picks
+            .iter()
+            .filter(|pick| pick.phase == Phase::P && pick.time.is_finite())
+        {
+            let first = picked.entry(pick.nslc.station_id()).or_insert(pick.time);
+            *first = first.min(pick.time);
+        }
+        let src = TtSource {
+            lat: hypo.lat,
+            lon: hypo.lon,
+            depth_km: hypo.depth_km,
+        };
+        let cfg = MagnitudeConfig::default();
+        for nslc in channels {
+            let id = nslc.station_id();
+            let Some(station) = self
+                .stations
+                .iter()
+                .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())
+            else {
+                continue;
+            };
+            let deg = geo::distance_deg(hypo.lat, hypo.lon, station.lat, station.lon);
+            let km = geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon);
+            let tp = picked.get(&id).copied().or_else(|| {
+                let rcv = TtReceiver {
+                    id: id.to_string(),
+                    lat: station.lat,
+                    lon: station.lon,
+                    elev_km: station.elev_km(),
+                };
+                tt.travel_time(Phase::P, &src, &rcv)
+                    .map(|t| hypo.time + t.time)
+                    .filter(|t| t.is_finite())
+            });
+            if let Some(span) = required_span(&hypo, deg, km, tp, &cfg) {
+                spans.insert(nslc.clone(), span);
+            }
+        }
+        spans
+    }
+
+    /// Whether the session reads missing data from an archive: not offline
+    /// (imported files or a fetched history), and some source has an FDSN
+    /// or wave-server client. Only then does a magnitude job load its
+    /// teleseismic spans; otherwise it reads what is held.
+    fn fetches_archive(&self) -> bool {
+        !self.offline_mode && self.has_archive_client()
+    }
+
+    /// The windows the store loads for a waiting magnitude job: each
+    /// channel's teleseismic span, as it is (a span ending after now is
+    /// fetched up to now, a live channel's tail inside the grace period is
+    /// left to the stream, and nothing waits for what has not happened).
+    /// None when no magnitude job waits or the session has no archive.
+    pub(super) fn magnitude_windows(&self) -> Vec<VisibleWindow> {
+        if !self.session.magnitudes_waiting || !self.fetches_archive() {
+            return Vec::new();
+        }
+        self.magnitude_spans
+            .iter()
+            .map(|(nslc, &(t0, t1))| VisibleWindow {
+                viewer: MAGNITUDE_VIEWER.into(),
+                nslc: nslc.clone(),
+                t0,
+                t1,
+            })
+            .collect()
+    }
+
+    /// Stops loading the teleseismic spans of a magnitude job that no longer
+    /// waits (cancelled or dropped).
+    fn end_magnitude_wait(&mut self) {
+        self.magnitude_note = None;
+        if self.magnitude_spans.is_empty() {
+            return;
+        }
+        self.magnitude_spans.clear();
+        self.refresh_viewports(self.effective_now());
+    }
+
+    /// `missing`, plus the scope channels whose teleseismic span holds no
+    /// samples outside the scope window once the archive has answered (its
+    /// read failed or found nothing), in scope order. A span that lies in
+    /// the window, or has not begun, names nothing.
+    fn with_unfilled_spans(&self, missing: Vec<Nslc>, now: Epoch) -> Vec<Nslc> {
+        let Some(window) = self.session.window() else {
+            return missing;
+        };
+        if self.magnitude_spans.is_empty() || !self.fetches_archive() {
+            return missing;
+        }
+        let unfilled = |nslc: &Nslc| {
+            self.magnitude_spans.get(nslc).is_some_and(|&span| {
+                let extra: Vec<(Epoch, Epoch)> = outside(span, window)
+                    .into_iter()
+                    .map(|(t0, t1)| (t0, t1.min(now)))
+                    .filter(|(t0, t1)| t1 > t0)
+                    .collect();
+                !extra.is_empty() && !extra.iter().any(|&(t0, t1)| self.holds(nslc, t0, t1, now))
+            })
+        };
+        self.session
+            .channels()
+            .iter()
+            .filter(|nslc| missing.contains(nslc) || unfilled(nslc))
+            .cloned()
+            .collect()
     }
 
     fn pump_autopick(&mut self) {
@@ -240,10 +455,10 @@ impl Actor {
     fn loading_counts(&self, now: Epoch) -> (u32, u32) {
         let channels = self.session.channels();
         let total = as_u32(channels.len());
-        let Some((t0, t1)) = self.session.window() else {
+        if self.session.window().is_none() {
             return (0, total);
-        };
-        let done = settled_count(channels, |nslc| self.channel_fill(nslc, t0, t1, now));
+        }
+        let done = settled_count(channels, |nslc| self.channel_fill(nslc, now));
         (as_u32(done), total)
     }
 
@@ -276,32 +491,58 @@ impl Actor {
     /// Adds the scope channels the archive no longer owes anything to
     /// [`Self::scope_settled`].
     fn latch_settled(&mut self, now: Epoch) {
-        let Some((t0, t1)) = self.session.window() else {
+        if self.session.window().is_none() {
             return;
-        };
+        }
         let newly: Vec<Nslc> = self
             .session
             .channels()
             .iter()
-            .filter(|nslc| {
-                !self.scope_settled.contains(*nslc)
-                    && !self.store.archive_pending(nslc, t0, t1, now)
-            })
+            .filter(|nslc| !self.scope_settled.contains(*nslc) && !self.owed(nslc, now))
             .cloned()
             .collect();
         self.scope_settled.extend(newly);
     }
 
-    fn channel_fill(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> ChannelFill {
+    /// What `nslc` has of the spans a waiting job needs ([`Self::wait_spans`]).
+    fn channel_fill(&self, nslc: &Nslc, now: Epoch) -> ChannelFill {
         ChannelFill {
             held: self
-                .store
-                .coverage(nslc, t0, t1, now)
-                .iter()
-                .any(|span| span.state == Coverage::Held),
-            pending: !self.scope_settled.contains(nslc)
-                && self.store.archive_pending(nslc, t0, t1, now),
+                .wait_spans(nslc)
+                .into_iter()
+                .any(|(t0, t1)| self.holds(nslc, t0, t1, now)),
+            pending: !self.scope_settled.contains(nslc) && self.owed(nslc, now),
         }
+    }
+
+    /// The spans a waiting job needs of `nslc`: the scope window, and while
+    /// magnitudes wait the channel's teleseismic span. Empty without a scope.
+    fn wait_spans(&self, nslc: &Nslc) -> Vec<(Epoch, Epoch)> {
+        let Some(window) = self.session.window() else {
+            return Vec::new();
+        };
+        let mut spans = vec![window];
+        if self.session.magnitudes_waiting
+            && let Some(&span) = self.magnitude_spans.get(nslc)
+        {
+            spans.push(span);
+        }
+        spans
+    }
+
+    /// Whether the archive still owes `nslc` part of its [`Self::wait_spans`].
+    fn owed(&self, nslc: &Nslc, now: Epoch) -> bool {
+        self.wait_spans(nslc)
+            .into_iter()
+            .any(|(t0, t1)| self.store.archive_pending(nslc, t0, t1, now))
+    }
+
+    /// Whether some samples of `nslc` in `[t0, t1]` are held.
+    fn holds(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> bool {
+        self.store
+            .coverage(nslc, t0, t1, now)
+            .iter()
+            .any(|span| span.state == Coverage::Held)
     }
 
     /// At most ten progress notices a second. A new stage, and a count that
@@ -376,6 +617,7 @@ impl Actor {
             job.cancel.store(true, Ordering::SeqCst);
         }
         self.session.stop_running();
+        self.end_magnitude_wait();
         self.reset_progress_gate();
     }
 
@@ -389,6 +631,7 @@ impl Actor {
         if self.session.autopick || self.session.magnitudes_waiting || self.session.is_busy() {
             self.reset_progress_gate();
             self.session.finish_cancelled();
+            self.end_magnitude_wait();
             self.emit_event();
         }
     }
@@ -434,7 +677,10 @@ impl Actor {
         };
         let cancelled = job.cancelled();
         let ActiveJob {
-            missing, target, ..
+            missing,
+            target,
+            note,
+            ..
         } = job;
         let target = target.unwrap_or_else(|| self.session.current_id().to_string());
         self.reset_progress_gate();
@@ -471,6 +717,9 @@ impl Actor {
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
+                if target == self.session.current_id() {
+                    self.magnitudes_after_locate();
+                }
             }
             AnalysisResult::Locate(Err(message)) => {
                 self.fail(message);
@@ -479,6 +728,10 @@ impl Actor {
                 self.session.set_magnitudes_and_cmt_for(&target, outcome);
                 if !missing.is_empty() {
                     self.session.note(missing_message(&missing));
+                } else if let Some(note) = note
+                    && self.session.message().is_none()
+                {
+                    self.session.note(note);
                 }
                 self.emit_event();
             }
@@ -507,12 +760,17 @@ impl Actor {
                 Some(self.session.current_id().to_string())
             }
         };
+        let note = self
+            .magnitude_note
+            .take()
+            .filter(|_| matches!(job, AnalysisJob::Magnitudes(_)));
         let head = job.head();
         self.active = Some(ActiveJob {
             id: head.id,
             cancel: Arc::clone(&head.cancel),
             missing,
             target,
+            note,
         });
         if self.analysis_tx.send(job).is_err() {
             self.active = None;
@@ -522,25 +780,36 @@ impl Actor {
     }
 
     fn window_data(&self, now: Epoch) -> WindowData {
-        let Some((t0, t1)) = self.session.window() else {
+        if self.session.window().is_none() {
             return WindowData::Missing(Vec::new());
-        };
-        classify_window(self.session.channels(), |nslc| {
-            self.channel_fill(nslc, t0, t1, now)
-        })
+        }
+        classify_window(self.session.channels(), |nslc| self.channel_fill(nslc, now))
     }
 
-    fn window_traces(&self) -> Vec<Trace> {
-        let Some((t0, t1)) = self.session.window() else {
+    /// The scope channels' samples over the scope window, each joined with
+    /// its span in `extra`.
+    fn window_traces(&self, extra: &Spans) -> Vec<Trace> {
+        let Some(window) = self.session.window() else {
             return Vec::new();
         };
-        let mut traces = Vec::new();
-        for nslc in self.session.channels() {
-            if let Some(buffer) = self.store.buffer(nslc) {
-                traces.extend(buffer.extract(t0, t1));
-            }
-        }
-        traces
+        self.session
+            .channels()
+            .iter()
+            .flat_map(|nslc| self.read_spans(nslc, window, extra))
+            .collect()
+    }
+
+    /// The samples of `nslc` held over `window` and its span in `extra`,
+    /// overlapping or touching spans read once.
+    fn read_spans(&self, nslc: &Nslc, window: (Epoch, Epoch), extra: &Spans) -> Vec<Trace> {
+        let Some(buffer) = self.store.buffer(nslc) else {
+            return Vec::new();
+        };
+        let spans = std::iter::once(window).chain(extra.get(nslc).copied());
+        merge_spans(spans)
+            .into_iter()
+            .flat_map(|(t0, t1)| buffer.extract(t0, t1))
+            .collect()
     }
 
     fn start_pick(&mut self, missing: Vec<Nslc>) {
@@ -556,7 +825,7 @@ impl Actor {
             }
         };
         let picker = self.phasenet.clone();
-        let traces = self.window_traces();
+        let traces = self.window_traces(&Spans::new());
         let channels = self.session.channels().to_vec();
         let stations = self.stations.clone();
         let workspace = self.session.workspace().clone();
@@ -628,7 +897,7 @@ impl Actor {
         let fallback_1d = choice.is_3d() && resolved.tables_ready() == 0;
         let event = self.session.event();
         let stations = self.stations.clone();
-        let traces = self.locate_traces(&event);
+        let traces = self.locate_traces(&event, &Spans::new());
         let mag_model = self.resolve_1d().ok().map(Box::new);
         let data_dir = self.cfg.data_dir.clone();
         self.session.mark_pending("locating");
@@ -651,8 +920,9 @@ impl Actor {
     /// Waveforms for computing magnitudes & CMT: in offline file/history mode,
     /// extracts `[t0 - 120, t1 + 180]` across all loaded stations so regional
     /// broadband stations (≥ 50 km) are available for CMT; otherwise uses the
-    /// active event scope or falls back to picked stations.
-    fn locate_traces(&self, event: &Event) -> Vec<Trace> {
+    /// active event scope or falls back to picked stations. Each channel's
+    /// span in `extra` (the teleseismic spans) is read with it.
+    fn locate_traces(&self, event: &Event, extra: &Spans) -> Vec<Trace> {
         let mut first = event
             .origin
             .as_ref()
@@ -677,42 +947,38 @@ impl Actor {
             }
         }
         if self.offline_mode && first.is_finite() && last.is_finite() {
-            let (t0, t1) = (first - 120.0, last + 180.0);
-            let mut out = Vec::new();
-            for nslc in &self.subscribed {
-                if let Some(buffer) = self.store.buffer(nslc) {
-                    out.extend(buffer.extract(t0, t1));
-                }
-            }
+            let window = (first - 120.0, last + 180.0);
+            let out: Vec<Trace> = self
+                .subscribed
+                .iter()
+                .flat_map(|nslc| self.read_spans(nslc, window, extra))
+                .collect();
             if !out.is_empty() {
                 return out;
             }
         }
-        let traces = self.window_traces();
+        let traces = self.window_traces(extra);
         if !traces.is_empty() {
             return traces;
         }
         if !first.is_finite() || !last.is_finite() || sta_ids.is_empty() {
             return Vec::new();
         }
-        let (t0, t1) = (first - 120.0, last + 180.0);
-        let mut out = Vec::new();
-        for nslc in &self.subscribed {
-            if sta_ids.contains(&nslc.station_id())
-                && let Some(buffer) = self.store.buffer(nslc)
-            {
-                out.extend(buffer.extract(t0, t1));
-            }
-        }
-        out
+        let window = (first - 120.0, last + 180.0);
+        self.subscribed
+            .iter()
+            .filter(|nslc| sta_ids.contains(&nslc.station_id()))
+            .flat_map(|nslc| self.read_spans(nslc, window, extra))
+            .collect()
     }
 
     /// [`Self::compute_magnitudes`] has checked the prerequisites; nothing can
     /// change them while the data loads because edits are refused then.
     /// The windows come from the catalogue's default 1-D model out to
     /// [`qn_pipeline::magnitude::REGIONAL_TT_MAX_KM`] and AK135 beyond, or
-    /// AK135 everywhere for an origin located in a global table.
-    fn start_magnitudes(&mut self, missing: Vec<Nslc>) {
+    /// AK135 everywhere for an origin located in a global table. The job
+    /// reads each channel's teleseismic span in `spans` with the scope.
+    fn start_magnitudes(&mut self, missing: Vec<Nslc>, spans: &Spans) {
         let resolved = match self.resolve_1d() {
             Ok(model) => model,
             Err(err) => {
@@ -730,7 +996,7 @@ impl Actor {
             .map(Box::new);
         let event = self.session.event();
         let stations = self.stations.clone();
-        let traces = self.locate_traces(&event);
+        let traces = self.locate_traces(&event, spans);
         self.session.mark_pending("magnitudes");
         self.update_progress("magnitudes", 0, 0);
         let job = AnalysisJob::Magnitudes(MagnitudeJob {
@@ -1104,6 +1370,41 @@ fn as_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// A channel the teleseismic scales may read: a vertical seismometer (the
+/// instrument code `H` or `L`; `N` is an accelerometer).
+fn teleseismic_vertical(nslc: &Nslc) -> bool {
+    matches!(nslc.cha.as_bytes(), [_, b'H' | b'L', b'Z'])
+}
+
+/// The parts of `span` before and after `window`.
+fn outside(span: (Epoch, Epoch), window: (Epoch, Epoch)) -> Vec<(Epoch, Epoch)> {
+    [
+        (span.0, span.1.min(window.0)),
+        (span.0.max(window.1), span.1),
+    ]
+    .into_iter()
+    .filter(|(t0, t1)| t1 > t0)
+    .collect()
+}
+
+/// `spans` sorted, overlapping and touching ones joined. Reversed and
+/// non-finite spans are left out.
+fn merge_spans(spans: impl IntoIterator<Item = (Epoch, Epoch)>) -> Vec<(Epoch, Epoch)> {
+    let mut sorted: Vec<(Epoch, Epoch)> = spans
+        .into_iter()
+        .filter(|(t0, t1)| t0.is_finite() && t1.is_finite() && t1 >= t0)
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(Epoch, Epoch)> = Vec::with_capacity(sorted.len());
+    for (t0, t1) in sorted {
+        match out.last_mut() {
+            Some(last) if t0 <= last.1 => last.1 = last.1.max(t1),
+            _ => out.push((t0, t1)),
+        }
+    }
+    out
+}
+
 fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, MessageView> {
     let name = if name.trim().is_empty() {
         BundledModel::with_role(Role::Default).id()
@@ -1161,6 +1462,7 @@ mod tests {
             cancel: Arc::clone(&cancel),
             missing: Vec::new(),
             target: None,
+            note: None,
         });
         cancel
     }
@@ -1428,7 +1730,7 @@ mod tests {
     #[test]
     fn a_job_the_worker_cannot_take_fails() {
         let (mut actor, rx) = actor();
-        actor.start_magnitudes(Vec::new());
+        actor.start_magnitudes(Vec::new(), &Spans::new());
         assert!(actor.active.is_none());
         assert!(!actor.session.is_busy());
         let view = actor.session.view();
@@ -1461,5 +1763,583 @@ mod tests {
             })
             .collect();
         assert_eq!(messages, [locate, magnitudes]);
+    }
+
+    #[test]
+    fn spans_merge_once_and_only_vertical_seismometers_read_teleseisms() {
+        assert_eq!(
+            merge_spans([
+                (10.0, 20.0),
+                (0.0, 5.0),
+                (5.0, 8.0),
+                (15.0, 30.0),
+                (40.0, 41.0)
+            ]),
+            [(0.0, 8.0), (10.0, 30.0), (40.0, 41.0)]
+        );
+        assert_eq!(merge_spans([(3.0, 1.0), (f64::NAN, 2.0)]), []);
+        assert_eq!(outside((0.0, 10.0), (2.0, 5.0)), [(0.0, 2.0), (5.0, 10.0)]);
+        assert_eq!(outside((3.0, 10.0), (2.0, 5.0)), [(5.0, 10.0)]);
+        assert_eq!(outside((-4.0, 4.0), (2.0, 5.0)), [(-4.0, 2.0)]);
+        assert_eq!(outside((3.0, 4.0), (2.0, 5.0)), []);
+        assert_eq!(outside((6.0, 9.0), (2.0, 5.0)), [(6.0, 9.0)]);
+        for (cha, ok) in [
+            ("BHZ", true),
+            ("LHZ", true),
+            ("HHZ", true),
+            ("BLZ", true),
+            ("BHN", false),
+            ("HNZ", false),
+            ("EHE", false),
+            ("Z", false),
+        ] {
+            assert_eq!(
+                teleseismic_vertical(&Nslc::new("TW", "A", "", cha)),
+                ok,
+                "{cha}"
+            );
+        }
+    }
+
+    // The desk's magnitude job for a distant event: a M7 east of Hokkaido,
+    // TW.NACB about 29° away (P picked 370 s after the origin), JP.NEAR
+    // under 1°. The store is driven like the archive workers would: each
+    // round takes what it asks for and answers it.
+
+    /// The origin time.
+    const O: Epoch = 1_797_598_485.0;
+    /// 10 Hz samples.
+    const RATE: f64 = 10.0;
+
+    fn nacb() -> Nslc {
+        Nslc::new("TW", "NACB", "", "BHZ")
+    }
+
+    fn nacb_n() -> Nslc {
+        Nslc::new("TW", "NACB", "", "BHN")
+    }
+
+    fn near() -> Nslc {
+        Nslc::new("JP", "NEAR", "", "BHZ")
+    }
+
+    fn hypo() -> Hypocenter {
+        Hypocenter {
+            time: O,
+            lat: 44.03,
+            lon: 147.61,
+            depth_km: 10.0,
+        }
+    }
+
+    fn stations() -> Vec<Station> {
+        vec![
+            Station::new("TW", "NACB", 24.1738, 121.5947, 130.0),
+            Station::new("JP", "NEAR", 43.5, 146.8, 0.0),
+        ]
+    }
+
+    /// NACB's span: what [`required_span`] asks of its P pick.
+    fn nacb_span() -> (Epoch, Epoch) {
+        let h = hypo();
+        let s = &stations()[0];
+        let deg = geo::distance_deg(h.lat, h.lon, s.lat, s.lon);
+        assert!((25.0..35.0).contains(&deg), "{deg}");
+        let km = geo::distance_km(h.lat, h.lon, s.lat, s.lon);
+        required_span(&h, deg, km, Some(O + 370.0), &MagnitudeConfig::default()).unwrap()
+    }
+
+    /// The scope window: origin − 30 s to + 150 s.
+    const WINDOW: (Epoch, Epoch) = (O - 30.0, O + 150.0);
+
+    /// A source with an FDSN archive (never contacted: the test answers
+    /// the store itself).
+    fn archive_source() -> crate::service::ActiveSource {
+        let config = crate::sources::DataSourceConfig {
+            id: "archive".into(),
+            name: "archive".into(),
+            protocol: crate::sources::SourceProtocol::Fdsn,
+            enabled: true,
+            auto_connect: true,
+            endpoint: "http://127.0.0.1:9/archive".into(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: false,
+            use_fdsn: true,
+            streams: Vec::new(),
+        };
+        crate::service::ActiveSource {
+            fdsn_client: config.effective_fdsn().map(qn_net::FdsnClient::new),
+            config,
+            phase: crate::service::LinkPhase::Connected,
+            detail: String::new(),
+            subscribed: Vec::new(),
+            discover_pending: false,
+            ws_client: None,
+            stations: Vec::new(),
+            stations_pending: false,
+            last_poll: None,
+            poll_in_flight: false,
+        }
+    }
+
+    /// A desk at `now` with the located event and a scope over `channels`
+    /// (window [`WINDOW`]), fetching from an archive; the analysis jobs it
+    /// starts arrive on the receiver.
+    fn desk(
+        now: Epoch,
+        channels: &[Nslc],
+    ) -> (Actor, Receiver<AnalysisJob>, Receiver<EngineEvent>) {
+        let (events, events_rx) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, analysis_rx) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        let mut actor = Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(now)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        );
+        actor.stations = stations();
+        actor.subscribed = vec![nacb(), nacb_n(), near()];
+        actor.sources.push(archive_source());
+        assert!(actor.fetches_archive());
+        assert_eq!(
+            actor.session.place(nacb(), Phase::P, O + 370.0),
+            crate::event::EditResult::Applied
+        );
+        actor.session.set_origin(
+            Origin {
+                hypo: hypo(),
+                velocity_model: "AK135".into(),
+                ..Origin::default()
+            },
+            Vec::new(),
+            false,
+        );
+        actor.session.set_scope(Some(crate::event::Scope {
+            t0: WINDOW.0,
+            t1: WINDOW.1,
+            channels: channels.to_vec(),
+        }));
+        actor.sync_scope();
+        (actor, analysis_rx, events_rx)
+    }
+
+    /// One scheduler round, the fetch half of `on_tick`: what the store asks
+    /// the archive for now.
+    fn round(actor: &mut Actor) -> Vec<crate::store::FetchRequest> {
+        let now = actor.effective_now();
+        actor.refresh_viewports(now);
+        let limits = actor.cfg.limits.clone();
+        actor.store.next_requests(now, &limits)
+    }
+
+    /// `RATE` samples over `[t0, t1)` of `nslc`.
+    fn samples(nslc: &Nslc, t0: Epoch, t1: Epoch) -> Trace {
+        let n = ((t1 - t0) * RATE).round() as usize;
+        Trace::new(nslc.clone(), t0, RATE, vec![1.0; n])
+    }
+
+    /// Answers every request with samples over all of it until the job
+    /// starts. Returns what was asked.
+    fn serve(actor: &mut Actor) -> Vec<crate::store::FetchRequest> {
+        let mut asked = Vec::new();
+        for _ in 0..200 {
+            if actor.active.is_some() {
+                return asked;
+            }
+            let requests = round(actor);
+            assert!(!requests.is_empty(), "waiting with nothing asked");
+            for req in requests {
+                let traces = req
+                    .nslcs
+                    .iter()
+                    .map(|nslc| samples(nslc, req.t0, req.t1))
+                    .collect();
+                actor.on_fetch(req.id, Ok(traces));
+                asked.push(req);
+            }
+        }
+        panic!("the job never started");
+    }
+
+    /// The magnitude job the desk started.
+    fn magnitude_job(rx: &Receiver<AnalysisJob>) -> MagnitudeJob {
+        match rx.try_recv() {
+            Ok(AnalysisJob::Magnitudes(job)) => job,
+            Ok(_) => panic!("another job"),
+            Err(err) => panic!("no job: {err}"),
+        }
+    }
+
+    /// The span `[first start, last end)` of `nslc`'s traces, and whether
+    /// they overlap (a sample read twice).
+    fn read_of(traces: &[Trace], nslc: &Nslc) -> Option<(Epoch, Epoch, bool)> {
+        let mut parts: Vec<&Trace> = traces.iter().filter(|t| &t.nslc == nslc).collect();
+        parts.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let overlap = parts
+            .windows(2)
+            .any(|w| w[1].start < w[0].end_exclusive() - 1e-6);
+        Some((
+            parts.first()?.start,
+            parts
+                .iter()
+                .map(|t| t.end_exclusive())
+                .fold(f64::MIN, f64::max),
+            overlap,
+        ))
+    }
+
+    /// A read over `[.., end]` ends after the last sample at or before
+    /// `end`: within one sample interval after it.
+    fn ends_at(t1: Epoch, end: Epoch) -> bool {
+        t1 >= end - 1e-6 && t1 <= end + 1.0 / RATE + 1e-6
+    }
+
+    fn magnitude_windows_of(actor: &Actor) -> Vec<(Nslc, Epoch, Epoch)> {
+        actor
+            .viewport_windows
+            .iter()
+            .filter(|w| w.viewer == MAGNITUDE_VIEWER)
+            .map(|w| (w.nslc.clone(), w.t0, w.t1))
+            .collect()
+    }
+
+    /// The distant vertical's teleseismic span is loaded with the scope and
+    /// waited for, then read; the near station and the horizontal channel
+    /// load and read their scope window only. Once the job starts the span
+    /// is no longer loaded.
+    #[test]
+    fn a_distant_station_waits_for_and_reads_its_teleseismic_span() {
+        let (mut actor, jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), nacb_n(), near()]);
+        let span = nacb_span();
+        // Ms needs the surface waves 20-odd minutes after the origin.
+        assert!(span.0 > WINDOW.1 && span.1 > O + 1_200.0, "{span:?}");
+        actor.compute_magnitudes();
+        assert!(actor.session.magnitudes_waiting && actor.active.is_none());
+        assert_eq!(stage(&actor), Some(("loading".into(), 0, 3)));
+        assert_eq!(magnitude_windows_of(&actor), [(nacb(), span.0, span.1)]);
+
+        let asked = serve(&mut actor);
+        let reach = |nslc: &Nslc| {
+            asked
+                .iter()
+                .filter(|r| r.nslcs.contains(nslc))
+                .fold((f64::MAX, f64::MIN), |(a, b), r| (a.min(r.t0), b.max(r.t1)))
+        };
+        // The scope viewport loads one window's length either side.
+        let margin = WINDOW.1 - WINDOW.0;
+        let (_, nacb_end) = reach(&nacb());
+        assert!((nacb_end - span.1).abs() < 1e-6, "{nacb_end} vs {span:?}");
+        for other in [nacb_n(), near()] {
+            let (t0, t1) = reach(&other);
+            assert!(
+                t0 >= WINDOW.0 - margin - 1e-6 && t1 <= WINDOW.1 + margin + 1e-6,
+                "{other}: {t0}..{t1}"
+            );
+        }
+
+        let job = magnitude_job(&jobs);
+        let (t0, t1, overlap) = read_of(&job.traces, &nacb()).unwrap();
+        assert!(!overlap, "every sample read once");
+        assert!(
+            (t0 - WINDOW.0).abs() < 1e-6 && ends_at(t1, span.1),
+            "{t0}..{t1}"
+        );
+        let held_in = |a: Epoch, b: Epoch| {
+            job.traces
+                .iter()
+                .filter(|t| t.nslc == nacb())
+                .any(|t| t.start <= a + 1e-6 && t.end_exclusive() >= b - 1e-6)
+        };
+        assert!(held_in(span.0, span.1) && held_in(WINDOW.0, WINDOW.1));
+        for other in [nacb_n(), near()] {
+            let (t0, t1, _) = read_of(&job.traces, &other).unwrap();
+            assert!(
+                t0 >= WINDOW.0 - 1e-6 && t1 <= WINDOW.1 + 1.0 / RATE + 1e-6,
+                "{other}: {t0}..{t1}"
+            );
+        }
+        let active = actor.active.as_ref().unwrap();
+        assert!(active.missing.is_empty());
+        assert!(!actor.session.magnitudes_waiting);
+        assert_eq!(stage(&actor), Some(("magnitudes".into(), 0, 0)));
+        assert!(magnitude_windows_of(&actor).is_empty(), "no longer loaded");
+        assert!(actor.magnitude_spans.is_empty());
+    }
+
+    /// A scope of stations under 2° asks for nothing beyond its window.
+    #[test]
+    fn a_near_station_asks_for_nothing_more() {
+        let (mut actor, jobs, _events) = desk(O + 3.0 * 3600.0, &[near()]);
+        actor.compute_magnitudes();
+        assert!(actor.magnitude_spans.is_empty());
+        assert!(magnitude_windows_of(&actor).is_empty());
+        let asked = serve(&mut actor);
+        let margin = WINDOW.1 - WINDOW.0;
+        assert!(asked.iter().all(|r| {
+            r.nslcs == [near()]
+                && r.t0 >= WINDOW.0 - margin - 1e-6
+                && r.t1 <= WINDOW.1 + margin + 1e-6
+        }));
+        let job = magnitude_job(&jobs);
+        let (t0, t1, _) = read_of(&job.traces, &near()).unwrap();
+        assert!(t0 >= WINDOW.0 - 1e-6 && t1 <= WINDOW.1 + 1.0 / RATE + 1e-6);
+    }
+
+    /// Ten minutes after the origin the surface waves have not reached
+    /// NACB: its live stream holds everything up to now, so the job waits
+    /// only for the near station's window, asks the archive for nothing
+    /// after now and reads NACB up to now.
+    #[test]
+    fn a_live_span_that_ends_in_the_future_does_not_hold_the_job() {
+        let now = O + 600.0;
+        let (mut actor, jobs, _events) = desk(now, &[nacb(), near()]);
+        let span = nacb_span();
+        assert!(span.0 < now && span.1 > now, "{span:?}");
+        actor.store.set_live([nacb()]);
+        actor
+            .store
+            .insert_live(samples(&nacb(), O - 900.0, now), now);
+        actor.compute_magnitudes();
+        assert!(actor.active.is_none(), "the near station's window loads");
+        assert_eq!(magnitude_windows_of(&actor), [(nacb(), span.0, span.1)]);
+        assert!(
+            actor.channel_fill(&nacb(), now).settled(),
+            "NACB owes nothing"
+        );
+        let asked = serve(&mut actor);
+        assert!(
+            asked
+                .iter()
+                .all(|r| r.t1 <= now + 1e-6 && r.nslcs == [near()])
+        );
+        let job = magnitude_job(&jobs);
+        let (_, t1, _) = read_of(&job.traces, &nacb()).unwrap();
+        assert!((t1 - now).abs() < 1e-6, "read to now: {t1}");
+        assert!(actor.active.as_ref().unwrap().missing.is_empty());
+        assert!(magnitude_windows_of(&actor).is_empty());
+    }
+
+    /// Nothing held: cancelling the wait stops loading the span at once.
+    #[test]
+    fn cancelling_the_wait_stops_loading_the_span() {
+        let now = O + 3.0 * 3600.0;
+        let (mut actor, _jobs, _events) = desk(now, &[nacb()]);
+        let span = nacb_span();
+        actor.compute_magnitudes();
+        assert_eq!(magnitude_windows_of(&actor), [(nacb(), span.0, span.1)]);
+        // Past the scope viewport's margin only the span asks for it.
+        let beyond = WINDOW.1 + 2.0 * (WINDOW.1 - WINDOW.0);
+        assert!(actor.store.archive_pending(&nacb(), beyond, span.1, now));
+        actor.cancel_requested();
+        assert!(magnitude_windows_of(&actor).is_empty());
+        assert!(actor.magnitude_spans.is_empty());
+        assert!(!actor.store.archive_pending(&nacb(), beyond, span.1, now));
+        assert!(round(&mut actor).iter().all(|r| r.t1 <= beyond));
+        assert_eq!(message(&actor).as_deref(), Some("event.cancelled"));
+        assert!(!actor.session.is_busy());
+        // A dropped wait (a new event) stops it too.
+        actor.compute_magnitudes();
+        assert!(!magnitude_windows_of(&actor).is_empty());
+        actor.abandon_job();
+        assert!(magnitude_windows_of(&actor).is_empty());
+    }
+
+    /// Every read of NACB's span fails: the job still runs on the scope
+    /// window and the result names NACB.
+    #[test]
+    fn a_failed_span_read_still_runs_and_names_the_channel() {
+        let now = O + 3.0 * 3600.0;
+        let (mut actor, jobs, _events) = desk(now, &[nacb(), near()]);
+        for nslc in [nacb(), near()] {
+            actor
+                .store
+                .insert_live(samples(&nslc, WINDOW.0, WINDOW.1), now);
+        }
+        actor.compute_magnitudes();
+        assert!(actor.active.is_none(), "the span loads");
+        for _ in 0..50 {
+            if actor.active.is_some() {
+                break;
+            }
+            for req in round(&mut actor) {
+                actor.on_fetch(req.id, Err("archive down".into()));
+            }
+        }
+        let active = actor.active.as_ref().expect("the job runs");
+        assert_eq!(active.missing, [nacb()]);
+        let id = active.id;
+        let job = magnitude_job(&jobs);
+        let (_, t1, _) = read_of(&job.traces, &nacb()).unwrap();
+        assert!(t1 <= WINDOW.1 + 1e-6, "the window alone: {t1}");
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
+        let view = actor.session.view();
+        let note = view.message.unwrap();
+        assert_eq!(note.key, "event.no_data");
+        assert_eq!(note.args["channels"], nacb().to_string());
+    }
+
+    /// Imported files: nothing is fetched or waited for; the job reads the
+    /// span from what the files hold.
+    #[test]
+    fn offline_sessions_fetch_nothing_and_read_what_is_held() {
+        let now = O + 3.0 * 3600.0;
+        let (mut actor, jobs, _events) = desk(now, &[nacb()]);
+        actor.sources.clear();
+        actor.offline_mode = true;
+        actor.store.set_offline(true);
+        assert!(!actor.fetches_archive());
+        actor
+            .store
+            .insert_live(samples(&nacb(), O - 600.0, O + 3_600.0), now);
+        let span = nacb_span();
+        actor.compute_magnitudes();
+        assert!(actor.active.is_some(), "no wait");
+        assert!(magnitude_windows_of(&actor).is_empty());
+        let job = magnitude_job(&jobs);
+        let (_, t1, overlap) = read_of(&job.traces, &nacb()).unwrap();
+        assert!(!overlap);
+        assert!(ends_at(t1, span.1), "{t1} vs {span:?}");
+        assert!(actor.active.as_ref().unwrap().missing.is_empty());
+    }
+
+    /// A desk location of the event arrives (job 41), with `note`.
+    fn located(actor: &mut Actor, note: Option<MessageView>) {
+        active(actor, 41);
+        actor.session.mark_pending("locating");
+        actor.on_analysis_done(
+            41,
+            AnalysisResult::Locate(Ok(Box::new(Located {
+                origin: Origin {
+                    hypo: hypo(),
+                    velocity_model: "AK135".into(),
+                    ..Origin::default()
+                },
+                arrivals: Vec::new(),
+                fallback_1d: false,
+                global: note,
+                magnitudes: MagnitudeOutcome::default(),
+            }))),
+        );
+    }
+
+    /// NACB's span is not loaded when the location arrives: the magnitudes
+    /// start over as if asked for, wait for the span, then run on it.
+    #[test]
+    fn a_location_with_a_teleseismic_span_to_load_computes_the_magnitudes() {
+        let (mut actor, jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), nacb_n(), near()]);
+        let span = nacb_span();
+        located(&mut actor, None);
+        assert!(actor.session.magnitudes_waiting && actor.active.is_none());
+        assert_eq!(stage(&actor), Some(("loading".into(), 0, 3)));
+        assert_eq!(message(&actor).as_deref(), Some("event.loading"));
+        assert_eq!(magnitude_windows_of(&actor), [(nacb(), span.0, span.1)]);
+        serve(&mut actor);
+        let job = magnitude_job(&jobs);
+        let (_, t1, _) = read_of(&job.traces, &nacb()).unwrap();
+        assert!(ends_at(t1, span.1), "{t1} vs {span:?}");
+        assert!(jobs.try_recv().is_err(), "one job");
+    }
+
+    /// Every teleseismic span already held (the other channels have none):
+    /// the location's magnitudes and note stand, nothing more runs.
+    #[test]
+    fn a_location_with_its_spans_loaded_starts_nothing_more() {
+        let now = O + 3.0 * 3600.0;
+        let (mut actor, jobs, _events) = desk(now, &[nacb(), nacb_n(), near()]);
+        actor
+            .store
+            .insert_live(samples(&nacb(), O - 600.0, O + 2_000.0), now);
+        let note = MessageView::new("event.global_model_outside");
+        located(&mut actor, Some(note));
+        assert!(!actor.session.is_busy() && actor.active.is_none());
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(
+            message(&actor).as_deref(),
+            Some("event.global_model_outside")
+        );
+        assert!(magnitude_windows_of(&actor).is_empty() && actor.magnitude_spans.is_empty());
+    }
+
+    /// Offline nothing can be fetched: the location's magnitudes stand.
+    #[test]
+    fn an_offline_location_starts_nothing_more() {
+        let (mut actor, jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb()]);
+        actor.sources.clear();
+        actor.offline_mode = true;
+        actor.store.set_offline(true);
+        located(&mut actor, None);
+        assert!(!actor.session.is_busy() && actor.active.is_none());
+        assert!(jobs.try_recv().is_err());
+        assert!(magnitude_windows_of(&actor).is_empty());
+    }
+
+    /// A measured Ms_BB.
+    fn measured() -> MagnitudeOutcome {
+        MagnitudeOutcome {
+            magnitudes: vec![qn_core::Magnitude {
+                mag_type: qn_core::MagType::MsBb,
+                value: 7.0,
+                uncertainty: f64::NAN,
+                station_magnitudes: Vec::new(),
+            }],
+            ..MagnitudeOutcome::default()
+        }
+    }
+
+    /// The magnitude job a location with `note` started, served until it
+    /// runs: the desk, the job's id and the job queue.
+    fn auto_started(note: Option<MessageView>) -> (Actor, u64, Receiver<AnalysisJob>) {
+        let (mut actor, jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), near()]);
+        located(&mut actor, note);
+        assert!(actor.session.magnitudes_waiting);
+        serve(&mut actor);
+        let id = actor.active.as_ref().expect("the job runs").id;
+        (actor, id, jobs)
+    }
+
+    /// The location's note is back once the magnitudes it started succeed;
+    /// a failed computation's message replaces it.
+    #[test]
+    fn a_location_note_survives_the_magnitudes_it_started() {
+        let note = MessageView::new("event.global_model_outside")
+            .arg("model", "AK135")
+            .arg("misfit", "0.84");
+        let (mut actor, id, _jobs) = auto_started(Some(note.clone()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+        assert_eq!(actor.session.message(), Some(&note));
+        assert!(!actor.session.is_busy());
+
+        let (mut actor, id, _jobs) = auto_started(Some(note));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
+        assert_eq!(message(&actor).as_deref(), Some("event.no_magnitude"));
+
+        // Without a note the success clears the message, as before.
+        let (mut actor, id, _jobs) = auto_started(None);
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+        assert_eq!(actor.session.message(), None);
+    }
+
+    /// 計算規模 by hand clears whatever message was shown, as before.
+    #[test]
+    fn a_manual_magnitude_job_still_clears_the_message() {
+        let (mut actor, _jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), near()]);
+        actor
+            .session
+            .note(MessageView::new("event.global_model_outside"));
+        actor.compute_magnitudes();
+        serve(&mut actor);
+        let job = actor.active.as_ref().expect("the job runs");
+        assert!(job.note.is_none());
+        let id = job.id;
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+        assert_eq!(actor.session.message(), None);
     }
 }

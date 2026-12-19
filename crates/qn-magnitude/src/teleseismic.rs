@@ -658,23 +658,25 @@ pub fn peak_to_trough(y: &[f64], t0: Epoch, fs: f64, from: Epoch, to: Epoch) -> 
 /// A time window, `(from, to)` epochs.
 type Window = (Epoch, Epoch);
 
-/// The signal and noise windows of `scale` at `site`, or why there are
-/// none.
+/// The signal and noise windows of `scale` at a station `delta_km` from
+/// `hypo`, P at `tp` and S at `ts` ([`TeleSite`]), or why there are none.
 fn windows(
     scale: TeleScale,
-    site: &TeleSite<'_>,
+    tp: Option<Epoch>,
+    ts: Option<Epoch>,
+    delta_km: f64,
     hypo: &Hypocenter,
 ) -> Result<(Window, Window), SkipReason> {
-    let p_ref = match (scale.is_surface_wave(), site.tp) {
+    let p_ref = match (scale.is_surface_wave(), tp) {
         (_, Some(p)) => p,
         (true, None) => hypo.time,
         (false, None) => return Err(SkipReason::NoPTime),
     };
     let noise = (p_ref - NOISE_FROM_S, p_ref - NOISE_TO_S);
     let signal = if scale.is_surface_wave() {
-        let fast = hypo.time + site.delta_km / SURFACE_FAST_KM_S;
-        let from = site.ts.map_or(fast, |s| fast.max(s));
-        let to = hypo.time + site.delta_km / SURFACE_SLOW_KM_S + SURFACE_TAIL_S;
+        let fast = hypo.time + delta_km / SURFACE_FAST_KM_S;
+        let from = ts.map_or(fast, |s| fast.max(s));
+        let to = hypo.time + delta_km / SURFACE_SLOW_KM_S + SURFACE_TAIL_S;
         (from, to.max(from))
     } else {
         let len = if scale == TeleScale::Mb {
@@ -683,13 +685,66 @@ fn windows(
             MB_BB_WINDOW_S
         };
         let mut to = p_ref + len;
-        if let Some(s) = site.ts {
+        if let Some(s) = ts {
             to = to.min(s - S_GUARD_S);
         }
         let from = p_ref - BODY_LEAD_S;
         (from, to.max(from))
     };
     Ok((signal, noise))
+}
+
+/// The record a station needs for the teleseismic scales ends at most this
+/// long after the origin, s: [`required_span`]'s cap. The surface waves at
+/// 160° (the standard's farthest) end 7236 s after the origin with their
+/// taper, inside it.
+pub const SPAN_MAX_AFTER_ORIGIN_S: f64 = 7300.0;
+
+/// The record `(from, to)` (epochs) the configured teleseismic scales need
+/// at a station `delta_deg` (`delta_km`) from `hypo`, P at `tp` (its pick,
+/// else the model's; `None`: neither): from the earliest noise window less
+/// its scale's taper to the latest signal window plus its taper — the span
+/// [`measure_tele`] checks a record against ([`SkipReason::RecordStartsLate`],
+/// [`SkipReason::NoDataInWindow`]). With the defaults that is P −
+/// [`NOISE_FROM_S`] − 60 s to origin + Δkm / [`SURFACE_SLOW_KM_S`] +
+/// [`SURFACE_TAIL_S`] + 60 s (surface waves, focus at most 60 km deep), or
+/// P − 70 s to P + [`MB_BB_WINDOW_S`] + 10 s (body waves alone). S is not
+/// known here, so the body waves' end before S is not applied: the span is
+/// never shorter than the measurement needs. The end is capped at
+/// [`SPAN_MAX_AFTER_ORIGIN_S`] after the origin. `None` when no configured
+/// scale measures the station: nearer than its minimum distance (2° by
+/// default) or beyond its maximum (160°), deeper than the surface waves'
+/// limit without a P time for the body waves, or non-finite inputs.
+pub fn required_span(
+    hypo: &Hypocenter,
+    delta_deg: f64,
+    delta_km: f64,
+    tp: Option<Epoch>,
+    cfg: &MagnitudeConfig,
+) -> Option<(Epoch, Epoch)> {
+    if !(hypo.time.is_finite() && delta_deg.is_finite() && delta_km.is_finite()) {
+        return None;
+    }
+    let tp = tp.filter(|t| t.is_finite());
+    let mut span: Option<(Epoch, Epoch)> = None;
+    for scale in TeleScale::ALL {
+        let Some(c) = cfg.tele(scale).map(|c| c.with_defaults(scale)) else {
+            continue;
+        };
+        if hypo.depth_km > c.max_depth_km
+            || !(delta_deg >= c.min_dist_deg && delta_deg <= c.max_dist_deg)
+        {
+            continue;
+        }
+        let Ok((signal, noise)) = windows(scale, tp, None, delta_km, hypo) else {
+            continue;
+        };
+        let (from, to) = (noise.0 - c.taper_s, signal.1 + c.taper_s);
+        span = Some(span.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+    }
+    let (from, to) = span?;
+    let to = to.min(hypo.time + SPAN_MAX_AFTER_ORIGIN_S);
+    (to > from).then_some((from, to))
 }
 
 /// The instrument response the processing divides by: the poles and zeros
@@ -785,7 +840,7 @@ fn tele_one(
             ));
         }
     }
-    let (signal, noise) = windows(scale, site, hypo)?;
+    let (signal, noise) = windows(scale, site.tp, site.ts, site.delta_km, hypo)?;
     let need_start = noise.0 - cfg.taper_s;
     let need_end = signal.1 + cfg.taper_s;
     let tolerance = 1.0 / fs;
@@ -1576,5 +1631,106 @@ mod tests {
         );
         let empty = TeleResult::new(TeleScale::Mb, TeleConfig::standard(TeleScale::Mb), 0.0);
         assert_eq!(empty.diagnostic(true).unwrap().reason, "wrong_band");
+    }
+
+    /// The record the defaults need, term by term: P − 60 s noise − 60 s
+    /// taper to origin + Δkm / 2.5 + 60 s tail + 60 s taper for a shallow
+    /// focus (the surface waves' taper is the longer); the body waves alone
+    /// for a deep one; 160° inside the cap, which only a wider range than
+    /// the standard's reaches; nothing nearer than 2°.
+    #[test]
+    fn required_span_of_the_default_scales() {
+        let cfg = MagnitudeConfig::default();
+        let span = |deg: f64, tp: Option<f64>, depth: f64| {
+            required_span(&hypo(depth), deg, deg * geo::KM_PER_DEG, tp, &cfg)
+                .map(|(a, b)| (a - T0, b - T0))
+        };
+        let close = |got: Option<(f64, f64)>, want: (f64, f64)| {
+            let (a, b) = got.expect("a span");
+            assert!(
+                (a - want.0).abs() < 1e-6 && (b - want.1).abs() < 1e-6,
+                "{a} {b} vs {want:?}"
+            );
+        };
+        // 2°: Ms_BB alone (from 2°), P 30 s after the origin.
+        close(
+            span(2.0, Some(T0 + 30.0), 10.0),
+            (30.0 - 120.0, 2.0 * geo::KM_PER_DEG / 2.5 + 120.0),
+        );
+        // 30°: every scale; the surface waves start and end it.
+        close(
+            span(30.0, Some(T0 + 370.0), 10.0),
+            (370.0 - 120.0, 30.0 * geo::KM_PER_DEG / 2.5 + 120.0),
+        );
+        // Without a P time the surface waves count from the origin and the
+        // body waves are left out.
+        close(
+            span(30.0, None, 10.0),
+            (-120.0, 30.0 * geo::KM_PER_DEG / 2.5 + 120.0),
+        );
+        // 150°: the surface waves alone (the body waves end at 100°).
+        close(
+            span(150.0, Some(T0 + 1_150.0), 10.0),
+            (1_150.0 - 120.0, 150.0 * geo::KM_PER_DEG / 2.5 + 120.0),
+        );
+        // 160°: Δkm / 2.5 + 120 s is 7236 s, inside the cap.
+        const { assert!(160.0 * geo::KM_PER_DEG / 2.5 + 120.0 < SPAN_MAX_AFTER_ORIGIN_S) };
+        close(
+            span(160.0, Some(T0 + 1_200.0), 10.0),
+            (1_200.0 - 120.0, 160.0 * geo::KM_PER_DEG / 2.5 + 120.0),
+        );
+        // Ms_BB out to 180° (8126 s): capped.
+        let antipode = MagnitudeConfig {
+            ms_bb: Some(TeleConfig {
+                max_dist_deg: 180.0,
+                ..TeleConfig::default()
+            }),
+            ..MagnitudeConfig::default()
+        };
+        assert_eq!(
+            required_span(
+                &hypo(10.0),
+                180.0,
+                180.0 * geo::KM_PER_DEG,
+                Some(T0 + 1_300.0),
+                &antipode
+            ),
+            Some((T0 + 1_300.0 - 120.0, T0 + SPAN_MAX_AFTER_ORIGIN_S))
+        );
+        // A deep focus (no surface waves): mB_BB's 120 s window, 10 s taper.
+        close(span(30.0, Some(T0 + 370.0), 100.0), (300.0, 500.0));
+        // … and nothing without a P time.
+        assert_eq!(span(30.0, None, 100.0), None);
+        // Nearer than 2° or beyond 160°: no scale measures the station.
+        assert_eq!(span(1.99, Some(T0 + 29.0), 10.0), None);
+        assert_eq!(span(0.5, None, 10.0), None);
+        assert_eq!(span(161.0, Some(T0 + 1_200.0), 10.0), None);
+        assert_eq!(span(f64::NAN, None, 10.0), None);
+        // The scales switched off measure nothing; settings change the taper.
+        let body = MagnitudeConfig {
+            ms_20: None,
+            ms_bb: None,
+            mb: Some(TeleConfig {
+                taper_s: 30.0,
+                ..TeleConfig::default()
+            }),
+            ..MagnitudeConfig::default()
+        };
+        let h = hypo(10.0);
+        let km = 30.0 * geo::KM_PER_DEG;
+        assert_eq!(
+            required_span(&h, 30.0, km, Some(T0 + 370.0), &body),
+            Some((T0 + 370.0 - 90.0, T0 + 500.0))
+        );
+        assert_eq!(
+            required_span(&h, 10.0, km / 3.0, Some(T0 + 140.0), &body),
+            None
+        );
+        let none = MagnitudeConfig {
+            mb: None,
+            mb_bb: None,
+            ..body
+        };
+        assert_eq!(required_span(&h, 30.0, km, Some(T0 + 370.0), &none), None);
     }
 }

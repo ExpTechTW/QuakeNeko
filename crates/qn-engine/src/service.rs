@@ -267,6 +267,16 @@ struct Actor {
     /// near-now archive recheck does not take back a counted channel or hold
     /// the job.
     scope_settled: BTreeSet<Nslc>,
+    /// The record each scope vertical needs for the teleseismic magnitudes
+    /// beyond the scope window ([`qn_magnitude::required_span`]), set when a
+    /// magnitude job starts waiting. While it waits the store loads them
+    /// like a viewer's windows ([`analysis::MAGNITUDE_VIEWER`]); the job
+    /// reads them with the scope window.
+    magnitude_spans: BTreeMap<Nslc, (Epoch, Epoch)>,
+    /// The location's message (its global-model or 1-D fallback note) when
+    /// a desk location started the magnitude job itself: the job's
+    /// successful end shows it again instead of clearing the message.
+    magnitude_note: Option<MessageView>,
     last_progress_emit: Option<Instant>,
     progress_dirty: bool,
     last_stats_now: Option<Epoch>,
@@ -396,6 +406,8 @@ impl Actor {
             job_seq: 0,
             emitted_stage: None,
             scope_settled: BTreeSet::new(),
+            magnitude_spans: BTreeMap::new(),
+            magnitude_note: None,
             last_progress_emit: None,
             progress_dirty: false,
             last_stats_now: None,
