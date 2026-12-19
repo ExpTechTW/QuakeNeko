@@ -190,7 +190,8 @@ export function MapTip({
             >
               <StatusIcon level={tipHealth.level} />
               {t(`live.health.${tipHealth.level}`)}
-              {tipHealth.level === "ok" || tipHealth.level === "none" ? null : (
+              {tipHealth.status === "ready" ||
+              tipHealth.status === "no_data" ? null : (
                 <span className="text-muted-foreground">
                   {" · "}
                   {t(`wave.status_${tipHealth.status}`)}

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use qn_core::{
-    CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, PickSource,
-    Polarity, Station, StationId,
+    CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick,
+    PickSource, Polarity, Station, StationId,
 };
 use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeOutcome, MagnitudeQualifier};
 use serde::{Deserialize, Serialize};
@@ -1099,6 +1099,43 @@ impl EventSession {
             }
         }
         self.set_scope(Some(next))
+    }
+
+    /// Automatic picks read for event `target` alone (the distant
+    /// stations' P its origin predicts), in one undo step that does not
+    /// mark the event edited: each replaces the event's automatic pick of
+    /// its phase at its station, and is dropped where the event has a
+    /// manual one. Returns how many joined; none without such an event.
+    pub fn add_auto_picks(&mut self, target: &str, picks: Vec<Pick>) -> usize {
+        if self.ws.event(target).is_none() {
+            return 0;
+        }
+        self.change(false, |ws| {
+            let mut added = 0;
+            for pick in picks {
+                if !pick.time.is_finite() {
+                    continue;
+                }
+                let phase = pick.phase;
+                let sta = pick.nslc.station_id();
+                let same = |p: &WsPick| {
+                    p.event_id.as_deref() == Some(target)
+                        && p.pick.phase == phase
+                        && p.pick.nslc.station_id() == sta
+                };
+                if ws
+                    .picks()
+                    .iter()
+                    .any(|p| same(p) && p.pick.source == PickSource::Manual)
+                {
+                    continue;
+                }
+                ws.picks_mut().retain(|p| !same(p));
+                ws.add_pick(pick, Some(target.to_string()));
+                added += 1;
+            }
+            added
+        })
     }
 
     /// A manual pick for the current event (see [`Workspace::place`]).
@@ -2255,6 +2292,66 @@ mod tests {
         assert_eq!(scope.t0, 940.0);
         assert_eq!(scope.t1, 1_050.0);
         assert_eq!(scope.channels, vec![nslc("NACB")]);
+    }
+
+    /// Automatic picks read for an event join it in one undo step without
+    /// marking it edited: each replaces the event's automatic pick of its
+    /// phase at its station, a manual one stays and the new pick is
+    /// dropped; another event's picks are left alone, and an unknown event
+    /// takes none.
+    #[test]
+    fn auto_picks_for_an_event_replace_its_automatic_ones_only() {
+        let mut session = EventSession::default();
+        let target = session.current_id().to_string();
+        let auto = |sta: &str, phase: Phase, time: Epoch| Pick {
+            source: PickSource::Ml("auto".into()),
+            ..Pick::manual(nslc(sta), phase, time)
+        };
+        let manual = Pick::manual(nslc("MAN"), Phase::P, 100.0);
+        assert_eq!(
+            session.add_auto_picks(&target, vec![manual, auto("OLD", Phase::P, 90.0)]),
+            2
+        );
+        let before = session.workspace().picks().len();
+        let added = session.add_auto_picks(
+            &target,
+            vec![
+                auto("OLD", Phase::P, 95.0),
+                auto("MAN", Phase::P, 101.0),
+                auto("NEW", Phase::P, 120.0),
+                auto("NEW", Phase::S, f64::NAN),
+            ],
+        );
+        assert_eq!(added, 2);
+        let picks: Vec<(String, Epoch, bool)> = session
+            .event()
+            .picks
+            .iter()
+            .map(|p| {
+                (
+                    p.nslc.sta.to_string(),
+                    p.time,
+                    p.source == PickSource::Manual,
+                )
+            })
+            .collect();
+        assert_eq!(
+            picks,
+            [
+                ("MAN".to_string(), 100.0, true),
+                ("OLD".to_string(), 95.0, false),
+                ("NEW".to_string(), 120.0, false),
+            ]
+        );
+        assert_eq!(session.workspace().picks().len(), before + 1);
+        let current = session.workspace().current();
+        assert!(current.dirty && !current.edited);
+        assert!(session.undo());
+        assert_eq!(session.workspace().picks().len(), before);
+        assert_eq!(
+            session.add_auto_picks("nope", vec![auto("X", Phase::P, 1.0)]),
+            0
+        );
     }
 
     #[test]

@@ -302,12 +302,16 @@ shared its phase's hue and only the dash told it from a pick.
 ### Colours outside the tokens
 
 - Channel health, the 2 px bar left of each wave label: `CHANNEL_STATUS_META` in
-  `src/wave/rows.ts` maps the eight channel states to the status tokens, following the theme:
+  `src/wave/rows.ts` maps the channel states to the status tokens, following the theme:
   `ready` ok; `missing_response`, `low_sample_rate`, `no_location`, `incomplete_data`,
-  `missing_channels` warn; `anomaly` danger; `no_data` neutral. The state is said in words on the
-  label's second line (`wave.reason_*`: 無響應, 缺分量 …) with its level's icon; the tooltip lists
-  every issue. The monitor wall's station health (`src/shell/stationHealth.ts`) folds stations
-  with the same mapping and tokens. `incomplete_data` (有缺口) means missing samples: a seam of
+  `missing_channels` warn; `anomaly` danger; `no_data` and `vertical_only` neutral. The state is
+  said in words on the label's second line (`wave.reason_*`: 無響應, 缺分量, 僅垂直 …) with its
+  level's icon; the tooltip lists every issue. `vertical_only` is an instrument whose metadata
+  lists its vertical and no horizontal (the stations 加入全球測站 adds): nothing is missing, so
+  it is said last, after any real issue, without a warning; an instrument whose metadata lists
+  horizontals that are not held still warns `missing_channels`. The monitor wall's station
+  health (`src/shell/stationHealth.ts`) folds stations with the same mapping and tokens, but a
+  vertical-only station is ok there (neutral means no data on the wall). `incomplete_data` (有缺口) means missing samples: a seam of
   one sample interval or more. A clock tear (a timestamp step under one sample,
   `qn_core::STITCH_TOLERANCE_SAMPLES`) is not a gap: coverage, the gap count and the picker's
   input run across it.
@@ -537,9 +541,10 @@ a fetch already made, a catalogue row's time) waits in the desk's own store (`Re
     level in words as its label. A count filters the tree to its stations (groups open, as
     for a search); a second click clears. Each station row carries the same mark, its tooltip
     the level and the wave rows' state (`正常：正常（就緒）`, `注意：缺少響應`). The level folds the
-    wave rows' eight channel states (`evaluateChannelStatus`), judged per instrument with the
-    station taking its best one: `ready` ✓ `--ok`, `anomaly` ✕ `--danger`, `no_data` (none of
-    its channels live) – muted, any other state ⚠ `--warn` (`src/shell/stationHealth.ts`).
+    wave rows' channel states (`evaluateChannelStatus`), judged per instrument with the
+    station taking its best one: `ready` and `vertical_only` ✓ `--ok`, `anomaly` ✕ `--danger`,
+    `no_data` (none of its channels live) – muted, any other state ⚠ `--warn`
+    (`src/shell/stationHealth.ts`).
     Without a frame, coverage gaps and the sample rate are not judged here.
 - **地圖.** Toolbar: base (標準 地形 街道), 全部測站 and 事件 (fit), toggles 定位圓, 目錄地震 (live
   only), 測站代碼; a 圖例 legend. Station dots: green when used for the magnitude, accent when
@@ -731,8 +736,20 @@ unfolds it, and only the user folds it.
     those within 5 km of each other (the higher network, a regular code over an `X`
     test code), takes at most 30 spread over 12 azimuth bins
     (`crates/qn-engine/src/global_stations.rs`), fetches each one's teleseismic span and
-    response, adds those with data to the scope and computes the magnitudes, with the note
-    `已加入 n 個全球測站（a°–b°），方位涵蓋 k/12`. Nothing is picked or relocated. It is
+    response and adds those with data to the scope. Then the added stations are picked round
+    their AK135 P (`far_picking`, counted in stations; `crates/qn-engine/src/service/far_picks.rs`):
+    at least 1000 km away the guided onset picker (`qn_picker::guided`: a Maeda AIC onset on
+    the 0.5–2 Hz vertical within ±20 s of the predicted P, kept when its SNR is at least 4 and
+    it lies within 10 s of it; weight from the SNR, no polarity), nearer PhaseNet's strongest
+    P within 20 s; every predicted P first moved by the guided stations' common shift (the
+    median offset of their onsets read within ±45 s: the origin's own errors, its origin
+    time first, shift them all alike). The picks join the event directly as automatic picks pending review (not
+    through the associator, whose tables reach 900 km; a manual pick of the phase at the
+    station stays), the event is relocated (*4 定位*'s model last used, else the bundled
+    regional model of its origin, else the default; from its start, else its origin), then
+    the magnitudes are computed, with the note
+    `已加入 n 個全球測站（a°–b°），方位涵蓋 k/12；m 站讀到 P 波，已重新定位（model）`. Without any
+    onset nothing is relocated: the magnitudes alone, with `已加入 n 個全球測站…`. It is
     refused, with the reason as its tooltip, without an origin, while a job runs, without
     an FDSN station service (a desk of imported files and no FDSN source) and once every
     station listed is in the scope; after a location in a global table *4 定位* offers it
@@ -751,7 +768,15 @@ unfolds it, and only the user folds it.
     deadline (no spinner: nothing runs yet), then `定位中…` with a spinner only while the
     engine's locate job runs. Before the first location (first picks, auto-pick) the
     section shows the same, as `5 秒後自動定位`, where the location will be.
-    `重新定位` locates at once and ends the wait.
+    `重新定位` locates at once and ends the wait. When the picks include arrivals at least
+    1000 km from the start's epicentre (teleseismic P; `qn_pipeline::locate::far_picks`), the
+    location is global-style for every candidate: no HYPO71 distance taper (XNEAR/XFAR) and
+    no regional window, each arrival weighted by its pick alone; a regional model times the
+    stations within 1000 km and AK135 those beyond, in its locate and its misfit, so every
+    candidate scores the same picks (the 0.9× rules still decide), and the validity box and
+    the other regions' models are judged on the stations within 1000 km. The note names the
+    models: `以 X（1000 km 外用 AK135） 定位，含 n 筆 1000 km 外的到時…`, or the usual note when
+    another region's model or AK135 was kept. Without such picks nothing changes.
 - **Event lists** (`事件清單`, unnumbered, folding like a section, folded in a new manual
   window): at the foot of the column with their own scrolling (at most 40% of the window
   high), under the sections, which scroll together above. First the workspace's event list
@@ -841,7 +866,7 @@ SeisComP's data model:
   manual picks go to it, and Locate, magnitudes, Save and Export act on it.
 - Undo and redo snapshot the whole workspace: picks, events, current event.
 
-**Auto-pick** (`auto_pick{channels, t0, t1}`; PhaseNet is the only picker; the engine adds
+**Auto-pick** (`auto_pick{channels, t0, t1}`; PhaseNet picks the window, the guided onset picker the distant stations in step 7; the engine adds
 every component of each instrument). Stages: `loading`, `model`, `picking` (read heads), `associating`,
 `locating`, `magnitudes`.
 1. *Pick*: every pick the picker reports, any number per channel.
@@ -859,6 +884,12 @@ every component of each instrument). Stages: `loading`, `model`, `picking` (read
    Every accepted solution becomes a new event (not edited) with its picks and origin.
 5. *Magnitudes* for every new or relocated unedited event. `progress` counts events.
 6. Picks that no event took stay **unassociated**. Nothing is thrown away.
+7. *Distant stations*: when the current event then has an origin, its scope verticals at
+   least 1000 km from the epicentre are picked round their AK135 P by the guided onset
+   picker (`far_picking`, as 加入全球測站 picks them; their P may lie beyond the window, so
+   those records load first), the picks join the event as automatic picks, it is
+   relocated and its magnitudes computed: `n 個遠方測站讀到 P 波，已重新定位（model）`. Without
+   any onset the message stays the auto-pick's.
 
 Message: `3 個事件 · 41 筆已關聯 · 18 筆未關聯`.
 

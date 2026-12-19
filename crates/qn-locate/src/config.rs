@@ -58,6 +58,12 @@ pub struct LocateConfig {
     /// locate in a global model (`qn_pipeline::locate::locate_regional`,
     /// AK135 on the desk) turns it on.
     pub regional_window: bool,
+    /// The HYPO71 distance taper (`x_near`, `x_far`, `regional_window`).
+    /// Off, every arrival keeps its a-priori weight at any distance: a
+    /// location with teleseismic arrivals, where the far stations constrain
+    /// the epicentre (`qn_pipeline::locate::locate_desk` with arrivals
+    /// beyond 1000 km). Default on.
+    pub distance_taper: bool,
     /// How many of the nearest **arrivals** (not stations: a station with P
     /// and S counts twice, as in HypoGo) keep full distance weight. Default 6.
     pub near_stations: usize,
@@ -124,6 +130,7 @@ impl Default for LocateConfig {
             x_far: 150.0,
             far_factor: 0.0,
             regional_window: false,
+            distance_taper: true,
             near_stations: 6,
             max_dist_p: 0.0,
             max_dist_s: 0.0,
@@ -202,6 +209,7 @@ mod tests {
     fn defaults_are_gdms_eq() {
         let c = LocateConfig::default();
         assert_eq!((c.x_near, c.x_far, c.near_stations), (50.0, 150.0, 6));
+        assert!(c.distance_taper && !c.regional_window);
         assert_eq!(
             (c.gate_k, c.gate_min_p, c.gate_min_s, c.gate_rounds),
             (4.0, 1.0, 1.5, 4)

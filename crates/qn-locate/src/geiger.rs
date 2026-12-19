@@ -885,11 +885,17 @@ impl<'p, 'a> State<'p, 'a> {
 /// nearest arrivals and the next 50 km (the 2026-12-18 M 7.1 east of
 /// Hokkaido on JMA's stations: 12 of 50 picks used). A local network has a
 /// station within XFAR and is not affected either way.
+///
+/// Without [`LocateConfig::distance_taper`] both are infinite: every
+/// arrival keeps full distance weight.
 fn window(cfg: &LocateConfig, d: &mut [f64]) -> (f64, f64) {
     let mut xnear = cfg.x_near;
     let mut regional = false;
     if !d.is_empty() {
         d.sort_by(f64::total_cmp);
+        if !cfg.distance_taper {
+            return (f64::INFINITY, f64::INFINITY);
+        }
         let k = cfg.near_stations.min(d.len()).max(1) - 1;
         xnear = xnear.max(d[k]);
         regional = cfg.regional_window && d[0] > cfg.x_far;
@@ -1192,6 +1198,20 @@ mod tests {
         };
         let mut d = vec![200.0; 8];
         assert_eq!(window(&far, &mut d), (200.0, 800.0));
+    }
+
+    #[test]
+    fn without_the_taper_every_arrival_keeps_full_weight() {
+        let cfg = LocateConfig {
+            distance_taper: false,
+            regional_window: true,
+            ..LocateConfig::default()
+        };
+        let mut d = vec![9000.0, 170.0, 3000.0, 250.0];
+        let (xnear, xfar) = window(&cfg, &mut d);
+        assert_eq!((xnear, xfar), (f64::INFINITY, f64::INFINITY));
+        assert_eq!(d, [170.0, 250.0, 3000.0, 9000.0], "still sorted");
+        assert!(d.iter().all(|&km| distance_weight(km, xnear, xfar) == 1.0));
     }
 
     #[test]

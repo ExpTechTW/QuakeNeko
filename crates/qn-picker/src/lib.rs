@@ -1,5 +1,7 @@
 //! Automatic P/S picking for QuakeNeko: PhaseNet ETHZ (a neural network, via
-//! `tract-onnx`), with first-motion polarity and arrival SNR.
+//! `tract-onnx`), with first-motion polarity and arrival SNR, for local and
+//! regional stations; beyond 1000 km the guided onset picker ([`guided`]):
+//! an event's predicted P guides an AIC onset on the band-passed vertical.
 //!
 //! A port of the Go service `gdms-eq` (`internal/picker`, `internal/focal`),
 //! checked against it and against SeisBench/onnxruntime (see
@@ -21,6 +23,7 @@
 
 mod dsp;
 pub mod error;
+pub mod guided;
 pub mod input;
 pub mod phasenet;
 pub mod polarity;
@@ -29,6 +32,9 @@ pub mod stream;
 pub mod trigger;
 
 pub use error::{PickerError, Result};
+pub use guided::{
+    GuidedConfig, GuidedMiss, GuidedPick, common_shift, pick_guided, pick_guided_set,
+};
 pub use input::ThreeComponent;
 pub use phasenet::{Curves, PhaseNet, PhaseNetConfig, PhaseNetOutput, RunStats, Stacking};
 pub use polarity::{FirstMotion, FirstMotionStatus, first_motion, repick_aic};

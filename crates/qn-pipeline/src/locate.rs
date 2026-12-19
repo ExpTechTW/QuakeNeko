@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::autopick::StationCurves;
 use crate::error::{PipelineError, Result};
+use crate::magnitude::{MagnitudeTravelTimes, REGIONAL_TT_MAX_KM};
 use crate::models::{ModelChoice, ModelRegistry, Validity};
 use crate::stations::{SITE_ELEV_M, SITE_RADIUS_KM, Sites, StationIndex, receiver_of};
 
@@ -262,13 +263,24 @@ pub fn locate_regional(
     cfg: &LocateConfig,
     start: Option<Hypocenter>,
 ) -> Result<Origin> {
+    let obs = observations(&event.picks, stations);
+    locate_regional_obs(&obs, &obs, model, cfg, start)
+}
+
+/// [`locate_regional`] of `obs`, the grid-search start from `grid_obs`.
+fn locate_regional_obs(
+    obs: &[Observation],
+    grid_obs: &[Observation],
+    model: &dyn TravelTimeModel,
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+) -> Result<Origin> {
     let cfg = LocateConfig {
-        regional_window: true,
+        regional_window: cfg.distance_taper,
         ..cfg.clone()
     };
-    let obs = observations(&event.picks, stations);
-    let grid = regional_start(model, &obs);
-    let free = locate_from_starts(model, &obs, &cfg, start, grid)?;
+    let grid = regional_start(model, grid_obs);
+    let free = locate_from_starts(model, obs, &cfg, start, grid)?;
     if cfg.fixed_depth.is_some() || free.dmin_km <= REGIONAL_DEPTH_CONTROL_KM {
         return Ok(free);
     }
@@ -276,7 +288,71 @@ pub fn locate_regional(
         fixed_depth: Some(REGIONAL_FIXED_DEPTH_KM),
         ..cfg
     };
-    Ok(locate_from_starts(model, &obs, &held, start, grid).unwrap_or(free))
+    Ok(locate_from_starts(model, obs, &held, start, grid).unwrap_or(free))
+}
+
+/// Arrivals at least this far from the epicentre, km, make a review-desk
+/// location global-style ([`locate_desk`]): as far as a regional model
+/// times the magnitude windows ([`REGIONAL_TT_MAX_KM`]), and where the
+/// guided teleseismic picker takes over from PhaseNet
+/// (`qn_picker::guided::MIN_DISTANCE_KM`).
+pub const FAR_PICK_KM: f64 = REGIONAL_TT_MAX_KM;
+
+/// Whether `o` is a usable arrival: weighted, timed, its station placed.
+fn usable(o: &Observation) -> bool {
+    o.weight > 0.0 && o.time.is_finite() && o.receiver.lat.is_finite() && o.receiver.lon.is_finite()
+}
+
+/// Where [`far_picks`] measures from: the epicentre of `start`, or,
+/// without one, the station of the earliest usable P (where the locator
+/// starts).
+fn far_centre(obs: &[Observation], start: Option<&Hypocenter>) -> Option<(f64, f64)> {
+    start
+        .filter(|h| h.lat.is_finite() && h.lon.is_finite())
+        .map(|h| (h.lat, h.lon))
+        .or_else(|| {
+            obs.iter()
+                .filter(|o| usable(o) && o.phase == Phase::P)
+                .min_by(|a, b| a.time.total_cmp(&b.time))
+                .map(|o| (o.receiver.lat, o.receiver.lon))
+        })
+}
+
+/// Whether (`lat`, `lon`) lies at least [`FAR_PICK_KM`] from `centre`.
+fn is_far(centre: (f64, f64), lat: f64, lon: f64) -> bool {
+    qn_core::geo::distance_km(centre.0, centre.1, lat, lon) >= FAR_PICK_KM
+}
+
+/// How many usable arrivals of `obs` lie at least [`FAR_PICK_KM`] from the
+/// epicentre of `start`, or, without one, from the station of the earliest
+/// usable P (where the locator starts).
+pub fn far_picks(obs: &[Observation], start: Option<&Hypocenter>) -> usize {
+    let Some(centre) = far_centre(obs, start) else {
+        return 0;
+    };
+    obs.iter()
+        .filter(|o| usable(o) && is_far(centre, o.receiver.lat, o.receiver.lon))
+        .count()
+}
+
+/// [`picked_positions`] less the stations at least [`FAR_PICK_KM`] from
+/// where [`far_picks`] measures: the network a regional model's
+/// [`Validity`] is judged on. Teleseismic stations say nothing about which
+/// region the event lies in.
+pub fn regional_positions(
+    event: &Event,
+    stations: &StationIndex,
+    start: Option<&Hypocenter>,
+) -> Vec<(f64, f64)> {
+    let obs = observations(&event.picks, stations);
+    let positions = picked_positions(event, stations);
+    match far_centre(&obs, start) {
+        Some(centre) => positions
+            .into_iter()
+            .filter(|&(lat, lon)| !is_far(centre, lat, lon))
+            .collect(),
+        None => positions,
+    }
 }
 
 /// [`qn_locate::locate_detailed`] from `start` and, when there is one, from
@@ -443,6 +519,11 @@ pub struct DeskLocation {
     /// The global table's solution's [`pick_misfit`], s; `None` when that
     /// locate failed or was not tried.
     pub global_misfit: Option<f64>,
+    /// The weighted arrivals at least [`FAR_PICK_KM`] away ([`far_picks`]):
+    /// when some, the location was global-style ([`locate_desk`]) and a
+    /// regional solution's model was that model within [`FAR_PICK_KM`] and
+    /// the global table beyond.
+    pub far_picks: usize,
 }
 
 impl DeskLocation {
@@ -455,6 +536,7 @@ impl DeskLocation {
             chosen_misfit: None,
             other_misfits: Vec::new(),
             global_misfit: None,
+            far_picks: 0,
         }
     }
 
@@ -504,7 +586,7 @@ fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
 ///
 /// - the chosen model, with [`locate_with_model`] from `start` (as the
 ///   desk always has) — unless the event lies outside its validity
-///   ([`Validity::leaves`] over [`picked_positions`] and `start`; `None`:
+///   ([`Validity::leaves`] over [`regional_positions`] and `start`; `None`:
 ///   the model holds everywhere): a regional model is not applied where it
 ///   does not describe the Earth, however well it fits;
 /// - each model of another region ([`DeskModels::others`]), with
@@ -522,6 +604,17 @@ fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
 /// only when below [`GLOBAL_MISFIT_RATIO`] times its misfit (or there is
 /// none). When every locate fails, errors with the chosen model's error,
 /// or else the first other region's, or else the global table's.
+///
+/// With arrivals at least [`FAR_PICK_KM`] away ([`far_picks`]: teleseismic
+/// P, where the far stations constrain the epicentre) the location is
+/// global-style for every candidate: no HYPO71 distance taper
+/// ([`LocateConfig::distance_taper`] off, so no regional window either),
+/// each arrival weighted by its pick alone; each regional model times the
+/// stations within [`FAR_PICK_KM`] and the global table those beyond
+/// ([`MagnitudeTravelTimes`]), in its locate and in its misfit, so every
+/// candidate scores the same arrivals; the grid-search start reads the
+/// arrivals within [`FAR_PICK_KM`]. A regional solution keeps its regional
+/// model's name. Without such arrivals nothing changes.
 pub fn locate_desk(
     event: &Event,
     stations: &StationIndex,
@@ -530,29 +623,86 @@ pub fn locate_desk(
     start: Option<Hypocenter>,
 ) -> Result<DeskLocation> {
     let obs = observations(&event.picks, stations);
+    let far = far_picks(&obs, start.as_ref());
+    if far == 0 {
+        return locate_desk_with(event, stations, models, cfg, start, &obs, &obs, 0);
+    }
+    let centre = far_centre(&obs, start.as_ref());
+    let near: Vec<Observation> = obs
+        .iter()
+        .filter(|o| centre.is_some_and(|c| !is_far(c, o.receiver.lat, o.receiver.lon)))
+        .cloned()
+        .collect();
+    let cfg = LocateConfig {
+        distance_taper: false,
+        regional_window: false,
+        ..cfg.clone()
+    };
+    let chosen = MagnitudeTravelTimes::new(Some(models.chosen), Some(models.global), false);
+    let others: Vec<MagnitudeTravelTimes> = models
+        .others
+        .iter()
+        .map(|&m| MagnitudeTravelTimes::new(Some(m), Some(models.global), false))
+        .collect();
+    let other_refs: Vec<&dyn TravelTimeModel> =
+        others.iter().map(|m| m as &dyn TravelTimeModel).collect();
+    let mixed = DeskModels {
+        chosen: &chosen,
+        validity: models.validity,
+        others: &other_refs,
+        global: models.global,
+    };
+    let mut desk = locate_desk_with(event, stations, &mixed, &cfg, start, &obs, &near, far)?;
+    desk.origin.velocity_model = match desk.kept {
+        Kept::Chosen => models.chosen.name().to_string(),
+        Kept::Other(i) => models
+            .others
+            .get(i)
+            .map_or_else(String::new, |m| m.name().to_string()),
+        Kept::Global => models.global.name().to_string(),
+    };
+    Ok(desk)
+}
+
+/// [`locate_desk`] in `models` with `cfg`, `obs` the event's arrivals and
+/// `grid_obs` those the grid-search starts read; `far_picks` is recorded.
+#[allow(clippy::too_many_arguments)]
+fn locate_desk_with(
+    event: &Event,
+    stations: &StationIndex,
+    models: &DeskModels<'_>,
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+    obs: &[Observation],
+    grid_obs: &[Observation],
+    far_picks: usize,
+) -> Result<DeskLocation> {
     // A solution without a misfit (it cannot happen: a locate needs
     // weighted picks) loses to any scored one.
     let score = |model: &dyn TravelTimeModel, origin: &Result<Origin>| {
         origin
             .as_ref()
             .ok()
-            .map(|o| pick_misfit(model, &obs, &o.hypo).unwrap_or(f64::INFINITY))
+            .map(|o| pick_misfit(model, obs, &o.hypo).unwrap_or(f64::INFINITY))
     };
     let outside = models.validity.is_some_and(|v| {
         v.leaves(
-            &picked_positions(event, stations),
+            &regional_positions(event, stations, start.as_ref()),
             start.map(|h| (h.lat, h.lon)),
         )
     });
     let (chosen, others, global) = std::thread::scope(|scope| {
-        let global = scope.spawn(|| locate_regional(event, stations, models.global, cfg, start));
+        let global = scope.spawn(|| locate_regional_obs(obs, grid_obs, models.global, cfg, start));
         let others: Vec<_> = models
             .others
             .iter()
-            .map(|&model| scope.spawn(move || locate_regional(event, stations, model, cfg, start)))
+            .map(|&model| {
+                scope.spawn(move || locate_regional_obs(obs, grid_obs, model, cfg, start))
+            })
             .collect();
-        let chosen =
-            (!outside).then(|| locate_with_model(event, stations, models.chosen, cfg, start));
+        let chosen = (!outside).then(|| {
+            qn_locate::locate(models.chosen, obs, start, cfg).map_err(PipelineError::from)
+        });
         let others: Vec<Result<Origin>> = others.into_iter().map(joined).collect();
         (chosen, others, joined(global))
     });
@@ -594,6 +744,7 @@ pub fn locate_desk(
         chosen_misfit,
         other_misfits,
         global_misfit,
+        far_picks,
     })
 }
 
@@ -1740,6 +1891,95 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// GSN-like stations 25°–90° from Taiwan.
+    const TELESEISMIC: [(f64, f64); 8] = [
+        (-35.3, 149.1),
+        (64.9, -147.8),
+        (21.4, -158.0),
+        (51.7, 94.5),
+        (28.2, -177.4),
+        (-9.4, 147.2),
+        (13.6, 144.9),
+        (-7.9, 110.5),
+    ];
+
+    /// A Taiwan event with teleseismic P (AK135) beside Taiwan's picks
+    /// (TW-PS-H14's 1-D): the location is global-style. Every candidate
+    /// scores every pick — the chosen model within 1000 km and AK135
+    /// beyond, AK135 alone — the far P keep their weight (no distance
+    /// taper), Taiwan's box is judged on Taiwan's stations, and the chosen
+    /// model's solution is kept under its own name.
+    #[test]
+    fn teleseismic_picks_locate_global_style_on_the_same_picks() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table("ak135");
+        let (truth, idx, event) = taiwan_net(&chosen, &ak135, &TELESEISMIC);
+        let obs = observations(&event.picks, &idx);
+        assert_eq!(far_picks(&obs, None), TELESEISMIC.len());
+        assert_eq!(regional_positions(&event, &idx, None).len(), 16);
+        let cfg = LocateConfig::default();
+        let tw = taiwan_validity();
+        let d = locate_desk(&event, &idx, &desk(&chosen, Some(&tw), &ak135), &cfg, None).unwrap();
+        let (c, g) = (d.chosen_misfit.unwrap(), d.global_misfit.unwrap());
+        eprintln!(
+            "teleseismic: chosen {c:.3} s, AK135 {g:.3} s, {:?}",
+            d.origin.hypo
+        );
+        assert_eq!(d.far_picks, TELESEISMIC.len());
+        assert!(!d.outside && d.kept == Kept::Chosen, "{d:?}");
+        assert_eq!(d.origin.velocity_model, chosen.name());
+        assert!(off_km(&d.origin.hypo, &truth) < 2.0, "{:?}", d.origin.hypo);
+        // Both misfits over the same picks: the chosen one in the chosen
+        // model within 1000 km and AK135 beyond.
+        let mixed = MagnitudeTravelTimes::new(Some(&chosen), Some(&ak135), false);
+        assert_eq!(Some(c), pick_misfit(&mixed, &obs, &d.origin.hypo));
+        assert!(c < 0.2 && g > c, "{c} {g}");
+        // Every teleseismic P is used, with its pick's weight.
+        let far: Vec<&qn_core::Arrival> = d
+            .origin
+            .arrivals
+            .iter()
+            .filter(|a| a.nslc.net == "XF")
+            .collect();
+        assert_eq!(far.len(), TELESEISMIC.len());
+        assert!(far.iter().all(|a| a.used && a.weight > 0.0), "{far:?}");
+    }
+
+    /// Without teleseismic picks the location is what it was: the distant
+    /// stations at 250–760 km are not far, and the chosen model's own
+    /// locate is kept as before.
+    #[test]
+    fn without_teleseismic_picks_nothing_changes() {
+        let chosen = taiwan_h14();
+        let ak135 = global_table("ak135");
+        let far = [(26.08, 119.30), (24.34, 124.16), (18.40, 121.00)];
+        let (_, idx, event) = taiwan_net(&chosen, &ak135, &far);
+        let obs = observations(&event.picks, &idx);
+        assert_eq!(far_picks(&obs, None), 0);
+        assert_eq!(
+            regional_positions(&event, &idx, None),
+            picked_positions(&event, &idx)
+        );
+        let cfg = LocateConfig::default();
+        let d = locate_desk(&event, &idx, &desk(&chosen, None, &ak135), &cfg, None).unwrap();
+        assert_eq!(d.far_picks, 0);
+        if d.kept == Kept::Chosen {
+            let own = locate_with_model(&event, &idx, &chosen, &cfg, None).unwrap();
+            assert_eq!(d.origin, own);
+        } else {
+            let own = locate_regional(&event, &idx, &ak135, &cfg, None).unwrap();
+            assert_eq!(d.origin, own);
+        }
+        // A start 1000 km or more from a picked station makes it far.
+        let start = Hypocenter {
+            time: 1000.0,
+            lat: 33.0,
+            lon: 121.5,
+            depth_km: 10.0,
+        };
+        assert!(far_picks(&obs, Some(&start)) > 0);
     }
 
     /// Either locate failing leaves the other; both failing is the chosen

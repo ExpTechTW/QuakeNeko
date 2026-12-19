@@ -37,6 +37,7 @@ impl Actor {
 
     /// Ends the waiting or running job with `message`, and shows it.
     pub(super) fn fail(&mut self, message: MessageView) {
+        self.far = None;
         self.session.fail(message);
         self.emit_event();
     }

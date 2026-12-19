@@ -195,6 +195,7 @@ export function runningSection(pending: string | null): Section | null {
   switch (pending) {
     case "loading":
     case "picking":
+    case "far_picking":
       return "picks"
     case "locating":
       return "locate"
@@ -538,6 +539,7 @@ const EVENTS_KEYS = new Set(["event.no_such_event"])
 const PICK_KEYS = new Set([
   "event.auto_result",
   "event.auto_result_missing",
+  "event.far_picks_relocated",
   "event.no_earthquake",
   "event.no_earthquake_missing",
   "event.loading",
@@ -553,6 +555,7 @@ const PICK_KEYS = new Set([
 
 const LOCATE_KEYS = new Set([
   "event.fallback_1d",
+  "event.located_far",
   "event.global_model",
   "event.global_model_only",
   "event.global_model_outside",
@@ -570,6 +573,8 @@ const MAGNITUDE_KEYS = new Set([
   "event.locate_first",
   "event.global_stations_added",
   "event.global_stations_added_missing",
+  "event.global_stations_relocated",
+  "event.global_stations_relocated_missing",
   "event.global_stations_failed",
   "event.global_stations_fetch_failed",
   "event.global_stations_none",
@@ -633,8 +638,15 @@ export function isFailure(key: string): boolean {
   return FAILURE_KEYS.has(key)
 }
 
-/** The notes that name the models a locate used and passed over (`desk_note` in the engine). */
+/**
+ * The notes that name the models a locate used and passed over (`desk_note`
+ * in the engine), and the far picks' relocation notes.
+ */
 const MODEL_NOTE_KEYS = new Set([
+  "event.located_far",
+  "event.far_picks_relocated",
+  "event.global_stations_relocated",
+  "event.global_stations_relocated_missing",
   "event.global_model",
   "event.global_model_only",
   "event.global_model_outside",
@@ -644,12 +656,14 @@ const MODEL_NOTE_KEYS = new Set([
 ])
 
 /** The arguments of those notes that carry a model's catalogue name. */
-const MODEL_ARGS = ["model", "chosen_model", "regional"] as const
+const MODEL_ARGS = ["model", "chosen_model", "regional", "far_model"] as const
 
 /**
  * A message as text, or null when it has none. With the engine's catalogue
  * `models`, a note naming the models a locate used names them in the
- * page's language ([`localModelName`]).
+ * page's language ([`localModelName`]). A note whose regional solution
+ * timed the arrivals beyond 1000 km in the global table (`far_model`) names
+ * both as its `model` (`event.model_with_far`).
  */
 export function messageText(
   message: MessageView | null,
@@ -667,6 +681,15 @@ export function messageText(
       if (name !== undefined) {
         args[arg] = localModelName(name, models, t)
       }
+    }
+  }
+  if (MODEL_NOTE_KEYS.has(message.key) && args.far_model !== undefined) {
+    args = {
+      ...args,
+      model: fill(t("event.model_with_far"), {
+        model: args.model ?? "",
+        far_model: args.far_model,
+      }),
     }
   }
   const text = fill(t(message.key), args)

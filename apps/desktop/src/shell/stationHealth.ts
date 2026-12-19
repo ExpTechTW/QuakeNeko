@@ -11,13 +11,15 @@ import { instrumentsOf, stationId } from "./channels.ts"
 
 /**
  * Station health on the monitor wall's 測站 tab and on the map
- * (docs/UI_REDESIGN.md 3.1 and 4): the wave rows' nine channel states
+ * (docs/UI_REDESIGN.md 3.1 and 4): the wave rows' ten channel states
  * (`evaluateChannelStatus`), folded to the three status levels plus neutral
- * exactly as the wave labels fold them (`channelStatusLevel`), and drawn with
- * the same tokens (`STATUS_LEVEL_STYLE`): `ready` is ok (✓ `--ok`), `anomaly`
+ * as the wave labels fold them (`channelStatusLevel`), and drawn with the
+ * same tokens (`STATUS_LEVEL_STYLE`): `ready` is ok (✓ `--ok`), `anomaly`
  * danger (✕ `--danger`), `no_data` neutral (– `--muted-foreground`), every
  * other state warn (⚠ `--warn`), `teleseismic` (a healthy instrument
- * recording a distant earthquake) among them.
+ * recording a distant earthquake) among them. One state folds otherwise: a
+ * station whose best instrument is a vertical alone (`vertical_only`) is
+ * ok, a healthy station, where neutral here means no data.
  */
 export type HealthLevel = StatusLevel
 
@@ -30,7 +32,7 @@ export const HEALTH_LEVELS: readonly HealthLevel[] = [
 ]
 
 export function healthLevel(status: ChannelHealthStatus): HealthLevel {
-  return channelStatusLevel(status)
+  return status === "vertical_only" ? "ok" : channelStatusLevel(status)
 }
 
 /** What the live window knows about its stations besides their metadata. */

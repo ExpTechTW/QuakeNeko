@@ -17,6 +17,7 @@ mod clock;
 mod desk_spans;
 mod discovery;
 mod event_ops;
+mod far_picks;
 mod frames;
 mod global_stations;
 mod handle;
@@ -282,6 +283,12 @@ struct Actor {
     /// 加入全球測站: the request under way and the stations the station
     /// service last listed ([`global_stations::GlobalStations`]).
     global_stations: global_stations::GlobalStations,
+    /// The distant stations' P picked for the current event, its
+    /// relocation and magnitudes, step by step ([`far_picks::FarState`]).
+    far: Option<far_picks::FarState>,
+    /// The model the desk's 定位 last located in (its name and station
+    /// terms): the far picks relocate in it ([`Actor::chain_model`]).
+    last_locate: Option<(String, bool)>,
     /// The review desk's teleseismic spans its records lack, being fetched
     /// for a magnitude job, and those already asked for
     /// ([`desk_spans::DeskSpans`]).
@@ -422,6 +429,8 @@ impl Actor {
             magnitude_spans: BTreeMap::new(),
             magnitude_note: None,
             global_stations: global_stations::GlobalStations::default(),
+            far: None,
+            last_locate: None,
             desk_spans: desk_spans::DeskSpans::default(),
             last_progress_emit: None,
             progress_dirty: false,
@@ -795,6 +804,7 @@ impl Actor {
                 if self.refuse_if_busy() {
                     return;
                 }
+                self.last_locate = Some((model.clone(), station_terms));
                 self.start_locate(model, station_terms);
             }
             EngineCommand::ComputeMagnitudes => {
@@ -1136,6 +1146,7 @@ mod tests {
         source!("service/desk_spans.rs"),
         source!("service/discovery.rs"),
         source!("service/event_ops.rs"),
+        source!("service/far_picks.rs"),
         source!("service/frames.rs"),
         source!("service/global_stations.rs"),
         source!("service/handle.rs"),

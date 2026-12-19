@@ -16,6 +16,18 @@
 //! does) and prints the stations, their distance range and azimuth
 //! coverage, and mb / mB_BB from them.
 //!
+//! A third runs the desk's picker (PhaseNet, default settings, vertical
+//! alone with Z copied) on those stations round each one's AK135 P and
+//! prints how many get a P near it (on 2026-12-19: 5 of the 25 with data
+//! within ±5 s, none more within ±20 s; 7 with a P threshold of 0.3).
+//!
+//! A fourth checks the guided onset picker in the desk's place: the public
+//! stations within 1000 km (all west of the event) locate it alone, the 25
+//! global stations' P are read round that origin's AK135 P (shifted by
+//! their common shift) and the event is located again (on 2026-12-19:
+//! before 165 km from USGS, GAP 285°, 6 P; after 33 km, GAP 82°, 27 P with
+//! 21 global, depth held at 33 km both times).
+//!
 //! `#[ignore]`: it needs the network. Run with
 //! `cargo test -p qn-engine --test teleseismic_hokkaido -- --ignored --nocapture`.
 
@@ -353,5 +365,663 @@ fn print_scale(name: &str, result: Option<&TeleResult>) {
     }
     if !reasons.is_empty() {
         println!("  skipped: {reasons:?}");
+    }
+}
+
+/// Half the record read round each global station's AK135 P, s.
+const P_HALF_WINDOW_S: f64 = 60.0;
+
+/// PhaseNet on 加入全球測站's stations as the desk picks (the bundled
+/// model, its default settings, one instrument per station, a vertical
+/// alone with Z copied into the horizontals), over 60 s either side of
+/// each station's AK135 P for the USGS hypocentre: per station the
+/// strongest P probability and P pick within ±5 s and ±20 s of it.
+#[test]
+#[ignore = "needs the network: EarthScope FDSN station and dataselect"]
+fn hokkaido_m7_global_p_picks() {
+    use qn_picker::{PhaseNet, PhaseNetConfig};
+    use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
+    use qn_pipeline::grouping::{GroupConfig, group_traces};
+
+    let client = FdsnClient::new(EARTHSCOPE_FDSN);
+    let listed = client
+        .stations(&global_stations::station_query(&USGS))
+        .expect("station service");
+    let candidates = global_stations::candidates(&listed, &USGS);
+    let chosen = global_stations::select(&candidates, &BTreeSet::new());
+    let registry =
+        ModelRegistry::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime"));
+    let choice = ModelChoice::new(BundledModel::with_role(Role::Default));
+    let global = registry
+        .resolve_global(&choice, BundledModel::with_role(Role::DeskGlobal))
+        .expect("AK135");
+    let src = TtSource {
+        lat: USGS.lat,
+        lon: USGS.lon,
+        depth_km: USGS.depth_km,
+    };
+    let mut theory = std::collections::BTreeMap::new();
+    let requests: Vec<DataRequest> = chosen
+        .iter()
+        .filter_map(|c| {
+            let s = &c.station;
+            let rcv = TtReceiver {
+                id: s.id.to_string(),
+                lat: s.lat,
+                lon: s.lon,
+                elev_km: s.elev_km(),
+            };
+            let tp = USGS.time + global.travel_time(Phase::P, &src, &rcv)?.time;
+            theory.insert(c.nslc.station_id(), (tp, c.distance_deg, c.nslc.clone()));
+            Some(DataRequest::from_nslc(
+                &c.nslc,
+                tp - P_HALF_WINDOW_S,
+                tp + P_HALF_WINDOW_S,
+            ))
+        })
+        .collect();
+    let traces = client.dataselect(&requests).expect("dataselect");
+    let picker = PhaseNet::from_onnx_bytes(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/models/phasenet_ethz_100hz.onnx"),
+        )
+        .expect("model"),
+        PhaseNetConfig::default(),
+    )
+    .expect("PhaseNet");
+    let instruments = group_traces(&traces, None, &GroupConfig::default()).expect("grouping");
+    let picked = auto_pick(
+        &picker,
+        &instruments,
+        &AutoPickConfig {
+            keep_curves: true,
+            ..AutoPickConfig::default()
+        },
+    );
+    println!(
+        "{} chosen, {} with an AK135 P, {} instruments with data",
+        chosen.len(),
+        theory.len(),
+        instruments.len()
+    );
+    let (mut pick5, mut pick20, mut prob5, mut prob20) = (0, 0, 0, 0);
+    let mut residuals = Vec::new();
+    let mut peaks = Vec::new();
+    for (id, (tp, deg, nslc)) in &theory {
+        let Some(station) = picked.stations.iter().find(|s| &s.station == id) else {
+            println!("  {nslc:<16} Δ {deg:6.2}°  no data");
+            continue;
+        };
+        let peak = |half: f64| {
+            station.curves.as_ref().and_then(|c| {
+                (0..c.curves.len())
+                    .filter(|&i| (c.curves.time_at(i) - tp).abs() <= half)
+                    .filter(|&i| c.curves.p[i].is_finite())
+                    .max_by(|&a, &b| c.curves.p[a].total_cmp(&c.curves.p[b]))
+                    .map(|i| (c.curves.p[i], c.curves.time_at(i) - tp))
+            })
+        };
+        let best_pick = |half: f64| {
+            station
+                .picks
+                .iter()
+                .filter(|p| p.phase == Phase::P && (p.time - tp).abs() <= half)
+                .max_by(|a, b| {
+                    a.probability
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.probability.unwrap_or(0.0))
+                })
+        };
+        let (p5, p20) = (peak(5.0), peak(20.0));
+        if p5.is_some_and(|(p, _)| p >= 0.5) {
+            prob5 += 1;
+        }
+        if p20.is_some_and(|(p, _)| p >= 0.5) {
+            prob20 += 1;
+        }
+        if let Some((p, _)) = p20 {
+            peaks.push(p);
+        }
+        if best_pick(5.0).is_some() {
+            pick5 += 1;
+        }
+        let pick = best_pick(20.0);
+        if let Some(p) = pick {
+            pick20 += 1;
+            residuals.push(p.time - tp);
+        }
+        let all_p: Vec<String> = station
+            .picks
+            .iter()
+            .filter(|p| p.phase == Phase::P)
+            .map(|p| {
+                format!(
+                    "{:+.1}s p{:.2} snr{:.1} w{}",
+                    p.time - tp,
+                    p.probability.unwrap_or(f32::NAN),
+                    p.snr.unwrap_or(f32::NAN),
+                    p.weight
+                )
+            })
+            .collect();
+        println!(
+            "  {:<16} Δ {deg:6.2}°  peak±5 {}  peak±20 {}  P picks [{}]{}",
+            nslc.to_string(),
+            p5.map_or("-".into(), |(p, dt)| format!("{p:.2}@{dt:+.1}s")),
+            p20.map_or("-".into(), |(p, dt)| format!("{p:.2}@{dt:+.1}s")),
+            all_p.join(", "),
+            station
+                .error
+                .as_deref()
+                .map_or(String::new(), |e| format!("  error: {e}"))
+        );
+    }
+    peaks.sort_by(f32::total_cmp);
+    residuals.sort_by(f64::total_cmp);
+    let q = |v: &[f32], f: f64| {
+        v.get(((v.len() as f64 - 1.0) * f).round() as usize)
+            .copied()
+    };
+    println!(
+        "P picks within ±5 s: {pick5}, within ±20 s: {pick20} of {}; curve peak ≥ 0.5 within ±5 s: {prob5}, ±20 s: {prob20}",
+        theory.len()
+    );
+    println!(
+        "peak P probability within ±20 s: min {:?} q25 {:?} median {:?} q75 {:?} max {:?}",
+        q(&peaks, 0.0),
+        q(&peaks, 0.25),
+        q(&peaks, 0.5),
+        q(&peaks, 0.75),
+        q(&peaks, 1.0)
+    );
+    println!("pick − AK135 P residuals within ±20 s: {residuals:.1?}");
+
+    // The same records under other settings, for comparison only: no
+    // high-pass (how SeisBench runs the model), and a lower P threshold.
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models/phasenet_ethz_100hz.onnx"),
+    )
+    .expect("model");
+    for (label, config) in [
+        (
+            "no high-pass",
+            PhaseNetConfig {
+                high_pass_hz: 0.0,
+                ..PhaseNetConfig::default()
+            },
+        ),
+        (
+            "P threshold 0.3",
+            PhaseNetConfig {
+                p_threshold: 0.3,
+                ..PhaseNetConfig::default()
+            },
+        ),
+        (
+            "no high-pass, P threshold 0.3",
+            PhaseNetConfig {
+                high_pass_hz: 0.0,
+                p_threshold: 0.3,
+                ..PhaseNetConfig::default()
+            },
+        ),
+    ] {
+        let picker = PhaseNet::from_onnx_bytes(&bytes, config).expect("PhaseNet");
+        let picked = auto_pick(&picker, &instruments, &AutoPickConfig::default());
+        let mut within = (0, 0);
+        let mut res = Vec::new();
+        for (id, (tp, _, _)) in &theory {
+            let Some(station) = picked.stations.iter().find(|s| &s.station == id) else {
+                continue;
+            };
+            let near = |half: f64| {
+                station
+                    .picks
+                    .iter()
+                    .filter(|p| p.phase == Phase::P && (p.time - tp).abs() <= half)
+                    .max_by(|a, b| {
+                        a.probability
+                            .unwrap_or(0.0)
+                            .total_cmp(&b.probability.unwrap_or(0.0))
+                    })
+                    .map(|p| p.time - tp)
+            };
+            if near(5.0).is_some() {
+                within.0 += 1;
+            }
+            if let Some(dt) = near(20.0) {
+                within.1 += 1;
+                res.push(dt);
+            }
+        }
+        res.sort_by(f64::total_cmp);
+        println!(
+            "{label}: P picks within ±5 s: {}, ±20 s: {}; residuals {res:.1?}",
+            within.0, within.1
+        );
+    }
+}
+
+/// The guided onset picker ([`qn_picker::guided`]) on the same stations as
+/// [`hokkaido_m7_global_p_picks`], in two bands, beside PhaseNet's picks;
+/// and on noise alone (a predicted time 150 s before P) for the SNR a
+/// pick on nothing reaches.
+#[test]
+#[ignore = "needs the network: EarthScope FDSN station and dataselect"]
+fn hokkaido_m7_guided_p_picks() {
+    use qn_picker::{GuidedConfig, GuidedMiss, PhaseNet, PhaseNetConfig, pick_guided};
+    use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
+    use qn_pipeline::grouping::{GroupConfig, group_traces};
+
+    let client = FdsnClient::new(EARTHSCOPE_FDSN);
+    let listed = client
+        .stations(&global_stations::station_query(&USGS))
+        .expect("station service");
+    let candidates = global_stations::candidates(&listed, &USGS);
+    let chosen = global_stations::select(&candidates, &BTreeSet::new());
+    let registry =
+        ModelRegistry::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime"));
+    let choice = ModelChoice::new(BundledModel::with_role(Role::Default));
+    let global = registry
+        .resolve_global(&choice, BundledModel::with_role(Role::DeskGlobal))
+        .expect("AK135");
+    let src = TtSource {
+        lat: USGS.lat,
+        lon: USGS.lon,
+        depth_km: USGS.depth_km,
+    };
+    let mut theory = Vec::new();
+    let requests: Vec<DataRequest> = chosen
+        .iter()
+        .filter_map(|c| {
+            let s = &c.station;
+            let rcv = TtReceiver {
+                id: s.id.to_string(),
+                lat: s.lat,
+                lon: s.lon,
+                elev_km: s.elev_km(),
+            };
+            let tp = USGS.time + global.travel_time(Phase::P, &src, &rcv)?.time;
+            theory.push((c.nslc.clone(), tp, c.distance_deg));
+            Some(DataRequest::from_nslc(&c.nslc, tp - 240.0, tp + 60.0))
+        })
+        .collect();
+    let traces = client.dataselect(&requests).expect("dataselect");
+    // PhaseNet as the desk runs it, over P ± 60 s.
+    let near: Vec<qn_core::Trace> = theory
+        .iter()
+        .flat_map(|(nslc, tp, _)| {
+            traces
+                .iter()
+                .filter(|t| &t.nslc == nslc)
+                .filter_map(|t| t.slice(tp - 60.0, tp + 60.0))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let picker = PhaseNet::from_onnx_bytes(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/models/phasenet_ethz_100hz.onnx"),
+        )
+        .expect("model"),
+        PhaseNetConfig::default(),
+    )
+    .expect("PhaseNet");
+    let instruments = group_traces(&near, None, &GroupConfig::default()).expect("grouping");
+    let phasenet = auto_pick(&picker, &instruments, &AutoPickConfig::default());
+
+    let open = GuidedConfig {
+        min_snr: 0.0,
+        ..GuidedConfig::default()
+    };
+    for band in [(0.7, 2.0), (0.5, 2.0)] {
+        let cfg = GuidedConfig {
+            band_hz: band,
+            ..open.clone()
+        };
+        println!("band {:.1}–{:.1} Hz:", band.0, band.1);
+        let mut found = Vec::new();
+        let mut noise_snr = Vec::new();
+        let mut with_data = 0;
+        for (nslc, tp, deg) in &theory {
+            let Some(z) = traces
+                .iter()
+                .filter(|t| &t.nslc == nslc)
+                .max_by_key(|t| t.data.len())
+            else {
+                continue;
+            };
+            with_data += 1;
+            let pn = phasenet
+                .picks
+                .iter()
+                .find(|p| &p.nslc == nslc && p.phase == Phase::P && (p.time - tp).abs() <= 20.0)
+                .map(|p| p.time - tp);
+            let got = pick_guided(z, *tp, &cfg);
+            let text = match got {
+                Ok(p) => {
+                    found.push((p.time - tp, p.snr, pn.map(|t| p.time - tp - t)));
+                    format!("{:+6.2}s snr {:6.1} w{}", p.time - tp, p.snr, p.weight)
+                }
+                Err(GuidedMiss::OffTime { time, snr }) => {
+                    format!("off time {:+.1}s snr {snr:.1}", time - tp)
+                }
+                Err(miss) => format!("{miss:?}"),
+            };
+            match pick_guided(z, tp - 150.0, &cfg) {
+                Ok(p) => noise_snr.push(p.snr),
+                Err(GuidedMiss::OffTime { snr, .. } | GuidedMiss::LowSnr { snr, .. }) => {
+                    noise_snr.push(snr);
+                }
+                Err(_) => noise_snr.push(0.0),
+            }
+            println!(
+                "  {:<16} Δ {deg:6.2}°  {text}  PhaseNet {}",
+                nslc.to_string(),
+                pn.map_or("-".into(), |t| format!("{t:+.2}s"))
+            );
+        }
+        noise_snr.sort_by(f64::total_cmp);
+        let mut snrs: Vec<f64> = found.iter().map(|f| f.1).collect();
+        snrs.sort_by(f64::total_cmp);
+        let within = |half: f64, min: f64| {
+            found
+                .iter()
+                .filter(|f| f.0.abs() <= half && f.1 >= min)
+                .count()
+        };
+        for min in [0.0, 2.0, 3.0, 4.0, 5.0, 8.0] {
+            println!(
+                "  SNR ≥ {min}: within ±5 s {} / ±10 s {} of {with_data}",
+                within(5.0, min),
+                within(10.0, min)
+            );
+        }
+        let diffs: Vec<String> = found
+            .iter()
+            .filter_map(|f| f.2.map(|d| format!("{d:+.2}")))
+            .collect();
+        println!("  guided − PhaseNet: [{}]", diffs.join(", "));
+        println!("  SNR on noise alone: {noise_snr:.1?}");
+        println!("  SNR of the picks: {snrs:.1?}");
+    }
+}
+
+/// The public stations within 1000 km of the event (JMA's JP stations,
+/// II.ERM, IU.YSS on EarthScope; all west and north-west of it, as the
+/// user's Japanese network is) are read for 4 min from the origin.
+const NEAR_RECORD_S: (f64, f64) = (-30.0, 240.0);
+
+/// 加入全球測站 on the event as the desk runs it, before and after: the
+/// public stations within 1000 km (PhaseNet over their three components,
+/// each station's P and S nearest the AK135 times from a start origin)
+/// locate it first, as a network to its west alone does; then the 25
+/// global stations' P, read by the guided onset picker round the AK135 P
+/// of that first origin, join, and the event is located again from it.
+/// Both locations go through `locate_desk` with the desk's models (the
+/// catalogue's default, the other regions' models whose validity holds
+/// the stations within 1000 km, AK135). Prints, for each, the distance
+/// from the USGS epicentre, depth, GAP, RMS, picks used and the model.
+#[test]
+#[ignore = "needs the network: EarthScope FDSN station and dataselect"]
+fn hokkaido_m7_relocates_with_the_global_stations() {
+    use qn_core::pick::DEFAULT_WEIGHT_BOUNDS;
+    use qn_core::{Pick, PickSource, Station, Trace};
+    use qn_locate::LocateConfig;
+    use qn_picker::{
+        GuidedConfig, GuidedPick, PhaseNet, PhaseNetConfig, pick_guided, pick_guided_set,
+    };
+    use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
+    use qn_pipeline::grouping::{GroupConfig, group_traces};
+    use qn_pipeline::locate::{DeskLocation, DeskModels, locate_desk, regional_positions};
+    use qn_pipeline::stations::StationIndex;
+
+    let client = FdsnClient::new(EARTHSCOPE_FDSN);
+    let registry =
+        ModelRegistry::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime"));
+    let choice = ModelChoice::new(BundledModel::with_role(Role::Default));
+    let chosen_model = registry.resolve(&choice).expect("the default model");
+    let global = registry
+        .resolve_global(&choice, BundledModel::with_role(Role::DeskGlobal))
+        .expect("AK135");
+    let arrival = |hypo: &Hypocenter, phase: Phase, s: &Station| {
+        let src = TtSource {
+            lat: hypo.lat,
+            lon: hypo.lon,
+            depth_km: hypo.depth_km,
+        };
+        let rcv = TtReceiver {
+            id: s.id.to_string(),
+            lat: s.lat,
+            lon: s.lon,
+            elev_km: s.elev_km(),
+        };
+        global
+            .travel_time(phase, &src, &rcv)
+            .map(|t| hypo.time + t.time)
+    };
+    // Where a network to the west alone would start: 0.5° west of the
+    // USGS epicentre, 33 km deep, 3 s late.
+    let start = Hypocenter {
+        time: USGS.time + 3.0,
+        lat: USGS.lat,
+        lon: USGS.lon - 0.5,
+        depth_km: 33.0,
+    };
+
+    // The near stations: three components, PhaseNet as the desk runs it.
+    let near_stations: Vec<Station> = client
+        .stations(&StationQuery {
+            network: Some("II,IU,JP,G,PS".into()),
+            channel: Some("BH?".into()),
+            start: Some(USGS.time),
+            end: Some(USGS.time),
+            area: Some(Area::Circle {
+                lat: USGS.lat,
+                lon: USGS.lon,
+                min_radius: 0.0,
+                max_radius: 1000.0 / geo::KM_PER_DEG,
+            }),
+            ..StationQuery::default()
+        })
+        .expect("station service")
+        .into_iter()
+        .filter(|s| geo::distance_km(USGS.lat, USGS.lon, s.lat, s.lon) < 1000.0)
+        .collect();
+    let requests: Vec<DataRequest> = near_stations
+        .iter()
+        .flat_map(|s| {
+            let first_loc = s
+                .channels
+                .first()
+                .map(|c| c.loc.clone())
+                .unwrap_or_default();
+            s.channels
+                .iter()
+                .filter(move |c| c.loc == first_loc)
+                .map(move |c| {
+                    DataRequest::from_nslc(
+                        &qn_core::Nslc::new(&s.id.net, &s.id.sta, &c.loc, &c.cha),
+                        USGS.time + NEAR_RECORD_S.0,
+                        USGS.time + NEAR_RECORD_S.1,
+                    )
+                })
+        })
+        .collect();
+    let near_traces = client.dataselect(&requests).expect("dataselect");
+    let picker = PhaseNet::from_onnx_bytes(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/models/phasenet_ethz_100hz.onnx"),
+        )
+        .expect("model"),
+        PhaseNetConfig::default(),
+    )
+    .expect("PhaseNet");
+    let instruments = group_traces(&near_traces, None, &GroupConfig::default()).expect("grouping");
+    let phasenet = auto_pick(&picker, &instruments, &AutoPickConfig::default());
+    let mut near_picks: Vec<Pick> = Vec::new();
+    for s in &near_stations {
+        for phase in [Phase::P, Phase::S] {
+            let Some(t) = arrival(&start, phase, s) else {
+                continue;
+            };
+            if let Some(best) = phasenet
+                .picks
+                .iter()
+                .filter(|p| p.nslc.station_id() == s.id && p.phase == phase)
+                .filter(|p| (p.time - t).abs() <= 15.0)
+                .max_by(|a, b| {
+                    a.probability
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.probability.unwrap_or(0.0))
+                })
+            {
+                near_picks.push(best.clone());
+            }
+        }
+    }
+    println!(
+        "near: {} stations within 1000 km, {} P and {} S read",
+        near_stations.len(),
+        near_picks.iter().filter(|p| p.phase == Phase::P).count(),
+        near_picks.iter().filter(|p| p.phase == Phase::S).count()
+    );
+
+    let listed = client
+        .stations(&global_stations::station_query(&USGS))
+        .expect("station service");
+    let candidates = global_stations::candidates(&listed, &USGS);
+    let chosen = global_stations::select(&candidates, &BTreeSet::new());
+    let mut stations: Vec<Station> = near_stations.clone();
+    stations.extend(chosen.iter().map(|c| c.station.clone()));
+    let index = StationIndex::new(stations);
+
+    let locate = |picks: &[Pick], start: Option<Hypocenter>| -> Option<DeskLocation> {
+        let event = Event {
+            picks: picks.to_vec(),
+            ..Event::default()
+        };
+        let positions = regional_positions(&event, &index, start.as_ref());
+        let others =
+            registry.resolve_other_regions(&choice, &positions, start.map(|h| (h.lat, h.lon)));
+        let others: Vec<&dyn TravelTimeModel> =
+            others.iter().map(|m| m as &dyn TravelTimeModel).collect();
+        let desk = locate_desk(
+            &event,
+            &index,
+            &DeskModels {
+                chosen: &chosen_model,
+                validity: chosen_model.validity.as_ref(),
+                others: &others,
+                global: &global,
+            },
+            &LocateConfig::default(),
+            start,
+        );
+        match desk {
+            Ok(desk) => Some(desk),
+            Err(err) => {
+                println!("  no location: {err}");
+                None
+            }
+        }
+    };
+    let report = |name: &str, desk: &DeskLocation| {
+        let o = &desk.origin;
+        let used = o.arrivals.iter().filter(|a| a.used && a.weight > 0.0);
+        let (p, s) = used.fold((0, 0), |(p, s), a| match a.phase {
+            Some(Phase::S) => (p, s + 1),
+            _ => (p + 1, s),
+        });
+        println!(
+            "{name}: {:.4}N {:.4}E, {:.1} km from USGS, depth {:.1} km{}, origin {:+.2} s, \
+             GAP {:.0}°, RMS {:.2} s, quality {}, {p} P / {s} S used, model {} (kept {:?}, \
+             far picks {}), misfits chosen {:?} others {:?} global {:?}",
+            o.hypo.lat,
+            o.hypo.lon,
+            geo::distance_km(USGS.lat, USGS.lon, o.hypo.lat, o.hypo.lon),
+            o.hypo.depth_km,
+            if o.depth_fixed { " (fixed)" } else { "" },
+            o.hypo.time - USGS.time,
+            o.gap_deg,
+            o.rms,
+            o.quality,
+            o.velocity_model,
+            desk.kept,
+            desk.far_picks,
+            desk.chosen_misfit,
+            desk.other_misfits,
+            desk.global_misfit,
+        );
+    };
+
+    for (label, from) in [("from the start", Some(start)), ("without a start", None)] {
+        println!("--- {label}");
+        let Some(before) = locate(&near_picks, from) else {
+            continue;
+        };
+        report("before", &before);
+        // The guided picker round each global station's AK135 P from the
+        // first origin, as the desk predicts it.
+        let first = before.origin.hypo;
+        let cfg = GuidedConfig::default();
+        let wanted: Vec<DataRequest> = chosen
+            .iter()
+            .filter_map(|c| {
+                let tp = arrival(&first, Phase::P, &c.station)?;
+                let (t0, t1) = cfg.set_span(tp);
+                Some(DataRequest::from_nslc(&c.nslc, t0 - 5.0, t1 + 5.0))
+            })
+            .collect();
+        let far_traces = client.dataselect(&wanted).expect("dataselect");
+        let held: Vec<(&global_stations::Candidate, &Trace, f64)> = chosen
+            .iter()
+            .filter_map(|c| {
+                let tp = arrival(&first, Phase::P, &c.station)?;
+                let z = far_traces
+                    .iter()
+                    .filter(|t: &&Trace| t.nslc == c.nslc)
+                    .max_by_key(|t| t.data.len())?;
+                Some((c, z, tp))
+            })
+            .collect();
+        let set: Vec<(&Trace, f64)> = held.iter().map(|&(_, z, tp)| (z, tp)).collect();
+        let alone = set
+            .iter()
+            .filter(|&&(z, tp)| pick_guided(z, tp, &cfg).is_ok())
+            .count();
+        let (shift, found) = pick_guided_set(&set, &cfg);
+        println!(
+            "  {alone} of {} held read a P round the first origin's AK135 P; shifted by \
+             {shift:+.1?} s, {}",
+            set.len(),
+            found.iter().filter(|f| f.is_ok()).count()
+        );
+        let mut picks = near_picks.clone();
+        let mut read = 0;
+        for (&(c, _, _), found) in held.iter().zip(found) {
+            if let Ok(found) = found {
+                read += 1;
+                picks.push(Pick {
+                    nslc: c.nslc.clone(),
+                    phase: Phase::P,
+                    time: found.time,
+                    uncertainty: DEFAULT_WEIGHT_BOUNDS[usize::from(found.weight.min(3))],
+                    weight: found.weight,
+                    polarity: GuidedPick::POLARITY,
+                    onset: GuidedPick::ONSET,
+                    source: PickSource::Ml(PhaseNet::MODEL_NAME.into()),
+                    probability: None,
+                    snr: Some(found.snr as f32),
+                });
+            }
+        }
+        println!("  {read} of {} global stations read a P", chosen.len());
+        let again = from.or(Some(first));
+        if let Some(after) = locate(&picks, again) {
+            report("after", &after);
+        }
     }
 }

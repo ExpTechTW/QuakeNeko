@@ -128,6 +128,7 @@ it("maps the pending job to its section", () => {
   expect(runningSection(null)).toBeNull()
   expect(runningSection("loading")).toBe("picks")
   expect(runningSection("picking")).toBe("picks")
+  expect(runningSection("far_picking")).toBe("picks")
   expect(runningSection("locating")).toBe("locate")
   expect(runningSection("magnitudes")).toBe("magnitude")
   expect(runningSection("model")).toBeNull()
@@ -1100,6 +1101,72 @@ describe("the note when the engine used another model", () => {
         expect(text, `${locale} ${message.key}`).not.toMatch(/[{}]/)
         expect(text).toContain(message.args.model)
         expect(text).toContain(message.args.misfit)
+      }
+    }
+  })
+
+  it("names the global table that timed the distant arrivals beside a regional model", () => {
+    const en = (key: string) => translate("en", key)
+    const tw = (key: string) => translate("zh-TW", key)
+    const far = note("event.located_far", {
+      model: "JMA2001",
+      far_model: "AK135",
+      far: "8",
+      misfit: "0.64",
+      chosen_model: "JMA2001",
+    })
+    expect(messageText(far, en)).toBe(
+      "Located in JMA2001 (beyond 1000 km: AK135) with 8 arrivals beyond 1000 km, each weighted by its pick alone (misfit 0.64 s)"
+    )
+    expect(messageText(far, tw, models)).toBe(
+      "以 JMA2001（1000 km 外用 AK135） 定位，含 8 筆 1000 km 外的到時，權重只看挑選品質（誤差 0.64 s）"
+    )
+    expect(messagePlace("event.located_far", "picks")).toBe("locate")
+    // The far picks' relocation notes, the global table alone when it was
+    // kept.
+    const added = note("event.global_stations_relocated_missing", {
+      count: "25",
+      min: "26",
+      max: "88",
+      bins: "12",
+      of: "12",
+      missing: "5",
+      picked: "25",
+      model: "Taiwan H14 1-D + station terms",
+      far_model: "AK135",
+    })
+    expect(messageText(added, tw, models)).toBe(
+      "已加入 25 個全球測站（26°–88°），方位涵蓋 12/12；5 站沒有資料；25 站讀到 P 波，已重新定位（台灣 H14 1-D + 測站校正（1000 km 外用 AK135））"
+    )
+    expect(messagePlace(added.key, "picks")).toBe("magnitude")
+    const auto = note("event.far_picks_relocated", {
+      picked: "3",
+      model: "AK135",
+    })
+    expect(messageText(auto, en)).toBe(
+      "3 distant stations read a P; relocated in AK135"
+    )
+    expect(messagePlace(auto.key, "locate")).toBe("picks")
+    for (const locale of ["zh-TW", "zh-CN", "en", "ja"] as const) {
+      for (const message of [
+        far,
+        added,
+        auto,
+        note("event.global_stations_relocated", {
+          ...added.args,
+          far_model: undefined as unknown as string,
+        }),
+      ]) {
+        const args = Object.fromEntries(
+          Object.entries(message.args).filter(([, v]) => v !== undefined)
+        )
+        const text = messageText(
+          { key: message.key, args },
+          (key) => translate(locale, key),
+          models
+        )
+        expect(text, `${locale} ${message.key}`).not.toMatch(/[{}]/)
+        expect(text).toContain(args.picked ?? args.far)
       }
     }
   })

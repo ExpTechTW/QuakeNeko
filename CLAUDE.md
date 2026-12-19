@@ -17,7 +17,7 @@ React frontend (`apps/desktop`).
 | `qn-magnitude` | ML (Shin 1993, CWA), Mw, Mpd — ported from `../gdms-eq/internal/magnitude` |
 | `qn-velocity` | 1-D layered (HYPO71), 3-D TW-PS-H14 fast-marching tables, station terms — ported from `../gdms-eq/internal/{velmodel,tt3d}` |
 | `qn-locate` | HYPO71-style Geiger location (HypoGo `geiger` port, `../HypoGo`), quality A–D |
-| `qn-picker` | PhaseNet ETHZ 100 Hz via `tract-onnx` (the only automatic picker), first-motion polarity, arrival SNR — ported from `../gdms-eq/internal/picker` |
+| `qn-picker` | PhaseNet for local/regional; guided AIC onset beyond 1000 km (`guided`: an event's AK135 P guides a Maeda AIC onset on the 0.5–2 Hz vertical, SNR-gated); PhaseNet ETHZ 100 Hz via `tract-onnx`, first-motion polarity, arrival SNR — ported from `../gdms-eq/internal/picker` |
 | `qn-pipeline` | glue the app's real backend calls: 3-C grouping, parallel auto-picking, association (gdms-eq `assoc` port), locate with model registry (1-D / 3-D with background table builds), magnitudes, RESP parsing, HYPO71/JSON export |
 | `qn-engine` | application core. No GUI or Tauri dependency; the desktop shell calls into it |
 | `quakeneko-desktop` (`apps/desktop/src-tauri`) | the app (binary): Tauri 2 shell around `qn-engine` — commands, windows, tray, updater; the React frontend is `apps/desktop/src` |

@@ -1,4 +1,5 @@
-//! Analysis jobs: auto-pick, locate and magnitudes on the analysis thread.
+//! Analysis jobs: auto-pick, locate, magnitudes and the distant stations'
+//! P ([`super::far_picks`]) on the analysis thread.
 //!
 //! Auto-pick and magnitudes first wait for the scope's data. A magnitude job
 //! for a distant event also waits for the record each scope vertical needs
@@ -14,14 +15,16 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use qn_core::traveltime::{Receiver as TtReceiver, Source as TtSource};
-use qn_core::{Epoch, Event, Hypocenter, Nslc, Origin, Phase, Station, StationId, Trace, geo};
+use qn_core::{
+    Epoch, Event, Hypocenter, Nslc, Origin, Phase, Pick, Station, StationId, Trace, geo,
+};
 use qn_locate::LocateConfig;
 use qn_magnitude::{MagnitudeConfig, required_span};
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{
-    DeskLocation, DeskModels, Kept, locate_desk, locate_with_model, picked_positions,
+    DeskLocation, DeskModels, Kept, locate_desk, locate_with_model, regional_positions,
     theoretical_arrivals,
 };
 use qn_pipeline::magnitude::{
@@ -43,6 +46,7 @@ use crate::stations::enrich_stations_from_response_db;
 use crate::store::{Coverage, VisibleWindow};
 use crate::workspace::Workspace;
 
+use super::far_picks::{FarPickJob, FarState, run_far_pick_job};
 use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
 
 /// The viewer of the windows a waiting magnitude job has the store load
@@ -74,6 +78,9 @@ pub(super) enum AnalysisJob {
     Pick(PickJob),
     Locate(LocateJob),
     Magnitudes(MagnitudeJob),
+    /// The distant stations' P round their predicted times
+    /// ([`super::far_picks`]).
+    FarPick(FarPickJob),
 }
 
 impl AnalysisJob {
@@ -82,6 +89,7 @@ impl AnalysisJob {
             Self::Pick(job) => &job.head,
             Self::Locate(job) => &job.head,
             Self::Magnitudes(job) => &job.head,
+            Self::FarPick(job) => &job.head,
         }
     }
 }
@@ -89,7 +97,7 @@ impl AnalysisJob {
 /// What every job carries: its id, its cancel flag and the test delay
 /// before it starts.
 pub(super) struct JobHeader {
-    id: u64,
+    pub(super) id: u64,
     cancel: Arc<AtomicBool>,
     delay: Duration,
 }
@@ -154,6 +162,20 @@ pub(super) struct MagnitudeJob {
 }
 
 #[cfg(test)]
+impl ActiveJob {
+    /// A running job `id` of the current event, not cancelled.
+    pub(super) fn for_test(id: u64) -> Self {
+        Self {
+            id,
+            cancel: Arc::new(AtomicBool::new(false)),
+            missing: Vec::new(),
+            target: None,
+            note: None,
+        }
+    }
+}
+
+#[cfg(test)]
 impl MagnitudeJob {
     /// The records the job reads.
     pub(super) fn traces(&self) -> &[Trace] {
@@ -166,6 +188,8 @@ pub(super) enum AnalysisResult {
     Pick(Result<AutoOutcome, MessageView>),
     Locate(Result<Box<Located>, MessageView>),
     Magnitudes(MagnitudeOutcome),
+    /// The distant stations' picks ([`super::far_picks`]).
+    FarPick(Vec<Pick>),
 }
 
 pub(super) struct Located {
@@ -173,9 +197,35 @@ pub(super) struct Located {
     arrivals: Vec<(String, ArrivalMark)>,
     fallback_1d: bool,
     /// The note when another model's solution than the chosen one's was
-    /// kept ([`desk_note`]).
+    /// kept ([`desk_note`]); with arrivals beyond
+    /// [`qn_pipeline::locate::FAR_PICK_KM`], always ([`desk_note`]).
     global: Option<MessageView>,
+    /// The kept solution's model and, when a regional model's solution
+    /// timed arrivals beyond [`qn_pipeline::locate::FAR_PICK_KM`] in the
+    /// global table, that table ([`ModelNames`]).
+    models: ModelNames,
     magnitudes: MagnitudeOutcome,
+}
+
+/// The models a desk location used: `model`, the kept solution's, and
+/// `far_model`, the global table that timed the arrivals beyond
+/// [`qn_pipeline::locate::FAR_PICK_KM`] for a regional solution. A note's
+/// `model` and `far_model` arguments ([`ModelNames::onto`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ModelNames {
+    pub(super) model: String,
+    pub(super) far_model: Option<String>,
+}
+
+impl ModelNames {
+    /// `note` with `model` and, when there is one, `far_model`.
+    pub(super) fn onto(&self, note: MessageView) -> MessageView {
+        let note = note.arg("model", &self.model);
+        match &self.far_model {
+            Some(far) => note.arg("far_model", far),
+            None => note,
+        }
+    }
 }
 
 impl Actor {
@@ -219,8 +269,11 @@ impl Actor {
     }
 
     /// [`Self::compute_magnitudes`] with the teleseismic spans worked out.
-    fn compute_magnitudes_with(&mut self, spans: Spans) {
+    /// The distant stations' records load the same way before they are
+    /// picked ([`Self::start_far_picks`]).
+    pub(super) fn compute_magnitudes_with(&mut self, spans: Spans) {
         if let Some(why) = self.session.magnitude_block() {
+            self.far = None;
             self.say(why);
             return;
         }
@@ -293,7 +346,15 @@ impl Actor {
         self.reset_progress_gate();
         let spans = std::mem::take(&mut self.magnitude_spans);
         self.refresh_viewports(now);
-        self.start_magnitudes(missing, &spans);
+        match self.far.take() {
+            Some(FarState::Waiting { targets, cause }) => {
+                self.start_far_pick_job(targets, cause, missing);
+            }
+            far => {
+                self.far = far;
+                self.start_magnitudes(missing, &spans);
+            }
+        }
     }
 
     /// The magnitudes' regional model for an event located in `origin`: the
@@ -445,6 +506,7 @@ impl Actor {
     /// waits (cancelled or dropped).
     fn end_magnitude_wait(&mut self) {
         self.magnitude_note = None;
+        self.far = None;
         self.desk_spans.drop_run();
         if self.magnitude_spans.is_empty() {
             return;
@@ -766,12 +828,14 @@ impl Actor {
         let target = target.unwrap_or_else(|| self.session.current_id().to_string());
         self.reset_progress_gate();
         if cancelled {
+            self.far = None;
             self.session.finish_cancelled();
             self.emit_event();
             return;
         }
         match result {
             AnalysisResult::Cancelled => {
+                self.far = None;
                 self.session.finish_cancelled();
                 self.emit_event();
             }
@@ -780,6 +844,7 @@ impl Actor {
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
+                self.far_after_autopick();
             }
             AnalysisResult::Pick(Err(message)) => {
                 self.fail(message);
@@ -798,7 +863,9 @@ impl Actor {
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
-                if target == self.session.current_id() {
+                if target != self.session.current_id() {
+                    self.far = None;
+                } else if !self.far_located(&located.models) {
                     self.magnitudes_after_locate();
                 }
             }
@@ -816,6 +883,9 @@ impl Actor {
                 }
                 self.emit_event();
             }
+            AnalysisResult::FarPick(picks) => {
+                self.on_far_picks(&target, picks);
+            }
         }
     }
 
@@ -825,7 +895,7 @@ impl Actor {
         }
     }
 
-    fn next_job(&mut self) -> JobHeader {
+    pub(super) fn next_job(&mut self) -> JobHeader {
         self.job_seq = self.job_seq.wrapping_add(1);
         JobHeader {
             id: self.job_seq,
@@ -834,10 +904,10 @@ impl Actor {
         }
     }
 
-    fn launch(&mut self, missing: Vec<Nslc>, job: AnalysisJob) {
+    pub(super) fn launch(&mut self, missing: Vec<Nslc>, job: AnalysisJob) {
         let target = match &job {
             AnalysisJob::Pick(_) => None,
-            AnalysisJob::Locate(_) | AnalysisJob::Magnitudes(_) => {
+            AnalysisJob::Locate(_) | AnalysisJob::Magnitudes(_) | AnalysisJob::FarPick(_) => {
                 Some(self.session.current_id().to_string())
             }
         };
@@ -882,7 +952,12 @@ impl Actor {
 
     /// The samples of `nslc` held over `window` and its span in `extra`,
     /// overlapping or touching spans read once.
-    fn read_spans(&self, nslc: &Nslc, window: (Epoch, Epoch), extra: &Spans) -> Vec<Trace> {
+    pub(super) fn read_spans(
+        &self,
+        nslc: &Nslc,
+        window: (Epoch, Epoch),
+        extra: &Spans,
+    ) -> Vec<Trace> {
         let Some(buffer) = self.store.buffer(nslc) else {
             return Vec::new();
         };
@@ -934,6 +1009,17 @@ impl Actor {
     }
 
     pub(super) fn start_locate(&mut self, model: String, station_terms: bool) {
+        let start = self.session.start();
+        self.locate_from(model, station_terms, start);
+    }
+
+    /// [`Self::start_locate`] from `start`.
+    pub(super) fn locate_from(
+        &mut self,
+        model: String,
+        station_terms: bool,
+        start: Option<Hypocenter>,
+    ) {
         if let Some(why) = self.session.locate_block() {
             self.say(why);
             return;
@@ -945,7 +1031,6 @@ impl Actor {
                 return;
             }
         };
-        let start = self.session.start();
         // Stations beyond the 3-D tables' reach are not queued (the
         // registry counts them `outside`).
         if choice.is_3d()
@@ -979,9 +1064,11 @@ impl Actor {
         let event = self.session.event();
         let stations = self.stations.clone();
         // Other regions' models whose validity holds the picked stations
-        // (and the start), tried beside the chosen one.
+        // (and the start), tried beside the chosen one. Stations beyond
+        // FAR_PICK_KM (teleseismic P) say nothing about the region.
         let others = if global.is_some() {
-            let picked = picked_positions(&event, &StationIndex::new(stations.clone()));
+            let picked =
+                regional_positions(&event, &StationIndex::new(stations.clone()), start.as_ref());
             self.registry
                 .resolve_other_regions(&choice, &picked, start.map(|h| (h.lat, h.lon)))
         } else {
@@ -1110,11 +1197,12 @@ pub(super) fn analysis_worker(rx: Receiver<AnalysisJob>, tx: Sender<Msg>) {
             AnalysisJob::Pick(job) => run_pick_job(job, &tx),
             AnalysisJob::Locate(job) => run_locate_job(job, &tx),
             AnalysisJob::Magnitudes(job) => run_magnitude_job(job, &tx),
+            AnalysisJob::FarPick(job) => run_far_pick_job(job, &tx),
         }
     }
 }
 
-fn report(tx: &Sender<Msg>, id: u64, stage: &str, done: u32, total: u32) {
+pub(super) fn report(tx: &Sender<Msg>, id: u64, stage: &str, done: u32, total: u32) {
     let _ = tx.send(Msg::AnalysisProgress {
         id,
         stage: stage.to_string(),
@@ -1123,12 +1211,12 @@ fn report(tx: &Sender<Msg>, id: u64, stage: &str, done: u32, total: u32) {
     });
 }
 
-fn finish(tx: &Sender<Msg>, id: u64, result: AnalysisResult) {
+pub(super) fn finish(tx: &Sender<Msg>, id: u64, result: AnalysisResult) {
     let _ = tx.send(Msg::AnalysisDone { id, result });
 }
 
 /// `true` when the job was cancelled; it has then reported so.
-fn stopped(tx: &Sender<Msg>, job: &JobHeader) -> bool {
+pub(super) fn stopped(tx: &Sender<Msg>, job: &JobHeader) -> bool {
     let stop = job.cancelled();
     if stop {
         finish(tx, job.id, AnalysisResult::Cancelled);
@@ -1138,7 +1226,7 @@ fn stopped(tx: &Sender<Msg>, job: &JobHeader) -> bool {
 
 /// Sits out the job's test delay first: `true` when it was cancelled
 /// meanwhile; it has then reported so.
-fn stopped_in_delay(tx: &Sender<Msg>, job: &JobHeader) -> bool {
+pub(super) fn stopped_in_delay(tx: &Sender<Msg>, job: &JobHeader) -> bool {
     let stop = cancelled_during(job.delay, &job.cancel);
     if stop {
         finish(tx, job.id, AnalysisResult::Cancelled);
@@ -1162,7 +1250,7 @@ fn cancelled_during(delay: Duration, cancel: &AtomicBool) -> bool {
     }
 }
 
-fn load_picker() -> Result<Arc<PhaseNet>, MessageView> {
+pub(super) fn load_picker() -> Result<Arc<PhaseNet>, MessageView> {
     let net = PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
         .map_err(error_text)?;
     Ok(Arc::new(net))
@@ -1337,16 +1425,37 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
     }
     match located {
         Ok(desk) => {
+            let global_kept = desk.global();
+            // A regional solution with teleseismic arrivals timed them in
+            // the global table (`locate_desk`).
+            let models = ModelNames {
+                model: desk.origin.velocity_model.clone(),
+                far_model: job
+                    .global
+                    .as_deref()
+                    .filter(|_| desk.far_picks > 0 && !global_kept)
+                    .map(|g| g.name().to_string()),
+            };
             let other_names: Vec<&str> = job.others.iter().map(ResolvedModel::name).collect();
-            let note = desk_note(&desk, job.model.name(), &other_names);
+            let note = desk_note(&desk, job.model.name(), &other_names, &models);
             let kept = match desk.kept {
                 Kept::Global => job.global.as_deref().unwrap_or(&job.model),
                 Kept::Other(i) => job.others.get(i).unwrap_or(&job.model),
                 Kept::Chosen => &job.model,
             };
-            let global_kept = desk.global();
+            let far_tt = models.far_model.as_ref().map(|_| {
+                MagnitudeTravelTimes::new(
+                    Some(kept as &dyn TravelTimeModel),
+                    job.global.as_deref().map(|m| m as &dyn TravelTimeModel),
+                    false,
+                )
+            });
+            let marks: &dyn TravelTimeModel = match &far_tt {
+                Some(tt) => tt,
+                None => kept,
+            };
             let origin = desk.origin;
-            let arrivals = theoretical_arrivals(kept, &origin.hypo, &stations)
+            let arrivals = theoretical_arrivals(marks, &origin.hypo, &stations)
                 .into_iter()
                 .map(|arrival| {
                     (
@@ -1394,6 +1503,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     arrivals,
                     fallback_1d: job.fallback_1d && desk.kept == Kept::Chosen,
                     global: note,
+                    models,
                     magnitudes,
                 }))),
             );
@@ -1435,9 +1545,20 @@ fn magnitude_regional<'a>(
 /// no other region's model holds them (`event.global_model_outside`); or
 /// no regional model found a solution (`event.global_model_only`).
 ///
-/// `None` when the chosen model's solution was kept (a kept solution always
-/// has a misfit).
-fn desk_note(desk: &DeskLocation, chosen: &str, others: &[&str]) -> Option<MessageView> {
+/// With arrivals beyond [`qn_pipeline::locate::FAR_PICK_KM`]
+/// ([`DeskLocation::far_picks`]) the chosen model's solution says so too
+/// (`event.located_far`, with their count `far`), and a regional
+/// solution's note names the global table that timed them (`far_model`;
+/// [`ModelNames`]).
+///
+/// `None` when the chosen model's solution was kept without such arrivals
+/// (a kept solution always has a misfit).
+fn desk_note(
+    desk: &DeskLocation,
+    chosen: &str,
+    others: &[&str],
+    models: &ModelNames,
+) -> Option<MessageView> {
     let seconds = |m: f64| format!("{m:.2}");
     let name = |kept: Kept| match kept {
         Kept::Chosen => Some(chosen),
@@ -1445,6 +1566,9 @@ fn desk_note(desk: &DeskLocation, chosen: &str, others: &[&str]) -> Option<Messa
         Kept::Global => None,
     };
     let note = match desk.kept {
+        Kept::Chosen if desk.far_picks > 0 => {
+            MessageView::new("event.located_far").arg("far", desk.far_picks)
+        }
         Kept::Chosen => return None,
         Kept::Other(_) if desk.outside => MessageView::new("event.other_model_outside"),
         Kept::Other(_) => match desk.chosen_misfit {
@@ -1462,7 +1586,8 @@ fn desk_note(desk: &DeskLocation, chosen: &str, others: &[&str]) -> Option<Messa
         },
     };
     Some(
-        note.arg("model", &desk.origin.velocity_model)
+        models
+            .onto(note)
             .arg("misfit", seconds(desk.kept_misfit()?))
             .arg("chosen_model", chosen),
     )
@@ -1506,7 +1631,7 @@ fn as_u32(n: usize) -> u32 {
 
 /// A channel the teleseismic scales may read: a vertical seismometer (the
 /// instrument code `H` or `L`; `N` is an accelerometer).
-fn teleseismic_vertical(nslc: &Nslc) -> bool {
+pub(super) fn teleseismic_vertical(nslc: &Nslc) -> bool {
     matches!(nslc.cha.as_bytes(), [_, b'H' | b'L', b'Z'])
 }
 
@@ -1630,6 +1755,7 @@ mod tests {
                             format!("locate failed {}", message.key)
                         }
                         AnalysisResult::Magnitudes(_) => "magnitudes".into(),
+                        AnalysisResult::FarPick(picks) => format!("far picks {}", picks.len()),
                     };
                     (kind, id)
                 }
@@ -1919,7 +2045,12 @@ mod tests {
                 chosen_misfit: chosen,
                 other_misfits: others,
                 global_misfit: Some(0.8412),
+                far_picks: 0,
             };
+        let names = |d: &DeskLocation| ModelNames {
+            model: d.origin.velocity_model.clone(),
+            far_model: None,
+        };
         let chosen = "Taiwan H14 1-D + station terms";
         let others = ["JMA2020A", "JMA2001"];
         // Another region's model fit better than the chosen one.
@@ -1929,7 +2060,7 @@ mod tests {
             Some(3.2051),
             vec![Some(0.9), Some(0.4321)],
         );
-        let note = desk_note(&better, chosen, &others).unwrap();
+        let note = desk_note(&better, chosen, &others, &names(&better)).unwrap();
         assert_eq!(note.key, "event.other_model");
         assert_eq!(note.args["model"], "JMA2001");
         assert_eq!(note.args["misfit"], "0.43");
@@ -1940,21 +2071,21 @@ mod tests {
             outside: true,
             ..desk("JMA2001", Kept::Other(1), None, vec![None, Some(0.4321)])
         };
-        let note = desk_note(&outside, chosen, &others).unwrap();
+        let note = desk_note(&outside, chosen, &others, &names(&outside)).unwrap();
         assert_eq!(note.key, "event.other_model_outside");
         assert_eq!(note.args["misfit"], "0.43");
         assert_eq!(note.args["chosen_model"], chosen);
         assert!(!note.args.contains_key("chosen_misfit"));
         // The chosen model found no solution.
         let failed = desk("JMA2020A", Kept::Other(0), None, vec![Some(0.5), None]);
-        let note = desk_note(&failed, chosen, &others).unwrap();
+        let note = desk_note(&failed, chosen, &others, &names(&failed)).unwrap();
         assert_eq!(note.key, "event.other_model_only");
         assert_eq!(note.args["model"], "JMA2020A");
         assert_eq!(note.args["misfit"], "0.50");
         // The global table fit better than the best regional solution: the
         // chosen model's, or the other region's that replaced it.
         let global = desk("AK135", Kept::Global, Some(3.2051), vec![]);
-        let note = desk_note(&global, chosen, &others).unwrap();
+        let note = desk_note(&global, chosen, &others, &names(&global)).unwrap();
         assert_eq!(note.key, "event.global_model");
         assert_eq!(note.args["model"], "AK135");
         assert_eq!(note.args["misfit"], "0.84");
@@ -1964,7 +2095,7 @@ mod tests {
             outside: true,
             ..desk("AK135", Kept::Global, None, vec![Some(1.5), Some(1.2)])
         };
-        let note = desk_note(&global, chosen, &others).unwrap();
+        let note = desk_note(&global, chosen, &others, &names(&global)).unwrap();
         assert_eq!(note.key, "event.global_model");
         assert_eq!(note.args["regional"], "JMA2001");
         assert_eq!(note.args["regional_misfit"], "1.20");
@@ -1973,7 +2104,7 @@ mod tests {
             outside: true,
             ..desk("AK135", Kept::Global, None, vec![])
         };
-        let note = desk_note(&alone, chosen, &[]).unwrap();
+        let note = desk_note(&alone, chosen, &[], &names(&alone)).unwrap();
         assert_eq!(note.key, "event.global_model_outside");
         assert_eq!(note.args["model"], "AK135");
         assert_eq!(note.args["misfit"], "0.84");
@@ -1981,7 +2112,7 @@ mod tests {
         assert!(!note.args.contains_key("regional"));
         // No regional model found a solution.
         let none = desk("AK135", Kept::Global, None, vec![None]);
-        let note = desk_note(&none, chosen, &others[..1]).unwrap();
+        let note = desk_note(&none, chosen, &others[..1], &names(&none)).unwrap();
         assert_eq!(note.key, "event.global_model_only");
         assert_eq!(note.args["misfit"], "0.84");
         let none = DeskLocation {
@@ -1989,16 +2120,54 @@ mod tests {
             ..desk("AK135", Kept::Global, None, vec![None])
         };
         assert_eq!(
-            desk_note(&none, chosen, &others[..1]).unwrap().key,
+            desk_note(&none, chosen, &others[..1], &names(&none))
+                .unwrap()
+                .key,
             "event.global_model_only"
         );
         // The chosen model's solution: nothing to say.
         let kept = desk("Taiwan H14 1-D", Kept::Chosen, Some(0.2), vec![Some(0.5)]);
-        assert_eq!(desk_note(&kept, chosen, &others), None);
+        assert_eq!(desk_note(&kept, chosen, &others, &names(&kept)), None);
         assert_eq!(
-            desk_note(&DeskLocation::chosen_only(Origin::default()), chosen, &[]),
+            desk_note(
+                &DeskLocation::chosen_only(Origin::default()),
+                chosen,
+                &[],
+                &ModelNames::default()
+            ),
             None
         );
+        // With teleseismic arrivals the chosen model's solution says so,
+        // naming the global table that timed them; a regional note names
+        // it too, the global solution's does not need to.
+        let far = DeskLocation {
+            far_picks: 8,
+            ..desk("JMA2001", Kept::Chosen, Some(0.2), vec![])
+        };
+        let mixed = ModelNames {
+            model: "JMA2001".into(),
+            far_model: Some("AK135".into()),
+        };
+        let note = desk_note(&far, chosen, &[], &mixed).unwrap();
+        assert_eq!(note.key, "event.located_far");
+        assert_eq!(note.args["far"], "8");
+        assert_eq!(note.args["model"], "JMA2001");
+        assert_eq!(note.args["far_model"], "AK135");
+        assert_eq!(note.args["misfit"], "0.20");
+        let far_other = DeskLocation {
+            far_picks: 8,
+            ..better.clone()
+        };
+        let note = desk_note(&far_other, chosen, &others, &mixed).unwrap();
+        assert_eq!(note.key, "event.other_model");
+        assert_eq!(note.args["far_model"], "AK135");
+        let far_global = DeskLocation {
+            far_picks: 8,
+            ..desk("AK135", Kept::Global, None, vec![None])
+        };
+        let note = desk_note(&far_global, chosen, &others[..1], &names(&far_global)).unwrap();
+        assert_eq!(note.key, "event.global_model_only");
+        assert!(!note.args.contains_key("far_model"));
     }
 
     #[test]
@@ -2521,6 +2690,10 @@ mod tests {
                 arrivals: Vec::new(),
                 fallback_1d: false,
                 global: note,
+                models: ModelNames {
+                    model: "AK135".into(),
+                    far_model: None,
+                },
                 magnitudes: MagnitudeOutcome::default(),
             }))),
         );

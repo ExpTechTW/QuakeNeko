@@ -32,6 +32,8 @@ use crate::history::{Answers, fetch_chunk, redact_url};
 use crate::sources::fdsn_endpoints_in_priority;
 
 use super::Actor;
+use super::analysis::ModelNames;
+use super::far_picks::FarCause;
 use super::history_fetch::{fetch_and_cache_fdsn_responses, merge_station_responses};
 use super::jobs::Job;
 use super::source_test::validate_http_base_url;
@@ -538,8 +540,10 @@ impl Actor {
 
     /// The chosen stations' records and responses arrived: the stations
     /// with data join the data held (a desk) or the registry (a streaming
-    /// session), then the scope, and the magnitudes are computed with the
-    /// note saying what was added.
+    /// session), then the scope, with the note saying what was added. Their
+    /// P is picked round the origin's AK135 times, the event relocated and
+    /// its magnitudes computed (`far_picks`); with nothing to pick, the
+    /// magnitudes alone.
     pub(super) fn on_global_fetch(
         &mut self,
         seq: u64,
@@ -628,7 +632,15 @@ impl Actor {
         let note = added_note(&stations, missing);
         self.session.stop_running();
         self.reset_progress_gate();
-        self.compute_magnitudes_noting(note);
+        // Their P round the origin's AK135 times, then a relocation
+        // (`far_picks`); without any to pick, the magnitudes alone.
+        let targets = self.far_targets(stations.iter().map(|c| &c.nslc), true);
+        if targets.is_empty() {
+            self.compute_magnitudes_noting(note);
+            return;
+        }
+        self.session.note(note);
+        self.start_far_picks(targets, FarCause::Global { stations, missing });
     }
 
     /// Notes `candidates` as tried for the current origin: they gave
@@ -659,12 +671,40 @@ fn same_service(a: &str, b: &str) -> bool {
 /// distance range in whole degrees and the azimuth bins covered out of
 /// [`AZIMUTH_BINS`]; `event.global_stations_added_missing` with `missing`,
 /// the chosen stations that gave nothing, when there were some.
-fn added_note(stations: &[Candidate], missing: usize) -> MessageView {
+pub(super) fn added_note(stations: &[Candidate], missing: usize) -> MessageView {
+    coverage_note(
+        if missing > 0 {
+            "event.global_stations_added_missing"
+        } else {
+            "event.global_stations_added"
+        },
+        stations,
+        missing,
+    )
+}
+
+/// [`added_note`] once the added stations were picked and the event
+/// relocated (`far_picks`): `event.global_stations_relocated` (or
+/// `_missing`) with, besides, `picked`, the stations that read a P, and
+/// the models the location used (`model`, `far_model`; [`ModelNames`]).
+pub(super) fn relocated_note(
+    stations: &[Candidate],
+    missing: usize,
+    picked: usize,
+    models: &ModelNames,
+) -> MessageView {
     let key = if missing > 0 {
-        "event.global_stations_added_missing"
+        "event.global_stations_relocated_missing"
     } else {
-        "event.global_stations_added"
+        "event.global_stations_relocated"
     };
+    models.onto(coverage_note(key, stations, missing).arg("picked", picked))
+}
+
+/// `key` with the count of `stations`, their distance range in whole
+/// degrees, the azimuth bins covered out of [`AZIMUTH_BINS`] and, when
+/// some chosen stations gave nothing, `missing`.
+fn coverage_note(key: &str, stations: &[Candidate], missing: usize) -> MessageView {
     let coverage = choose::coverage(stations);
     let mut note = MessageView::new(key)
         .arg("count", stations.len())
@@ -734,7 +774,7 @@ pub(super) mod tests {
     /// The station service's channels: IU.S00–S11 40° away, one per
     /// azimuth bin (15°, 45°, …); II.T00 at 51°, bin 0; IU.HH with HHZ only
     /// at 60°, bin 3; IU.NEAR 1° away and XX.OTHER, never taken.
-    fn listing() -> String {
+    pub(crate) fn listing() -> String {
         let mut text = String::from(
             "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n",
         );
@@ -757,11 +797,28 @@ pub(super) mod tests {
         Broken,
     }
 
+    /// A channel's record over a span, as the loopback service answers it.
+    pub(crate) type Record = Arc<dyn Fn(&Nslc, Epoch, Epoch) -> Trace + Send + Sync>;
+
     /// A loopback FDSN service: the station listing as `listing` says, no
     /// responses (204), and for every dataselect line except IU.S07's a
     /// record over its whole span at 1 Hz. Returns its URL and the requests
     /// it got (`METHOD path` and, for a POST, its body lines).
     pub(crate) fn service(listing: Listing) -> (String, Arc<Mutex<Vec<String>>>) {
+        service_with(
+            listing,
+            Arc::new(|nslc: &Nslc, t0: Epoch, t1: Epoch| {
+                let n = ((t1 - t0).ceil() as usize).max(1);
+                Trace::new(nslc.clone(), t0, 1.0, vec![1.0; n])
+            }),
+        )
+    }
+
+    /// [`service`] answering each dataselect line with `record`.
+    pub(crate) fn service_with(
+        listing: Listing,
+        record: Record,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -806,10 +863,8 @@ pub(super) mod tests {
                         }
                         let t0 = qn_core::time::parse(f[4]).unwrap();
                         let t1 = qn_core::time::parse(f[5]).unwrap();
-                        let n = ((t1 - t0).ceil() as usize).max(1);
                         let loc = if f[2] == "--" { "" } else { f[2] };
-                        let trace =
-                            Trace::new(Nslc::new(f[0], f[1], loc, f[3]), t0, 1.0, vec![1.0; n]);
+                        let trace = record(&Nslc::new(f[0], f[1], loc, f[3]), t0, t1);
                         out.extend(
                             qn_mseed::write_traces(&[trace], qn_mseed::Encoding::Float32, 512)
                                 .unwrap(),
@@ -855,7 +910,7 @@ pub(super) mod tests {
 
     /// [`desk_holding`] with TW.NACB held over its whole teleseismic span
     /// (from 600 s before the origin to 4000 s after it).
-    fn desk(fdsn: Option<&str>, located: bool) -> Desk {
+    pub(crate) fn desk(fdsn: Option<&str>, located: bool) -> Desk {
         desk_holding(fdsn, located, (O - 600.0, O + 4000.0))
     }
 
@@ -934,6 +989,19 @@ pub(super) mod tests {
         }
     }
 
+    /// Runs `job` on the analysis worker and hands its messages to the
+    /// actor.
+    pub(crate) fn analyse(actor: &mut Actor, job: AnalysisJob) {
+        let (job_tx, job_rx) = unbounded();
+        let (out_tx, out_rx) = unbounded();
+        job_tx.send(job).unwrap();
+        drop(job_tx);
+        crate::service::analysis::analysis_worker(job_rx, out_tx);
+        for msg in out_rx.try_iter() {
+            actor.on_msg(msg);
+        }
+    }
+
     pub(crate) fn message(actor: &Actor) -> Option<MessageView> {
         actor.session.message().cloned()
     }
@@ -959,10 +1027,12 @@ pub(super) mod tests {
     /// The desk lists the global stations, chooses the 13 outside the
     /// scope (IU.S05 is in it; IU.NEAR is too near and XX is no global
     /// network), fetches each one's teleseismic span with its responses,
-    /// adds the 12 that had data to the data held and the scope, and starts
-    /// the magnitudes with the note: count, distance range, bins covered,
-    /// and the one station without data. Asking again finds every station
-    /// in the scope or tried.
+    /// adds the 12 that had data to the data held and the scope, with the
+    /// note: count, distance range, bins covered, and the one station
+    /// without data. Their P is picked round its AK135 time; the 1 Hz
+    /// records carry no onset, so nothing is relocated and the magnitudes
+    /// start with the note. Asking again finds every station in the scope
+    /// or tried.
     #[test]
     fn a_desk_adds_the_stations_with_data_and_computes_the_magnitudes() {
         let (url, asked) = service(Listing::Stations);
@@ -1026,6 +1096,17 @@ pub(super) mod tests {
                 .iter()
                 .any(|s| s.id.sta == "T00" && s.lat.is_finite())
         );
+        assert_eq!(
+            actor.session.view().pending.as_deref(),
+            Some(super::super::far_picks::STAGE)
+        );
+        let far = analysis.try_recv().expect("the far picking");
+        assert!(matches!(far, AnalysisJob::FarPick(_)));
+        analyse(&mut actor, far);
+        assert_eq!(
+            key(&actor).as_deref(),
+            Some("event.global_stations_added_missing")
+        );
         assert_eq!(actor.session.view().pending.as_deref(), Some("magnitudes"));
         assert!(matches!(
             analysis.try_recv(),
@@ -1033,7 +1114,7 @@ pub(super) mod tests {
         ));
         assert_eq!(
             stages(&events),
-            ["global_query", "global_adding", "magnitudes"]
+            ["global_query", "global_adding", "far_picking", "magnitudes"]
         );
         let asked = asked.lock().unwrap().clone();
         assert!(

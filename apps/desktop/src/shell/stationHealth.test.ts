@@ -40,7 +40,7 @@ function context(extra: Partial<HealthContext> = {}): HealthContext {
 
 const live = (...keys: string[]) => new Set(keys)
 
-it("folds the nine channel states to three levels and neutral", () => {
+it("folds the ten channel states to three levels and neutral", () => {
   const levels = Object.fromEntries(
     CHANNEL_STATUS_ORDER.map((status) => [status, healthLevel(status)])
   )
@@ -53,6 +53,8 @@ it("folds the nine channel states to three levels and neutral", () => {
     missing_channels: "warn",
     missing_response: "warn",
     low_sample_rate: "warn",
+    // A vertical-only station is healthy; neutral here means no data.
+    vertical_only: "ok",
     ready: "ok",
   })
   expect(HEALTH_LEVELS).toEqual(["ok", "warn", "danger", "none"])
@@ -91,10 +93,11 @@ it("judges what the station list knows, as a wave row would", () => {
     level: "warn",
     status: "no_location",
   })
-  // A vertical alone cannot locate.
+  // A station listed as a vertical alone (as 加入全球測站 adds them)
+  // misses nothing: a healthy station, its state said as vertical only.
   expect(stationHealth(station("ONEZ", [".BHZ"]), context())).toMatchObject({
-    level: "warn",
-    status: "missing_channels",
+    level: "ok",
+    status: "vertical_only",
   })
   // Live, but one component stopped.
   expect(
@@ -190,7 +193,7 @@ it("a QC issue is danger; the station takes its best instrument", () => {
 it("counts each level and filters by one; a second click clears", () => {
   const stations = [
     station("OKAY", BH),
-    station("ONEZ", [".BHZ"]),
+    station("ONEZ", BH),
     station("FLAG", BH),
     station("DEAD", BH),
     station("FINE", BH),
@@ -198,10 +201,12 @@ it("counts each level and filters by one; a second click clears", () => {
   const health = healthByStation(
     stations,
     context({
+      // ONEZ streams its vertical alone.
       liveChannels: live(
-        ...["OKAY", "ONEZ", "FLAG", "FINE"].flatMap((sta) =>
+        ...["OKAY", "FLAG", "FINE"].flatMap((sta) =>
           BH.map((code) => `TW.${sta}.${code}`)
-        )
+        ),
+        "TW.ONEZ..BHZ"
       ),
       stationQc: { "TW.FLAG": "flatline" },
     })

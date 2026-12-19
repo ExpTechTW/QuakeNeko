@@ -322,6 +322,7 @@ export type ChannelHealthStatus =
   | "missing_channels"
   | "missing_response"
   | "low_sample_rate"
+  | "vertical_only"
   | "ready"
 
 export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
@@ -333,15 +334,17 @@ export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
   "missing_channels",
   "missing_response",
   "low_sample_rate",
+  "vertical_only",
   "ready",
 ] as const
 
 /**
  * A channel state's status level (docs/UI_REDESIGN.md section 4): `ready` is
- * ok, `anomaly` danger, `no_data` neutral, every other state (`teleseismic`
- * among them: a healthy instrument recording a distant earthquake) warn. The
- * monitor wall's station health (`src/shell/stationHealth.ts`) folds its
- * stations the same way.
+ * ok, `anomaly` danger, `no_data` and `vertical_only` (an instrument whose
+ * metadata lists no horizontals: nothing is missing) neutral, every other
+ * state (`teleseismic` among them: a healthy instrument recording a distant
+ * earthquake) warn. The monitor wall's station health
+ * (`src/shell/stationHealth.ts`) folds its stations the same way.
  */
 export function channelStatusLevel(status: ChannelHealthStatus): StatusLevel {
   switch (status) {
@@ -350,6 +353,7 @@ export function channelStatusLevel(status: ChannelHealthStatus): StatusLevel {
     case "anomaly":
       return "danger"
     case "no_data":
+    case "vertical_only":
       return "none"
     default:
       return "warn"
@@ -594,6 +598,31 @@ export function channelHasComplete3c(
 }
 
 /**
+ * Whether `station`'s metadata lists `nslc`'s own instrument (loc, band) as
+ * a vertical alone: its Z and no horizontal (N, E, 1, 2), as for the
+ * vertical-only stations 加入全球測站 adds. Without metadata for the
+ * instrument nothing is known: false.
+ */
+export function metadataListsVerticalOnly(
+  station: Station | undefined,
+  nslc: string
+): boolean {
+  const segs = nslc.split(".")
+  const loc = normLoc(segs[2] ?? "")
+  const cha = (segs[3] ?? "").trim().toUpperCase()
+  if (cha.length !== 3 || !station) {
+    return false
+  }
+  const band = cha.slice(0, 2)
+  const listed = station.channels
+    .map((ch) => ({ loc: normLoc(ch.loc), cha: ch.cha.trim().toUpperCase() }))
+    .filter((ch) => ch.cha.length === 3 && ch.loc === loc)
+    .filter((ch) => ch.cha.slice(0, 2) === band)
+    .map((ch) => ch.cha[2])
+  return listed.includes("Z") && !listed.some((c) => "NE12".includes(c))
+}
+
+/**
  * Summarizes whether a rendered frame row has no data or gaps/incomplete
  * coverage. A gap is missing data between two held spans, or a fetch that
  * failed or is still loading. What lies before the first held sample or
@@ -661,7 +690,7 @@ export interface ChannelStatusEvaluation {
 }
 
 /**
- * Unified 9-state channel readiness evaluator used identically in Auto (live)
+ * Unified 10-state channel readiness evaluator used identically in Auto (live)
  * and Manual (history/file) modes across both the waveform sidebar and the
  * Channel Details modal.
  */
@@ -696,6 +725,9 @@ export function evaluateChannelStatus(
   }
 
   const effectiveLive = input.mode === "live" ? input.liveChannels : null
+  // An instrument listed as a vertical alone misses nothing: it is said
+  // last, neutrally, after any real issue.
+  let verticalOnly = false
   if (
     !channelHasComplete3c(
       input.station,
@@ -704,7 +736,10 @@ export function evaluateChannelStatus(
       input.siblingChannels
     )
   ) {
-    issues.push("missing_channels")
+    verticalOnly = metadataListsVerticalOnly(input.station, input.nslc)
+    if (!verticalOnly) {
+      issues.push("missing_channels")
+    }
   }
 
   const responseOutOfRange = input.responseStatus === "out_of_range"
@@ -726,6 +761,9 @@ export function evaluateChannelStatus(
       : null
   if (lowSampleRateHz !== null) {
     issues.push("low_sample_rate")
+  }
+  if (verticalOnly) {
+    issues.push("vertical_only")
   }
 
   return {

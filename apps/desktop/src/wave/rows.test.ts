@@ -13,6 +13,7 @@ import {
   epicentreOf,
   evaluateChannelStatus,
   labelCaption,
+  metadataListsVerticalOnly,
   ROW_MIN_PX,
   rowAtY,
   rowCoverageFlags,
@@ -396,6 +397,58 @@ it("classifies live and manual row indicator states", () => {
       station: full3cCalibrated,
       nslc: "IU.TATO.00.BHZ",
       liveChannels: liveOnlyZ,
+    }).primary
+  ).toBe("missing_channels")
+
+  // 5b. An instrument listed as a vertical alone (the stations 加入全球測站
+  // adds: 00 BHZ and 10 BHZ) misses nothing: a neutral state, said after
+  // any real issue. Listed horizontals that are not held still warn (5.),
+  // and without metadata the sibling channels cannot tell.
+  const verticals: Station = {
+    ...full3cCalibrated,
+    channels: full3cCalibrated.channels
+      .filter((ch) => ch.cha.endsWith("Z"))
+      .flatMap((ch) => [ch, { ...ch, loc: "10" }]),
+  }
+  for (const nslc of ["IU.TATO.00.BHZ", "IU.TATO.10.BHZ"]) {
+    for (const mode of ["live", "manual"] as const) {
+      const status = evaluateChannelStatus({
+        ...base,
+        mode,
+        station: verticals,
+        nslc,
+        liveChannels: mode === "live" ? new Set([nslc]) : null,
+      })
+      expect(status).toMatchObject({
+        primary: "vertical_only",
+        issues: ["vertical_only"],
+      })
+      expect(channelStatusLevel(status.primary)).toBe("none")
+    }
+  }
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: verticals,
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: null,
+      rate: 1,
+    }).issues
+  ).toEqual(["low_sample_rate", "vertical_only"])
+  expect(metadataListsVerticalOnly(verticals, "IU.TATO.00.BHZ")).toBe(true)
+  expect(metadataListsVerticalOnly(full3cCalibrated, "IU.TATO.00.BHZ")).toBe(
+    false
+  )
+  expect(metadataListsVerticalOnly(undefined, "IU.TATO.00.BHZ")).toBe(false)
+  expect(
+    evaluateChannelStatus({
+      ...base,
+      mode: "manual",
+      station: { ...verticals, channels: [] },
+      nslc: "IU.TATO.00.BHZ",
+      liveChannels: null,
+      siblingChannels: ["00.BHZ"],
     }).primary
   ).toBe("missing_channels")
 
