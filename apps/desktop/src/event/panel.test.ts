@@ -203,6 +203,13 @@ describe("section summaries", () => {
         },
       ])
     ).toBe("Mw ≥6.6")
+    // The teleseismic scales: Ms_BB for a shallow focus, mB_BB for a deep one.
+    const tele: EventView["magnitudes"] = [
+      { mag_type: "mB_BB", value: 6.92, uncertainty: null, n_used: 12 },
+      { mag_type: "Ms_BB", value: 7.11, uncertainty: null, n_used: 9 },
+    ]
+    expect(magnitudeSummary(tele, 20)).toBe("Ms_BB 7.1")
+    expect(magnitudeSummary(tele, 300)).toBe("mB_BB 6.9")
   })
 })
 
@@ -260,6 +267,18 @@ describe("magnitude table", () => {
     expect(tip({ mag_type: "Mj", bound_reason: "mj_saturation" })).toBe(
       "下限值：5 秒位移振幅在 Mj 8.0 以上會飽和"
     )
+    expect(tip({ mag_type: "mb", bound_reason: "mb_saturation" })).toBe(
+      "下限值：短週期 P 波振幅在 mb 6.0 以上會飽和"
+    )
+    for (const reason of [
+      "mb_bb_saturation",
+      "ms_20_saturation",
+      "ms_bb_saturation",
+    ] as const) {
+      expect(tip({ bound_reason: reason })).toBe(
+        tw(`event.mag_bound_${reason}`)
+      )
+    }
     expect(tip({ bound_reason: null })).toBe(tw("event.mag_lower_bound"))
     // A reason this page does not know yet still reads as a lower bound.
     expect(
@@ -419,6 +438,44 @@ describe("magnitude table", () => {
     expect(magnitudeDiagnosticText(diag("Mw", "no_broadband"), tw)).toBe(
       "缺少寬頻三分量"
     )
+  })
+
+  it("says why a teleseismic scale was not determined", () => {
+    expect(
+      magnitudeDiagnosticText(diag("mb", "out_of_range", "20°–100°"), tw)
+    ).toBe("測站超出公式適用距離（需 20°–100°）")
+    expect(
+      magnitudeDiagnosticText(diag("Ms_BB", "too_deep", "≤60 km"), tw)
+    ).toBe("震源太深，不適用表面波規模（需 ≤60 km）")
+    expect(magnitudeDiagnosticText(diag("Ms_20", "too_deep"), en)).toBe(
+      "Focus too deep for surface-wave magnitudes"
+    )
+    expect(magnitudeDiagnosticText(diag("Ms_20", "wrong_band"), tw)).toBe(
+      "沒有可用的垂直向地震儀（頻帶或儀器類型不符）"
+    )
+    expect(
+      magnitudeDiagnosticText(
+        diag("Ms_20", "period_out_of_range", "18–22 s"),
+        en
+      )
+    ).toBe("Period outside the scale's range (18–22 s)")
+    expect(magnitudeDiagnosticText(diag("mb", "period_out_of_range"), tw)).toBe(
+      "週期超出規模的適用範圍"
+    )
+    // Seconds after the origin, rounded up to minutes.
+    expect(
+      magnitudeDiagnosticText(diag("Ms_BB", "no_data_in_window", "1455"), tw)
+    ).toBe("記錄在量測時間窗之前就結束：需涵蓋到地震發生後 25 分鐘")
+    expect(
+      magnitudeDiagnosticText(diag("Ms_BB", "no_data_in_window", "1440"), en)
+    ).toBe(
+      "Records end before the measurement window: they must reach 24 min after the origin time"
+    )
+    for (const detail of [null, "soon", "0"]) {
+      expect(
+        magnitudeDiagnosticText(diag("mb", "no_data_in_window", detail), en)
+      ).toBe("Records end before the measurement window")
+    }
   })
 
   it("keeps the other reasons, and says not computed without a diagnostic", () => {

@@ -286,7 +286,9 @@ export interface MessageView {
  * the lowest usable frequency (`corner_below_band`), the 3 s P-window Pd
  * saturates at Mpd 6.0 (`pd_saturation`), Wood-Anderson ML / ML* saturate
  * at 6.5 (`ml_saturation`), the 5 s displacement Mj saturates at 8.0
- * (`mj_saturation`).
+ * (`mj_saturation`); of the IASPEI teleseismic scales, mb at 6.0
+ * (`mb_saturation`), mB_BB, Ms_20 and Ms_BB at 8.0 (`mb_bb_saturation`,
+ * `ms_20_saturation`, `ms_bb_saturation`).
  */
 export type MagnitudeBoundReason =
   | "spectral_saturation"
@@ -294,6 +296,10 @@ export type MagnitudeBoundReason =
   | "pd_saturation"
   | "ml_saturation"
   | "mj_saturation"
+  | "mb_saturation"
+  | "mb_bb_saturation"
+  | "ms_20_saturation"
+  | "ms_bb_saturation"
 
 /**
  * An event's one magnitude (ML when measured, else the preferred one), as
@@ -323,7 +329,13 @@ export interface MagnitudeDiagnosticView {
    * or `record_limited`), `record_starts_late` (triggered records; detail:
    * how long before P a record must start, `22 s`), `record_ends_early`
    * (detail `coda` or `peak` when that is what was cut off),
-   * `no_broadband` (only short-period sensors).
+   * `no_broadband` (only short-period sensors). The teleseismic scales
+   * (mb, mB_BB, Ms_20, Ms_BB) add `too_deep` (Ms; detail `≤60 km`),
+   * `wrong_band` (no vertical seismometer of a usable band),
+   * `period_out_of_range` (detail: the range, `18–22 s`) and
+   * `no_data_in_window` (detail: how many seconds after the origin the
+   * records would have to reach, `1455`); their `out_of_range` detail is in
+   * degrees (`20°–100°`).
    */
   reason: string
   detail?: string | null

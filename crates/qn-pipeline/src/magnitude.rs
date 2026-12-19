@@ -5,11 +5,15 @@
 //! input units from the stations' [`ChannelInfo`](qn_core::ChannelInfo)s.
 //! StationXML (qn-net) fills them; for SEED RESP files attach them with
 //! [`crate::resp::attach_responses`].
+//!
+//! Travel times: [`MagnitudeTravelTimes`] puts the regional model and the
+//! global table together, so the teleseismic scales' windows (mb, mB_BB,
+//! Ms_20, Ms_BB) come from the global table at teleseismic distances.
 
 use std::borrow::Cow;
 
-use qn_core::traveltime::TravelTimeModel;
-use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
+use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
+use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Origin, Phase, Station, Trace, geo};
 pub use qn_magnitude::{BoundReason, MagnitudeDiagnostic, MagnitudeQualifier, SourcePlace};
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
@@ -64,6 +68,95 @@ pub struct MagnitudeOutcome {
     pub qualifiers: Vec<MagnitudeQualifier>,
     /// The CMT solution, when `Mw*` succeeded.
     pub cmt: Option<CmtSolution>,
+}
+
+/// The farthest epicentral distance, km, at which the magnitude windows use
+/// the regional model: a regional 1-D model is built for local and regional
+/// distances (its first arrival far out is a head wave along the Moho, not
+/// the P that dives through the mantle), so farther stations use the global
+/// table.
+pub const REGIONAL_TT_MAX_KM: f64 = 1000.0;
+
+/// The travel times the magnitude windows use: the regional model out to
+/// [`REGIONAL_TT_MAX_KM`] and the global table beyond, or the global table
+/// for every station when the origin was located with it (`global_only`).
+///
+/// Within [`REGIONAL_TT_MAX_KM`] a station the regional model has no time
+/// for (outside a 3-D grid) takes the global table's; beyond it the regional
+/// model is never asked. Without a global table, stations beyond
+/// [`REGIONAL_TT_MAX_KM`] have no time (the magnitudes skip them; the
+/// teleseismic body waves still measure from a P pick).
+pub struct MagnitudeTravelTimes<'a> {
+    regional: Option<&'a dyn TravelTimeModel>,
+    global: Option<&'a dyn TravelTimeModel>,
+    global_only: bool,
+    name: String,
+}
+
+impl<'a> MagnitudeTravelTimes<'a> {
+    /// `regional` out to [`REGIONAL_TT_MAX_KM`] and `global` beyond, or
+    /// `global` alone when `global_only` (and present).
+    pub fn new(
+        regional: Option<&'a dyn TravelTimeModel>,
+        global: Option<&'a dyn TravelTimeModel>,
+        global_only: bool,
+    ) -> Self {
+        let global_only = global_only && global.is_some();
+        let name = match (regional, global) {
+            (_, Some(g)) if global_only => g.name().to_string(),
+            (Some(r), Some(g)) => format!("{} + {}", r.name(), g.name()),
+            (Some(r), None) => r.name().to_string(),
+            (None, Some(g)) => g.name().to_string(),
+            (None, None) => String::new(),
+        };
+        Self {
+            regional: if global_only { None } else { regional },
+            global,
+            global_only,
+            name,
+        }
+    }
+
+    /// Whether every station uses the global table.
+    pub fn global_only(&self) -> bool {
+        self.global_only
+    }
+
+    /// Whether there is any model at all (else pass `None` to the
+    /// magnitudes, which then use the picks and a straight-ray model).
+    pub fn is_empty(&self) -> bool {
+        self.regional.is_none() && self.global.is_none()
+    }
+}
+
+impl TravelTimeModel for MagnitudeTravelTimes<'_> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
+        let global = || self.global.and_then(|g| g.travel_time(phase, src, rcv));
+        if self.global_only {
+            return global();
+        }
+        let km = geo::distance_km(src.lat, src.lon, rcv.lat, rcv.lon);
+        // NaN coordinates: the regional model decides (it returns None).
+        if km > REGIONAL_TT_MAX_KM {
+            return global();
+        }
+        self.regional
+            .and_then(|r| r.travel_time(phase, src, rcv))
+            .or_else(global)
+    }
+}
+
+/// Whether `origin` was located in a global table (its `velocity_model`
+/// names a bundled model of [`qn_velocity::Scope::Global`], AK135 or
+/// IASP91): its magnitudes then take every station's window from the global
+/// table ([`MagnitudeTravelTimes`]'s `global_only`).
+pub fn located_globally(origin: &Origin) -> bool {
+    qn_velocity::BundledModel::from_name(&origin.velocity_model)
+        .is_some_and(|m| m.scope() == qn_velocity::Scope::Global)
 }
 
 /// Filters out traces with a basic waveform QC fault (per-channel or when all
@@ -146,8 +239,9 @@ pub(crate) fn report_of_clean(
     qn_magnitude::compute_report(&input, cfg)
 }
 
-/// The network magnitudes that could be determined (ML, ML*, Mw, Mpd, Md, in
-/// that order), as [`magnitude_report`] measures them.
+/// The network magnitudes that could be determined (ML, ML*, Mw, Mpd, Md,
+/// Mj, mb, mB_BB, Ms_20, Ms_BB, in that order), as [`magnitude_report`]
+/// measures them.
 pub fn compute_magnitudes(
     event: &Event,
     stations: &[Station],
@@ -466,6 +560,110 @@ mod tests {
         assert!(mj.deep_source && mj.out_of_region);
         assert_eq!(source_place(None), SourcePlace::UNKNOWN);
         assert!(source_place(Some(&deep)).in_taiwan);
+    }
+
+    /// A model with times only out to `max_km` (a 3-D grid's edge).
+    struct Bounded(qn_core::traveltime::Homogeneous, f64, &'static str);
+
+    impl TravelTimeModel for Bounded {
+        fn name(&self) -> &str {
+            self.2
+        }
+        fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
+            (geo::distance_km(src.lat, src.lon, rcv.lat, rcv.lon) <= self.1)
+                .then(|| self.0.travel_time(phase, src, rcv))
+                .flatten()
+        }
+    }
+
+    fn rcv_at_km(km: f64) -> Receiver {
+        Receiver {
+            id: "XX.STA".into(),
+            lat: 0.0,
+            lon: km / geo::KM_PER_DEG,
+            elev_km: 0.0,
+        }
+    }
+
+    /// Which model answered: the regional one (6 km/s), the global one
+    /// (8 km/s), or none.
+    fn source_of(m: &MagnitudeTravelTimes<'_>, km: f64) -> Option<&'static str> {
+        let src = Source {
+            lat: 0.0,
+            lon: 0.0,
+            depth_km: 0.0,
+        };
+        let t = m.travel_time(Phase::P, &src, &rcv_at_km(km))?.time;
+        if (t - km / 6.0).abs() < 1e-6 {
+            Some("regional")
+        } else if (t - km / 8.0).abs() < 1e-6 {
+            Some("global")
+        } else {
+            panic!("{t} s at {km} km")
+        }
+    }
+
+    /// The regional model out to 1000 km (the global table where it has no
+    /// time), the global table beyond; the global table everywhere for a
+    /// globally located origin; nothing beyond 1000 km without one.
+    #[test]
+    fn magnitude_travel_times_switch_at_regional_distance() {
+        let regional = Bounded(qn_core::traveltime::Homogeneous::new(6.0, 3.5), 600.0, "R");
+        let global = Bounded(qn_core::traveltime::Homogeneous::new(8.0, 4.5), 1.0e5, "G");
+        let both = MagnitudeTravelTimes::new(Some(&regional), Some(&global), false);
+        assert_eq!(both.name(), "R + G");
+        assert!(!both.global_only() && !both.is_empty());
+        assert_eq!(source_of(&both, 100.0), Some("regional"));
+        assert_eq!(source_of(&both, 600.0), Some("regional"));
+        // Inside 1000 km but outside the regional model: the global table.
+        assert_eq!(source_of(&both, 800.0), Some("global"));
+        assert_eq!(source_of(&both, REGIONAL_TT_MAX_KM - 1.0), Some("global"));
+        assert_eq!(source_of(&both, REGIONAL_TT_MAX_KM + 1.0), Some("global"));
+        assert_eq!(source_of(&both, 3300.0), Some("global"));
+
+        let wide = Bounded(qn_core::traveltime::Homogeneous::new(6.0, 3.5), 1.0e5, "R");
+        let both = MagnitudeTravelTimes::new(Some(&wide), Some(&global), false);
+        assert_eq!(source_of(&both, REGIONAL_TT_MAX_KM - 1.0), Some("regional"));
+        // Beyond 1000 km the regional model is never asked.
+        assert_eq!(source_of(&both, REGIONAL_TT_MAX_KM + 1.0), Some("global"));
+
+        let only = MagnitudeTravelTimes::new(Some(&wide), Some(&global), true);
+        assert!(only.global_only());
+        assert_eq!(only.name(), "G");
+        assert_eq!(source_of(&only, 50.0), Some("global"));
+
+        let none = MagnitudeTravelTimes::new(Some(&wide), None, false);
+        assert_eq!(none.name(), "R");
+        assert_eq!(source_of(&none, 500.0), Some("regional"));
+        assert_eq!(source_of(&none, REGIONAL_TT_MAX_KM + 1.0), None);
+        // `global_only` without a global table: the regional model as usual.
+        let none = MagnitudeTravelTimes::new(Some(&wide), None, true);
+        assert!(!none.global_only());
+        assert_eq!(source_of(&none, 500.0), Some("regional"));
+
+        let empty = MagnitudeTravelTimes::new(None, None, false);
+        assert!(empty.is_empty());
+        assert_eq!(empty.name(), "");
+        assert_eq!(source_of(&empty, 10.0), None);
+        let global_alone = MagnitudeTravelTimes::new(None, Some(&global), false);
+        assert_eq!(source_of(&global_alone, 10.0), Some("global"));
+    }
+
+    #[test]
+    fn origins_located_in_a_global_table() {
+        let located = |name: &str| {
+            located_globally(&Origin {
+                velocity_model: name.into(),
+                ..Default::default()
+            })
+        };
+        assert!(located("AK135"));
+        assert!(located("IASP91"));
+        assert!(located("ak135"));
+        assert!(!located("Taiwan H14 1-D"));
+        assert!(!located("TW-PS-H14 3-D"));
+        assert!(!located("my custom model"));
+        assert!(!located(""));
     }
 
     /// The Taiwan box of the association grid, edges included.

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use qn_core::{
     CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase,
-    Pick, PickSource, Polarity, StationId,
+    Pick, PickSource, Polarity, StationId, teleseismic_preference,
 };
 use qn_magnitude::{MagnitudeConfig, qualify_value};
 use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeQualifier, source_place};
@@ -121,16 +121,22 @@ impl WsEvent {
     }
 
     /// ML when measured, else the preferred magnitude (Mw, Mw*, ML, ML*,
-    /// Md, Mpd, Mj); finite values only. When that one is only a lower bound
-    /// (the method saturates) and an Mj was read in its own region without
-    /// saturating, Mj — the scale meant for such large regional events.
+    /// Md, Mpd, Mj, then the teleseismic scales in
+    /// [`teleseismic_preference`]'s order); finite values only. When that one
+    /// is only a lower bound (the method saturates): an Mj read in its own
+    /// region without saturating — the scale meant for such large regional
+    /// events — else the first teleseismic scale that is not a bound.
     pub fn summary_magnitude(&self) -> Option<&Magnitude> {
         let finite = |m: &&Magnitude| m.value.is_finite();
-        let chosen = self
-            .magnitudes
-            .iter()
-            .filter(finite)
-            .find(|m| m.mag_type == MagType::ML)
+        let find = |t: MagType| {
+            self.magnitudes
+                .iter()
+                .filter(finite)
+                .find(|m| m.mag_type == t)
+        };
+        let depth = self.origin.as_ref().map_or(f64::NAN, |o| o.hypo.depth_km);
+        let tele = teleseismic_preference(|t| find(t).map(|m| m.value), depth);
+        let chosen = find(MagType::ML)
             .or_else(|| {
                 [
                     MagType::Mw,
@@ -142,21 +148,21 @@ impl WsEvent {
                     MagType::Mj,
                 ]
                 .iter()
-                .find_map(|t| {
-                    self.magnitudes
-                        .iter()
-                        .filter(finite)
-                        .find(|m| m.mag_type == *t)
-                })
+                .chain(&tele)
+                .find_map(|t| find(*t))
             })
             .or_else(|| self.magnitudes.iter().find(finite))?;
-        if chosen.mag_type != MagType::Mj && self.magnitude_flags(chosen).lower_bound {
-            let mj = self.magnitudes.iter().filter(finite).find(|m| {
-                let flags = self.magnitude_flags(m);
-                m.mag_type == MagType::Mj && !flags.lower_bound && !flags.out_of_region
-            });
-            if let Some(mj) = mj {
-                return Some(mj);
+        if self.magnitude_flags(chosen).lower_bound {
+            let definite = std::iter::once(MagType::Mj)
+                .chain(tele.iter().copied())
+                .filter(|t| *t != chosen.mag_type)
+                .filter_map(find)
+                .find(|m| {
+                    let flags = self.magnitude_flags(m);
+                    !flags.lower_bound && !flags.out_of_region
+                });
+            if let Some(m) = definite {
+                return Some(m);
             }
         }
         Some(chosen)
@@ -796,6 +802,53 @@ mod tests {
             o.hypo.lon = 121.0;
         }
         assert_eq!(summary(&event).map(|s| s.0), Some(MagType::Mw));
+    }
+
+    /// The teleseismic scales come after the regional ones, mb first below
+    /// 6 and Ms_BB (shallow) or mB_BB (deep) from 6; a lower bound gives way
+    /// to a determined one (an mb ≥ 6, an ML far away that saturates).
+    #[test]
+    fn the_summary_magnitude_falls_back_to_the_teleseismic_scales() {
+        let mag = |mag_type: MagType, value: f64| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::new(),
+        };
+        let mut far = origin_at(0.0);
+        far.hypo.lat = -20.0;
+        far.hypo.lon = -70.0;
+        far.hypo.depth_km = 30.0;
+        let mut event = WsEvent {
+            origin: Some(far),
+            magnitudes: vec![
+                mag(MagType::Mb, 5.4),
+                mag(MagType::MsBb, 5.3),
+                mag(MagType::MbBb, 5.6),
+            ],
+            ..WsEvent::default()
+        };
+        let summary = |e: &WsEvent| e.summary_magnitude().map(|m| m.mag_type);
+        assert_eq!(summary(&event), Some(MagType::Mb));
+        event.magnitudes = vec![
+            mag(MagType::Mb, 6.2),
+            mag(MagType::Ms20, 7.0),
+            mag(MagType::MbBb, 6.9),
+            mag(MagType::MsBb, 7.1),
+        ];
+        assert_eq!(summary(&event), Some(MagType::MsBb));
+        if let Some(o) = event.origin.as_mut() {
+            o.hypo.depth_km = 100.0;
+        }
+        assert_eq!(summary(&event), Some(MagType::MbBb));
+        // Without the broadband scales, mb ≥ 6 is a bound: Ms_20 takes over.
+        event.magnitudes = vec![mag(MagType::Mb, 6.3), mag(MagType::Ms20, 6.8)];
+        assert_eq!(summary(&event), Some(MagType::Ms20));
+        // ML stays first unless it is a bound.
+        event.magnitudes = vec![mag(MagType::ML, 5.8), mag(MagType::MbBb, 6.4)];
+        assert_eq!(summary(&event), Some(MagType::ML));
+        event.magnitudes[0].value = 7.6;
+        assert_eq!(summary(&event), Some(MagType::MbBb));
     }
 
     /// Measured flags are kept (a corner below the band cannot be told from

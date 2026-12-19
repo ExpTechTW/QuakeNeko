@@ -146,11 +146,14 @@ export function originSummary(
 }
 
 /**
- * `ML 4.5` (the preferred magnitude; `Mw ≥6.6` for a lower bound), or an
- * em dash.
+ * `ML 4.5` (the preferred magnitude, for a focus `depthKm` deep; `Mw ≥6.6`
+ * for a lower bound), or an em dash.
  */
-export function magnitudeSummary(magnitudes: EventView["magnitudes"]): string {
-  const chosen = preferredMagnitude(magnitudes)
+export function magnitudeSummary(
+  magnitudes: EventView["magnitudes"],
+  depthKm: number | null = null
+): string {
+  const chosen = preferredMagnitude(magnitudes, depthKm)
   return chosen
     ? magnitudeLabel(chosen.value, chosen.mag_type, chosen.lower_bound === true)
     : DASH
@@ -171,6 +174,10 @@ const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
   pd_saturation: "event.mag_bound_pd_saturation",
   ml_saturation: "event.mag_bound_ml_saturation",
   mj_saturation: "event.mag_bound_mj_saturation",
+  mb_saturation: "event.mag_bound_mb_saturation",
+  mb_bb_saturation: "event.mag_bound_mb_bb_saturation",
+  ms_20_saturation: "event.mag_bound_ms_20_saturation",
+  ms_bb_saturation: "event.mag_bound_ms_bb_saturation",
 }
 
 /** The out-of-region warning for a regional scale: Japan for Mj, else Taiwan. */
@@ -269,7 +276,10 @@ export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
  * whether Md passed 4.5 or the coda outlasted the records;
  * `record_starts_late` (triggered records) says how long before P a record
  * must start; `record_ends_early` what the end cut off (the coda for Md,
- * the peak for Mj).
+ * the peak for Mj). The teleseismic scales: `too_deep` names the depth
+ * limit, `period_out_of_range` the period range, `no_data_in_window` how
+ * many minutes after the origin the records must reach (the engine's
+ * seconds, rounded up).
  */
 export function magnitudeDiagnosticText(
   diag: MagnitudeDiagnosticView | undefined,
@@ -351,6 +361,26 @@ export function magnitudeDiagnosticText(
             detail: diag.detail,
           })
         : t("event.cmt_reason_mag_disagreement")
+    case "too_deep":
+      return diag.detail
+        ? fill(t("event.mag_reason_too_deep_detail"), { limit: diag.detail })
+        : t("event.mag_reason_too_deep")
+    case "wrong_band":
+      return t("event.mag_reason_wrong_band")
+    case "period_out_of_range":
+      return diag.detail
+        ? fill(t("event.mag_reason_period_out_of_range_detail"), {
+            range: diag.detail,
+          })
+        : t("event.mag_reason_period_out_of_range")
+    case "no_data_in_window": {
+      const seconds = Number(diag.detail)
+      return diag.detail && Number.isFinite(seconds) && seconds > 0
+        ? fill(t("event.mag_reason_no_data_in_window_detail"), {
+            minutes: String(Math.ceil(seconds / 60)),
+          })
+        : t("event.mag_reason_no_data_in_window")
+    }
     case "no_waveforms":
       return t("event.mag_reason_no_waveforms")
     case "too_few_stations":

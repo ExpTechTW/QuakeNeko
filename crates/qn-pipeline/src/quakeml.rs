@@ -91,6 +91,10 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
         MagType::MwStar => "Mw*",
         MagType::Mpd => "Mpd",
         MagType::Mj => "Mj",
+        MagType::Mb => "mb",
+        MagType::MbBb => "mB_BB",
+        MagType::Ms20 => "Ms_20",
+        MagType::MsBb => "Ms_BB",
     }
 }
 
@@ -573,6 +577,15 @@ mod tests {
             Some("lower bound (mj_saturation); deeper than the formula's 60 km")
         );
         assert_eq!(mag_type(MagType::Mj), "Mj");
+        for (t, name) in [
+            (MagType::Mb, "mb"),
+            (MagType::MbBb, "mB_BB"),
+            (MagType::Ms20, "Ms_20"),
+            (MagType::MsBb, "Ms_BB"),
+        ] {
+            assert_eq!(mag_type(t), name);
+            assert_eq!(t.to_string(), name);
+        }
     }
 
     #[test]

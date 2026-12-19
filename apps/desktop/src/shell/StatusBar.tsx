@@ -177,7 +177,10 @@ function eventSummary(
   t: (key: string) => string
 ): string {
   const origin = event?.origin ?? null
-  const magnitude = preferredMagnitude(event?.magnitudes ?? [])
+  const magnitude = preferredMagnitude(
+    event?.magnitudes ?? [],
+    origin?.depth_km ?? null
+  )
   if (!origin && !magnitude) {
     return "—"
   }

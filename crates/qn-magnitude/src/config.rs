@@ -6,6 +6,7 @@
 use crate::md::MdCoefficients;
 use crate::network::Combine;
 use crate::scale::MlScale;
+use crate::teleseismic::TeleScale;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -362,6 +363,94 @@ impl MjConfig {
     }
 }
 
+/// One IASPEI (2013) teleseismic magnitude ([`crate::teleseismic`]): mb,
+/// mB_BB, Ms_20 or Ms_BB. The same settings serve every scale; a zero (or
+/// negative, or `NaN`) value means the scale's standard
+/// ([`TeleConfig::standard`]), applied by [`TeleConfig::with_defaults`], so
+/// a partial document (`{"min_snr": 3}`) keeps the scale's own distance and
+/// depth limits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeleConfig {
+    /// Nearest epicentral distance measured, degrees (mb, mB_BB, Ms_20: 20;
+    /// Ms_BB: 2).
+    pub min_dist_deg: f64,
+    /// Farthest, degrees (mb, mB_BB: 100; Ms_20, Ms_BB: 160).
+    pub max_dist_deg: f64,
+    /// Deepest focus measured, km (body waves: 700, the Q table's end;
+    /// surface waves: [`qn_core::SURFACE_WAVE_MAX_DEPTH_KM`], 60).
+    pub max_depth_km: f64,
+    /// Signal over pre-P noise amplitude needed, same processing (2).
+    pub min_snr: f64,
+    /// Hann taper at each end of the record processed, s (body waves 10,
+    /// surface waves 60). The record must reach this far beyond the noise
+    /// and signal windows.
+    pub taper_s: f64,
+    /// A raw sample this large marks the record clipped (8.0e6 counts).
+    pub clip_counts: f64,
+    /// Fewer stations give no network magnitude (1).
+    pub min_stations: usize,
+    /// How station magnitudes combine (median).
+    pub combine: Combine,
+}
+
+impl Default for TeleConfig {
+    /// Every numeric setting at "the scale's standard" (0); the median.
+    fn default() -> Self {
+        Self {
+            min_dist_deg: 0.0,
+            max_dist_deg: 0.0,
+            max_depth_km: 0.0,
+            min_snr: 0.0,
+            taper_s: 0.0,
+            clip_counts: 0.0,
+            min_stations: 0,
+            combine: Combine::Median,
+        }
+    }
+}
+
+impl TeleConfig {
+    /// The IASPEI (2013) standard of `scale`: its distance range and depth
+    /// limit, SNR 2, the taper, 8·10⁶ counts, one station, the median.
+    pub fn standard(scale: TeleScale) -> Self {
+        let (min_dist_deg, max_dist_deg) = scale.standard_distance_deg();
+        let surface = scale.is_surface_wave();
+        Self {
+            min_dist_deg,
+            max_dist_deg,
+            max_depth_km: if surface {
+                qn_core::SURFACE_WAVE_MAX_DEPTH_KM
+            } else {
+                700.0
+            },
+            min_snr: 2.0,
+            taper_s: if surface { 60.0 } else { 10.0 },
+            clip_counts: 8.0e6,
+            min_stations: 1,
+            combine: Combine::Median,
+        }
+    }
+
+    /// Non-positive (or `NaN`) values take `scale`'s standard, as the other
+    /// magnitudes' `with_defaults`; a station count of 0 too. A minimum
+    /// distance of exactly 0 is the standard's, not "from the epicentre".
+    pub fn with_defaults(&self, scale: TeleScale) -> Self {
+        let d = Self::standard(scale);
+        let mut c = self.clone();
+        or_default(&mut c.min_dist_deg, d.min_dist_deg);
+        or_default(&mut c.max_dist_deg, d.max_dist_deg);
+        or_default(&mut c.max_depth_km, d.max_depth_km);
+        or_default(&mut c.min_snr, d.min_snr);
+        or_default(&mut c.taper_s, d.taper_s);
+        or_default(&mut c.clip_counts, d.clip_counts);
+        if c.min_stations == 0 {
+            c.min_stations = d.min_stations;
+        }
+        c
+    }
+}
+
 /// Which magnitudes [`crate::compute_report`] computes, and how.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -376,11 +465,31 @@ pub struct MagnitudeConfig {
     pub md: Option<MdConfig>,
     /// Mj (on by default).
     pub mj: Option<MjConfig>,
+    /// mb, the IASPEI short-period body-wave magnitude (on by default).
+    pub mb: Option<TeleConfig>,
+    /// mB_BB, the IASPEI broadband body-wave magnitude (on by default).
+    pub mb_bb: Option<TeleConfig>,
+    /// Ms_20, the IASPEI 20 s surface-wave magnitude (on by default).
+    pub ms_20: Option<TeleConfig>,
+    /// Ms_BB, the IASPEI broadband surface-wave magnitude (on by default).
+    pub ms_bb: Option<TeleConfig>,
     /// Location codes treated as borehole sensors (gdms-eq / CWA: `"00"`).
     /// Empty for networks without that convention.
     pub borehole_locations: Vec<String>,
     /// Vp/Vs used to predict S from P when there is no velocity model (√3).
     pub vp_vs: f64,
+}
+
+impl MagnitudeConfig {
+    /// The settings of teleseismic `scale`, when it is on.
+    pub fn tele(&self, scale: TeleScale) -> Option<&TeleConfig> {
+        match scale {
+            TeleScale::Mb => self.mb.as_ref(),
+            TeleScale::MbBb => self.mb_bb.as_ref(),
+            TeleScale::Ms20 => self.ms_20.as_ref(),
+            TeleScale::MsBb => self.ms_bb.as_ref(),
+        }
+    }
 }
 
 impl Default for MagnitudeConfig {
@@ -391,6 +500,10 @@ impl Default for MagnitudeConfig {
             mw: Some(MwConfig::default()),
             md: Some(MdConfig::default()),
             mj: Some(MjConfig::default()),
+            mb: Some(TeleConfig::standard(TeleScale::Mb)),
+            mb_bb: Some(TeleConfig::standard(TeleScale::MbBb)),
+            ms_20: Some(TeleConfig::standard(TeleScale::Ms20)),
+            ms_bb: Some(TeleConfig::standard(TeleScale::MsBb)),
             borehole_locations: vec!["00".to_string()],
             vp_vs: 3f64.sqrt(),
         }
@@ -414,6 +527,34 @@ mod tests {
         let off: MagnitudeConfig = serde_json::from_str(r#"{"mw":null,"md":{}}"#).unwrap();
         assert!(off.mw.is_none());
         assert_eq!(off.md, Some(MdConfig::default()));
+    }
+
+    /// The IASPEI ranges: mb and mB_BB 20°–100° to 700 km, Ms_20 20°–160°,
+    /// Ms_BB 2°–160°, both Ms to 60 km; a partial document keeps them.
+    #[test]
+    fn teleseismic_standards() {
+        let c = MagnitudeConfig::default();
+        let range = |s: TeleScale| {
+            let t = c.tele(s).unwrap().with_defaults(s);
+            (t.min_dist_deg, t.max_dist_deg, t.max_depth_km)
+        };
+        assert_eq!(range(TeleScale::Mb), (20.0, 100.0, 700.0));
+        assert_eq!(range(TeleScale::MbBb), (20.0, 100.0, 700.0));
+        assert_eq!(range(TeleScale::Ms20), (20.0, 160.0, 60.0));
+        assert_eq!(range(TeleScale::MsBb), (2.0, 160.0, 60.0));
+        let t = c.tele(TeleScale::Mb).unwrap();
+        assert_eq!((t.min_snr, t.taper_s, t.min_stations), (2.0, 10.0, 1));
+        assert_eq!(c.tele(TeleScale::MsBb).unwrap().taper_s, 60.0);
+        assert_eq!(t.combine, Combine::Median);
+        let part: MagnitudeConfig =
+            serde_json::from_str(r#"{"ms_bb":{"min_snr":3},"mb":null}"#).unwrap();
+        assert!(part.mb.is_none() && part.tele(TeleScale::Mb).is_none());
+        let ms = part.ms_bb.unwrap().with_defaults(TeleScale::MsBb);
+        assert_eq!(
+            (ms.min_snr, ms.min_dist_deg, ms.max_dist_deg),
+            (3.0, 2.0, 160.0)
+        );
+        assert_eq!(part.mb_bb, c.mb_bb);
     }
 
     #[test]
@@ -473,6 +614,19 @@ mod tests {
         assert_eq!(mj.max_dist_km, 1500.0);
         assert_eq!(mj.period, 5.0);
         assert_eq!(mj.damping, 0.55);
+        for scale in TeleScale::ALL {
+            assert_eq!(
+                TeleConfig::default().with_defaults(scale),
+                TeleConfig::standard(scale)
+            );
+            let odd = TeleConfig {
+                min_dist_deg: -1.0,
+                max_dist_deg: f64::NAN,
+                taper_s: 0.0,
+                ..TeleConfig::standard(scale)
+            };
+            assert_eq!(odd.with_defaults(scale), TeleConfig::standard(scale));
+        }
         assert_eq!(MwConfig::default().beta_km_s(), 3.5);
         assert_eq!(
             MwConfig {

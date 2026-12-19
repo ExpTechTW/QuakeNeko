@@ -27,12 +27,20 @@ const CANONICAL_MAG_TYPES = [
   "Mpd",
   "Md",
   "Mj",
+  "mb",
+  "mB_BB",
+  "Ms_20",
+  "Ms_BB",
 ] as const
 
 /** A row's tooltip explaining how the scale is measured, where it needs one. */
 const MAG_NOTE_KEY: Partial<Record<string, string>> = {
   Md: "event.mag_md_note",
   Mj: "event.mag_mj_note",
+  mb: "event.mag_mb_note",
+  mB_BB: "event.mag_mb_bb_note",
+  Ms_20: "event.mag_ms_20_note",
+  Ms_BB: "event.mag_ms_bb_note",
 }
 const CMT_COMP_LABELS = ["N", "E", "Z"] as const
 
@@ -50,9 +58,9 @@ function cmtUnavailableReason(event: EventView, t: Translate): string {
 }
 
 /**
- * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md, Mj…) rendered inside the Overview
- * sub-tab once located. Lists every canonical magnitude scale and explains why
- * uncomputed scales were skipped.
+ * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB)
+ * rendered inside the Overview sub-tab once located. Lists every canonical
+ * magnitude scale and explains why uncomputed scales were skipped.
  */
 export function MagnitudeCard({
   event,
@@ -62,7 +70,10 @@ export function MagnitudeCard({
   t: Translate
 }) {
   const stale = staleBanners(event).magnitudes
-  const preferred = preferredMagnitude(event.magnitudes)
+  const preferred = preferredMagnitude(
+    event.magnitudes,
+    event.origin?.depth_km ?? null
+  )
   const diagnostics = event.magnitude_diagnostics ?? []
   const hasContent =
     event.origin !== null ||
@@ -241,7 +252,7 @@ export function MagnitudeCard({
   )
 }
 
-/** The explanatory tooltip of a scale's row (Md, Mj), or none. */
+/** The explanatory tooltip of a scale's row (Md, Mj, the teleseismic ones), or none. */
 function noteTitle(magType: string, t: Translate): string | undefined {
   const key = MAG_NOTE_KEY[magType]
   return key === undefined ? undefined : t(key)

@@ -17,10 +17,17 @@
 //!   `log10 A + 1.73 log10 Δ − 0.83` on the horizontal peaks of a 5 s,
 //!   h = 0.55 displacement seismograph; median of the stations within
 //!   2000 km ([`measure_mj`]). Triggered records count: no pre-P window.
+//! - **mb, mB_BB, Ms_20, Ms_BB**: the IASPEI (2013) standard teleseismic
+//!   magnitudes — P waves on a simulated WWSSN-SP and broadband velocity
+//!   with Gutenberg & Richter's Q(Δ, h) ([`q_table`]), 20°–100°; Rayleigh
+//!   waves on a simulated WWSSN-LP (18–22 s) and broadband velocity
+//!   (3–60 s) with `1.66 log10 Δ + 0.3`, 20°/2°–160°, focus ≤ 60 km
+//!   ([`teleseismic`]).
 //!
 //! All of them saturate for large earthquakes: [`qualifier`] says when a
 //! value is only a lower bound (ML/ML* ≥ 6.5, Mpd ≥ 6.0, a spectral Mw ≥ 6.0
-//! or a corner below the band, Mj ≥ 8.0) or outside its calibration (ML
+//! or a corner below the band, Mj ≥ 8.0, mb ≥ 6.0, mB_BB / Ms ≥ 8.0) or
+//! outside its calibration (ML
 //! outside Taiwan; Mj outside Japan or deeper than 60 km), and an Md above
 //! 4.5 or cut short by its records is withheld ([`MdWithheld`]).
 //!
@@ -40,8 +47,10 @@ pub mod ml;
 pub mod mw;
 pub mod network;
 pub mod pd;
+pub mod q_table;
 pub mod qualifier;
 pub mod scale;
+pub mod teleseismic;
 
 pub use cmt::{
     CmtBand, CmtConfig, CmtFailure, CmtFit, CmtInput, CmtResult, GfStore, HIGHER_BAND,
@@ -54,6 +63,7 @@ pub use compute::{
 };
 pub use config::{
     HorizontalCombination, MagnitudeConfig, MdConfig, MjConfig, MlConfig, MwConfig, PdConfig,
+    TeleConfig,
 };
 pub use error::MagnitudeError;
 pub use input::{ChannelResponse, Component, Instrument3C, cut, group_instruments};
@@ -77,8 +87,14 @@ pub use pd::{
     MPD_A, MPD_B, MPD_C, PD_MIN_LEAD_S, PdReading, PdResult, PdSite, combine_pd, measure_pd,
     mpd_of, pd_one,
 };
+pub use q_table::{QTable, q_pz};
 pub use qualifier::{
-    BoundReason, MJ_LOWER_BOUND, ML_LOWER_BOUND, MPD_LOWER_BOUND, MW_CORNER_BAND_FACTOR,
-    MW_SPECTRAL_LOWER_BOUND, MagnitudeQualifier, SourcePlace, mw_lower_bound_value, qualify_value,
+    BoundReason, MB_BB_LOWER_BOUND, MB_LOWER_BOUND, MJ_LOWER_BOUND, ML_LOWER_BOUND,
+    MPD_LOWER_BOUND, MS_LOWER_BOUND, MW_CORNER_BAND_FACTOR, MW_SPECTRAL_LOWER_BOUND,
+    MagnitudeQualifier, SourcePlace, mw_lower_bound_value, qualify_value,
 };
 pub use scale::{MlScale, guan2020, hutton_boore1987, iaspei, shin1993};
+pub use teleseismic::{
+    PeakTrough, SkipReason, TeleReading, TeleResult, TeleScale, TeleSite, TeleSkip, mb_bb_of,
+    mb_of, measure_tele, ms_20_of, ms_bb_of, peak_to_trough,
+};

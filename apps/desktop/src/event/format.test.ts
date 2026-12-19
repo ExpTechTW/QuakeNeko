@@ -22,6 +22,7 @@ import {
   signed,
   stationCode,
   stationKey,
+  teleseismicOrder,
   utcStamp,
   zoneLabel,
 } from "./format.ts"
@@ -74,6 +75,60 @@ it("takes a determined Mj in Japan over a lower bound", () => {
     preferredMagnitude([{ mag_type: "Md", value: 4.1 }, mj({})])?.mag_type
   ).toBe("Md")
   expect(preferredMagnitude([mj({})])?.mag_type).toBe("Mj")
+})
+
+it("orders the teleseismic scales by size and depth", () => {
+  const values =
+    (v: Record<string, number>) =>
+    (type: string): number | null =>
+      v[type] ?? null
+  expect(teleseismicOrder(values({ mb: 5.4, mB_BB: 5.7 }), 10)).toEqual([
+    "mb",
+    "mB_BB",
+    "Ms_BB",
+    "Ms_20",
+  ])
+  const large = values({ mb: 6.2, mB_BB: 6.9, Ms_BB: 7.1 })
+  expect(teleseismicOrder(large, 30)[0]).toBe("Ms_BB")
+  expect(teleseismicOrder(large, null)[0]).toBe("Ms_BB")
+  expect(teleseismicOrder(large, Number.NaN)[0]).toBe("Ms_BB")
+  expect(teleseismicOrder(large, 60)[0]).toBe("Ms_BB")
+  expect(teleseismicOrder(large, 61)).toEqual(["mB_BB", "mb", "Ms_BB", "Ms_20"])
+  // Ms_BB undetermined: mB_BB leads even when shallow.
+  expect(teleseismicOrder(values({ mB_BB: 6.4 }), 10)[0]).toBe("mB_BB")
+})
+
+it("falls back to the teleseismic scales after the regional ones", () => {
+  const tele = [
+    { mag_type: "mb", value: 6.2, lower_bound: true },
+    { mag_type: "Ms_20", value: 7 },
+    { mag_type: "mB_BB", value: 6.9 },
+    { mag_type: "Ms_BB", value: 7.1 },
+  ]
+  expect(preferredMagnitude(tele, 20)?.mag_type).toBe("Ms_BB")
+  expect(preferredMagnitude(tele, 120)?.mag_type).toBe("mB_BB")
+  expect(
+    preferredMagnitude([
+      { mag_type: "Ms_BB", value: 5.3 },
+      { mag_type: "mb", value: 5.5 },
+    ])?.mag_type
+  ).toBe("mb")
+  // A saturated ML gives way to a determined teleseismic scale…
+  expect(
+    preferredMagnitude(
+      [{ mag_type: "ML", value: 7.4, lower_bound: true }, ...tele],
+      20
+    )?.mag_type
+  ).toBe("Ms_BB")
+  // …and a lone mb lower bound stays.
+  expect(
+    preferredMagnitude([{ mag_type: "mb", value: 6.3, lower_bound: true }])
+      ?.mag_type
+  ).toBe("mb")
+  // A determined ML stays first.
+  expect(
+    preferredMagnitude([{ mag_type: "ML", value: 5.9 }, ...tele], 20)?.mag_type
+  ).toBe("ML")
 })
 
 it("formats determined numbers and leaves the rest as an em dash", () => {

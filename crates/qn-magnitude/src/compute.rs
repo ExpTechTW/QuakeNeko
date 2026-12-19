@@ -1,7 +1,9 @@
 //! All magnitudes of a located event in one call — gdms-eq's
 //! `pipeline.measure`: at the stations whose picks located the event, ML and
 //! Mw from predicted P/S windows, Mpd from the P picks, each window ending
-//! where the next located event arrives; plus Md and Mj when configured.
+//! where the next located event arrives; plus Md and Mj when configured,
+//! and the IASPEI teleseismic scales (mb, mB_BB, Ms_20, Ms_BB) at every
+//! station with vertical records ([`crate::teleseismic`]).
 
 use crate::cmt::{CmtFailure, CmtResult, GfStore, measure_cmt_diagnosed};
 use crate::config::MagnitudeConfig;
@@ -12,6 +14,7 @@ use crate::ml::{ML_PRE_P_S, MlResult, MlSite, measure_ml, rescale};
 use crate::mw::{MwResult, MwSite, measure_mw};
 use crate::pd::{PD_MIN_LEAD_S, PdResult, PdSite, measure_pd};
 use crate::qualifier::MagnitudeQualifier;
+use crate::teleseismic::{TeleResult, TeleScale, measure_all};
 use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTimeModel};
 use qn_core::{
     CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Phase, Station, StationId, Trace,
@@ -25,7 +28,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MagnitudeDiagnostic {
     /// Magnitude type (`"ML"`, `"ML*"`, `"Mw"`, `"Mw*"`, `"Mpd"`, `"Md"`,
-    /// `"Mj"`).
+    /// `"Mj"`, `"mb"`, `"mB_BB"`, `"Ms_20"`, `"Ms_BB"`).
     pub mag_type: String,
     /// Structured reason key for UI localization: `no_waveforms`,
     /// `no_response`, `missing_horizontal`, `clipped`,
@@ -36,7 +39,12 @@ pub struct MagnitudeDiagnostic {
     /// (only short-period sensors), `low_snr`, `out_of_range` (every station
     /// beyond the formula's distance; detail `≤150 km`), `too_few_stations`,
     /// `no_p_picks`, `saturated` (Md withheld; detail `above_limit` or
-    /// `record_limited`), and `Mw*`'s own.
+    /// `record_limited`), and `Mw*`'s own. The teleseismic scales add
+    /// `too_deep` (Ms; detail `≤60 km`), `wrong_band`,
+    /// `period_out_of_range` (detail: the range, `18–22 s`) and
+    /// `no_data_in_window` (detail: how many seconds after the origin the
+    /// records would have to reach); their `out_of_range` detail is in
+    /// degrees (`20°–100°`) ([`TeleResult::diagnostic`]).
     pub reason: String,
     /// Optional extra detail (e.g. frequency band, distance range, or `Mw*` discrepancy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,11 +204,28 @@ pub struct MagnitudeReport {
     pub md: Option<MdResult>,
     /// Mj (JMA displacement magnitude).
     pub mj: Option<MjResult>,
+    /// mb (IASPEI short-period body-wave magnitude).
+    pub mb: Option<TeleResult>,
+    /// mB_BB (IASPEI broadband body-wave magnitude).
+    pub mb_bb: Option<TeleResult>,
+    /// Ms_20 (IASPEI 20 s surface-wave magnitude).
+    pub ms_20: Option<TeleResult>,
+    /// Ms_BB (IASPEI broadband surface-wave magnitude).
+    pub ms_bb: Option<TeleResult>,
 }
 
 impl MagnitudeReport {
+    /// The teleseismic results that were computed, in report order (mb,
+    /// mB_BB, Ms_20, Ms_BB).
+    pub fn teleseismic(&self) -> impl Iterator<Item = &TeleResult> {
+        [&self.mb, &self.mb_bb, &self.ms_20, &self.ms_bb]
+            .into_iter()
+            .flatten()
+    }
+
     /// The network magnitudes that could be determined, in gdms-eq's order
-    /// (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`), then `Mj`.
+    /// (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`), then `Mj`, `mb`, `mB_BB`,
+    /// `Ms_20`, `Ms_BB`.
     pub fn magnitudes(&self) -> Vec<Magnitude> {
         [
             self.ml
@@ -217,6 +242,7 @@ impl MagnitudeReport {
         ]
         .into_iter()
         .flatten()
+        .chain(self.teleseismic().filter_map(TeleResult::to_magnitude))
         .collect()
     }
 
@@ -226,8 +252,9 @@ impl MagnitudeReport {
     /// `out_of_region` on a Taiwan scale ([`crate::MlScale::is_taiwan`]) when
     /// `in_region` is false; [`MwResult::bound_reason`];
     /// [`PdResult::bound_reason`]; [`MjResult::qualifier`] (its own region,
-    /// Japan, and depth). `in_region`: whether the epicentre lies in the
-    /// region the Taiwan scales were calibrated for.
+    /// Japan, and depth); [`TeleResult::qualifier`]. `in_region`: whether
+    /// the epicentre lies in the region the Taiwan scales were calibrated
+    /// for.
     pub fn qualifiers(&self, cfg: &MagnitudeConfig, in_region: bool) -> Vec<MagnitudeQualifier> {
         let taiwan = |scale: Option<crate::MlScale>| scale.is_some_and(|s| s.is_taiwan());
         let ml_cfg = cfg.ml.as_ref();
@@ -255,6 +282,7 @@ impl MagnitudeReport {
         ]
         .into_iter()
         .flatten()
+        .chain(self.teleseismic().filter_map(TeleResult::qualifier))
         .filter(MagnitudeQualifier::is_flagged)
         .collect()
     }
@@ -265,7 +293,8 @@ impl MagnitudeReport {
     }
 
     /// Diagnostics for every configured magnitude (`ML`, `ML*`, `Mw`, `Mw*`,
-    /// `Mpd`, `Md`, `Mj`) that could not be determined, explaining why.
+    /// `Mpd`, `Md`, `Mj`, then the teleseismic scales) that could not be
+    /// determined, explaining why.
     pub fn diagnostics(
         &self,
         cfg: &MagnitudeConfig,
@@ -498,6 +527,32 @@ impl MagnitudeReport {
             }
         }
 
+        for scale in TeleScale::ALL {
+            if cfg.tele(scale).is_none() {
+                continue;
+            }
+            let result = match scale {
+                TeleScale::Mb => &self.mb,
+                TeleScale::MbBb => &self.mb_bb,
+                TeleScale::Ms20 => &self.ms_20,
+                TeleScale::MsBb => &self.ms_bb,
+            };
+            match result {
+                Some(r) => out.extend(r.diagnostic(has_traces)),
+                None => out.push(MagnitudeDiagnostic {
+                    mag_type: scale.mag_type().to_string(),
+                    reason: if has_traces {
+                        "too_few_stations"
+                    } else {
+                        "no_waveforms"
+                    }
+                    .into(),
+                    detail: None,
+                    n_valid: 0,
+                    min_stations: cfg.tele(scale).map_or(1, |c| c.min_stations.max(1)),
+                }),
+            }
+        }
         out
     }
 }
@@ -734,6 +789,11 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
             .collect();
         report.mj = Some(measure_mj(&mj_sites, &h, mj_cfg));
     }
+    let tele = measure_all(input, cfg);
+    report.mb = tele.mb;
+    report.mb_bb = tele.mb_bb;
+    report.ms_20 = tele.ms_20;
+    report.ms_bb = tele.ms_bb;
     report
 }
 

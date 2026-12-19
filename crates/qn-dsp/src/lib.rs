@@ -2,8 +2,9 @@
 //! filters as second-order sections (causal, zero-phase, streaming, gap
 //! aware), integration and differentiation, resampling and decimation,
 //! spectra (amplitude, Welch PSD), instrument-response removal, the
-//! Wood-Anderson simulation behind ML and the 5 s displacement seismograph
-//! behind Mj.
+//! Wood-Anderson simulation behind ML, the 5 s displacement seismograph
+//! behind Mj, and the WWSSN short- and long-period responses behind the
+//! IASPEI teleseismic magnitudes mb and Ms_20.
 //!
 //! Conventions: samples are `f64` slices; rates in Hz; frequencies in Hz.
 //! Gaps are `NaN` samples: [`SosFilter`] and [`for_each_finite_run`] handle
@@ -31,6 +32,7 @@ pub mod seismograph;
 pub mod spectrum;
 pub mod window;
 pub mod wood_anderson;
+pub mod wwssn;
 
 pub use butter::{Band, Sos, Zpk, butter, butter_zpk, sos_response, zpk2sos};
 pub use calculus::{cumulative_trapezoid, differentiate};
@@ -67,3 +69,4 @@ pub use window::{TaperKind, Window, cosine_taper, taper, taper_seconds};
 pub use wood_anderson::{
     WA_DAMPING, WA_GAIN, WA_GAIN_IASPEI, WA_PERIOD, WoodAnderson, wood_anderson_mm,
 };
+pub use wwssn::Wwssn;

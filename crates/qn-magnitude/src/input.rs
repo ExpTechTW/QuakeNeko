@@ -161,10 +161,27 @@ pub fn group_instruments(
     t: Epoch,
     borehole_locations: &[String],
 ) -> BTreeMap<StationId, Vec<Instrument3C>> {
+    group_channels(stations, traces, t, borehole_locations, |nslc| {
+        BANDS.contains(&&nslc.cha[..2])
+    })
+}
+
+/// [`group_instruments`] over the channels `accept` takes (any band code;
+/// three-character channel codes only), so a caller can group bands or
+/// components [`BANDS`] leaves out — the teleseismic magnitudes' vertical
+/// long-period channels — without merging traces it will not read.
+pub(crate) fn group_channels(
+    stations: &[Station],
+    traces: &[Trace],
+    t: Epoch,
+    borehole_locations: &[String],
+    accept: impl Fn(&Nslc) -> bool,
+) -> BTreeMap<StationId, Vec<Instrument3C>> {
     let mut buffers: BTreeMap<Nslc, TraceBuffer> = BTreeMap::new();
     for tr in traces
         .iter()
-        .filter(|tr| tr.nslc.cha.len() == 3 && !tr.is_empty())
+        .filter(|tr| tr.nslc.cha.len() == 3 && tr.nslc.cha.is_ascii() && !tr.is_empty())
+        .filter(|tr| accept(&tr.nslc))
     {
         buffers
             .entry(tr.nslc.clone())
@@ -174,9 +191,6 @@ pub fn group_instruments(
     let mut groups: BTreeMap<(StationId, String, String), Instrument3C> = BTreeMap::new();
     for (nslc, buf) in buffers {
         let band = &nslc.cha[..2];
-        if !BANDS.contains(&band) {
-            continue;
-        }
         let sid = nslc.station_id();
         let Some(station) = stations.iter().find(|s| s.id == sid) else {
             continue;

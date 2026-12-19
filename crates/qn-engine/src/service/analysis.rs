@@ -15,7 +15,9 @@ use qn_pipeline::grouping::{GroupConfig, group_traces};
 use qn_pipeline::locate::{
     DeskLocation, locate_chosen_or_global, locate_with_model, theoretical_arrivals,
 };
-use qn_pipeline::magnitude::{MagnitudeOutcome, compute_magnitudes_full};
+use qn_pipeline::magnitude::{
+    MagnitudeOutcome, MagnitudeTravelTimes, compute_magnitudes_full, located_globally,
+};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
@@ -100,8 +102,11 @@ pub(super) struct LocateJob {
     traces: Vec<Trace>,
     /// The chosen model.
     model: ResolvedModel,
-    /// The global model tried beside it ([`locate_chosen_or_global`]).
+    /// The global model tried beside it ([`locate_chosen_or_global`]); the
+    /// magnitudes' windows beyond the regional reach, or everywhere when the
+    /// global solution is kept ([`MagnitudeTravelTimes`]).
     global: Option<Box<ResolvedModel>>,
+    /// The magnitudes' regional model (the catalogue's default 1-D).
     mag_model: Option<Box<ResolvedModel>>,
     data_dir: Option<PathBuf>,
     start: Option<Hypocenter>,
@@ -113,7 +118,12 @@ pub(super) struct MagnitudeJob {
     event: Event,
     stations: Vec<Station>,
     traces: Vec<Trace>,
+    /// The regional model (the catalogue's default 1-D).
     model: ResolvedModel,
+    /// The desk's global table (AK135): the windows beyond the regional
+    /// reach, or every station's when the origin was located in a global
+    /// table ([`MagnitudeTravelTimes`]).
+    global: Option<Box<ResolvedModel>>,
     data_dir: Option<PathBuf>,
 }
 
@@ -699,6 +709,9 @@ impl Actor {
 
     /// [`Self::compute_magnitudes`] has checked the prerequisites; nothing can
     /// change them while the data loads because edits are refused then.
+    /// The windows come from the catalogue's default 1-D model out to
+    /// [`qn_pipeline::magnitude::REGIONAL_TT_MAX_KM`] and AK135 beyond, or
+    /// AK135 everywhere for an origin located in a global table.
     fn start_magnitudes(&mut self, missing: Vec<Nslc>) {
         let resolved = match self.resolve_1d() {
             Ok(model) => model,
@@ -707,6 +720,14 @@ impl Actor {
                 return;
             }
         };
+        // The teleseismic stations' windows (the catalogue's desk global
+        // table, AK135): without it they measure from their P picks alone.
+        let global = self
+            .registry
+            .resolve_global(&resolved.choice, BundledModel::with_role(Role::DeskGlobal))
+            .inspect_err(|err| log::warn!("teleseismic magnitude windows off: {err}"))
+            .ok()
+            .map(Box::new);
         let event = self.session.event();
         let stations = self.stations.clone();
         let traces = self.locate_traces(&event);
@@ -718,6 +739,7 @@ impl Actor {
             stations,
             traces,
             model: resolved,
+            global,
             data_dir: self.cfg.data_dir.clone(),
         });
         self.launch(missing, job);
@@ -981,13 +1003,20 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                 let mut mag_stations = job.stations;
                 enrich_stations_from_response_db(&mut mag_stations, origin.hypo.time);
                 let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
+                let tt = MagnitudeTravelTimes::new(
+                    job.mag_model
+                        .as_deref()
+                        .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+                    job.global
+                        .as_deref()
+                        .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+                    desk.global,
+                );
                 compute_magnitudes_full(
                     &located_event,
                     &mag_stations,
                     &job.traces,
-                    job.mag_model
-                        .as_deref()
-                        .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+                    (!tt.is_empty()).then_some(&tt as &dyn qn_velocity::TravelTimeModel),
                     &[],
                     &MagnitudeConfig::default(),
                     gf_store.as_deref(),
@@ -1049,11 +1078,18 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         enrich_stations_from_response_db(&mut stations, origin.hypo.time);
     }
     let gf_store = crate::assets::load_gf_store(job.data_dir.as_deref());
+    let tt = MagnitudeTravelTimes::new(
+        Some(&job.model),
+        job.global
+            .as_deref()
+            .map(|m| m as &dyn qn_velocity::TravelTimeModel),
+        job.event.origin.as_ref().is_some_and(located_globally),
+    );
     let outcome = compute_magnitudes_full(
         &job.event,
         &stations,
         &job.traces,
-        Some(&job.model),
+        Some(&tt),
         &[],
         &MagnitudeConfig::default(),
         gf_store.as_deref(),
@@ -1258,6 +1294,7 @@ mod tests {
                 stations: Vec::new(),
                 traces: Vec::new(),
                 model: model(),
+                global: None,
                 data_dir: None,
             },
             &tx,
@@ -1380,6 +1417,7 @@ mod tests {
                 stations: Vec::new(),
                 traces: Vec::new(),
                 model: model(),
+                global: None,
                 data_dir: None,
             },
             &tx,

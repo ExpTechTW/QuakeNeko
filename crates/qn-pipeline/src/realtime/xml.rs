@@ -115,6 +115,10 @@ fn parse_mag_type(s: &str) -> Option<MagType> {
         "Mw*" => Some(MagType::MwStar),
         "Mpd" => Some(MagType::Mpd),
         "Mj" => Some(MagType::Mj),
+        "mb" => Some(MagType::Mb),
+        "mB_BB" => Some(MagType::MbBb),
+        "Ms_20" => Some(MagType::Ms20),
+        "Ms_BB" => Some(MagType::MsBb),
         _ => None,
     }
 }
@@ -2232,6 +2236,28 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn magnitude_type_names_parse() {
+        for t in [
+            MagType::ML,
+            MagType::MlStar,
+            MagType::Md,
+            MagType::Mw,
+            MagType::MwStar,
+            MagType::Mpd,
+            MagType::Mj,
+            MagType::Mb,
+            MagType::MbBb,
+            MagType::Ms20,
+            MagType::MsBb,
+        ] {
+            assert_eq!(parse_mag_type(&t.to_string()), Some(t));
+        }
+        assert_eq!(parse_mag_type(" Ms_BB "), Some(MagType::MsBb));
+        assert_eq!(parse_mag_type("MB"), None);
+        assert_eq!(parse_mag_type("Ms"), None);
     }
 
     #[test]

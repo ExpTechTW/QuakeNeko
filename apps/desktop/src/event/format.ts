@@ -8,11 +8,48 @@ const MINUS = "\u2212"
 
 const MAGNITUDE_ORDER = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md", "Mj"]
 
+/** The IASPEI teleseismic scales, in their order below magnitude 6. */
+const TELESEISMIC_ORDER = ["mb", "mB_BB", "Ms_BB", "Ms_20"]
+
+/** From this mB_BB or Ms_BB up the broadband scales lead: mb saturates. */
+const TELESEISMIC_BROADBAND_FROM = 6
+
+/** The deepest focus, km, the surface-wave magnitudes are measured for. */
+const SURFACE_WAVE_MAX_DEPTH_KM = 60
+
 /**
- * ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, Mj, otherwise the first
- * finite one. A chosen lower bound (`≥6.9`) gives way to a determined Mj
- * inside Japan, which reads the size of a large regional event. The row
- * itself comes back, so its flags (`lower_bound`) come along.
+ * The teleseismic scales in the order a headline prefers them (as the
+ * engine's `teleseismic_preference`): when the larger of mB_BB and Ms_BB is
+ * at least 6, Ms_BB first if the focus is at most 60 km deep (or of unknown
+ * depth) and it was determined, else mB_BB; then, and otherwise, mb, mB_BB,
+ * Ms_BB, Ms_20. `value` gives a scale's finite value, or null.
+ */
+export function teleseismicOrder(
+  value: (magType: string) => number | null,
+  depthKm: number | null
+): string[] {
+  const large = ["mB_BB", "Ms_BB"].some((type) => {
+    const v = value(type)
+    return v !== null && v >= TELESEISMIC_BROADBAND_FROM
+  })
+  if (!large) {
+    return [...TELESEISMIC_ORDER]
+  }
+  const shallow =
+    depthKm === null ||
+    !Number.isFinite(depthKm) ||
+    depthKm <= SURFACE_WAVE_MAX_DEPTH_KM
+  const first = shallow && value("Ms_BB") !== null ? "Ms_BB" : "mB_BB"
+  return [first, ...TELESEISMIC_ORDER.filter((type) => type !== first)]
+}
+
+/**
+ * ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, Mj, then the teleseismic
+ * scales ({@link teleseismicOrder}, for a focus `depthKm` deep), otherwise
+ * the first finite one. A chosen lower bound (`≥6.9`) gives way to a
+ * determined Mj inside Japan, which reads the size of a large regional
+ * event, else to the first determined teleseismic scale. The row itself
+ * comes back, so its flags (`lower_bound`) come along.
  */
 export function preferredMagnitude<
   M extends {
@@ -21,26 +58,32 @@ export function preferredMagnitude<
     lower_bound?: boolean
     out_of_region?: boolean
   },
->(magnitudes: readonly M[]): (M & { value: number }) | null {
+>(
+  magnitudes: readonly M[],
+  depthKm: number | null = null
+): (M & { value: number }) | null {
   const finite = magnitudes.filter(
     (mag): mag is M & { value: number } =>
       mag.value !== null && Number.isFinite(mag.value)
   )
+  const find = (type: string) => finite.find((mag) => mag.mag_type === type)
+  const tele = teleseismicOrder((type) => find(type)?.value ?? null, depthKm)
   const chosen =
-    MAGNITUDE_ORDER.map((type) =>
-      finite.find((mag) => mag.mag_type === type)
-    ).find((mag) => mag !== undefined) ??
+    [...MAGNITUDE_ORDER, ...tele].map(find).find((mag) => mag !== undefined) ??
     finite[0] ??
     null
   if (chosen?.lower_bound === true) {
-    const mj = finite.find(
-      (mag) =>
-        mag.mag_type === "Mj" &&
-        mag.lower_bound !== true &&
-        mag.out_of_region !== true
-    )
-    if (mj) {
-      return mj
+    const definite = ["Mj", ...tele]
+      .filter((type) => type !== chosen.mag_type)
+      .map(find)
+      .find(
+        (mag) =>
+          mag !== undefined &&
+          mag.lower_bound !== true &&
+          mag.out_of_region !== true
+      )
+    if (definite) {
+      return definite
     }
   }
   return chosen

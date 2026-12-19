@@ -33,11 +33,15 @@ export function windowNumber(label: string | null): number | null {
 
 /**
  * The current event's magnitude: its row's (ML when measured, else the
- * preferred one), else the preferred of its magnitudes; null without one.
+ * preferred one), else the preferred of its magnitudes (for its origin's
+ * depth); null without one.
  * `lower_bound`: the method saturates, the true magnitude may be larger.
  */
 export function currentMagnitude(
-  event: Pick<EventView, "events" | "current_id" | "magnitudes"> | null
+  event:
+    | (Pick<EventView, "events" | "current_id" | "magnitudes"> &
+        Partial<Pick<EventView, "origin">>)
+    | null
 ): Required<HeadlineMagnitude> | null {
   if (event === null) {
     return null
@@ -50,7 +54,10 @@ export function currentMagnitude(
       lower_bound: row.magnitude.lower_bound === true,
     }
   }
-  const preferred = preferredMagnitude(event.magnitudes)
+  const preferred = preferredMagnitude(
+    event.magnitudes,
+    event.origin?.depth_km ?? null
+  )
   return preferred
     ? {
         value: preferred.value,

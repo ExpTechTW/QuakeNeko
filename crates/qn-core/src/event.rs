@@ -103,6 +103,74 @@ pub enum MagType {
     /// JMA displacement magnitude (Tsuboi 1954): the horizontal peak of a
     /// 5 s displacement seismograph and the epicentral distance.
     Mj,
+    /// IASPEI (2013) short-period body-wave magnitude: the P-wave train on a
+    /// simulated WWSSN short-period seismograph, 20°–100°.
+    #[serde(rename = "mb")]
+    Mb,
+    /// IASPEI (2013) broadband body-wave magnitude: the P-wave train's peak
+    /// ground velocity, 20°–100°.
+    #[serde(rename = "mB_BB")]
+    MbBb,
+    /// IASPEI (2013) surface-wave magnitude at periods near 20 s, on a
+    /// simulated WWSSN long-period seismograph, 20°–160°.
+    #[serde(rename = "Ms_20")]
+    Ms20,
+    /// IASPEI (2013) broadband surface-wave magnitude: the Rayleigh waves'
+    /// peak ground velocity at 3–60 s, 2°–160°.
+    #[serde(rename = "Ms_BB")]
+    MsBb,
+}
+
+impl MagType {
+    /// The IASPEI (2013) teleseismic scales, in their default order of
+    /// preference ([`teleseismic_preference`]).
+    pub const TELESEISMIC: [MagType; 4] =
+        [MagType::Mb, MagType::MbBb, MagType::MsBb, MagType::Ms20];
+
+    /// One of the IASPEI teleseismic scales (mb, mB_BB, Ms_20, Ms_BB).
+    pub fn is_teleseismic(self) -> bool {
+        Self::TELESEISMIC.contains(&self)
+    }
+}
+
+/// From this broadband magnitude up (mB_BB or Ms_BB), the broadband scales
+/// lead the teleseismic ones: mb saturates near 6.
+pub const TELESEISMIC_BROADBAND_FROM: f64 = 6.0;
+
+/// The deepest focus, km, the surface-wave magnitudes (Ms_20, Ms_BB) are
+/// measured for: deeper sources excite surface waves less efficiently
+/// (IASPEI 2013: "some agencies compute Ms only for shallow-focus
+/// earthquakes … shallower than 50 or 60 km").
+pub const SURFACE_WAVE_MAX_DEPTH_KM: f64 = 60.0;
+
+/// The IASPEI teleseismic scales in the order a headline prefers them, given
+/// each one's value (`value(t)`, `None` or non-finite when not determined)
+/// and the focal depth (`NaN`: unknown, taken as shallow): when the larger
+/// of mB_BB and Ms_BB is at least [`TELESEISMIC_BROADBAND_FROM`], Ms_BB
+/// first if the focus is at most [`SURFACE_WAVE_MAX_DEPTH_KM`] deep and it
+/// was determined, else mB_BB; then, and otherwise, mb, mB_BB, Ms_BB,
+/// Ms_20.
+pub fn teleseismic_preference(
+    value: impl Fn(MagType) -> Option<f64>,
+    depth_km: f64,
+) -> Vec<MagType> {
+    let known = |t: MagType| value(t).filter(|v| v.is_finite());
+    let large = [MagType::MbBb, MagType::MsBb]
+        .into_iter()
+        .filter_map(known)
+        .any(|v| v >= TELESEISMIC_BROADBAND_FROM);
+    let mut order = MagType::TELESEISMIC.to_vec();
+    if large {
+        let shallow = depth_km.is_nan() || depth_km <= SURFACE_WAVE_MAX_DEPTH_KM;
+        let first = if shallow && known(MagType::MsBb).is_some() {
+            MagType::MsBb
+        } else {
+            MagType::MbBb
+        };
+        order.retain(|t| *t != first);
+        order.insert(0, first);
+    }
+    order
 }
 
 impl fmt::Display for MagType {
@@ -115,6 +183,10 @@ impl fmt::Display for MagType {
             MagType::MwStar => "Mw*",
             MagType::Mpd => "Mpd",
             MagType::Mj => "Mj",
+            MagType::Mb => "mb",
+            MagType::MbBb => "mB_BB",
+            MagType::Ms20 => "Ms_20",
+            MagType::MsBb => "Ms_BB",
         };
         f.write_str(s)
     }
@@ -296,8 +368,13 @@ impl Detection {
 }
 
 impl Event {
-    /// The preferred magnitude: Mw, Mw*, ML, ML*, Md, Mpd, Mj, then any.
+    /// The preferred magnitude: Mw, Mw*, ML, ML*, Md, Mpd, Mj, then the
+    /// teleseismic scales in [`teleseismic_preference`]'s order for this
+    /// event's values and focal depth.
     pub fn preferred_magnitude(&self) -> Option<&Magnitude> {
+        let find = |t: MagType| self.magnitudes.iter().find(|m| m.mag_type == t);
+        let depth = self.origin.as_ref().map_or(f64::NAN, |o| o.hypo.depth_km);
+        let tele = teleseismic_preference(|t| find(t).map(|m| m.value), depth);
         [
             MagType::Mw,
             MagType::MwStar,
@@ -307,8 +384,9 @@ impl Event {
             MagType::Mpd,
             MagType::Mj,
         ]
-        .iter()
-        .find_map(|t| self.magnitudes.iter().find(|m| m.mag_type == *t))
+        .into_iter()
+        .chain(tele)
+        .find_map(find)
     }
 }
 
@@ -400,5 +478,76 @@ mod tests {
         assert_eq!(MagType::Mpd.to_string(), "Mpd");
         assert_eq!(MagType::Mj.to_string(), "Mj");
         assert_eq!(serde_json::to_string(&MagType::Mj).unwrap(), r#""Mj""#);
+    }
+
+    /// The IASPEI names, in Display and serde alike.
+    #[test]
+    fn teleseismic_names() {
+        for (t, name) in [
+            (MagType::Mb, "mb"),
+            (MagType::MbBb, "mB_BB"),
+            (MagType::Ms20, "Ms_20"),
+            (MagType::MsBb, "Ms_BB"),
+        ] {
+            assert_eq!(t.to_string(), name);
+            assert_eq!(serde_json::to_string(&t).unwrap(), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<MagType>(&format!("\"{name}\"")).unwrap(),
+                t
+            );
+            assert!(t.is_teleseismic());
+        }
+        assert!(!MagType::Mj.is_teleseismic() && !MagType::ML.is_teleseismic());
+    }
+
+    /// Below 6 the default order; from 6 (mB_BB or Ms_BB) Ms_BB first for a
+    /// shallow focus, mB_BB for a deep one or when Ms_BB is missing.
+    #[test]
+    fn teleseismic_order() {
+        use MagType::{Mb, MbBb, Ms20, MsBb};
+        let of = |vals: &[(MagType, f64)], depth: f64| {
+            let vals = vals.to_vec();
+            teleseismic_preference(
+                move |t| vals.iter().find(|(k, _)| *k == t).map(|(_, v)| *v),
+                depth,
+            )
+        };
+        assert_eq!(of(&[], 10.0), [Mb, MbBb, MsBb, Ms20]);
+        assert_eq!(of(&[(Mb, 5.5), (MbBb, 5.9)], 10.0), [Mb, MbBb, MsBb, Ms20]);
+        assert_eq!(
+            of(&[(Mb, 6.0), (MbBb, 6.4), (MsBb, 6.6)], 33.0),
+            [MsBb, Mb, MbBb, Ms20]
+        );
+        assert_eq!(
+            of(&[(Mb, 6.0), (MbBb, 6.4), (MsBb, 6.6)], 80.0),
+            [MbBb, Mb, MsBb, Ms20]
+        );
+        assert_eq!(of(&[(MbBb, 6.4)], 10.0), [MbBb, Mb, MsBb, Ms20]);
+        assert_eq!(of(&[(MsBb, 6.1)], f64::NAN), [MsBb, Mb, MbBb, Ms20]);
+        assert_eq!(of(&[(MbBb, f64::NAN)], 10.0), [Mb, MbBb, MsBb, Ms20]);
+    }
+
+    #[test]
+    fn preferred_magnitude_falls_back_to_teleseismic_scales() {
+        let mut e = Event {
+            origin: Some(Origin {
+                hypo: Hypocenter {
+                    depth_km: 20.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        e.magnitudes = vec![mag(MagType::Ms20, 5.0), mag(MagType::Mb, 5.2)];
+        assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::Mb);
+        e.magnitudes = vec![
+            mag(MagType::Mb, 6.1),
+            mag(MagType::MbBb, 6.9),
+            mag(MagType::MsBb, 7.2),
+        ];
+        assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::MsBb);
+        e.magnitudes.push(mag(MagType::Mj, 7.0));
+        assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::Mj);
     }
 }

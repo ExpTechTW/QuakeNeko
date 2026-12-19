@@ -23,6 +23,10 @@
 //!   and around Japan: deeper than [`crate::mj::MJ_MAX_DEPTH_KM`] it does not
 //!   strictly apply (`deep_source`), and outside Japan
 //!   ([`crate::mj::in_mj_region`]) it is outside its calibration region.
+//! - **mb** (1 s WWSSN-SP P waves) saturates near 6 ([`MB_LOWER_BOUND`]);
+//!   **mB_BB**, **Ms_20** and **Ms_BB** near 8 ([`MB_BB_LOWER_BOUND`],
+//!   [`MS_LOWER_BOUND`]; Bormann & Dewey 2014, NMSOP-2 IS 3.3). They are
+//!   global scales: no region note.
 //!
 //! The measured results carry the rules ([`crate::MlResult::bound_reason`],
 //! [`crate::PdResult::bound_reason`], [`crate::MwResult::bound_reason`],
@@ -36,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{MagnitudeConfig, MwConfig};
 use crate::mj::{MJ_MAX_DEPTH_KM, in_mj_region};
 use crate::mw::large_event_corrected;
+use crate::teleseismic::TeleScale;
 
 /// ML and ML* at or above this are lower bounds (Wood-Anderson saturation).
 pub const ML_LOWER_BOUND: f64 = 6.5;
@@ -50,6 +55,13 @@ pub const MW_CORNER_BAND_FACTOR: f64 = 2.0;
 /// Mj at or above this is a lower bound (the 5 s displacement peak
 /// saturates).
 pub const MJ_LOWER_BOUND: f64 = 8.0;
+/// mb at or above this is a lower bound (the 1 s P amplitude saturates).
+pub const MB_LOWER_BOUND: f64 = 6.0;
+/// mB_BB at or above this is a lower bound.
+pub const MB_BB_LOWER_BOUND: f64 = 8.0;
+/// Ms_20 and Ms_BB at or above this are lower bounds (20 s and broadband
+/// surface waves saturate).
+pub const MS_LOWER_BOUND: f64 = 8.0;
 
 /// Why a magnitude is a lower bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +78,15 @@ pub enum BoundReason {
     MlSaturation,
     /// Mj: at least [`MJ_LOWER_BOUND`].
     MjSaturation,
+    /// mb: at least [`MB_LOWER_BOUND`].
+    MbSaturation,
+    /// mB_BB: at least [`MB_BB_LOWER_BOUND`].
+    MbBbSaturation,
+    /// Ms_20: at least [`MS_LOWER_BOUND`].
+    #[serde(rename = "ms_20_saturation")]
+    Ms20Saturation,
+    /// Ms_BB: at least [`MS_LOWER_BOUND`].
+    MsBbSaturation,
 }
 
 impl BoundReason {
@@ -77,6 +98,10 @@ impl BoundReason {
             Self::PdSaturation => "pd_saturation",
             Self::MlSaturation => "ml_saturation",
             Self::MjSaturation => "mj_saturation",
+            Self::MbSaturation => "mb_saturation",
+            Self::MbBbSaturation => "mb_bb_saturation",
+            Self::Ms20Saturation => "ms_20_saturation",
+            Self::MsBbSaturation => "ms_bb_saturation",
         }
     }
 }
@@ -176,8 +201,9 @@ impl SourcePlace {
 /// scales and Mw correction): ML / ML* at or above [`ML_LOWER_BOUND`], and
 /// out of region on a Taiwan scale outside Taiwan (`place.in_taiwan`); Mpd
 /// at or above [`MPD_LOWER_BOUND`]; Mw at or above [`mw_lower_bound_value`];
-/// Mj at or above [`MJ_LOWER_BOUND`], with [`SourcePlace::mj_notes`]. Other
-/// types, non-finite values and unconfigured magnitudes get no flags.
+/// Mj at or above [`MJ_LOWER_BOUND`], with [`SourcePlace::mj_notes`]; the
+/// teleseismic scales by [`TeleScale::bound_reason`]. Other types,
+/// non-finite values and unconfigured magnitudes get no flags.
 pub fn qualify_value(
     mag_type: MagType,
     value: f64,
@@ -189,6 +215,13 @@ pub fn qualify_value(
     }
     let in_region = place.in_taiwan;
     let at_least = |limit: f64, reason: BoundReason| (value >= limit).then_some(reason);
+    if let Some(scale) = TeleScale::ALL
+        .into_iter()
+        .find(|s| s.mag_type() == mag_type)
+    {
+        let reason = cfg.tele(scale).and_then(|_| scale.bound_reason(value));
+        return MagnitudeQualifier::new(mag_type, reason, false);
+    }
     if mag_type == MagType::Mj {
         if cfg.mj.is_none() {
             return MagnitudeQualifier::new(mag_type, None, false);
@@ -319,6 +352,35 @@ mod tests {
         assert!(!qualify_value(MagType::Mj, 8.5, &cfg, &hokkaido).is_flagged());
     }
 
+    /// mb from 6.0, the others from 8.0; global scales, no region note;
+    /// nothing when the scale is off.
+    #[test]
+    fn teleseismic_rules() {
+        let mut cfg = MagnitudeConfig::default();
+        let place = taiwan(false);
+        let q = |t: MagType, v: f64, cfg: &MagnitudeConfig| qualify_value(t, v, cfg, &place);
+        assert!(!q(MagType::Mb, 5.99, &cfg).is_flagged());
+        let mb = q(MagType::Mb, 6.0, &cfg);
+        assert_eq!(mb.bound_reason, Some(BoundReason::MbSaturation));
+        assert!(mb.lower_bound && !mb.out_of_region && mb.mag_type == "mb");
+        assert!(!q(MagType::MbBb, 7.99, &cfg).lower_bound);
+        assert_eq!(
+            q(MagType::MbBb, 8.0, &cfg).bound_reason,
+            Some(BoundReason::MbBbSaturation)
+        );
+        assert_eq!(
+            q(MagType::Ms20, 8.2, &cfg).bound_reason,
+            Some(BoundReason::Ms20Saturation)
+        );
+        assert_eq!(
+            q(MagType::MsBb, 8.0, &cfg).bound_reason,
+            Some(BoundReason::MsBbSaturation)
+        );
+        assert!(!q(MagType::MsBb, 7.9, &cfg).is_flagged());
+        cfg.mb = None;
+        assert!(!q(MagType::Mb, 6.5, &cfg).is_flagged());
+    }
+
     #[test]
     fn merge_and_codes() {
         let mut a = MagnitudeQualifier::new(MagType::Mw, None, false);
@@ -336,6 +398,10 @@ mod tests {
             (BoundReason::PdSaturation, "pd_saturation"),
             (BoundReason::MlSaturation, "ml_saturation"),
             (BoundReason::MjSaturation, "mj_saturation"),
+            (BoundReason::MbSaturation, "mb_saturation"),
+            (BoundReason::MbBbSaturation, "mb_bb_saturation"),
+            (BoundReason::Ms20Saturation, "ms_20_saturation"),
+            (BoundReason::MsBbSaturation, "ms_bb_saturation"),
         ] {
             assert_eq!(r.code(), code);
             assert_eq!(serde_json::to_value(r).unwrap(), code);

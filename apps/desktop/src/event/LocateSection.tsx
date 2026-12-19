@@ -216,7 +216,7 @@ export function OriginHeroCard({
     return null
   }
   const stale = staleBanners(event).origin
-  const mag = preferredMagnitude(event.magnitudes)
+  const mag = preferredMagnitude(event.magnitudes, origin.depth_km)
   const canMap = Number.isFinite(origin.lat) && Number.isFinite(origin.lon)
   const qualityLabel = qualityText(origin)
 

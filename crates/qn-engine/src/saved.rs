@@ -284,8 +284,17 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// ML, then Mw, then any finite magnitude.
+/// ML, then Mw, Md, Mpd, Mj, the teleseismic scales
+/// ([`qn_core::teleseismic_preference`]), then any finite magnitude.
 fn listed_magnitude(event: &Event) -> Option<(f64, String)> {
+    let find = |kind: MagType| {
+        event
+            .magnitudes
+            .iter()
+            .find(|mag| mag.mag_type == kind && mag.value.is_finite())
+    };
+    let depth = event.origin.as_ref().map_or(f64::NAN, |o| o.hypo.depth_km);
+    let tele = qn_core::teleseismic_preference(|t| find(t).map(|m| m.value), depth);
     let order = [
         MagType::ML,
         MagType::MlStar,
@@ -297,12 +306,8 @@ fn listed_magnitude(event: &Event) -> Option<(f64, String)> {
     ];
     order
         .iter()
-        .find_map(|kind| {
-            event
-                .magnitudes
-                .iter()
-                .find(|mag| mag.mag_type == *kind && mag.value.is_finite())
-        })
+        .chain(&tele)
+        .find_map(|kind| find(*kind))
         .or_else(|| event.magnitudes.iter().find(|mag| mag.value.is_finite()))
         .map(|mag| (mag.value, mag.mag_type.to_string()))
 }
@@ -507,6 +512,37 @@ mod tests {
         // The plain reader still reads it.
         let plain = qn_pipeline::event_json::event_from_json(&text).unwrap();
         assert_eq!(plain.picks, event.picks);
+    }
+
+    #[test]
+    fn the_listed_magnitude_order() {
+        let mag = |mag_type: MagType, value: f64| Magnitude {
+            mag_type,
+            value,
+            uncertainty: f64::NAN,
+            station_magnitudes: Vec::new(),
+        };
+        let mut event = event_with(&[], Some(1_000.0), None);
+        let listed = |e: &Event| listed_magnitude(e).map(|(_, t)| t);
+        assert_eq!(listed(&event), None);
+        event.magnitudes = vec![mag(MagType::MsBb, 5.2), mag(MagType::Mb, 5.4)];
+        assert_eq!(listed(&event).as_deref(), Some("mb"));
+        event.magnitudes = vec![
+            mag(MagType::Mb, 6.2),
+            mag(MagType::MbBb, 6.8),
+            mag(MagType::MsBb, 7.0),
+        ];
+        let shallow = event.origin.as_ref().map(|o| o.hypo.depth_km);
+        assert!(shallow.is_some_and(|d| d <= 60.0), "{shallow:?}");
+        assert_eq!(listed(&event).as_deref(), Some("Ms_BB"));
+        if let Some(o) = event.origin.as_mut() {
+            o.hypo.depth_km = 300.0;
+        }
+        assert_eq!(listed(&event).as_deref(), Some("mB_BB"));
+        event.magnitudes.push(mag(MagType::Mj, 7.1));
+        assert_eq!(listed(&event).as_deref(), Some("Mj"));
+        event.magnitudes.push(mag(MagType::ML, f64::NAN));
+        assert_eq!(listed(&event).as_deref(), Some("Mj"));
     }
 
     #[test]
