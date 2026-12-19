@@ -377,7 +377,7 @@ fn hokkaido_20261218_through_the_desk() {
     let picked = pick_all(&traces, (t0, t1), PhaseNetConfig::default(), false);
     let n_p = picked.picks.iter().filter(|p| p.phase == Phase::P).count();
     eprintln!(
-        "PhaseNet: {} picks ({n_p} P, {} S)",
+        "auto picks: {} ({n_p} P, {} S)",
         picked.picks.len(),
         picked.picks.len() - n_p
     );

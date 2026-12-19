@@ -205,7 +205,7 @@ fn gdms_m5_replay_matches_the_batch_pipeline() {
         ..MonitorConfig::default()
     };
     let mut monitor = Monitor::new(cfg.clone()).unwrap();
-    eprintln!("M5 replay (23 stations, PhaseNet, H14 1-D + terms):");
+    eprintln!("M5 replay (23 stations, auto picker, H14 1-D + terms):");
     let steps = replay(&mut monitor, &tr, (w0, w0 + 330.0), &idx, &pn, &model);
     let changes = all_changes(&steps);
     check_ids(&monitor, &changes);
@@ -404,7 +404,7 @@ fn noise_makes_no_event() {
     add_glitches(&mut traces, 3, 3000.0, 99);
     let model = resolve(bundled("taiwan_h14_1d"), false);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
-    eprintln!("noise and glitches (14 stations, PhaseNet):");
+    eprintln!("noise and glitches (14 stations, auto picker):");
     let steps = replay(
         &mut monitor,
         &traces,
@@ -453,7 +453,7 @@ fn dense_glitches_finalize_no_more_than_the_batch_accepts() {
     )
     .unwrap();
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
-    eprintln!("dense glitches (14 stations, PhaseNet):");
+    eprintln!("dense glitches (14 stations, auto picker):");
     let steps = replay(&mut monitor, &traces, (t0, t0 + 585.0), &idx, &pn, &model);
     check_ids(&monitor, &all_changes(&steps));
     let finals: Vec<&str> = monitor
@@ -493,7 +493,7 @@ fn synthetic_quake_through_phasenet() {
     let traces = records(&m, &sts, &[q], t0, 420.0, 7);
     let model = resolve(bundled("taiwan_h14_1d"), false);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
-    eprintln!("synthetic quake (14 stations, PhaseNet):");
+    eprintln!("synthetic quake (14 stations, auto picker):");
     let steps = replay(
         &mut monitor,
         &traces,

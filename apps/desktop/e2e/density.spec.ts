@@ -471,10 +471,10 @@ const INSPECTOR_EVENT = eventView({
     eventPick("TW.NACB..BHZ", "P", LIVE_T0 + 12.345, { polarity: "up" }),
     eventPick("TW.NACB..BHN", "S", LIVE_T0 + 19.5, {
       weight: 2,
-      source: "phasenet",
+      source: "Automatic",
     }),
     eventPick("TW.YULB..BHZ", "P", LIVE_T0 + 14.2, { weight: 1 }),
-    eventPick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "phasenet" }),
+    eventPick("IU.TATO.00.BHZ", "P", LIVE_T0 + 16.75, { source: "Automatic" }),
   ],
   prerequisites: READY,
   origin: locatedOrigin({

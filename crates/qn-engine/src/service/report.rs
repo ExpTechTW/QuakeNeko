@@ -384,15 +384,9 @@ fn classify_report_source(
     if is_auto_event && !modified && !has_manual {
         return ("自動定位".into(), None);
     }
-    // 2. 自動撿拾：手動選取時段 + 模型（PhaseNet）自動撿拾
+    // 2. 自動撿拾：手動選取時段 + 自動挑選器撿拾（不標註模型名稱）
     if has_auto && !has_manual {
-        let mut methods = picks
-            .iter()
-            .filter(|p| p.source == "Automatic")
-            .map(|p| p.method.as_str());
-        let first = methods.next();
-        let uniform = first.filter(|f| !f.is_empty() && methods.all(|m| m == *f));
-        return ("自動撿拾".into(), uniform.map(str::to_string));
+        return ("自動撿拾".into(), None);
     }
     // 3. 手動撿拾：手動選取時段 + 手動撿拾（若由自動結果再微調則標註人工修正）
     let extra = if is_auto_event || has_auto {
@@ -879,18 +873,18 @@ mod tests {
         let mut auto_ev = ws(Some("auto-1"), true);
         auto_ev.dirty = false;
         assert_eq!(
-            classify_report_source(Some(&auto_ev), &[pick("Automatic", "PhaseNet")]),
+            classify_report_source(Some(&auto_ev), &[pick("Automatic", "auto")]),
             ("自動定位".into(), None)
         );
 
-        // 2. Manual time window + model picks (PhaseNet) -> 自動撿拾
+        // 2. Manual time window + automatic picks -> 自動撿拾, no model label
         let manual_ev = ws(None, false);
         assert_eq!(
             classify_report_source(
                 Some(&manual_ev),
-                &[pick("Automatic", "PhaseNet"), pick("Automatic", "PhaseNet")]
+                &[pick("Automatic", "auto"), pick("Automatic", "auto")]
             ),
-            ("自動撿拾".into(), Some("PhaseNet".into()))
+            ("自動撿拾".into(), None)
         );
 
         // 3. Manual time window + manual picks -> 手動撿拾
@@ -905,7 +899,7 @@ mod tests {
         assert_eq!(
             classify_report_source(
                 Some(&edited_auto),
-                &[pick("Automatic", "PhaseNet"), pick("Manual", "manual")]
+                &[pick("Automatic", "auto"), pick("Manual", "manual")]
             ),
             ("手動撿拾".into(), Some("人工修正".into()))
         );

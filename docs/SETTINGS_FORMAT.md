@@ -261,7 +261,7 @@ is never clamped silently.
 
 ### 4.7 `locate`
 
-Location choices. Auto-pick always runs PhaseNet, so there is no picker to choose.
+Location choices. Auto-pick always runs the automatic picker, so there is no picker to choose.
 
 ```json
 { "model": "taiwan_h14_1d", "station_terms": true }

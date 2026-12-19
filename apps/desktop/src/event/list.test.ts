@@ -50,7 +50,7 @@ function pick(extra: Partial<PickItem> = {}): PickItem {
     weight: 0,
     polarity: "",
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.87,
     ...extra,
   }

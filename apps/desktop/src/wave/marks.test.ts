@@ -39,7 +39,7 @@ function item(
     weight: 0,
     polarity: "unknown",
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.8,
     ...extra,
   }
@@ -204,7 +204,7 @@ describe("autoPickMark", () => {
     phase: "S",
     time: 42.5,
     probability: 0.81,
-    method: "phasenet",
+    method: "auto",
   }
 
   it("draws a monitor event's pick as the current event's, in its phase colour", () => {
@@ -220,7 +220,7 @@ describe("autoPickMark", () => {
       owner: "current",
       eventId: "qn-a",
       number: null,
-      method: "phasenet",
+      method: "auto",
       probability: 0.81,
     })
     expect(markColor(mark)).toBe("var(--phase-s)")

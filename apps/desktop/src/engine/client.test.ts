@@ -336,7 +336,7 @@ function pickItem(
     weight: 0,
     polarity: "unknown",
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.9,
     ...extra,
   }

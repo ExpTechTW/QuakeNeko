@@ -240,7 +240,7 @@ export interface PickItem {
   polarity: string
   /** "Manual" or "Automatic". */
   source: string
-  /** "PhaseNet" or "manual" (or another model's name). */
+  /** "auto" (the automatic picker) or "manual". */
   method: string
   /** Model probability for automatic picks (0-1). */
   probability: number | null
@@ -541,7 +541,7 @@ export interface ProgressRow {
   state: "waiting" | "running" | "done" | "failed"
   /**
    * How far the engine has really read this station: the end (epoch s) of
-   * the last PhaseNet window it finished. Null when the stage has no time
+   * the last auto-picker window it finished. Null when the stage has no time
    * position (magnitudes) or nothing is finished yet.
    */
   t: number | null

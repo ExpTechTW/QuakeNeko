@@ -525,13 +525,13 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   const theirs = pick("TW.NACB..BHZ", "P", 50, {
     event_id: "e2",
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.87,
   })
   const loose = pick("TW.SSLB..BHZ", "S", 90, {
     event_id: null,
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
   })
   // Unassociated, 0.4 s from the current event's P: the P wins the pointer.
   const near = pick("TW.NACB..BHZ", "P", 30.4, { event_id: null })

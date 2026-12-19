@@ -339,7 +339,7 @@ fn with_response(mut st: Station, sensitivity: f64) -> Station {
 
 fn ml_pick(st: &Station, phase: Phase, time: f64, probability: f32) -> Pick {
     let mut p = Pick::manual(Nslc::new(&st.id.net, &st.id.sta, "", "HHZ"), phase, time);
-    p.source = PickSource::Ml("PhaseNet".into());
+    p.source = PickSource::Ml("auto".into());
     p.probability = Some(probability);
     p.uncertainty = 0.1;
     p
@@ -677,7 +677,7 @@ fn scene_gdms(snap: &mut Snap) {
                 phase,
                 g.Time,
             );
-            p.source = PickSource::Ml("PhaseNet".into());
+            p.source = PickSource::Ml("auto".into());
             p.probability = Some(g.Prob as f32);
             p.uncertainty = 0.1;
             p

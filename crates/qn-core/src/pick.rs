@@ -77,7 +77,7 @@ impl Onset {
 pub enum PickSource {
     #[default]
     Manual,
-    /// A neural-network picker, named by model (e.g. `"PhaseNet ETHZ"`).
+    /// A neural-network picker, named by model (the bundled one is `"auto"`).
     Ml(String),
 }
 
@@ -98,7 +98,7 @@ pub struct Pick {
     /// Model probability for ML picks (0–1).
     pub probability: Option<f32>,
     /// Signal-to-noise ratio the automatic picker measured at the pick
-    /// (PhaseNet: 1–8 Hz RMS of the 3 s after over the 9.5 s before). `None`
+    /// (the auto picker: 1–8 Hz RMS of the 3 s after over the 9.5 s before). `None`
     /// for manual picks, which are never gated on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snr: Option<f32>,
@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn pick_serde_round_trip() {
         let mut p = Pick::manual(Nslc::new("TW", "NACB", "", "HHZ"), Phase::S, 1.5);
-        p.source = PickSource::Ml("PhaseNet ETHZ".into());
+        p.source = PickSource::Ml("auto".into());
         p.probability = Some(0.9);
         let s = serde_json::to_string(&p).unwrap();
         assert!(!s.contains("snr"), "no SNR, no field: {s}");

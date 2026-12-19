@@ -170,48 +170,48 @@ fn batch_and_stream_picking_are_bit_identical_to_the_snapshot() {
     let gappy = record(100.0, 470.0, T0, 3, Some((250.0, 262.5)));
     let (first, last) = (T0 + 15.0, T0 + 500.0);
     let cases: Vec<(&str, String, u64)> = vec![
-        ("batch_100", batch_text(net, &hz100), 0x27d7_f88b_a3c0_7ecd),
-        ("batch_40", batch_text(net, &hz40), 0x4c0c_40a1_fbf0_4620),
-        ("batch_gap", batch_text(net, &gappy), 0x55b6_7048_77c0_7583),
+        ("batch_100", batch_text(net, &hz100), 0x9ab6_7fad_dc7b_8749),
+        ("batch_40", batch_text(net, &hz40), 0x71f9_302f_7ead_f0ec),
+        ("batch_gap", batch_text(net, &gappy), 0xc034_a4af_0d47_7e19),
         (
             "batch_max_100",
             batch_text(&max_net, &hz100),
-            0xefa0_2fd6_31f1_9e4f,
+            0xb7f7_150f_5acd_31b1,
         ),
         (
             "batch_max_40",
             batch_text(&max_net, &hz40),
-            0x3276_9cad_ffda_1f0f,
+            0x072b_ed70_72c6_e113,
         ),
         (
             "stream_100_5",
             stream_text(net, &hz100, first, last, 5.0),
-            0xe42f_8ee0_8c54_a0a3,
+            0x4559_935f_65ea_ac97,
         ),
         (
             "stream_100_30",
             stream_text(net, &hz100, first, last, 30.0),
-            0x5a92_93a4_1a85_0aeb,
+            0xb82f_213e_b88a_8beb,
         ),
         (
             "stream_40_5",
             stream_text(net, &hz40, first, last, 5.0),
-            0xfc70_1984_5ff9_176d,
+            0xaeb4_0d42_a395_f22d,
         ),
         (
             "stream_gap_15",
             stream_text(net, &gappy, first, last, 15.0),
-            0x52e9_8338_27fb_0309,
+            0xef44_257e_4151_d797,
         ),
         (
             "stream_max_100_15",
             stream_text(&max_net, &hz100, first, last, 15.0),
-            0xecbf_dd52_0660_a3ea,
+            0x13bc_4795_7b31_8eca,
         ),
         (
             "stream_max_40_15",
             stream_text(&max_net, &hz40, first, last, 15.0),
-            0x6b1b_202e_a15e_f8b7,
+            0x618d_a393_b386_dd45,
         ),
     ];
     let failures: Vec<String> = cases

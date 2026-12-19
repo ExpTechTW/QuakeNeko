@@ -274,7 +274,7 @@
   "event.model_taiwan_1d": "台湾 1-D",
   "event.model_swarm_default": "Swarm 默认",
   "event.model_tw_ps_h14": "TW-PS-H14 3-D",
-  "event.phasenet_model": "无法加载自动拾取模型（{path}）：{text}",
+  "event.picker_model": "无法加载自动拾取模型（{path}）：{text}",
   "event.picker_not_built": "拾取器尚未准备好",
   "event.polarity_cycle": "极性 {value}，点击切换 ▲ ▼ ?",
   "event.global_model": "以 {model} 定位：误差 {misfit} s（区域模型 {chosen} s）",

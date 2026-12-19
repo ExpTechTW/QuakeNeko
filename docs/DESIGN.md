@@ -804,7 +804,7 @@ SeisComP's data model:
 - *Pick*:
   - `id`: engine-assigned, unique in the workspace, never reused;
   - channel, phase, time, uncertainty, weight, polarity, onset;
-  - `source` (manual / automatic), `method` (`PhaseNet`, `manual`), `probability`;
+  - `source` (manual / automatic), `method` (`auto`, `manual`), `probability`;
   - `event_id` (null = unassociated).
 - *Event*:
   - `id`, plus a display number `#n` in origin-time order (first pick time when it has no

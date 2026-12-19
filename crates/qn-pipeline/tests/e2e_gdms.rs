@@ -412,14 +412,14 @@ fn rescan_on_phasenet_curves() {
         if p.probability.unwrap_or(0.0) >= 0.3 {
             if q > 0.005 {
                 eprintln!(
-                    "  {} {} p {:?}: {q:.4} s from PhaseNet's pick",
+                    "  {} {} p {:?}: {q:.4} s from the auto picker's pick",
                     p.nslc, p.phase, p.probability
                 );
             }
             worst = worst.max(q);
         }
     }
-    eprintln!("  added picks vs PhaseNet's own: worst {worst:.4} s");
+    eprintln!("  added picks vs the auto picker's own: worst {worst:.4} s");
     assert!(worst < 0.005);
     let o = r.event.origin.as_ref().unwrap();
     let (dh, dz) = offsets(&r.event, &d.solve["1d_terms"]);

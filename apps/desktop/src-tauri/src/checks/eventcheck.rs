@@ -320,7 +320,7 @@ fn send_event(shell: &Shell, step: &str, command: EngineCommand) -> Result<(), i
     Ok(())
 }
 
-/// Drives PhaseNet auto-pick, locate and magnitudes on the 2026-11-08 window.
+/// Drives auto-pick, locate and magnitudes on the 2026-11-08 window.
 /// The window stays ordered in, off-screen. The shell was started like the
 /// real app, including the cache directory that holds the extracted models.
 pub(crate) fn arm_eventcheck(app: &tauri::App) {

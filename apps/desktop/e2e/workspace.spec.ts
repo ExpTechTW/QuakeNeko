@@ -391,19 +391,19 @@ test("several P picks on one station: owners, labels, solid or dashed, 45% for o
   const theirs = pick(Z, "P", 50, {
     event_id: "e2",
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.87,
   })
   const looseP = pick(N, "P", 70, {
     event_id: null,
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.42,
   })
   const looseS = pick(E, "S", 90, {
     event_id: null,
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
   })
   await pushEvent(
     page,
@@ -592,7 +592,7 @@ test("the monitor wall draws its auto picks as the review desk draws picks: asso
     phase: "P",
     time: 60,
     probability: 0.9,
-    method: "phasenet",
+    method: "auto",
     auto_id: "qn-a",
   }
   const lone: MonitorPickItem = {
@@ -1305,19 +1305,19 @@ test("未關聯挑選: the count, unfolding the table, a row selects and centres
   const u1 = pick(KMNB, "P", 20, {
     event_id: null,
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.66,
   })
   const u2 = pick(N, "P", 70, {
     event_id: null,
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: 0.42,
   })
   const u3 = pick(SSLB, "S", 90, {
     event_id: null,
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
   })
   await pushEvent(
     page,
@@ -1731,7 +1731,7 @@ function busyView(extra: Partial<EventView> = {}): EventView {
       pick(Z, "P", 60, {
         event_id: "e2",
         source: "Automatic",
-        method: "PhaseNet",
+        method: "auto",
         probability: 0.87,
       }),
       pick(Z, "S", 90, { event_id: null }),
@@ -2103,7 +2103,7 @@ test("a busy workspace on the waves and in the event panel (screenshots with QN_
   await pushStations(page, stationList())
   const auto = (probability: number) => ({
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability,
   })
   const second = (nslc: string, phase: "P" | "S", time: number, p: number) =>
@@ -2141,13 +2141,13 @@ test("a busy workspace on the waves and in the event panel (screenshots with QN_
         pick(Z, "P", 76.0, {
           event_id: null,
           source: "Automatic",
-          method: "PhaseNet",
+          method: "auto",
         }),
         pick(SSLB, "S", 44.5, { event_id: null, ...auto(0.38) }),
         pick(YULB, "P", 104.2, {
           event_id: null,
           source: "Automatic",
-          method: "PhaseNet",
+          method: "auto",
         }),
       ],
       events: [

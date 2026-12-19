@@ -11,7 +11,7 @@ import {
 
 const en: Record<string, string> = {
   "job.loading": "Loading waveforms",
-  "job.model": "Loading the PhaseNet model",
+  "job.model": "Loading picker model",
   "job.picking": "Auto-picking",
   "job.associating": "Associating picks",
   "job.locating": "Locating",

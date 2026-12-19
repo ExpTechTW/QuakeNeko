@@ -41,7 +41,7 @@ fn ml_pick(st: &Station, phase: Phase, time: f64, probability: f32) -> Pick {
         phase,
         time,
     );
-    p.source = PickSource::Ml("PhaseNet".into());
+    p.source = PickSource::Ml("auto".into());
     p.probability = Some(probability);
     p.uncertainty = 0.1;
     p

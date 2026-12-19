@@ -175,5 +175,5 @@ fn ecb_real_event_picks_are_sensible() {
     assert_eq!(s.nslc.cha, "HLN");
     assert_eq!(p.weight, 1); // p ≈ 0.88
     assert!(p.uncertainty > 0.01 && p.uncertainty < 0.5);
-    assert!(matches!(p.source, qn_core::PickSource::Ml(ref m) if m == "PhaseNet ETHZ"));
+    assert!(matches!(p.source, qn_core::PickSource::Ml(ref m) if m == PhaseNet::MODEL_NAME));
 }

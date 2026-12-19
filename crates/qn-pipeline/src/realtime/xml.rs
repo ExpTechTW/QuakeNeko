@@ -1565,7 +1565,7 @@ impl Parser {
                     p.source = Some(if val == "manual" {
                         PickSource::Manual
                     } else {
-                        PickSource::Ml("PhaseNet".into())
+                        PickSource::Ml("auto".into())
                     });
                 }
             }
@@ -2073,7 +2073,7 @@ mod tests {
             weight: 0,
             polarity: Polarity::Unknown,
             onset: Onset::Impulsive,
-            source: PickSource::Ml("PhaseNet".into()),
+            source: PickSource::Ml("auto".into()),
             probability: Some(0.92),
             snr: None,
         };
@@ -2085,7 +2085,7 @@ mod tests {
             weight: 1,
             polarity: Polarity::Up,
             onset: Onset::Emergent,
-            source: PickSource::Ml("PhaseNet".into()),
+            source: PickSource::Ml("auto".into()),
             probability: Some(0.84),
             snr: None,
         };
@@ -2391,6 +2391,9 @@ mod tests {
 
     /// The writer's output and the reader's result, to the byte and to the
     /// bit (`Debug` prints every `f64` exactly), as of 2026-12-15.
+    /// 2026-12-19: the sample picks carry the neutral picker name `auto`;
+    /// with the old `PhaseNet` in its place the hashes are the ones before
+    /// (0x6a6c_bff2…, 0xd16b_9315…, 0x2438_0be8…, 0x1902_0c7a… for the XML).
     #[test]
     fn writer_and_reader_are_pinned() {
         let mut got = Vec::new();
@@ -2406,10 +2409,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                (0x6a6c_bff2_5230_2970, 0x3ae7_3333_eddc_5b17),
-                (0xd16b_9315_3db3_775f, 0xb5f4_1dd8_9fd9_e048),
-                (0x2438_0be8_fa67_f7c9, 0xabea_d44c_0bd6_b510),
-                (0x1902_0c7a_81ec_6a57, 0x3ae7_3333_eddc_5b17),
+                (0x02f7_8047_6819_5ae8, 0xc268_0fd9_b06f_e4cd),
+                (0xca48_7eda_e04c_5a63, 0x09d5_a218_3106_3e1f),
+                (0xd314_c691_1c73_5101, 0xc198_8ce8_2e23_a69e),
+                (0x6a76_7287_28e5_d92f, 0xc268_0fd9_b06f_e4cd),
             ],
             "{}",
             hex.join(", ")

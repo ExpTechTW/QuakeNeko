@@ -274,7 +274,7 @@ it("stores live monitor scan read heads and picks", () => {
       phase: "P",
       time: 150,
       probability: 0.91,
-      method: "PhaseNet",
+      method: "auto",
       auto_id: "20261212154449",
     },
   ]

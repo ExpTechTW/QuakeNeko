@@ -828,7 +828,7 @@ fn auto_event(id: &str, origin: f64, status: EventStatus, stations: &[&str]) -> 
             Phase::P,
             origin + 5.0 + k as f64,
         );
-        p.source = qn_core::PickSource::Ml("PhaseNet ETHZ".into());
+        p.source = qn_core::PickSource::Ml("auto".into());
         picks.push(p);
     }
     picks.push(Pick::manual(
@@ -1018,7 +1018,7 @@ fn startup_restores_without_alerting_a_new_window_applies_live_and_auto_events_o
         opened
             .picks
             .iter()
-            .filter(|p| p.source == "Automatic" && p.method == "PhaseNet")
+            .filter(|p| p.source == "Automatic" && p.method == "auto")
             .count(),
         codes.len()
     );

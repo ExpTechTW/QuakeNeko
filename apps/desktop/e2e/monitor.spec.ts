@@ -371,10 +371,10 @@ test("the popover shows the engine's measured values, — for null, the error in
 
   await pushMonitor(page, {
     state: "error",
-    error: "PhaseNet: model not found",
+    error: "auto picker: model not found",
   })
   const error = popover.locator("[data-monitor-error]")
-  await expect(error).toHaveText("PhaseNet: model not found")
+  await expect(error).toHaveText("auto picker: model not found")
   await expect(error).toHaveClass(/text-danger/)
 
   // A replay shows its clock and window in the display zone.
@@ -1365,7 +1365,7 @@ function monitorPick(
     phase: "P",
     time,
     probability: 0.9,
-    method: "phasenet",
+    method: "auto",
     auto_id: autoId,
   }
 }

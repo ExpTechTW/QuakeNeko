@@ -173,9 +173,10 @@ fn write_event(out: &mut String, e: &Event, n: usize, qualifiers: &[MagnitudeQua
             Polarity::Down => simple(out, i2, "polarity", "negative"),
             Polarity::Unknown => {}
         }
+        // Every automatic pick names the automatic picker, not its model.
         let (mode, method) = match &p.source {
             PickSource::Manual => ("manual", None),
-            PickSource::Ml(m) => ("automatic", Some(rid(m))),
+            PickSource::Ml(_) => ("automatic", Some("auto_picker")),
         };
         if let Some(m) = method {
             simple(
@@ -397,7 +398,7 @@ mod tests {
             Phase::S,
             1_790_620_855.2,
         );
-        s.source = PickSource::Ml("PhaseNet ETHZ".into());
+        s.source = PickSource::Ml("auto".into());
         s.onset = Onset::Emergent;
         let mut bad = p.clone();
         bad.time = f64::NAN;
@@ -463,7 +464,9 @@ mod tests {
 
     /// The document to the byte, as of 2026-12-15: the sample event, one
     /// without an id or origin, and one with NaNs, a manual pick and odd
-    /// characters.
+    /// characters. 2026-12-19: automatic picks name the automatic picker
+    /// (`method/auto_picker`); with the old `method/PhaseNet_ETHZ` in its
+    /// place the hash is the one before, 0x7a69_a931_5514_3701.
     #[test]
     fn document_is_pinned() {
         let a = event();
@@ -486,7 +489,7 @@ mod tests {
             h ^= u64::from(byte);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        assert_eq!(h, 0x7a69_a931_5514_3701, "{h:#018x}");
+        assert_eq!(h, 0xa911_d854_fb59_924b, "{h:#018x}");
     }
 
     #[test]
@@ -516,7 +519,7 @@ mod tests {
         assert!(x.contains("<waveformID networkCode=\"TW\" stationCode=\"NACB\" locationCode=\"\" channelCode=\"HHZ\"/>"));
         assert!(x.contains("<polarity>positive</polarity>"));
         assert!(x.contains("<evaluationMode>manual</evaluationMode>"));
-        assert!(x.contains("<methodID>smi:local/quakeneko/method/PhaseNet_ETHZ</methodID>"));
+        assert!(x.contains("<methodID>smi:local/quakeneko/method/auto_picker</methodID>"));
         assert!(x.contains("<depth><value>16850</value><uncertainty>770</uncertainty></depth>"));
         assert!(x.contains("<distance>1</distance>"), "km → degrees");
         assert!(x.contains("<minimumDistance>"));

@@ -41,19 +41,19 @@ const NACB_P = pick("TW.NACB..BHZ", "P", LIVE_T0 + 30.125, { polarity: "up" })
 const NACB_S = pick("TW.NACB..BHN", "S", LIVE_T0 + 36.5, {
   ...AUTO,
   weight: 2,
-  method: "PhaseNet",
+  method: "auto",
   probability: 0.87,
 })
 const YULB_P = pick("TW.YULB..BHZ", "P", LIVE_T0 + 33.25, {
   ...AUTO,
   polarity: "down",
   weight: 4,
-  method: "PhaseNet",
+  method: "auto",
   probability: 0.6,
 })
 const TATO_P = pick("IU.TATO.00.BHZ", "P", LIVE_T0 + 35, {
   ...AUTO,
-  method: "PhaseNet",
+  method: "auto",
 })
 const PICKS: EventView["picks"] = [NACB_P, NACB_S, YULB_P, TATO_P]
 
@@ -429,7 +429,7 @@ test("polarity and weight cells cycle, ✕ deletes, and undo / redo sit in the h
   expect(await commandsOf(page, "redo")).toHaveLength(1)
 })
 
-// PhaseNet is the only picker: there is no method to choose.
+// The auto picker is the only picker: there is no method to choose.
 test("auto-pick in the wave toolbar sends the wave rows and window on screen", async ({
   page,
 }) => {

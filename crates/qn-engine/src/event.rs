@@ -297,19 +297,18 @@ fn source_name(source: &PickSource) -> &'static str {
     }
 }
 
-/// `manual`, `PhaseNet` (any PhaseNet export), or the model's name.
+/// `manual`, or `auto` for any automatic picker's pick.
 fn method_name(source: &PickSource) -> String {
     match source {
         PickSource::Manual => "manual".into(),
-        PickSource::Ml(name) if name.starts_with("PhaseNet") => "PhaseNet".into(),
-        PickSource::Ml(name) => name.clone(),
+        PickSource::Ml(_) => "auto".into(),
     }
 }
 
 /// How far a running auto-pick, location, or magnitude has got.
 ///
 /// `total == 0` means the stage has no count yet (the bar is indeterminate).
-/// Auto-pick reports `loading`, then `model` while PhaseNet is loaded the
+/// Auto-pick reports `loading`, then `model` while the picker model loads the
 /// first time, then `picking`, `associating`, `locating` and `magnitudes`
 /// (those two count events). Locate reports `locating`. Magnitudes report
 /// `magnitudes`.
@@ -332,7 +331,7 @@ pub struct ProgressRow {
     pub station: String,
     pub state: RowState,
     /// How far the picker has really read this station: the end (epoch s)
-    /// of the last PhaseNet window it finished, inside the scope. `None`
+    /// of the last picker window it finished, inside the scope. `None`
     /// before the first window.
     pub t: Option<f64>,
     /// The picker's error when `state` is `failed`.
@@ -355,7 +354,7 @@ pub enum RowState {
 pub enum RowUpdate {
     /// The station entered the picker.
     Started,
-    /// The end of the furthest PhaseNet window finished.
+    /// The end of the furthest picker window finished.
     ReadTo(Epoch),
     /// Picked without error.
     Done,
@@ -457,7 +456,7 @@ pub struct PickItem {
     pub polarity: String,
     /// `Manual` or `Automatic`.
     pub source: String,
-    /// `PhaseNet` or `manual` (or another model's name).
+    /// `auto` (the automatic picker) or `manual`.
     pub method: String,
     pub probability: Option<f64>,
 }
@@ -2017,7 +2016,7 @@ mod tests {
 
     fn automatic(sta: &str, phase: Phase, time: f64) -> Pick {
         let mut pick = Pick::manual(nslc(sta), phase, time);
-        pick.source = PickSource::Ml("PhaseNet ETHZ".into());
+        pick.source = PickSource::Ml(qn_picker::PhaseNet::MODEL_NAME.into());
         pick.probability = Some(0.8);
         pick
     }
@@ -2650,7 +2649,7 @@ mod tests {
             |view: &EventView| -> Vec<bool> { view.events.iter().map(|e| e.edited).collect() };
         assert_eq!(events(&view), [false, false]);
         assert_eq!(view.picks[0].source, "Automatic");
-        assert_eq!(view.picks[0].method, "PhaseNet");
+        assert_eq!(view.picks[0].method, "auto");
         assert_eq!(view.picks[0].probability, Some(f64::from(0.8f32)));
         let a = view.picks[0].id.clone();
         // A change that changes nothing is not an edit.
@@ -3237,17 +3236,13 @@ mod tests {
 
     #[test]
     fn methods_name_the_picker() {
+        let auto = PickSource::Ml(qn_picker::PhaseNet::MODEL_NAME.into());
         assert_eq!(source_name(&PickSource::Manual), "Manual");
-        assert_eq!(
-            source_name(&PickSource::Ml("PhaseNet ETHZ".into())),
-            "Automatic"
-        );
+        assert_eq!(source_name(&auto), "Automatic");
         assert_eq!(method_name(&PickSource::Manual), "manual");
-        assert_eq!(
-            method_name(&PickSource::Ml("PhaseNet ETHZ".into())),
-            "PhaseNet"
-        );
-        assert_eq!(method_name(&PickSource::Ml("EQT".into())), "EQT");
+        assert_eq!(method_name(&auto), "auto");
+        // Any automatic picker is presented as the automatic picker.
+        assert_eq!(method_name(&PickSource::Ml("EQT".into())), "auto");
     }
 
     #[test]

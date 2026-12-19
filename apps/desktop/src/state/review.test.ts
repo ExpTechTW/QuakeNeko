@@ -45,7 +45,7 @@ function pick(nslc: string, time: number): PickItem {
     weight: 0,
     polarity: "Unknown",
     source: "Automatic",
-    method: "PhaseNet",
+    method: "auto",
     probability: null,
   }
 }

@@ -1355,7 +1355,7 @@ fn event_20261108_1350_through_engine_commands() {
     let noise = watch_autopick(&events, Duration::from_secs(180), &mut second, None);
     assert!(
         !second.stages.iter().any(|stage| stage == "model"),
-        "PhaseNet should stay loaded: {:?}",
+        "the picker model should stay loaded: {:?}",
         second.stages
     );
     assert_eq!(noise.associated, Some(0), "{:?}", noise.message);
@@ -2373,7 +2373,7 @@ fn read_heads_follow_the_picker_station_by_station() {
             assert!(error.contains("sample rate"), "{error}");
         } else {
             assert_eq!(row.state, RowState::Done, "{row:?}");
-            let t = row.t.expect("a done PhaseNet row has its last position");
+            let t = row.t.expect("a done picker row has its last position");
             assert!(
                 t1 - t < 1.0,
                 "{} read to {} s before t1",
@@ -2668,7 +2668,7 @@ fn autopick_finds_every_earthquake_of_the_window() {
     let free = all_picks(&done).filter(|p| p.event_id.is_none()).count();
     assert_eq!(free, done.unassociated);
     assert_eq!(done.rejected, Some(done.unassociated));
-    assert!(all_picks(&done).all(|p| p.source == "Automatic" && p.method == "PhaseNet"));
+    assert!(all_picks(&done).all(|p| p.source == "Automatic" && p.method == "auto"));
     bench.eng.shutdown();
 }
 

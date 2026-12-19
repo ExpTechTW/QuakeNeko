@@ -981,7 +981,7 @@ pub(crate) mod tests {
                 phase: "P".into(),
                 time: 150.0,
                 probability: Some(0.92),
-                method: "PhaseNet".into(),
+                method: "auto".into(),
                 auto_id: Some("20261213055907".into()),
             }]),
         )

@@ -339,8 +339,9 @@ struct SegmentCurves {
 }
 
 impl PhaseNet {
-    /// The model's name in [`PickSource::Ml`].
-    pub const MODEL_NAME: &'static str = "PhaseNet ETHZ";
+    /// The picker's name in [`PickSource::Ml`]: the neutral automatic-picker
+    /// id that saved events and exports carry.
+    pub const MODEL_NAME: &'static str = "auto";
     /// The model's sampling rate, Hz.
     pub const RATE: f64 = 100.0;
     /// The lowest input rate accepted (gdms-eq `Pickable`): 20 and 40 Hz

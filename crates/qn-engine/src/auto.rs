@@ -872,7 +872,7 @@ mod tests {
             quake.time + tt.time
         }
 
-        /// PhaseNet's P (vertical) and S (north) at `stations` for `quake`.
+        /// The auto picker's P (vertical) and S (north) at `stations` for `quake`.
         fn quake(&self, quake: &Hypocenter, stations: &[&str]) -> Vec<Pick> {
             stations
                 .iter()
@@ -888,7 +888,7 @@ mod tests {
 
     fn automatic(sta: &str, cha: &str, phase: Phase, time: Epoch) -> Pick {
         let mut pick = Pick::manual(Nslc::new("TW", sta, "", cha), phase, time);
-        pick.source = PickSource::Ml("PhaseNet ETHZ".into());
+        pick.source = PickSource::Ml(qn_picker::PhaseNet::MODEL_NAME.into());
         pick.probability = Some(0.7);
         pick
     }

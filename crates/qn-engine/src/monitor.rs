@@ -446,12 +446,10 @@ pub struct MonitorPickItem {
     pub auto_id: Option<String>,
 }
 
+/// `auto` for any automatic picker's pick, else `Manual`.
 fn pick_method_name(source: &PickSource) -> String {
     match source {
-        PickSource::Ml(name) if name.to_ascii_lowercase().contains("phasenet") => {
-            "PhaseNet".to_string()
-        }
-        PickSource::Ml(name) => name.clone(),
+        PickSource::Ml(_) => "auto".to_string(),
         PickSource::Manual => "Manual".to_string(),
     }
 }
@@ -1100,7 +1098,7 @@ fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
                 loaded = Some(Arc::clone(&picker));
                 picker
             })
-            .map_err(|err| format!("PhaseNet: {err}")),
+            .map_err(|err| format!("auto picker: {err}")),
     };
     let result = picker.and_then(|picker| {
         let model = model?;
@@ -2621,7 +2619,7 @@ mod tests {
         let mut a = auto("20260928182045.10", T0, EventStatus::Final);
         a.event.picks[1].uncertainty = f64::NAN;
         a.event.picks[1].polarity = qn_core::Polarity::Up;
-        a.event.picks[2].source = PickSource::Ml("PhaseNet ETHZ".into());
+        a.event.picks[2].source = PickSource::Ml(PhaseNet::MODEL_NAME.into());
         a.event.picks[2].weight = 2;
         {
             let origin = a.event.origin.as_mut().unwrap();
@@ -2832,7 +2830,7 @@ mod tests {
         let oldest = now - AUTO_EVENTS_KEEP_S;
         let pick = |sta: &str, cha: &str, phase: Phase, t: f64| {
             let mut p = Pick::manual(Nslc::new("TW", sta, "", cha), phase, t);
-            p.source = PickSource::Ml("PhaseNet ETHZ".into());
+            p.source = PickSource::Ml(PhaseNet::MODEL_NAME.into());
             p.probability = Some(0.8);
             p
         };
@@ -2910,7 +2908,7 @@ mod tests {
         );
         for p in &got {
             assert_eq!(p.id, format!("auto|{}|{}|{:.3}", p.nslc, p.phase, p.time));
-            assert_eq!((p.method.as_str(), p.probability), ("PhaseNet", Some(0.8)));
+            assert_eq!((p.method.as_str(), p.probability), ("auto", Some(0.8)));
         }
         let alone = collect_monitor_picks(&track, None, now, 300.0);
         assert_eq!(alone.len(), 6, "the listed events only");
@@ -3101,7 +3099,7 @@ mod tests {
     fn phasenet_commit_time_matches_the_bundled_model() {
         let net =
             PhaseNet::from_onnx_bytes(crate::assets::PHASENET_ONNX, PhaseNetConfig::default())
-                .expect("the bundled PhaseNet");
+                .expect("the bundled picker model");
         for t in [0.0, 1.0, 15.0, 15.01, 1_797_292_584.25, 1_797_292_599.99] {
             assert!(
                 (phasenet_commit_time(t) - net.stream_commit_time(t)).abs() < 1e-6,

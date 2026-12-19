@@ -1685,7 +1685,7 @@ mod tests {
             .map(|r| {
                 let phase = if r[4] == "P" { Phase::P } else { Phase::S };
                 let mut p = Pick::manual(Nslc::new(&r[0], &r[1], &r[2], &r[3]), phase, time(&r[5]));
-                p.source = qn_core::PickSource::Ml("PhaseNet".into());
+                p.source = qn_core::PickSource::Ml("auto".into());
                 p.probability = Some(r[7].parse().unwrap());
                 (p, time(&r[6]))
             })

@@ -526,7 +526,7 @@ describe("pick table", () => {
         weight: 2,
         polarity: "up",
         source: "Automatic",
-        method: "PhaseNet",
+        method: "auto",
         probability: 0.93,
       }),
     ]
@@ -567,7 +567,7 @@ describe("pick table", () => {
       weight: 2,
       residual: 0.21,
       source: "Automatic",
-      method: "PhaseNet",
+      method: "auto",
       probability: 0.93,
     })
     expect(rows[1]?.polarity).toBe("down")

@@ -34,7 +34,7 @@
 | **多格式波形匯入** | 支援 MiniSEED 2/3、SAC Binary / Alpha、SEG-Y / SU、ObsPy SLIST / TSPAIR、CWA / GDMS / TSMIP TXT 與通用 CSV / TSV |
 | **WebGL2 多通道檢視** | 60 FPS 流暢捲動，支援 **波形 (`W`) / 頻譜 (`S`) / 頻譜圖 (`G`) / 質點軌跡 (`O`)** 單一或全通道切換、一鍵切換全部通道／僅垂直 Z、零相位 Butterworth 濾波器 |
 | **頻譜圖配色與 dB 範圍** | 內建 7 種配色（Inferno、**Swarm 經典 Jet**、Viridis、Magma、Plasma、Turbo、灰階），支援即時自動／手動 dB 上下限滑桿與數值調整 |
-| **全自動監測與定位** | 整合 PhaseNet (ONNX) 與 STA/LTA 觸發喚醒，每 30 秒掃描 5 分鐘視窗並持續修正；支援台灣 3-D `TW-PS-H14` 與 1-D 走時模型、`gdms-eq` 定位圓、互動式地圖與連續記錄圖（Helicorder） |
+| **全自動監測與定位** | 整合深度學習 (ONNX) 自動挑選與 STA/LTA 觸發喚醒，每 30 秒掃描 5 分鐘視窗並持續修正；支援台灣 3-D `TW-PS-H14` 與 1-D 走時模型、`gdms-eq` 定位圓、互動式地圖與連續記錄圖（Helicorder） |
 | **完整 `gdms-eq` 規模與 CMT** | 支援 **ML**（Shin 1993）、**ML\***（Guan 2020）、**Mw**（Brune ω² 頻譜）、**Mw\***（CMT 矩心張量反演＋SVG 海灘球）、**Mpd**（P 波初期位移）、**Md**（持續時間規模）與 **Mj**（日本氣象廳位移規模，坪井 1954），並內建台灣區域格林函數庫 |
 | **專業報告輸出與管理** | 自動事件以詳細 QuakeML / XML 格式存檔（含初報、更正報、最終報、撤銷報與 `<qn:cmt>` 矩張量），支援單筆刪除與一鍵開啟資料夾 |
 | **日誌滾轉與 OTA 更新** | 每日或單檔達 10 MB 自動日誌滾轉（保留 14 天／上限 30 檔，收錄前後端錯誤與 panic）、NTP 網路校時、四語系介面（繁中 / 簡中 / 英文 / 日文）、背景下載 OTA 自動更新 |
@@ -120,13 +120,13 @@ cargo test --workspace
 ```text
 QuakeNeko/
 ├── apps/desktop/        # Tauri 2 桌面端外殼（src-tauri）與 React + WebGL2 前端（src）
-├── assets/              # PhaseNet ONNX 模型、台灣速度模型與區域格林函數庫（GFS1）
+├── assets/              # 自動挑選 ONNX 模型、台灣速度模型與區域格林函數庫（GFS1）
 ├── crates/
 │   ├── qn-core/         # 共用地震學型別（Trace、Pick、Event、CMT、幾何計算）
 │   ├── qn-dsp/          # 訊號處理（Butterworth、FFT、去儀器響應、Wood-Anderson）
 │   ├── qn-mseed/        # MiniSEED 2/3 解析器
 │   ├── qn-net/          # SeedLink、FDSN（StationXML / Dataselect / Event）、SNTP 校時
-│   ├── qn-picker/       # PhaseNet ONNX 震相挑選器
+│   ├── qn-picker/       # 深度學習 (ONNX) 震相自動挑選器
 │   ├── qn-velocity/     # 1-D 與 3-D（TW-PS-H14）走時表引擎
 │   ├── qn-locate/       # 網格關聯與 HYPO71 / Geiger 定位器
 │   ├── qn-magnitude/    # ML、ML*、Mw、CMT Mw*、Mpd、Md、Mj 規模計算

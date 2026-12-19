@@ -345,7 +345,7 @@ mod tests {
             Phase::S,
             1_790_620_855.5,
         );
-        s.source = PickSource::Ml("PhaseNet ETHZ".into());
+        s.source = PickSource::Ml("auto".into());
         s.probability = Some(0.61);
         s.weight = 2;
         Event {
@@ -446,7 +446,7 @@ mod tests {
         assert!(back.origin.as_ref().unwrap().erz_km.is_nan());
         assert_eq!(back.picks[0].time, e.picks[0].time, "times exact");
         assert_eq!(back.picks[1].probability, Some(0.61));
-        assert_eq!(back.picks[1].source, PickSource::Ml("PhaseNet ETHZ".into()));
+        assert_eq!(back.picks[1].source, PickSource::Ml("auto".into()));
         // many events
         let two = events_to_json(&[e.clone(), Event::default()]).unwrap();
         assert_eq!(events_from_json(&two).unwrap().len(), 2);

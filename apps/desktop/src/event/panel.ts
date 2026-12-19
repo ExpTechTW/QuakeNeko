@@ -46,10 +46,10 @@ export function modelChoices(t: Translate): { value: string; label: string }[] {
   return MODELS.map((item) => ({ value: item.value, label: t(item.labelKey) }))
 }
 
-/** Localized label for a pick method (hides internal ML model branding). */
+/** Localized label for a pick method: `auto` is the automatic picker. */
 export function formatPickMethod(method: string, t: Translate): string {
   const lower = method.trim().toLowerCase()
-  if (lower === "phasenet" || lower.startsWith("phasenet")) {
+  if (lower === "auto") {
     return t("event.method_ai")
   }
   if (lower === "manual") {
@@ -398,7 +398,7 @@ const PICK_KEYS = new Set([
   "event.no_channels",
   "event.no_data",
   "event.picker_not_built",
-  "event.phasenet_model",
+  "event.picker_model",
   "event.no_such_pick",
   "event.nothing_to_undo",
   "event.nothing_to_redo",
@@ -455,7 +455,7 @@ const FAILURE_KEYS = new Set([
   "event.no_events_dir",
   "event.unknown_catalog_id",
   "event.unknown_model",
-  "event.phasenet_model",
+  "event.picker_model",
   "event.picker_not_built",
   "event.no_data",
   "event.no_channels",

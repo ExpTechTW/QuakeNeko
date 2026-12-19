@@ -47,7 +47,7 @@ function pick(
     phase: "P",
     time,
     probability: 0.9,
-    method: "phasenet",
+    method: "auto",
     auto_id: autoId,
   }
 }

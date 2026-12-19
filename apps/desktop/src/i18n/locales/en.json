@@ -274,7 +274,7 @@
   "event.model_taiwan_1d": "Taiwan 1-D",
   "event.model_swarm_default": "Swarm default",
   "event.model_tw_ps_h14": "TW-PS-H14 3-D",
-  "event.phasenet_model": "Couldn't load the picker model ({path}): {text}",
+  "event.picker_model": "Couldn't load the picker model ({path}): {text}",
   "event.picker_not_built": "The picker isn't ready yet",
   "event.polarity_cycle": "Polarity {value}; click to cycle ▲ ▼ ?",
   "event.global_model": "Located in {model}: misfit {misfit} s (regional model {chosen} s)",
