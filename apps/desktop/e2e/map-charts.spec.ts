@@ -182,7 +182,9 @@ for (const theme of THEMES) {
     await mapReady(page)
     await pushEvent(page, located())
     await expect.poll(() => renderedCount(page, "origin")).toBeGreaterThan(0)
+    // The legend starts collapsed; open it for the shots.
     const legend = page.locator("[data-map-legend]")
+    await page.locator("[data-map-legend-toggle]").click()
     await expect(legend).toHaveAttribute("data-map-legend-open", "true")
     await page.locator("[data-map-fit=stations]").click()
     await mapIdle(page)
@@ -282,6 +284,12 @@ for (const theme of THEMES) {
         timeout: 15_000,
       })
       .toBeGreaterThan(0)
+    // The legend starts collapsed; open it for the shots.
+    await page.locator("[data-map-legend-toggle]").click()
+    await expect(page.locator("[data-map-legend]")).toHaveAttribute(
+      "data-map-legend-open",
+      "true"
+    )
     await expect(page.locator("[data-intensity-legend]")).toBeVisible()
     await mapIdle(page)
     await page

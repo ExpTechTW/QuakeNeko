@@ -651,9 +651,12 @@ test("a station dot is filled while it has a wave row, and a click toggles its v
   await closeUp(page)
   const hwab = await stationPoint(page, "HWAB")
   // The dot itself, as drawn: filled in the foreground with a wave row,
-  // hollow (the basemap through its centre) without one. The legend closes
-  // first so it cannot sit over either dot.
-  await page.locator("[data-map-legend-toggle]").click()
+  // hollow (the basemap through its centre) without one. The legend starts
+  // collapsed, so it cannot sit over either dot.
+  await expect(page.locator("[data-map-legend]")).toHaveAttribute(
+    "data-map-legend-open",
+    "false"
+  )
   const foreground = colors.foreground.match(/\d+/g)?.map(Number) ?? []
   const isForeground = (pixel: number[]) =>
     pixel.length === 3 &&
@@ -953,14 +956,24 @@ test("while a job runs, a workspace event click sends nothing", async ({
   expect(await commandsOf(page, "select_event")).toEqual([])
 })
 
-// docs/CHARTS.md: the legend keys every mark (with the magnitude sizes),
-// starts open, and remembers the user's toggle; a metric scale bar.
-test("the legend starts open with the size key, its toggle is kept with the layout, and the map has a scale bar", async ({
+// The legend keys every mark (with the magnitude sizes), starts collapsed,
+// and remembers the user's toggle; a metric scale bar.
+test("the legend starts collapsed, opens to the size key, its toggle is kept with the layout, and the map has a scale bar", async ({
   page,
 }) => {
   await openMap(page)
   const legend = page.locator("[data-map-legend]")
+  const toggle = page.locator("[data-map-legend-toggle]")
+  await expect(legend).toHaveAttribute("data-map-legend-open", "false")
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await expect(legend.locator("[data-map-legend-body]")).toHaveCount(0)
+  const scale = page.locator("[data-map] .maplibregl-ctrl-scale")
+  await expect(scale).toBeVisible()
+  await expect(scale).toHaveText(/\d+\s*(km|m)$/)
+
+  await toggle.click()
   await expect(legend).toHaveAttribute("data-map-legend-open", "true")
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
   await expect(
     legend.locator("[data-map-legend-size] [data-map-legend-magnitude]")
   ).toHaveCount(3)
@@ -970,18 +983,16 @@ test("the legend starts open with the size key, its toggle is kept with the layo
     "pointer-events",
     "none"
   )
-  const scale = page.locator("[data-map] .maplibregl-ctrl-scale")
-  await expect(scale).toBeVisible()
-  await expect(scale).toHaveText(/\d+\s*(km|m)$/)
+  await expect
+    .poll(async () => (await storedLayout(page))?.map_legend)
+    .toEqual({ locate: true, intensity: false })
 
-  await page.locator("[data-map-legend-toggle]").click()
+  await toggle.click()
   await expect(legend).toHaveAttribute("data-map-legend-open", "false")
   await expect(legend.locator("[data-map-legend-body]")).toHaveCount(0)
   await expect
     .poll(async () => (await storedLayout(page))?.map_legend)
-    .toEqual({ locate: false, intensity: true })
-  await page.locator("[data-map-legend-toggle]").click()
-  await expect(legend).toHaveAttribute("data-map-legend-open", "true")
+    .toEqual({ locate: false, intensity: false })
 })
 
 test("the loaded earthquake has an accent ring", async ({ page }) => {

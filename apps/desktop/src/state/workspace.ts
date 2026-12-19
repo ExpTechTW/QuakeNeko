@@ -100,8 +100,8 @@ export interface LeftState {
 
 /**
  * Whether the map's legend is open, per map mode (定位, 震度). Both start
- * open: the legend is the key to every mark. The user's toggle is kept with
- * the layout.
+ * collapsed, so the map is clear until the user opens the key. The user's
+ * toggle is kept with the layout.
  */
 export interface MapLegendState {
   locate: boolean
@@ -294,7 +294,7 @@ export function defaultWorkspace(): WorkspaceState {
         magnitude: true,
       },
     },
-    mapLegend: { locate: true, intensity: true },
+    mapLegend: { locate: false, intensity: false },
     leftWidthPx: LEFT_WIDTH.defaultPx,
     rightWidthPx: RIGHT_WIDTH.defaultPx,
     heli: {

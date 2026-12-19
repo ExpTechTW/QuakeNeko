@@ -487,8 +487,8 @@ export function MapStage({
   const locked = event?.pending != null
   // The tooltip owns the hover state (MapTip); the map's handlers set it here.
   const hoverRef = useRef<SetHover>(() => {})
-  // The legend is the key to every mark, so both modes' start open; the
-  // user's toggle is kept with the layout (`mapLegend`).
+  // Both modes' legend starts collapsed; the user's toggle is kept with the
+  // layout (`mapLegend`).
   const legend = useWorkspace((state) => state.mapLegend)
   const [menuStation, setMenuStation] = useState<Station | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
