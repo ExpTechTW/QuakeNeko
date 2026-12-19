@@ -64,16 +64,12 @@ impl Actor {
             source_note
         };
 
-        // Preferred magnitude: ML > Mw* > Mw > first finite.
         let finite_mags: Vec<_> = view
             .magnitudes
             .iter()
             .filter(|m| m.value.is_some_and(f64::is_finite))
             .collect();
-        let preferred_idx = ["ML", "Mw*", "Mw", "ML*", "Mpd", "Md"]
-            .iter()
-            .find_map(|want| finite_mags.iter().position(|m| m.mag_type == *want))
-            .or_else(|| (!finite_mags.is_empty()).then_some(0));
+        let preferred_idx = preferred_magnitude(&finite_mags);
         let pref = preferred_idx.map(|i| finite_mags[i]);
 
         let magnitudes: Vec<qn_report::MagnitudeInput> = finite_mags
@@ -531,6 +527,24 @@ fn rasterize_report_trace(
     )
 }
 
+/// Which of the finite magnitudes `mags` the report headlines: ML > Mw* >
+/// Mw > ML* > Mpd > Md > Mj > the first, except that a determined Mj inside
+/// its calibration region replaces a lower bound.
+fn preferred_magnitude(mags: &[&crate::event::MagnitudeView]) -> Option<usize> {
+    let i = ["ML", "Mw*", "Mw", "ML*", "Mpd", "Md", "Mj"]
+        .iter()
+        .find_map(|want| mags.iter().position(|m| m.mag_type == *want))
+        .or_else(|| (!mags.is_empty()).then_some(0))?;
+    if !mags[i].lower_bound {
+        return Some(i);
+    }
+    Some(
+        mags.iter()
+            .position(|m| m.mag_type == "Mj" && !m.lower_bound && !m.out_of_region)
+            .unwrap_or(i),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,6 +723,50 @@ mod tests {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
             (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         })
+    }
+
+    #[test]
+    fn the_report_headline_takes_mj_over_a_lower_bound() {
+        use crate::event::MagnitudeView;
+        let row = |t: &str, lower_bound: bool, out_of_region: bool| MagnitudeView {
+            mag_type: t.into(),
+            value: Some(7.0),
+            uncertainty: None,
+            n_used: 3,
+            stations: Vec::new(),
+            lower_bound,
+            out_of_region,
+            deep_source: false,
+            bound_reason: None,
+        };
+        let pick = |rows: &[MagnitudeView]| {
+            let refs: Vec<&MagnitudeView> = rows.iter().collect();
+            preferred_magnitude(&refs).map(|i| rows[i].mag_type.clone())
+        };
+        assert_eq!(pick(&[]), None);
+        assert_eq!(
+            pick(&[row("Mpd", false, false), row("Mw", false, false)]).as_deref(),
+            Some("Mw")
+        );
+        assert_eq!(
+            pick(&[row("Mj", false, false), row("Md", false, false)]).as_deref(),
+            Some("Md")
+        );
+        // A lower-bound Mw gives way to a determined Mj in Japan…
+        assert_eq!(
+            pick(&[row("Mw", true, false), row("Mj", false, false)]).as_deref(),
+            Some("Mj")
+        );
+        // …but not to one outside it or one that is itself a bound.
+        assert_eq!(
+            pick(&[row("Mw", true, false), row("Mj", false, true)]).as_deref(),
+            Some("Mw")
+        );
+        assert_eq!(
+            pick(&[row("Mw", true, false), row("Mj", true, false)]).as_deref(),
+            Some("Mw")
+        );
+        assert_eq!(pick(&[row("Mj", true, false)]).as_deref(), Some("Mj"));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //!   raypaths, lat/lon graticule, and scale bar
 //! - Detailed hypocenter metrics (origin time, coordinates, depth, RMS, ERH, ERZ,
 //!   GAP, DMIN, phase count, quality grade, velocity model)
-//! - Full magnitude suite (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`) + vector CMT
+//! - Full magnitude suite (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`, `Mj`) + vector CMT
 //!   focal-mechanism beachball (`NP1`/`NP2`, `VR`, `DC`)
 //! - Multi-station normalized vertical waveforms with P/S pick markers
 //! - Compact station arrivals table

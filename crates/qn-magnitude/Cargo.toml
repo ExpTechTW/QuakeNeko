@@ -1,6 +1,6 @@
 [package]
 name = "qn-magnitude"
-description = "Earthquake magnitudes: ML (Shin 1993), ML* (Guan 2020), Mw, Mw* (CMT), Mpd, Md"
+description = "Earthquake magnitudes: ML (Shin 1993), ML* (Guan 2020), Mw, Mw* (CMT), Mpd, Md, Mj (JMA)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

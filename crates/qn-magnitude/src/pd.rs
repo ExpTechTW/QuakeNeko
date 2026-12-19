@@ -12,7 +12,7 @@
 //! 0.5 of the median of all.
 
 use crate::config::PdConfig;
-use crate::input::{Instrument3C, cut, finite_runs};
+use crate::input::{ENDS_EARLY, Instrument3C, cut, finite_runs, starts_late};
 use crate::network::{Combine, combine_values, median};
 use crate::qualifier::{BoundReason, MPD_LOWER_BOUND};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
@@ -24,6 +24,8 @@ pub const MPD_A: f64 = 1.088;
 pub const MPD_B: f64 = 1.673;
 /// gdms-eq `mpdC`.
 pub const MPD_C: f64 = 5.003;
+/// How long before P a record must start for Pd (the pre-P mean), s.
+pub const PD_MIN_LEAD_S: f64 = 2.0;
 
 /// A station's Mpd from Pd in cm at hypocentral distance `r_km` (gdms-eq `MpdOf`).
 pub fn mpd_of(pd_cm: f64, r_km: f64) -> f64 {
@@ -209,7 +211,11 @@ pub fn pd_one(
     // Nothing of the record falls in the window: it starts after the P
     // window (a triggered record) or ends before it.
     if seg.is_empty() {
-        return Err("record does not cover P window".into());
+        return Err(if z.trace.start >= to {
+            starts_late(site.tp, z.trace.start, PD_MIN_LEAD_S)
+        } else {
+            ENDS_EARLY.into()
+        });
     }
     let segments = finite_runs(&seg.data);
     if segments != 1 {
@@ -218,8 +224,11 @@ pub fn pd_one(
     let fs = seg.rate;
     // The record may start a little late; 2 s before P is enough for the mean.
     let i0 = ((site.tp - seg.start) * fs).round() as isize;
-    if i0 < (2.0 * fs) as isize || seg.end_exclusive() < to - 0.02 {
-        return Err("record does not cover P window".into());
+    if i0 < (PD_MIN_LEAD_S * fs) as isize {
+        return Err(starts_late(site.tp, seg.start, PD_MIN_LEAD_S));
+    }
+    if seg.end_exclusive() < to - 0.02 {
+        return Err(ENDS_EARLY.into());
     }
     let i0 = i0 as usize;
     let resp = z.response.as_ref().ok_or("no RESP epoch")?;
@@ -233,7 +242,7 @@ pub fn pd_one(
         x.push(v / resp.sensitivity);
     }
     if i0 > x.len() {
-        return Err("record does not cover P window".into());
+        return Err(ENDS_EARLY.into());
     }
     let m = x[..i0].iter().sum::<f64>() / i0 as f64;
     x.iter_mut().for_each(|v| *v -= m);
@@ -389,8 +398,9 @@ mod tests {
     }
 
     /// A triggered record that starts after the P window says so (it read
-    /// "0 segments (gaps)"), and so does one that starts inside it; a site
-    /// beyond `max_r` is skipped by distance.
+    /// "0 segments (gaps)"), and so does one that starts inside it, each
+    /// with how far from P it starts; a site beyond `max_r` is skipped by
+    /// distance.
     #[test]
     fn late_records_and_far_sites_say_why() {
         fn site<'a>(sta: &str, instruments: &'a [Instrument3C], r_km: f64) -> PdSite<'a> {
@@ -407,15 +417,25 @@ mod tests {
         let cfg = PdConfig::default();
         let late = [vertical(100.0)];
         let inside = [vertical(59.0)];
-        let why = Err("record does not cover P window".to_string());
-        assert_eq!(pd_one(&site("A", &late, 50.0), &late[0], &cfg), why);
-        assert_eq!(pd_one(&site("A", &inside, 50.0), &inside[0], &cfg), why);
+        assert_eq!(
+            pd_one(&site("A", &late, 50.0), &late[0], &cfg),
+            Err("record starts 40.0 s after P (needs 2 s)".to_string())
+        );
+        assert_eq!(
+            pd_one(&site("A", &inside, 50.0), &inside[0], &cfg),
+            Err("record starts 1.0 s before P (needs 2 s)".to_string())
+        );
+        let early = [vertical(0.0)];
+        assert_eq!(
+            pd_one(&site("A", &early, 50.0), &early[0], &cfg),
+            Err("record ends before the signal window".to_string())
+        );
         let r = measure_pd(&[site("A", &late, 50.0), site("B", &late, 151.0)], &cfg);
         assert!(r.m.is_nan());
         assert_eq!(
             r.skipped,
             [
-                "A.10.HN: record does not cover P window",
+                "A.10.HN: record starts 40.0 s after P (needs 2 s)",
                 "TW.B: beyond 150 km"
             ]
         );

@@ -51,6 +51,26 @@ it("prefers ML, then Mw, then the first finite magnitude", () => {
   ).toBe(3.4)
 })
 
+it("takes a determined Mj in Japan over a lower bound", () => {
+  const mw = { mag_type: "Mw", value: 6.91, lower_bound: true }
+  const mj = (flags: { lower_bound?: boolean; out_of_region?: boolean }) => ({
+    mag_type: "Mj",
+    value: 7.47,
+    ...flags,
+  })
+  expect(preferredMagnitude([mw, mj({})])?.mag_type).toBe("Mj")
+  expect(preferredMagnitude([mw, mj({ out_of_region: true })])?.mag_type).toBe(
+    "Mw"
+  )
+  expect(preferredMagnitude([mw, mj({ lower_bound: true })])?.mag_type).toBe(
+    "Mw"
+  )
+  expect(
+    preferredMagnitude([{ mag_type: "Md", value: 4.1 }, mj({})])?.mag_type
+  ).toBe("Md")
+  expect(preferredMagnitude([mj({})])?.mag_type).toBe("Mj")
+})
+
 it("formats determined numbers and leaves the rest as an em dash", () => {
   expect(fixed(1.234, 2)).toBe("1.23")
   expect(fixed(13.31, 1)).toBe("13.3")

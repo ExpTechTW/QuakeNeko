@@ -45,6 +45,29 @@ pub fn split_beyond(skipped: &[String]) -> (Vec<String>, Vec<String>) {
     })
 }
 
+/// gdms-eq's words for the coverage reasons the port words more precisely:
+/// a record that starts too late (`record starts 8.0 s before P (needs
+/// 22 s)`) or ends early (`record ends before the signal window`) is
+/// gdms-eq's one `record does not cover {covers}` (`noise and signal
+/// windows` for ML, `P window` for Pd) — the same skip, said more exactly.
+/// Anything else in `text` is kept as it is.
+pub fn gdms_reason(text: &str, covers: &str) -> String {
+    let gdms = format!("record does not cover {covers}");
+    let mut out = text.replace("record ends before the signal window", &gdms);
+    while let Some(i) = out.find("record starts ") {
+        let Some(j) = out[i..].find(" s)").map(|j| i + j + 3) else {
+            break;
+        };
+        out.replace_range(i..j, &gdms);
+    }
+    out
+}
+
+/// [`gdms_reason`] on each entry of a skip list.
+pub fn gdms_reasons(skipped: &[String], covers: &str) -> Vec<String> {
+    skipped.iter().map(|s| gdms_reason(s, covers)).collect()
+}
+
 /// `|a − b| <= tol · max(|b|, 1)`, with NaN = NaN and ∞ = ∞.
 pub fn close(a: f64, b: f64, tol: f64) -> bool {
     (a.is_nan() && b.is_nan()) || a == b || (a - b).abs() <= tol * b.abs().max(1.0)

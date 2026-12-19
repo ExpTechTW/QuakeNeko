@@ -293,6 +293,7 @@ fn listed_magnitude(event: &Event) -> Option<(f64, String)> {
         MagType::MwStar,
         MagType::Md,
         MagType::Mpd,
+        MagType::Mj,
     ];
     order
         .iter()

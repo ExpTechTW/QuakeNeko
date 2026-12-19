@@ -156,8 +156,9 @@ fn monitor_cycles_are_bit_identical_to_the_snapshot() {
     // the one before, 0x8dfc_ed86_f9fb_f19d. Then judgements carry their
     // grid node (`Judgement::node`), and the M5.0's Md 2.24, whose coda ran
     // past the window, is withheld (`md::MD_MAX`, record-limited coda);
-    // nothing else changed.
-    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0x1770_1e75_d494_81d6)];
+    // nothing else changed. Then events carry the JMA Mj (on by default);
+    // with `mj: None` the hash is the one before, 0x1770_1e75_d494_81d6.
+    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0xdd79_56f2_d5fa_8ad9)];
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("realtime_bits");
     let _ = std::fs::create_dir_all(&dir);
     let mut bad = Vec::new();

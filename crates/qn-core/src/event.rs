@@ -100,6 +100,9 @@ pub enum MagType {
     MwStar,
     /// Peak-displacement magnitude from the P wave.
     Mpd,
+    /// JMA displacement magnitude (Tsuboi 1954): the horizontal peak of a
+    /// 5 s displacement seismograph and the epicentral distance.
+    Mj,
 }
 
 impl fmt::Display for MagType {
@@ -111,6 +114,7 @@ impl fmt::Display for MagType {
             MagType::Mw => "Mw",
             MagType::MwStar => "Mw*",
             MagType::Mpd => "Mpd",
+            MagType::Mj => "Mj",
         };
         f.write_str(s)
     }
@@ -292,7 +296,7 @@ impl Detection {
 }
 
 impl Event {
-    /// The preferred magnitude: Mw, Mw*, ML, ML*, Md, Mpd, then any.
+    /// The preferred magnitude: Mw, Mw*, ML, ML*, Md, Mpd, Mj, then any.
     pub fn preferred_magnitude(&self) -> Option<&Magnitude> {
         [
             MagType::Mw,
@@ -301,6 +305,7 @@ impl Event {
             MagType::MlStar,
             MagType::Md,
             MagType::Mpd,
+            MagType::Mj,
         ]
         .iter()
         .find_map(|t| self.magnitudes.iter().find(|m| m.mag_type == *t))
@@ -355,7 +360,13 @@ mod tests {
     fn preferred_magnitude_order() {
         let mut e = Event::default();
         assert!(e.preferred_magnitude().is_none());
-        e.magnitudes = vec![mag(MagType::Mpd, 4.0), mag(MagType::ML, 5.0)];
+        e.magnitudes = vec![mag(MagType::Mj, 5.1)];
+        assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::Mj);
+        e.magnitudes = vec![
+            mag(MagType::Mj, 5.1),
+            mag(MagType::Mpd, 4.0),
+            mag(MagType::ML, 5.0),
+        ];
         assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::ML);
         e.magnitudes.push(mag(MagType::Mw, 5.2));
         assert_eq!(e.preferred_magnitude().unwrap().value, 5.2);
@@ -387,5 +398,7 @@ mod tests {
         };
         assert_eq!(m.n_used(), 2);
         assert_eq!(MagType::Mpd.to_string(), "Mpd");
+        assert_eq!(MagType::Mj.to_string(), "Mj");
+        assert_eq!(serde_json::to_string(&MagType::Mj).unwrap(), r#""Mj""#);
     }
 }

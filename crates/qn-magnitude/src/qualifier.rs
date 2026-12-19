@@ -18,16 +18,23 @@
 //!   bound. (The large-event correction lifts the value; it was calibrated
 //!   on Taiwan events up to about 6.5, not on larger ones.)
 //! - **Md** is withheld outright instead ([`crate::md::MD_MAX`]).
+//! - **Mj** (5 s displacement seismograph) saturates above about 8
+//!   ([`MJ_LOWER_BOUND`]). Tsuboi's formula is JMA's for shallow events in
+//!   and around Japan: deeper than [`crate::mj::MJ_MAX_DEPTH_KM`] it does not
+//!   strictly apply (`deep_source`), and outside Japan
+//!   ([`crate::mj::in_mj_region`]) it is outside its calibration region.
 //!
 //! The measured results carry the rules ([`crate::MlResult::bound_reason`],
-//! [`crate::PdResult::bound_reason`], [`crate::MwResult::bound_reason`]);
-//! [`qualify_value`] applies those that need only the value, for magnitudes
-//! whose measurements are gone (an event read from a file, the monitor).
+//! [`crate::PdResult::bound_reason`], [`crate::MwResult::bound_reason`],
+//! [`crate::MjResult::qualifier`]); [`qualify_value`] applies those that need
+//! only the value and the hypocentre, for magnitudes whose measurements are
+//! gone (an event read from a file, the monitor).
 
-use qn_core::MagType;
+use qn_core::{Hypocenter, MagType};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{MagnitudeConfig, MwConfig};
+use crate::mj::{MJ_MAX_DEPTH_KM, in_mj_region};
 use crate::mw::large_event_corrected;
 
 /// ML and ML* at or above this are lower bounds (Wood-Anderson saturation).
@@ -40,6 +47,9 @@ pub const MW_SPECTRAL_LOWER_BOUND: f64 = 6.0;
 /// A fitted corner frequency at or below this many times the lowest
 /// frequency fitted makes Mw a lower bound: the plateau is not in the band.
 pub const MW_CORNER_BAND_FACTOR: f64 = 2.0;
+/// Mj at or above this is a lower bound (the 5 s displacement peak
+/// saturates).
+pub const MJ_LOWER_BOUND: f64 = 8.0;
 
 /// Why a magnitude is a lower bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +64,8 @@ pub enum BoundReason {
     PdSaturation,
     /// ML / ML*: at least [`ML_LOWER_BOUND`].
     MlSaturation,
+    /// Mj: at least [`MJ_LOWER_BOUND`].
+    MjSaturation,
 }
 
 impl BoundReason {
@@ -64,15 +76,17 @@ impl BoundReason {
             Self::CornerBelowBand => "corner_below_band",
             Self::PdSaturation => "pd_saturation",
             Self::MlSaturation => "ml_saturation",
+            Self::MjSaturation => "mj_saturation",
         }
     }
 }
 
-/// How far a reported magnitude can be taken: a lower bound, and/or outside
-/// the region its formula was calibrated for.
+/// How far a reported magnitude can be taken: a lower bound, outside the
+/// region its formula was calibrated for, and/or deeper than its formula is
+/// for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MagnitudeQualifier {
-    /// `ML`, `ML*`, `Mw`, `Mpd` (as [`MagType`]'s `Display`).
+    /// `ML`, `ML*`, `Mw`, `Mpd`, `Mj` (as [`MagType`]'s `Display`).
     pub mag_type: String,
     /// The method saturates at this value: the magnitude is at least this.
     #[serde(default)]
@@ -80,9 +94,14 @@ pub struct MagnitudeQualifier {
     /// Why it is a lower bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_reason: Option<BoundReason>,
-    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan.
+    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan; Mj for
+    /// an epicentre outside Japan.
     #[serde(default)]
     pub out_of_region: bool,
+    /// Mj for a focus deeper than [`MJ_MAX_DEPTH_KM`]: Tsuboi's formula is
+    /// for shallow events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deep_source: bool,
 }
 
 impl MagnitudeQualifier {
@@ -94,12 +113,13 @@ impl MagnitudeQualifier {
             lower_bound: reason.is_some(),
             bound_reason: reason,
             out_of_region,
+            deep_source: false,
         }
     }
 
-    /// Whether it says anything (a lower bound or out of region).
+    /// Whether it says anything (a lower bound, out of region, too deep).
     pub fn is_flagged(&self) -> bool {
-        self.lower_bound || self.out_of_region
+        self.lower_bound || self.out_of_region || self.deep_source
     }
 
     /// Adds `other`'s flags (for the same magnitude type): each flag set in
@@ -107,6 +127,7 @@ impl MagnitudeQualifier {
     pub fn merge(&mut self, other: &Self) {
         self.lower_bound |= other.lower_bound;
         self.out_of_region |= other.out_of_region;
+        self.deep_source |= other.deep_source;
         if self.bound_reason.is_none() {
             self.bound_reason = other.bound_reason;
         }
@@ -120,21 +141,68 @@ pub fn mw_lower_bound_value(cfg: &MwConfig) -> f64 {
     large_event_corrected(MW_SPECTRAL_LOWER_BOUND, &cfg.with_defaults())
 }
 
-/// The rules that need only the value, under `cfg` (its ML scales and Mw
-/// correction): ML / ML* at or above [`ML_LOWER_BOUND`], and out of region
-/// on a Taiwan scale when `in_region` is false; Mpd at or above
-/// [`MPD_LOWER_BOUND`]; Mw at or above [`mw_lower_bound_value`]. Other types,
-/// non-finite values and unconfigured magnitudes get no flags.
+/// Where an event is, as the region and depth rules read it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourcePlace {
+    /// The epicentre lies in the region the Taiwan ML scales were
+    /// calibrated for (true when unknown: no note).
+    pub in_taiwan: bool,
+    /// The hypocentre, for Mj's region and depth (`None`: unknown, no note).
+    pub hypocentre: Option<Hypocenter>,
+}
+
+impl SourcePlace {
+    /// Nowhere known: no region or depth notes.
+    pub const UNKNOWN: Self = Self {
+        in_taiwan: true,
+        hypocentre: None,
+    };
+
+    /// Mj's notes for this place: out of region outside Japan, too deep
+    /// below [`MJ_MAX_DEPTH_KM`]. Unknown or non-finite coordinates give no
+    /// note.
+    pub fn mj_notes(&self) -> (bool, bool) {
+        self.hypocentre.map_or((false, false), |h| {
+            let known = h.lat.is_finite() && h.lon.is_finite();
+            (
+                known && !in_mj_region(h.lat, h.lon),
+                h.depth_km > MJ_MAX_DEPTH_KM,
+            )
+        })
+    }
+}
+
+/// The rules that need only the value and the place, under `cfg` (its ML
+/// scales and Mw correction): ML / ML* at or above [`ML_LOWER_BOUND`], and
+/// out of region on a Taiwan scale outside Taiwan (`place.in_taiwan`); Mpd
+/// at or above [`MPD_LOWER_BOUND`]; Mw at or above [`mw_lower_bound_value`];
+/// Mj at or above [`MJ_LOWER_BOUND`], with [`SourcePlace::mj_notes`]. Other
+/// types, non-finite values and unconfigured magnitudes get no flags.
 pub fn qualify_value(
     mag_type: MagType,
     value: f64,
     cfg: &MagnitudeConfig,
-    in_region: bool,
+    place: &SourcePlace,
 ) -> MagnitudeQualifier {
     if !value.is_finite() {
         return MagnitudeQualifier::new(mag_type, None, false);
     }
+    let in_region = place.in_taiwan;
     let at_least = |limit: f64, reason: BoundReason| (value >= limit).then_some(reason);
+    if mag_type == MagType::Mj {
+        if cfg.mj.is_none() {
+            return MagnitudeQualifier::new(mag_type, None, false);
+        }
+        let (out_of_region, deep_source) = place.mj_notes();
+        return MagnitudeQualifier {
+            deep_source,
+            ..MagnitudeQualifier::new(
+                mag_type,
+                at_least(MJ_LOWER_BOUND, BoundReason::MjSaturation),
+                out_of_region,
+            )
+        };
+    }
     let (reason, out_of_region) = match mag_type {
         MagType::ML | MagType::MlStar => {
             let scale = cfg.ml.as_ref().and_then(|c| {
@@ -167,10 +235,17 @@ mod tests {
     use super::*;
     use crate::scale::MlScale;
 
+    fn taiwan(inside: bool) -> SourcePlace {
+        SourcePlace {
+            in_taiwan: inside,
+            hypocentre: None,
+        }
+    }
+
     #[test]
     fn value_rules() {
         let cfg = MagnitudeConfig::default();
-        let q = |t: MagType, v: f64, inside: bool| qualify_value(t, v, &cfg, inside);
+        let q = |t: MagType, v: f64, inside: bool| qualify_value(t, v, &cfg, &taiwan(inside));
         assert!(!q(MagType::ML, 6.49, true).is_flagged());
         let ml = q(MagType::ML, 6.5, true);
         assert!(ml.lower_bound && !ml.out_of_region);
@@ -202,10 +277,46 @@ mod tests {
             ml.scale = MlScale::HuttonBoore1987;
             ml.star_scale = None;
         }
-        assert!(!qualify_value(MagType::ML, 4.0, &cfg, false).out_of_region);
-        assert!(!qualify_value(MagType::MlStar, 4.0, &cfg, false).out_of_region);
+        let outside = taiwan(false);
+        assert!(!qualify_value(MagType::ML, 4.0, &cfg, &outside).out_of_region);
+        assert!(!qualify_value(MagType::MlStar, 4.0, &cfg, &outside).out_of_region);
         cfg.ml = None;
-        assert!(!qualify_value(MagType::ML, 4.0, &cfg, false).out_of_region);
+        assert!(!qualify_value(MagType::ML, 4.0, &cfg, &outside).out_of_region);
+    }
+
+    /// Mj: a lower bound from 8.0; out of region outside Japan, too deep
+    /// below 60 km, nothing when the place is unknown or Mj is off.
+    #[test]
+    fn mj_rules() {
+        let mut cfg = MagnitudeConfig::default();
+        let at = |lat: f64, lon: f64, depth_km: f64| SourcePlace {
+            in_taiwan: false,
+            hypocentre: Some(Hypocenter {
+                time: 0.0,
+                lat,
+                lon,
+                depth_km,
+            }),
+        };
+        let hokkaido = at(44.03, 147.61, 40.0);
+        let q = qualify_value(MagType::Mj, 7.2, &cfg, &hokkaido);
+        assert!(!q.is_flagged(), "{q:?}");
+        let q = qualify_value(MagType::Mj, 8.0, &cfg, &hokkaido);
+        assert_eq!(q.bound_reason, Some(BoundReason::MjSaturation));
+        assert!(q.lower_bound && !q.out_of_region && !q.deep_source);
+        assert!(!qualify_value(MagType::Mj, 7.99, &cfg, &hokkaido).lower_bound);
+        let deep = qualify_value(MagType::Mj, 7.2, &cfg, &at(44.03, 147.61, 79.7));
+        assert!(deep.deep_source && !deep.lower_bound && !deep.out_of_region);
+        assert!(!qualify_value(MagType::Mj, 7.2, &cfg, &at(44.0, 147.6, 60.0)).deep_source);
+        let taiwan_event = qualify_value(MagType::Mj, 5.0, &cfg, &at(23.5, 121.0, 10.0));
+        assert!(taiwan_event.out_of_region && !taiwan_event.deep_source);
+        let nan = qualify_value(MagType::Mj, 5.0, &cfg, &at(f64::NAN, 121.0, f64::NAN));
+        assert!(!nan.is_flagged());
+        assert!(!qualify_value(MagType::Mj, 5.0, &cfg, &SourcePlace::UNKNOWN).is_flagged());
+        // The Taiwan flag does not touch Mj, nor Mj's place the others.
+        assert!(!qualify_value(MagType::ML, 4.0, &cfg, &hokkaido).deep_source);
+        cfg.mj = None;
+        assert!(!qualify_value(MagType::Mj, 8.5, &cfg, &hokkaido).is_flagged());
     }
 
     #[test]
@@ -224,16 +335,27 @@ mod tests {
             (BoundReason::CornerBelowBand, "corner_below_band"),
             (BoundReason::PdSaturation, "pd_saturation"),
             (BoundReason::MlSaturation, "ml_saturation"),
+            (BoundReason::MjSaturation, "mj_saturation"),
         ] {
             assert_eq!(r.code(), code);
             assert_eq!(serde_json::to_value(r).unwrap(), code);
         }
         let json = serde_json::to_value(&c).unwrap();
+        // `deep_source` is written only when set.
+        assert!(json.get("deep_source").is_none());
         assert_eq!(json["bound_reason"], "spectral_saturation");
         assert_eq!(json["lower_bound"], true);
         let back: MagnitudeQualifier = serde_json::from_value(json).unwrap();
         assert_eq!(back, c);
         let bare: MagnitudeQualifier = serde_json::from_str(r#"{"mag_type":"ML"}"#).unwrap();
         assert!(!bare.is_flagged());
+        // `deep_source` merges like the others.
+        let mut mj = MagnitudeQualifier::new(MagType::Mj, None, false);
+        mj.merge(&MagnitudeQualifier {
+            deep_source: true,
+            ..MagnitudeQualifier::new(MagType::Mj, None, false)
+        });
+        assert!(mj.deep_source && mj.is_flagged());
+        assert_eq!(serde_json::to_value(&mj).unwrap()["deep_source"], true);
     }
 }

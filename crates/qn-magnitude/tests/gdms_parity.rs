@@ -5,13 +5,24 @@
 //! Tolerances: pure formulas and combinations 1e-12 (relative, or absolute
 //! below 1); waveform measurements 1e-9 relative on amplitudes, SNRs,
 //! spectra and magnitudes (Rust's FFT and libm against Go's radix-2 FFT and
-//! math package); reasons, skip lists, bands, used flags and counts exactly.
+//! math package); reasons, skip lists, bands, used flags and counts exactly
+//! — the port's more precise coverage reasons (a record starting too late,
+//! ending early) read as gdms-eq's one `record does not cover …`
+//! ([`common::gdms_reason`]).
 
 mod common;
 
-use common::{close, fixture, num, nums, sites, split_beyond, station_instruments, strs};
+use common::{
+    close, fixture, gdms_reason, gdms_reasons, num, nums, sites, split_beyond, station_instruments,
+    strs,
+};
 use qn_core::StationId;
 use qn_magnitude::*;
+
+/// What gdms-eq says an ML record does not cover.
+const ML_COVERS: &str = "noise and signal windows";
+/// … a Pd record.
+const PD_COVERS: &str = "P window";
 
 fn ml_cfg(fx: &serde_json::Value) -> MlConfig {
     MlConfig {
@@ -68,7 +79,12 @@ fn ml_per_instrument_and_band() {
                     num(&o["snr"])
                 );
             }
-            Err(why) => assert_eq!(why, reason, "{} band {band}", inst.id),
+            Err(why) => assert_eq!(
+                gdms_reason(&why, ML_COVERS),
+                reason,
+                "{} band {band}",
+                inst.id
+            ),
         }
     }
 }
@@ -124,7 +140,7 @@ fn ml_event_and_ml_star() {
     let r = measure_ml(&s.ml, depth, lat, &cfg);
     check_ml(&r, &fx["ml"], "ML");
     let (beyond, rest) = split_beyond(&r.skipped);
-    assert_eq!(rest, strs(&fx["ml"]["skipped"]));
+    assert_eq!(gdms_reasons(&rest, ML_COVERS), strs(&fx["ml"]["skipped"]));
     assert_eq!(beyond, ["TW.FFF: beyond 300 km"]);
     let star = rescale(&r.stations, MlScale::Guan2020, depth, lat, &cfg);
     check_ml(&star, &fx["ml_star"], "ML*");
@@ -170,7 +186,7 @@ fn pd_per_instrument_and_event() {
                 assert!(close(r.snr, num(&o["snr"]), 1e-9), "{} SNR", inst.id);
                 assert!(close(r.snr_d, num(&o["snr_d"]), 1e-9), "{} SNRd", inst.id);
             }
-            Err(why) => assert_eq!(why, reason, "{}", inst.id),
+            Err(why) => assert_eq!(gdms_reason(&why, PD_COVERS), reason, "{}", inst.id),
         }
     }
     let r = measure_pd(&s.pd, &cfg);
@@ -183,7 +199,7 @@ fn pd_per_instrument_and_event() {
     );
     assert_eq!(r.n as u64, w["n"].as_u64().unwrap());
     let (beyond, rest) = split_beyond(&r.skipped);
-    assert_eq!(rest, strs(&w["skipped"]));
+    assert_eq!(gdms_reasons(&rest, PD_COVERS), strs(&w["skipped"]));
     assert_eq!(beyond, ["TW.EEE: beyond 150 km", "TW.FFF: beyond 150 km"]);
     let ws = w["stations"].as_array().unwrap();
     assert_eq!(r.stations.len(), ws.len());
@@ -409,7 +425,8 @@ fn fnv(s: &str) -> u64 {
 /// Bit snapshot of the per-site measurements on the gdms-eq fixture: every
 /// instrument's ML, Pd and spectrum and the event results (`{:?}` prints
 /// every `f64` exactly), hashed and compared with constants recorded before
-/// the sites borrowed the instruments. Recorded on Apple Silicon macOS (the
+/// the sites borrowed the instruments (the coverage reasons in gdms-eq's
+/// words, [`gdms_reason`], as they were then). Recorded on Apple Silicon macOS (the
 /// libm's last bits) and run only there. Two constants: serde_json reads a
 /// few fixture distances one ulp apart when its `float_roundtrip` feature is
 /// on, which a build together with qn-pipeline turns on (`cargo test
@@ -426,16 +443,20 @@ fn site_measurements_are_bit_identical_to_the_snapshot() {
     for site in &s.ml {
         for inst in site.instruments {
             for band in 0..3 {
-                text += &format!(
+                let line = format!(
                     "ml_one {band} {:?}\n",
                     measure_ml_one(site, inst, band, &ml_c)
                 );
+                text += &gdms_reason(&line, ML_COVERS);
             }
         }
     }
     for site in &s.pd {
         for inst in site.instruments {
-            text += &format!("pd_one {:?}\n", pd_one(site, inst, &pd_c));
+            text += &gdms_reason(
+                &format!("pd_one {:?}\n", pd_one(site, inst, &pd_c)),
+                PD_COVERS,
+            );
         }
     }
     for site in &s.mw {
@@ -443,8 +464,11 @@ fn site_measurements_are_bit_identical_to_the_snapshot() {
             text += &format!("spectrum {:?}\n", station_spectrum(site, inst, &mw_c));
         }
     }
-    text += &format!("ml {:?}\n", measure_ml(&s.ml, depth, 23.5, &ml_c));
-    text += &format!("pd {:?}\n", measure_pd(&s.pd, &pd_c));
+    text += &gdms_reason(
+        &format!("ml {:?}\n", measure_ml(&s.ml, depth, 23.5, &ml_c)),
+        ML_COVERS,
+    );
+    text += &gdms_reason(&format!("pd {:?}\n", measure_pd(&s.pd, &pd_c)), PD_COVERS);
     text += &format!("mw {:?}\n", measure_mw(&s.mw, &mw_c));
     let md: Vec<MdSite> =
         s.ml.iter()

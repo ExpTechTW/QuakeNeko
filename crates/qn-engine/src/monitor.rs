@@ -587,7 +587,7 @@ fn auto_event_item(e: &AutoEvent, path: Option<&Path>) -> Option<AutoEventItem> 
                 kind,
                 value,
                 &MagnitudeConfig::default(),
-                qn_pipeline::magnitude::in_calibration_region(o.hypo.lat, o.hypo.lon),
+                &qn_pipeline::magnitude::source_place(Some(&o.hypo)),
             )
             .lower_bound,
         }),

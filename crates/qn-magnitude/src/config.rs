@@ -297,6 +297,71 @@ impl Default for MdConfig {
     }
 }
 
+/// JMA displacement magnitude Mj ([`crate::mj`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MjConfig {
+    /// Largest epicentral distance measured, km (2000).
+    pub max_dist_km: f64,
+    /// The displacement seismograph's natural period, s (5, JMA).
+    pub period: f64,
+    /// Its fraction of critical damping (0.55, JMA).
+    pub damping: f64,
+    /// The record is read from this long before P, s (30): the lead-in the
+    /// mean and the taper use. A record may start later (triggered).
+    pub pre_s: f64,
+    /// The window ends this long after S at the latest, or `3·(S − P)`
+    /// when that is longer, s (120): long enough for the surface waves.
+    pub post_s: f64,
+    /// Hann taper at each end of the record read, s (2).
+    pub taper_s: f64,
+    /// A component's peak this close to an end of the record means the
+    /// record may have missed the true peak: the station is record-limited
+    /// and left out, s (5). The record must also reach S by this much.
+    pub edge_s: f64,
+    /// A raw sample this large marks the record clipped (8.0e6 counts).
+    pub clip_counts: f64,
+    /// Fewer stations give no Mj (1).
+    pub min_stations: usize,
+}
+
+impl Default for MjConfig {
+    fn default() -> Self {
+        Self {
+            max_dist_km: 2000.0,
+            period: qn_dsp::Seismograph::JMA_DISPLACEMENT.period,
+            damping: qn_dsp::Seismograph::JMA_DISPLACEMENT.damping,
+            pre_s: 30.0,
+            post_s: 120.0,
+            taper_s: 2.0,
+            edge_s: 5.0,
+            clip_counts: 8.0e6,
+            min_stations: 1,
+        }
+    }
+}
+
+impl MjConfig {
+    /// Non-positive (or `NaN`) values take the defaults, as the other
+    /// magnitudes' `with_defaults`; a station count of 0 too.
+    pub fn with_defaults(&self) -> Self {
+        let d = Self::default();
+        let mut c = self.clone();
+        or_default(&mut c.max_dist_km, d.max_dist_km);
+        or_default(&mut c.period, d.period);
+        or_default(&mut c.damping, d.damping);
+        or_default(&mut c.pre_s, d.pre_s);
+        or_default(&mut c.post_s, d.post_s);
+        or_default(&mut c.taper_s, d.taper_s);
+        or_default(&mut c.edge_s, d.edge_s);
+        or_default(&mut c.clip_counts, d.clip_counts);
+        if c.min_stations == 0 {
+            c.min_stations = d.min_stations;
+        }
+        c
+    }
+}
+
 /// Which magnitudes [`crate::compute_report`] computes, and how.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -307,8 +372,10 @@ pub struct MagnitudeConfig {
     pub mpd: Option<PdConfig>,
     /// Mw (on by default).
     pub mw: Option<MwConfig>,
-    /// Md (off by default).
+    /// Md (on by default).
     pub md: Option<MdConfig>,
+    /// Mj (on by default).
+    pub mj: Option<MjConfig>,
     /// Location codes treated as borehole sensors (gdms-eq / CWA: `"00"`).
     /// Empty for networks without that convention.
     pub borehole_locations: Vec<String>,
@@ -323,6 +390,7 @@ impl Default for MagnitudeConfig {
             mpd: Some(PdConfig::default()),
             mw: Some(MwConfig::default()),
             md: Some(MdConfig::default()),
+            mj: Some(MjConfig::default()),
             borehole_locations: vec!["00".to_string()],
             vp_vs: 3f64.sqrt(),
         }
@@ -389,6 +457,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.with_defaults(), MwConfig::default());
+        let j = MjConfig {
+            max_dist_km: 0.0,
+            period: -5.0,
+            damping: 0.0,
+            pre_s: 0.0,
+            post_s: 0.0,
+            taper_s: f64::NAN,
+            edge_s: 0.0,
+            clip_counts: 0.0,
+            min_stations: 0,
+        };
+        assert_eq!(j.with_defaults(), MjConfig::default());
+        let mj: MjConfig = serde_json::from_str(r#"{"max_dist_km":1500}"#).unwrap();
+        assert_eq!(mj.max_dist_km, 1500.0);
+        assert_eq!(mj.period, 5.0);
+        assert_eq!(mj.damping, 0.55);
         assert_eq!(MwConfig::default().beta_km_s(), 3.5);
         assert_eq!(
             MwConfig {

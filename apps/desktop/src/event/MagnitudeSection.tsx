@@ -19,7 +19,21 @@ import {
   type Translate,
 } from "./panel.ts"
 
-const CANONICAL_MAG_TYPES = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md"] as const
+const CANONICAL_MAG_TYPES = [
+  "ML",
+  "ML*",
+  "Mw",
+  "Mw*",
+  "Mpd",
+  "Md",
+  "Mj",
+] as const
+
+/** A row's tooltip explaining how the scale is measured, where it needs one. */
+const MAG_NOTE_KEY: Partial<Record<string, string>> = {
+  Md: "event.mag_md_note",
+  Mj: "event.mag_mj_note",
+}
 const CMT_COMP_LABELS = ["N", "E", "Z"] as const
 
 function cmtUnavailableReason(event: EventView, t: Translate): string {
@@ -36,7 +50,7 @@ function cmtUnavailableReason(event: EventView, t: Translate): string {
 }
 
 /**
- * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md…) rendered inside the Overview
+ * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md, Mj…) rendered inside the Overview
  * sub-tab once located. Lists every canonical magnitude scale and explains why
  * uncomputed scales were skipped.
  */
@@ -125,7 +139,7 @@ export function MagnitudeCard({
                 <tr
                   key={magType}
                   data-magnitude={magnitude.mag_type}
-                  title={magType === "Md" ? t("event.mag_md_note") : undefined}
+                  title={noteTitle(magType, t)}
                   className={cn(
                     "h-(--list-row) border-b border-border/30 last:border-b-0",
                     isPreferred && "font-semibold text-foreground"
@@ -202,6 +216,22 @@ export function MagnitudeCard({
           {t("event.mag_out_of_region")}
         </p>
       ) : null}
+      {notes.mjOutOfRegion ? (
+        <p
+          data-magnitude-note="mj-out-of-region"
+          className="text-micro leading-snug text-warn"
+        >
+          {t("event.mag_out_of_region_mj")}
+        </p>
+      ) : null}
+      {notes.deepSource ? (
+        <p
+          data-magnitude-note="deep-source"
+          className="text-micro leading-snug text-muted-foreground"
+        >
+          {t("event.mag_deep_source")}
+        </p>
+      ) : null}
       {hasMd && missingResponse ? (
         <p className="text-micro leading-snug text-muted-foreground">
           {t("event.mag_md_note")}
@@ -211,10 +241,16 @@ export function MagnitudeCard({
   )
 }
 
+/** The explanatory tooltip of a scale's row (Md, Mj), or none. */
+function noteTitle(magType: string, t: Translate): string | undefined {
+  const key = MAG_NOTE_KEY[magType]
+  return key === undefined ? undefined : t(key)
+}
+
 /**
  * A magnitude's value cell, two decimals: `≥6.58` for a lower bound, its
- * tooltip saying why; an ML / ML* outside its calibration region is marked
- * and says so.
+ * tooltip saying why; an ML / ML* / Mj outside its calibration region is
+ * marked and says so.
  */
 function MagnitudeValue({
   magnitude,

@@ -15,6 +15,7 @@ import {
   headerChip,
   isFailure,
   isManual,
+  magnitudeDeepSource,
   magnitudeDiagnosticText,
   magnitudeNotes,
   magnitudeOutOfRegion,
@@ -250,6 +251,9 @@ describe("magnitude table", () => {
     expect(tip({ mag_type: "ML", bound_reason: "ml_saturation" })).toBe(
       tw("event.mag_bound_ml_saturation")
     )
+    expect(tip({ mag_type: "Mj", bound_reason: "mj_saturation" })).toBe(
+      "下限值：5 秒位移振幅在 Mj 8.0 以上會飽和"
+    )
     expect(tip({ bound_reason: null })).toBe(tw("event.mag_lower_bound"))
     // A reason this page does not know yet still reads as a lower bound.
     expect(
@@ -289,24 +293,64 @@ describe("magnitude table", () => {
     ).toBe("震央位於台灣以外，ML 公式以台灣資料校正，ML／ML* 僅供參考。")
   })
 
+  it("marks an Mj outside Japan or for a deep focus with its own lines", () => {
+    const mj = (extra: Partial<Row>) => row({ mag_type: "Mj", ...extra })
+    expect(magnitudeOutOfRegion(mj({ out_of_region: true }))).toBe(true)
+    expect(magnitudeDeepSource(mj({ deep_source: true }))).toBe(true)
+    expect(magnitudeDeepSource(mj({}))).toBe(false)
+    // Only Mj is ever flagged deep.
+    expect(magnitudeDeepSource(row({ deep_source: true }))).toBe(false)
+    expect(magnitudeValueTip(mj({ out_of_region: true }), tw)).toBe(
+      "震央位於日本以外，Mj（坪井公式）以日本資料校正，僅供參考。"
+    )
+    expect(
+      magnitudeValueTip(
+        mj({
+          lower_bound: true,
+          bound_reason: "mj_saturation",
+          out_of_region: true,
+          deep_source: true,
+        }),
+        en
+      )
+    ).toBe(
+      [
+        en("event.mag_bound_mj_saturation"),
+        en("event.mag_out_of_region_mj"),
+        en("event.mag_deep_source"),
+      ].join("\n")
+    )
+    expect(magnitudeValueTip(mj({}), tw)).toBeNull()
+  })
+
   it("adds the notes under the table only for values it shows", () => {
-    expect(magnitudeNotes([])).toEqual({
+    const none = {
       lowerBound: false,
       outOfRegion: false,
-    })
+      mjOutOfRegion: false,
+      deepSource: false,
+    }
+    expect(magnitudeNotes([])).toEqual(none)
     expect(
       magnitudeNotes([
         row({ lower_bound: true, bound_reason: "spectral_saturation" }),
         row({ mag_type: "ML", value: 6.1, out_of_region: true }),
       ])
-    ).toEqual({ lowerBound: true, outOfRegion: true })
+    ).toEqual({ ...none, lowerBound: true, outOfRegion: true })
     expect(
       magnitudeNotes([
         row({ value: null, lower_bound: true }),
         row({ mag_type: "ML", value: null, out_of_region: true }),
         row({ mag_type: "Mpd", value: 5.1 }),
       ])
-    ).toEqual({ lowerBound: false, outOfRegion: false })
+    ).toEqual(none)
+    // An Mj outside Japan has its own note, not the Taiwan one.
+    expect(
+      magnitudeNotes([
+        row({ mag_type: "Mj", value: 4.4, out_of_region: true }),
+        row({ mag_type: "Mj", value: 7.5, deep_source: true }),
+      ])
+    ).toEqual({ ...none, mjOutOfRegion: true, deepSource: true })
   })
 
   it("names the formula's distance range, the Green's functions' for Mw*", () => {
@@ -341,6 +385,33 @@ describe("magnitude table", () => {
     )
     expect(magnitudeDiagnosticText(diag("Md", "saturated", "other"), en)).toBe(
       "Saturated or limited by record length"
+    )
+  })
+
+  it("says a triggered record starts too late, by how long it needs", () => {
+    expect(
+      magnitudeDiagnosticText(diag("ML", "record_starts_late", "22 s"), tw)
+    ).toBe("記錄起點太晚（觸發式記錄）：需在 P 波前 22 s 開始")
+    expect(
+      magnitudeDiagnosticText(diag("Md", "record_starts_late", "11 s"), en)
+    ).toBe("Records start too late (triggered records): need 11 s before P")
+    expect(magnitudeDiagnosticText(diag("Mj", "record_starts_late"), tw)).toBe(
+      "記錄起點太晚（觸發式記錄）"
+    )
+  })
+
+  it("says what an early record end cut off", () => {
+    expect(
+      magnitudeDiagnosticText(diag("Md", "record_ends_early", "coda"), tw)
+    ).toBe("記錄太短：尾波結束前就截止")
+    expect(
+      magnitudeDiagnosticText(diag("Mj", "record_ends_early", "peak"), tw)
+    ).toBe("記錄太短：振幅尚未達到峰值就截止")
+    expect(magnitudeDiagnosticText(diag("ML", "record_ends_early"), en)).toBe(
+      "Records end before the signal does"
+    )
+    expect(magnitudeDiagnosticText(diag("Mw", "no_broadband"), tw)).toBe(
+      "缺少寬頻三分量"
     )
   })
 

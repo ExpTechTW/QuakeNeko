@@ -4,26 +4,44 @@ export { stationKey } from "@/engine/nslc.ts"
 const DASH = "\u2014"
 const MINUS = "\u2212"
 
-const MAGNITUDE_ORDER = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md"]
+const MAGNITUDE_ORDER = ["ML", "ML*", "Mw", "Mw*", "Mpd", "Md", "Mj"]
 
 /**
- * ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, otherwise the first finite
- * one. The row itself comes back, so its flags (`lower_bound`) come along.
+ * ML (Taiwan CWA), then ML*, Mw, Mw*, Mpd, Md, Mj, otherwise the first
+ * finite one. A chosen lower bound (`≥6.9`) gives way to a determined Mj
+ * inside Japan, which reads the size of a large regional event. The row
+ * itself comes back, so its flags (`lower_bound`) come along.
  */
 export function preferredMagnitude<
-  M extends { mag_type: string; value: number | null },
+  M extends {
+    mag_type: string
+    value: number | null
+    lower_bound?: boolean
+    out_of_region?: boolean
+  },
 >(magnitudes: readonly M[]): (M & { value: number }) | null {
   const finite = magnitudes.filter(
     (mag): mag is M & { value: number } =>
       mag.value !== null && Number.isFinite(mag.value)
   )
-  for (const type of MAGNITUDE_ORDER) {
-    const found = finite.find((mag) => mag.mag_type === type)
-    if (found) {
-      return found
+  const chosen =
+    MAGNITUDE_ORDER.map((type) =>
+      finite.find((mag) => mag.mag_type === type)
+    ).find((mag) => mag !== undefined) ??
+    finite[0] ??
+    null
+  if (chosen?.lower_bound === true) {
+    const mj = finite.find(
+      (mag) =>
+        mag.mag_type === "Mj" &&
+        mag.lower_bound !== true &&
+        mag.out_of_region !== true
+    )
+    if (mj) {
+      return mj
     }
   }
-  return finite[0] ?? null
+  return chosen
 }
 
 /** Fixed-point, or an em dash when the number was not determined. */

@@ -90,11 +90,13 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
         MagType::Mw => "Mw",
         MagType::MwStar => "Mw*",
         MagType::Mpd => "Mpd",
+        MagType::Mj => "Mj",
     }
 }
 
 /// The comment of a flagged magnitude: `lower bound (spectral_saturation)`,
-/// `outside the calibration region`, or both joined by `; `.
+/// `outside the calibration region`, `deeper than the formula's 60 km`
+/// (Mj), joined by `; `.
 fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
     let mut parts = Vec::new();
     if q.lower_bound {
@@ -105,6 +107,12 @@ fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
     }
     if q.out_of_region {
         parts.push("outside the calibration region".to_string());
+    }
+    if q.deep_source {
+        parts.push(format!(
+            "deeper than the formula's {:.0} km",
+            qn_magnitude::MJ_MAX_DEPTH_KM
+        ));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
@@ -553,6 +561,15 @@ mod tests {
             qualifier_comment(&MagnitudeQualifier::new(MagType::ML, None, false)),
             None
         );
+        let deep_mj = MagnitudeQualifier {
+            deep_source: true,
+            ..MagnitudeQualifier::new(MagType::Mj, Some(BoundReason::MjSaturation), false)
+        };
+        assert_eq!(
+            qualifier_comment(&deep_mj).as_deref(),
+            Some("lower bound (mj_saturation); deeper than the formula's 60 km")
+        );
+        assert_eq!(mag_type(MagType::Mj), "Mj");
     }
 
     #[test]

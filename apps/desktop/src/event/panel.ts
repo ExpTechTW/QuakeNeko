@@ -154,8 +154,11 @@ export function magnitudeSummary(magnitudes: EventView["magnitudes"]): string {
 
 type MagnitudeRow = EventView["magnitudes"][number]
 
-/** The scales calibrated on Taiwan data; only they are ever out of region. */
-const REGIONAL_TYPES: readonly string[] = ["ML", "ML*"]
+/**
+ * The scales calibrated on one region's data, the only ones ever out of
+ * region: ML / ML* on Taiwan's, Mj on Japan's.
+ */
+const REGIONAL_TYPES: readonly string[] = ["ML", "ML*", "Mj"]
 
 /** A lower bound's tooltip by why it is one. */
 const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
@@ -163,6 +166,14 @@ const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
   corner_below_band: "event.mag_bound_corner_below_band",
   pd_saturation: "event.mag_bound_pd_saturation",
   ml_saturation: "event.mag_bound_ml_saturation",
+  mj_saturation: "event.mag_bound_mj_saturation",
+}
+
+/** The out-of-region warning for a regional scale: Japan for Mj, else Taiwan. */
+function outOfRegionKey(magType: string): string {
+  return magType === "Mj"
+    ? "event.mag_out_of_region_mj"
+    : "event.mag_out_of_region"
 }
 
 /** A magnitude table value, two decimals: `6.58`, `≥6.58` for a lower bound. */
@@ -175,7 +186,7 @@ export function magnitudeValueText(
     : text
 }
 
-/** An ML / ML* value whose epicentre is outside the scale's region. */
+/** An ML / ML* / Mj value whose epicentre is outside the scale's region. */
 export function magnitudeOutOfRegion(
   mag: Pick<MagnitudeRow, "mag_type" | "out_of_region">
 ): boolean {
@@ -184,13 +195,17 @@ export function magnitudeOutOfRegion(
 
 /**
  * A magnitude value's tooltip: why it is a lower bound (by `bound_reason`,
- * else in general), that it is outside its calibration region; null when
- * neither.
+ * else in general), that it is outside its calibration region, that an Mj
+ * focus is deeper than its formula's; null when none.
  */
 export function magnitudeValueTip(
   mag: Pick<
     MagnitudeRow,
-    "mag_type" | "lower_bound" | "out_of_region" | "bound_reason"
+    | "mag_type"
+    | "lower_bound"
+    | "out_of_region"
+    | "deep_source"
+    | "bound_reason"
   >,
   t: Translate
 ): string | null {
@@ -204,26 +219,42 @@ export function magnitudeValueTip(
     lines.push(t(key))
   }
   if (magnitudeOutOfRegion(mag)) {
-    lines.push(t("event.mag_out_of_region"))
+    lines.push(t(outOfRegionKey(mag.mag_type)))
+  }
+  if (magnitudeDeepSource(mag)) {
+    lines.push(t("event.mag_deep_source"))
   }
   return lines.length > 0 ? lines.join("\n") : null
 }
 
+/** An Mj value whose focus is deeper than Tsuboi's formula covers (60 km). */
+export function magnitudeDeepSource(
+  mag: Pick<MagnitudeRow, "mag_type" | "deep_source">
+): boolean {
+  return mag.deep_source === true && mag.mag_type === "Mj"
+}
+
 /**
  * The notes under the magnitude table: a value shown is a lower bound
- * (`lowerBound`), an ML / ML* value shown is outside its calibration region
- * (`outOfRegion`).
+ * (`lowerBound`), an ML / ML* value shown is outside Taiwan
+ * (`outOfRegion`), an Mj shown is outside Japan (`mjOutOfRegion`) or for a
+ * focus deeper than 60 km (`deepSource`).
  */
 export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
   lowerBound: boolean
   outOfRegion: boolean
+  mjOutOfRegion: boolean
+  deepSource: boolean
 } {
   const shown = magnitudes.filter(
     (mag) => mag.value !== null && Number.isFinite(mag.value)
   )
+  const outside = shown.filter(magnitudeOutOfRegion)
   return {
     lowerBound: shown.some((mag) => mag.lower_bound === true),
-    outOfRegion: shown.some(magnitudeOutOfRegion),
+    outOfRegion: outside.some((mag) => mag.mag_type !== "Mj"),
+    mjOutOfRegion: outside.some((mag) => mag.mag_type === "Mj"),
+    deepSource: shown.some(magnitudeDeepSource),
   }
 }
 
@@ -231,7 +262,10 @@ export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
  * Why a magnitude was not determined, from the engine's diagnostic for its
  * type. `out_of_range` names the formula's distance range, except for Mw*
  * where it is the broadband Green's-function store's; `saturated` (Md) says
- * whether Md passed 4.5 or the coda outlasted the records.
+ * whether Md passed 4.5 or the coda outlasted the records;
+ * `record_starts_late` (triggered records) says how long before P a record
+ * must start; `record_ends_early` what the end cut off (the coda for Md,
+ * the peak for Mj).
  */
 export function magnitudeDiagnosticText(
   diag: MagnitudeDiagnosticView | undefined,
@@ -255,6 +289,21 @@ export function magnitudeDiagnosticText(
     case "insufficient_waveform":
     case "insufficient_window":
       return t("event.mag_reason_insufficient_waveform")
+    case "record_starts_late":
+      return diag.detail
+        ? fill(t("event.mag_reason_record_starts_late_detail"), {
+            need: diag.detail,
+          })
+        : t("event.mag_reason_record_starts_late")
+    case "record_ends_early":
+      switch (diag.detail) {
+        case "coda":
+          return t("event.mag_reason_record_ends_early_coda")
+        case "peak":
+          return t("event.mag_reason_record_ends_early_peak")
+        default:
+          return t("event.mag_reason_record_ends_early")
+      }
     case "out_of_range":
       if (diag.mag_type === "Mw*") {
         return diag.detail

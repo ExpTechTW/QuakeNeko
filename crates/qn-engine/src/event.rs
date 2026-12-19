@@ -548,10 +548,14 @@ pub struct MagnitudeView {
     /// The method saturates: the magnitude is at least `value`
     /// ([`WsEvent::magnitude_flags`]).
     pub lower_bound: bool,
-    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan.
+    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan; Mj for
+    /// an epicentre outside Japan.
     pub out_of_region: bool,
+    /// Mj for a focus deeper than 60 km: Tsuboi's formula is for shallow
+    /// events.
+    pub deep_source: bool,
     /// Why `lower_bound` is set (`spectral_saturation`, `corner_below_band`,
-    /// `pd_saturation`, `ml_saturation`); `None` otherwise.
+    /// `pd_saturation`, `ml_saturation`, `mj_saturation`); `None` otherwise.
     pub bound_reason: Option<String>,
 }
 
@@ -1468,6 +1472,7 @@ impl EventSession {
                         stations,
                         lower_bound: flags.lower_bound,
                         out_of_region: flags.out_of_region,
+                        deep_source: flags.deep_source,
                         bound_reason: flags.bound_reason.map(|r| r.code().to_string()),
                     }
                 })

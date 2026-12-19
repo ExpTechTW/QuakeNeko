@@ -283,13 +283,15 @@ export interface MessageView {
  * (`spectral_saturation`), the fitted Mw corner frequency is at most twice
  * the lowest usable frequency (`corner_below_band`), the 3 s P-window Pd
  * saturates at Mpd 6.0 (`pd_saturation`), Wood-Anderson ML / ML* saturate
- * at 6.5 (`ml_saturation`).
+ * at 6.5 (`ml_saturation`), the 5 s displacement Mj saturates at 8.0
+ * (`mj_saturation`).
  */
 export type MagnitudeBoundReason =
   | "spectral_saturation"
   | "corner_below_band"
   | "pd_saturation"
   | "ml_saturation"
+  | "mj_saturation"
 
 /**
  * An event's one magnitude (ML when measured, else the preferred one), as
@@ -316,7 +318,10 @@ export interface MagnitudeDiagnosticView {
   /**
    * `no_response`, `too_few_stations`, … ; `out_of_range` (detail: the
    * distance limit, `≤150 km`), `saturated` (Md only; detail `above_limit`
-   * or `record_limited`).
+   * or `record_limited`), `record_starts_late` (triggered records; detail:
+   * how long before P a record must start, `22 s`), `record_ends_early`
+   * (detail `coda` or `peak` when that is what was cut off),
+   * `no_broadband` (only short-period sensors).
    */
   reason: string
   detail?: string | null
@@ -630,10 +635,12 @@ export interface EventView {
      */
     lower_bound?: boolean
     /**
-     * ML / ML* only: the epicentre is outside the region the scale was
-     * calibrated on (Taiwan), so the value is indicative only.
+     * The epicentre is outside the region the scale was calibrated on
+     * (Taiwan for ML / ML*, Japan for Mj), so the value is indicative only.
      */
     out_of_region?: boolean
+    /** Mj only: the focus is deeper than the formula's 60 km. */
+    deep_source?: boolean
     /** Why `lower_bound` is set; null (or absent) otherwise. */
     bound_reason?: MagnitudeBoundReason | null
   }[]

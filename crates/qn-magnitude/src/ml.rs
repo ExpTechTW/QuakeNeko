@@ -12,12 +12,21 @@
 //! station MLs within 0.5 of their median.
 
 use crate::config::{HorizontalCombination, MlConfig};
-use crate::input::{Instrument3C, cut, finite_runs, index_of, peak_abs};
+use crate::input::{ENDS_EARLY, Instrument3C, cut, finite_runs, index_of, peak_abs, starts_late};
 use crate::network::{Combine, combine_values, spread};
 use crate::qualifier::{BoundReason, ML_LOWER_BOUND};
 use crate::scale::MlScale;
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{WoodAnderson, wood_anderson_mm};
+
+/// The peak is read from this long before P, s (gdms-eq).
+const SIGNAL_LEAD_S: f64 = 2.0;
+/// The noise window before that, s (gdms-eq).
+const NOISE_S: f64 = 20.0;
+/// How long before P a record must start for ML: the signal lead and the
+/// noise window, 22 s. A triggered record starting later is skipped as
+/// `record starts … (needs 22 s)`.
+pub const ML_PRE_P_S: f64 = SIGNAL_LEAD_S + NOISE_S;
 
 /// A station the event may be measured at (gdms-eq `magnitude.Site`).
 #[derive(Clone, Debug, PartialEq)]
@@ -213,7 +222,7 @@ fn ml_one(
         .get(band)
         .ok_or_else(|| format!("no pre-filter band {band}"))?;
     let sp = site.ts - site.tp;
-    let sig_from = site.tp - 2.0;
+    let sig_from = site.tp - SIGNAL_LEAD_S;
     let mut sig_to = site.ts + 30f64.max(2.0 * sp);
     if let Some(u) = site.until
         && u < sig_to
@@ -223,18 +232,31 @@ fn ml_one(
         }
         sig_to = u;
     }
-    let noise_from = sig_from - 20.0;
+    let noise_from = sig_from - NOISE_S;
     let read_from = noise_from - 40.0;
     let comps = [("N", &instr.n), ("E", &instr.e)];
     let mut cuts = Vec::with_capacity(2);
+    let mut starts = Vec::with_capacity(2);
     for (name, c) in comps {
         let c = c
             .as_ref()
             .ok_or_else(|| format!("wave: {}{name} missing", instr.band()))?;
         cuts.push((cut(&c.trace, read_from, sig_to), c.response.as_ref()));
+        starts.push(c.trace.start);
     }
     if cuts.iter().any(|(_, r)| r.is_none()) {
         return Err("no RESP epoch".into());
+    }
+    // Nothing of a record in the window: it starts after the signal window
+    // (a late trigger) or ends before the window.
+    for ((t, _), start) in cuts.iter().zip(&starts) {
+        if t.is_empty() {
+            return Err(if *start >= sig_to {
+                starts_late(site.tp, *start, ML_PRE_P_S)
+            } else {
+                ENDS_EARLY.into()
+            });
+        }
     }
     let segments = cuts
         .iter()
@@ -244,11 +266,13 @@ fn ml_one(
     if segments != 1 {
         return Err(format!("{segments} segments (gaps)"));
     }
-    if cuts
-        .iter()
-        .any(|(t, _)| t.start > noise_from + 1e-6 || t.end_exclusive() < sig_to - 1e-6)
-    {
-        return Err("record does not cover noise and signal windows".into());
+    // A triggered record starting too close to P (or after it) has no
+    // noise window; one ending early cuts the signal window short.
+    if let Some((t, _)) = cuts.iter().find(|(t, _)| t.start > noise_from + 1e-6) {
+        return Err(starts_late(site.tp, t.start, ML_PRE_P_S));
+    }
+    if cuts.iter().any(|(t, _)| t.end_exclusive() < sig_to - 1e-6) {
+        return Err(ENDS_EARLY.into());
     }
     let wa_cfg = WoodAnderson {
         gain: cfg.wa_gain,
@@ -421,6 +445,74 @@ mod tests {
         let r = measure_ml(&[site], 10.0, 24.0, &MlConfig::default());
         assert!(r.ml.is_nan());
         assert_eq!(r.skipped, ["TW.FAR: beyond 300 km"]);
+    }
+
+    /// A triggered record starting 8 s before P (or after it) says it
+    /// lacks the 22 s ML needs before P; one ending before the signal window
+    /// says so; whatever the band.
+    #[test]
+    fn triggered_records_say_why() {
+        use crate::input::{ChannelResponse, Component};
+        use qn_core::{Nslc, ResponseUnits, Trace};
+        let comp = |cha: &str, start: f64, secs: f64| Component {
+            trace: Trace::new(
+                Nslc::new("JP", "A", "", cha),
+                start,
+                100.0,
+                vec![1.0; (secs * 100.0) as usize],
+            ),
+            response: Some(ChannelResponse {
+                sensitivity: 100.0,
+                units: ResponseUnits::Acceleration,
+                paz: None,
+            }),
+        };
+        let inst = |start: f64, secs: f64| Instrument3C {
+            id: "A..HN".into(),
+            borehole: false,
+            z: None,
+            n: Some(comp("HNN", start, secs)),
+            e: Some(comp("HNE", start, secs)),
+        };
+        let site = |instruments: &[Instrument3C]| -> MlResult {
+            let s = MlSite {
+                station: StationId::new("JP", "A"),
+                lat: 42.8,
+                lon: 141.6,
+                delta_km: 100.0,
+                r_km: 105.0,
+                tp: 1000.0,
+                ts: 1020.0,
+                until: None,
+                instruments,
+            };
+            measure_ml(&[s], 40.0, 44.0, &MlConfig::default())
+        };
+        for (start, secs, why) in [
+            (
+                992.0,
+                300.0,
+                "A..HN: record starts 8.0 s before P (needs 22 s)",
+            ),
+            (
+                1005.0,
+                300.0,
+                "A..HN: record starts 5.0 s after P (needs 22 s)",
+            ),
+            (
+                1100.0,
+                300.0,
+                "A..HN: record starts 100.0 s after P (needs 22 s)",
+            ),
+            (900.0, 140.0, "A..HN: record ends before the signal window"),
+            (100.0, 10.0, "A..HN: record ends before the signal window"),
+        ] {
+            let list = [inst(start, secs)];
+            let r = site(&list);
+            assert!(r.ml.is_nan());
+            assert_eq!(r.skipped, [why], "start {start}");
+        }
+        assert_eq!(ML_PRE_P_S, 22.0);
     }
 
     /// gdms-eq magnitude_test.go TestRescale.

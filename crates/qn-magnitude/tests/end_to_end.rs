@@ -274,8 +274,19 @@ fn compute_report_on_a_synthetic_network() {
         md.stations
     );
 
+    // Mj on the same records: every station with a response, its Taiwan
+    // epicentre outside Japan; listed last.
+    let mj = report.mj.as_ref().unwrap();
+    assert!(mj.mj.is_finite() && mj.n >= 3, "Mj {mj:?}");
+    assert!(mj.out_of_region && !mj.deep_source);
+    assert!(
+        mj.qualifier()
+            .is_some_and(|q| q.out_of_region && !q.lower_bound)
+    );
+
     let all = compute_report(&input, &cfg).magnitudes();
     assert_eq!(all[0].mag_type, MagType::ML);
+    assert_eq!(all.last().map(|m| m.mag_type), Some(MagType::Mj));
     assert!(all.iter().any(|m| m.mag_type == MagType::Mpd));
     assert!(all.iter().any(|m| m.mag_type == MagType::Md));
     assert!(
@@ -330,6 +341,7 @@ fn compute_report_on_a_synthetic_network() {
         mpd: None,
         mw: None,
         md: None,
+        mj: None,
         ..Default::default()
     };
     assert!(compute_report(&input, &none).magnitudes().is_empty());
@@ -427,8 +439,11 @@ fn reports_are_bit_identical_to_the_snapshot() {
         lon: LON,
         depth_km: DEPTH,
     }];
+    // Mj came later: off here, and its `mj: None` line left out of the
+    // text, so the snapshot still pins the other magnitudes bit for bit.
     let cfg = MagnitudeConfig {
         md: Some(MdConfig::default()),
+        mj: None,
         ..Default::default()
     };
     let star = MagnitudeConfig {
@@ -438,6 +453,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
             ..Default::default()
         }),
         md: Some(MdConfig::default()),
+        mj: None,
         ..Default::default()
     };
     let cases: [(&str, MagnitudeInput, &MagnitudeConfig, u64); 6] = [
@@ -477,7 +493,8 @@ fn reports_are_bit_identical_to_the_snapshot() {
     let mut bad = Vec::new();
     for (name, inp, c, want) in cases {
         let report = compute_report(&inp, c);
-        let text = format!("{report:#?}\n{:#?}\n", report.magnitudes());
+        let text =
+            format!("{report:#?}\n{:#?}\n", report.magnitudes()).replace("    mj: None,\n", "");
         let _ = std::fs::write(dir.join(format!("{name}.txt")), &text);
         let got = fnv(&text);
         if got != want {

@@ -19,7 +19,7 @@ use qn_core::{
     Pick, PickSource, Polarity, StationId,
 };
 use qn_magnitude::{MagnitudeConfig, qualify_value};
-use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeQualifier, in_calibration_region};
+use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeQualifier, source_place};
 
 use crate::event::{EditResult, EventSource, Reference};
 use crate::frame::ArrivalMark;
@@ -96,22 +96,15 @@ impl WsEvent {
             && !self.edited
     }
 
-    /// Whether `mag` is a lower bound or out of its calibration region: the
-    /// flags measured with it ([`Self::magnitude_qualifiers`]) plus those
-    /// its value and the epicentre tell ([`qualify_value`] on the default
-    /// configuration the app measures with; [`in_calibration_region`]), so
-    /// magnitudes read from a file or the monitor are flagged too.
+    /// Whether `mag` is a lower bound, out of its calibration region or
+    /// deeper than its formula: the flags measured with it
+    /// ([`Self::magnitude_qualifiers`]) plus those its value and the
+    /// hypocentre tell ([`qualify_value`] on the default configuration the
+    /// app measures with; [`source_place`]), so magnitudes read from a file
+    /// or the monitor are flagged too.
     pub fn magnitude_flags(&self, mag: &Magnitude) -> MagnitudeQualifier {
-        let in_region = self
-            .origin
-            .as_ref()
-            .is_none_or(|o| in_calibration_region(o.hypo.lat, o.hypo.lon));
-        let by_value = qualify_value(
-            mag.mag_type,
-            mag.value,
-            &MagnitudeConfig::default(),
-            in_region,
-        );
+        let place = source_place(self.origin.as_ref().map(|o| &o.hypo));
+        let by_value = qualify_value(mag.mag_type, mag.value, &MagnitudeConfig::default(), &place);
         let kind = mag.mag_type.to_string();
         match self
             .magnitude_qualifiers
@@ -127,10 +120,14 @@ impl WsEvent {
         }
     }
 
-    /// ML when measured, else the preferred magnitude; finite values only.
+    /// ML when measured, else the preferred magnitude (Mw, Mw*, ML, ML*,
+    /// Md, Mpd, Mj); finite values only. When that one is only a lower bound
+    /// (the method saturates) and an Mj was read in its own region without
+    /// saturating, Mj — the scale meant for such large regional events.
     pub fn summary_magnitude(&self) -> Option<&Magnitude> {
         let finite = |m: &&Magnitude| m.value.is_finite();
-        self.magnitudes
+        let chosen = self
+            .magnitudes
             .iter()
             .filter(finite)
             .find(|m| m.mag_type == MagType::ML)
@@ -142,6 +139,7 @@ impl WsEvent {
                     MagType::MlStar,
                     MagType::Md,
                     MagType::Mpd,
+                    MagType::Mj,
                 ]
                 .iter()
                 .find_map(|t| {
@@ -151,7 +149,17 @@ impl WsEvent {
                         .find(|m| m.mag_type == *t)
                 })
             })
-            .or_else(|| self.magnitudes.iter().find(finite))
+            .or_else(|| self.magnitudes.iter().find(finite))?;
+        if chosen.mag_type != MagType::Mj && self.magnitude_flags(chosen).lower_bound {
+            let mj = self.magnitudes.iter().filter(finite).find(|m| {
+                let flags = self.magnitude_flags(m);
+                m.mag_type == MagType::Mj && !flags.lower_bound && !flags.out_of_region
+            });
+            if let Some(mj) = mj {
+                return Some(mj);
+            }
+        }
+        Some(chosen)
     }
 }
 
@@ -734,6 +742,60 @@ mod tests {
         assert_eq!(event.summary_magnitude().map(|m| m.value), Some(4.1));
         event.magnitudes.clear();
         assert!(event.summary_magnitude().is_none());
+    }
+
+    /// Mj comes last in the order, and takes over from a lower bound when it
+    /// was read in its own region (the 2026-12-18 M7.1 off Hokkaido: Mw
+    /// ≥6.91, Mpd ≥6.88, Mj 7.2); outside Japan, or saturated itself, not.
+    #[test]
+    fn the_summary_magnitude_takes_mj_over_a_lower_bound() {
+        use qn_pipeline::magnitude::BoundReason;
+        let mag = |mag_type: MagType, value: f64| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::new(),
+        };
+        let mut hokkaido = origin_at(0.0);
+        hokkaido.hypo.lat = 44.03;
+        hokkaido.hypo.lon = 147.61;
+        hokkaido.hypo.depth_km = 40.0;
+        let mut event = WsEvent {
+            origin: Some(hokkaido),
+            magnitudes: vec![
+                mag(MagType::Mw, 6.91),
+                mag(MagType::Mpd, 6.88),
+                mag(MagType::Mj, 7.21),
+            ],
+            magnitude_qualifiers: vec![MagnitudeQualifier::new(
+                MagType::Mw,
+                Some(BoundReason::SpectralSaturation),
+                false,
+            )],
+            ..WsEvent::default()
+        };
+        let summary = |e: &WsEvent| e.summary_magnitude().map(|m| (m.mag_type, m.value));
+        assert_eq!(summary(&event), Some((MagType::Mj, 7.21)));
+        // A determined Mw stays.
+        event.magnitude_qualifiers.clear();
+        event.magnitudes[0].value = 5.5;
+        assert_eq!(summary(&event), Some((MagType::Mw, 5.5)));
+        // Mj alone is listed.
+        let alone = WsEvent {
+            magnitudes: vec![mag(MagType::Mj, 4.2)],
+            ..WsEvent::default()
+        };
+        assert_eq!(summary(&alone), Some((MagType::Mj, 4.2)));
+        // Saturated Mj, or Mj outside Japan: the lower bound stays.
+        event.magnitudes[0].value = 6.91;
+        event.magnitudes[2].value = 8.1;
+        assert_eq!(summary(&event).map(|s| s.0), Some(MagType::Mw));
+        event.magnitudes[2].value = 7.21;
+        if let Some(o) = event.origin.as_mut() {
+            o.hypo.lat = 23.5;
+            o.hypo.lon = 121.0;
+        }
+        assert_eq!(summary(&event).map(|s| s.0), Some(MagType::Mw));
     }
 
     /// Measured flags are kept (a corner below the band cannot be told from

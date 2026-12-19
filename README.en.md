@@ -35,7 +35,7 @@ All DSP, filtering, FFTs, neural-network phase picking, 3-D travel-time location
 | **60 FPS WebGL2 Visualization** | Per-channel or all-channel switching between **Wave (`W`) / Spectra (`S`) / Spectrogram (`G`) / Particle Motion (`O`)**, one-click All-channels / Vertical-Z toggle, and zero-phase Butterworth display filters |
 | **Spectrogram Colormaps & dB Scale** | 7 colormaps (Inferno, **classic Swarm Jet**, Viridis, Magma, Plasma, Turbo, Grayscale) with live GPU-side auto/manual dB range sliders and numeric inputs |
 | **Automatic Monitoring & Location** | PhaseNet (ONNX) + STA/LTA wake trigger scanning a rolling 5-minute window every 30 s, Taiwan 3-D `TW-PS-H14` & 1-D velocity models, `gdms-eq` arrival circles, interactive map, and helicorder |
-| **Full `gdms-eq` Magnitudes & CMT** | **ML** (Shin 1993), **ML\*** (Guan 2020), **Mw** (Brune ω² S-wave spectra), **Mw\*** (CMT inversion with bundled Taiwan Green's functions + SVG beachball), **Mpd** (P-wave initial displacement), and **Md** (duration magnitude) |
+| **Full `gdms-eq` Magnitudes & CMT** | **ML** (Shin 1993), **ML\*** (Guan 2020), **Mw** (Brune ω² S-wave spectra), **Mw\*** (CMT inversion with bundled Taiwan Green's functions + SVG beachball), **Mpd** (P-wave initial displacement), **Md** (duration magnitude), and **Mj** (JMA displacement magnitude, Tsuboi 1954) |
 | **Structured XML Bulletins** | Automatic events are saved as detailed QuakeML / XML with revision history (initial, revised, final, withdrawn) and `<qn:cmt>` moment-tensor blocks |
 | **Log Rotation & OTA Updates** | Daily + 10 MB rotating file logs (14-day / 30-file retention with panic & frontend error capture), NTP clock sync, 4 UI locales (zh-TW / zh-CN / en / ja), and background signed OTA updates |
 
@@ -129,7 +129,7 @@ QuakeNeko/
 │   ├── qn-picker/       # PhaseNet ONNX phase picker
 │   ├── qn-velocity/     # 1-D & 3-D (TW-PS-H14) travel-time engine
 │   ├── qn-locate/       # Grid associator & HYPO71 / Geiger locator
-│   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md calculators
+│   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md, Mj calculators
 │   ├── qn-pipeline/     # Batch & real-time monitor pipeline, QuakeML / XML reports
 │   └── qn-engine/       # Async desktop engine, trace cache, multi-format I/O, binary frames
 └── docs/                # Architecture & design documentation

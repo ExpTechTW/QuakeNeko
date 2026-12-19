@@ -1,8 +1,9 @@
 //! Signal processing for QuakeNeko: baseline removal and tapers, Butterworth
 //! filters as second-order sections (causal, zero-phase, streaming, gap
 //! aware), integration and differentiation, resampling and decimation,
-//! spectra (amplitude, Welch PSD), instrument-response removal, and the
-//! Wood-Anderson simulation behind ML.
+//! spectra (amplitude, Welch PSD), instrument-response removal, the
+//! Wood-Anderson simulation behind ML and the 5 s displacement seismograph
+//! behind Mj.
 //!
 //! Conventions: samples are `f64` slices; rates in Hz; frequencies in Hz.
 //! Gaps are `NaN` samples: [`SosFilter`] and [`for_each_finite_run`] handle
@@ -26,6 +27,7 @@ pub mod gdms;
 pub mod intensity;
 pub mod resample;
 pub mod response;
+pub mod seismograph;
 pub mod spectrum;
 pub mod window;
 pub mod wood_anderson;
@@ -57,6 +59,7 @@ pub use response::{
     GroundMotion, RemoveResponseOptions, cos_band, invert_spectrum_water_level, npts2nfft,
     remove_response, remove_response_band, remove_sensitivity,
 };
+pub use seismograph::{Seismograph, seismograph};
 pub use spectrum::{
     Psd, PsdAverage, PsdScaling, WelchConfig, amplitude_spectrum, irfft, next_pow2, rfft, welch,
 };

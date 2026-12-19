@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use qn_core::traveltime::TravelTimeModel;
 use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Station, Trace};
-pub use qn_magnitude::{BoundReason, MagnitudeDiagnostic, MagnitudeQualifier};
+pub use qn_magnitude::{BoundReason, MagnitudeDiagnostic, MagnitudeQualifier, SourcePlace};
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
 use crate::assoc::AssocConfig;
@@ -24,19 +24,30 @@ pub fn in_calibration_region(lat: f64, lon: f64) -> bool {
     (b.lat_min..=b.lat_max).contains(&lat) && (b.lon_min..=b.lon_max).contains(&lon)
 }
 
+/// Where `hypocentre` is, for the region and depth notes: in the Taiwan box
+/// ([`in_calibration_region`]) or not, and the hypocentre itself (Mj's
+/// region and depth). Unknown: [`SourcePlace::UNKNOWN`] (no notes).
+pub fn source_place(hypocentre: Option<&Hypocenter>) -> SourcePlace {
+    hypocentre.map_or(SourcePlace::UNKNOWN, |h| SourcePlace {
+        in_taiwan: in_calibration_region(h.lat, h.lon),
+        hypocentre: Some(*h),
+    })
+}
+
 /// The flags of `magnitudes` that can be told from their values alone
 /// ([`qn_magnitude::qualify_value`]): for magnitudes whose measurements are
-/// gone (read from a file, or from the monitor). `epicentre` (lat, lon)
-/// decides the region note (none without one). Flagged magnitudes only.
+/// gone (read from a file, or from the monitor). `hypocentre` decides the
+/// region and depth notes ([`source_place`]; none without one). Flagged
+/// magnitudes only.
 pub fn value_qualifiers(
     magnitudes: &[Magnitude],
-    epicentre: Option<(f64, f64)>,
+    hypocentre: Option<&Hypocenter>,
     cfg: &MagnitudeConfig,
 ) -> Vec<MagnitudeQualifier> {
-    let in_region = epicentre.is_none_or(|(lat, lon)| in_calibration_region(lat, lon));
+    let place = source_place(hypocentre);
     magnitudes
         .iter()
-        .map(|m| qn_magnitude::qualify_value(m.mag_type, m.value, cfg, in_region))
+        .map(|m| qn_magnitude::qualify_value(m.mag_type, m.value, cfg, &place))
         .filter(MagnitudeQualifier::is_flagged)
         .collect()
 }
@@ -354,6 +365,7 @@ mod tests {
             mw: None,
             mpd: None,
             md: None,
+            mj: None,
             ..MagnitudeConfig::default()
         }
     }
@@ -407,11 +419,53 @@ mod tests {
                 .all(|q| q.out_of_region && !q.lower_bound)
         );
         // The same flags from the values alone.
+        let hypo = e.origin.as_ref().map(|o| o.hypo);
         assert_eq!(
-            value_qualifiers(&full.magnitudes, Some((43.56, 146.49)), &cfg),
+            value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
             full.qualifiers
         );
         assert!(value_qualifiers(&full.magnitudes, None, &cfg).is_empty());
+    }
+
+    /// With Mj on, the same records off Hokkaido give an Mj inside its
+    /// region (no flag) while ML and ML* are out of theirs; in Taiwan the
+    /// roles swap. The value rules agree with the measured flags.
+    #[test]
+    fn mj_flags_follow_its_own_region() {
+        let cfg = MagnitudeConfig {
+            mj: Some(qn_magnitude::MjConfig::default()),
+            ..ml_only()
+        };
+        let types = |q: &[MagnitudeQualifier]| -> Vec<String> {
+            q.iter().map(|q| q.mag_type.clone()).collect()
+        };
+        let (e, stations, traces) = synthetic_records(43.56, 146.49);
+        let full = compute_magnitudes_full(&e, &stations, &traces, None, &[], &cfg, None);
+        assert!(full.magnitudes.iter().any(|m| m.mag_type == MagType::Mj));
+        assert_eq!(types(&full.qualifiers), ["ML", "ML*"]);
+        let hypo = e.origin.as_ref().map(|o| o.hypo);
+        assert_eq!(
+            value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
+            full.qualifiers
+        );
+        let (e, stations, traces) = synthetic_records(23.5, 121.0);
+        let full = compute_magnitudes_full(&e, &stations, &traces, None, &[], &cfg, None);
+        assert_eq!(types(&full.qualifiers), ["Mj"]);
+        assert!(full.qualifiers[0].out_of_region && !full.qualifiers[0].deep_source);
+        let hypo = e.origin.as_ref().map(|o| o.hypo);
+        assert_eq!(
+            value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
+            full.qualifiers
+        );
+        let deep = Hypocenter {
+            depth_km: 80.0,
+            ..hypo.unwrap()
+        };
+        let q = value_qualifiers(&full.magnitudes, Some(&deep), &cfg);
+        let mj = q.iter().find(|q| q.mag_type == "Mj").unwrap();
+        assert!(mj.deep_source && mj.out_of_region);
+        assert_eq!(source_place(None), SourcePlace::UNKNOWN);
+        assert!(source_place(Some(&deep)).in_taiwan);
     }
 
     /// The Taiwan box of the association grid, edges included.
@@ -444,7 +498,13 @@ mod tests {
             mag(MagType::MwStar, 7.0),
             mag(MagType::ML, 4.0),
         ];
-        let q = value_qualifiers(&mags, Some((23.5, 121.0)), &cfg);
+        let taiwan = Hypocenter {
+            time: 0.0,
+            lat: 23.5,
+            lon: 121.0,
+            depth_km: 10.0,
+        };
+        let q = value_qualifiers(&mags, Some(&taiwan), &cfg);
         let got: Vec<(&str, Option<BoundReason>)> = q
             .iter()
             .map(|q| (q.mag_type.as_str(), q.bound_reason))
@@ -456,6 +516,6 @@ mod tests {
                 ("Mpd", Some(BoundReason::PdSaturation))
             ]
         );
-        assert!(value_qualifiers(&mags[2..], Some((23.5, 121.0)), &cfg).is_empty());
+        assert!(value_qualifiers(&mags[2..], Some(&taiwan), &cfg).is_empty());
     }
 }

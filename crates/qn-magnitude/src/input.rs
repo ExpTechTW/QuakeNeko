@@ -105,6 +105,25 @@ pub fn cut(tr: &Trace, from: Epoch, to: Epoch) -> Trace {
     )
 }
 
+/// The skip reason of a record that starts too late to hold the `need_s`
+/// seconds before P a measurement reads — a triggered record:
+/// `record starts 8.0 s before P (needs 22 s)`, or `record starts 3.0 s
+/// after P (needs 22 s)`. [`crate::compute`]'s diagnostics read
+/// `record starts` as `record_starts_late`.
+pub(crate) fn starts_late(tp: Epoch, start: Epoch, need_s: f64) -> String {
+    let lead = tp - start;
+    if lead < 0.0 {
+        format!("record starts {:.1} s after P (needs {need_s} s)", -lead)
+    } else {
+        format!("record starts {lead:.1} s before P (needs {need_s} s)")
+    }
+}
+
+/// The skip reason of a record that ends before the signal window a
+/// measurement reads; the diagnostics read `record ends` as
+/// `record_ends_early`.
+pub(crate) const ENDS_EARLY: &str = "record ends before the signal window";
+
 /// The number of runs of finite samples (gdms-eq's segment count after a read).
 pub(crate) fn finite_runs(x: &[f32]) -> usize {
     qn_core::trace::finite_runs(x).count()
@@ -230,6 +249,19 @@ mod tests {
         assert_eq!(cut(&t, 20.0, 30.0).data.len(), 0);
         assert_eq!(cut(&t, 5.0, 100.0).data.len(), 100);
         assert_eq!(cut(&t, f64::NAN, 10.3).data.len(), 3);
+    }
+
+    #[test]
+    fn coverage_reasons() {
+        assert_eq!(
+            starts_late(100.0, 92.0, 22.0),
+            "record starts 8.0 s before P (needs 22 s)"
+        );
+        assert_eq!(
+            starts_late(100.0, 103.0, 2.5),
+            "record starts 3.0 s after P (needs 2.5 s)"
+        );
+        assert!(ENDS_EARLY.starts_with("record ends"));
     }
 
     #[test]

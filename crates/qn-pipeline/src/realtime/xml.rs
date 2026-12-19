@@ -114,6 +114,7 @@ fn parse_mag_type(s: &str) -> Option<MagType> {
         "Mw" => Some(MagType::Mw),
         "Mw*" => Some(MagType::MwStar),
         "Mpd" => Some(MagType::Mpd),
+        "Mj" => Some(MagType::Mj),
         _ => None,
     }
 }
