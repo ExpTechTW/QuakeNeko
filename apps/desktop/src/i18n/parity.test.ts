@@ -140,6 +140,8 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
       associating: true,
       locating: true,
       magnitudes: true,
+      global_query: true,
+      global_adding: true,
     }),
   },
   {

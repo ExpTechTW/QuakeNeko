@@ -13,6 +13,7 @@ import {
   autoPickCommand,
   buildsTables,
   disabledReason,
+  globalStationsAction,
   hasStationTerms,
   headerChip,
   isFailure,
@@ -49,6 +50,9 @@ const t = (key: string) =>
     "event.need_picks": "needs {picks} on {stations}",
     "event.busy": "wait",
     "event.autopick_no_rows": "add rows",
+    "event.add_global_stations_tip": "adds stations",
+    "event.global_stations_no_fdsn": "no FDSN",
+    "event.global_stations_all_in_scope": "all in",
   })[key] ?? key
 
 const busy = { key: "event.busy", args: {} }
@@ -541,6 +545,18 @@ describe("messages", () => {
     expect(messagePlace("event.no_such_pick", "locate")).toBe("picks")
     expect(messagePlace("event.error", "locate")).toBe("locate")
     expect(messagePlace("event.cancelled", "magnitude")).toBe("magnitude")
+    for (const key of [
+      "event.global_stations_added",
+      "event.global_stations_added_missing",
+      "event.global_stations_failed",
+      "event.global_stations_fetch_failed",
+      "event.global_stations_none",
+      "event.global_stations_no_data",
+      "event.global_stations_all_in_scope",
+      "event.global_stations_no_fdsn",
+    ]) {
+      expect(messagePlace(key, "picks"), key).toBe("magnitude")
+    }
   })
 
   it("marks failures", () => {
@@ -551,6 +567,13 @@ describe("messages", () => {
     expect(isFailure("event.no_such_pick")).toBe(true)
     expect(isFailure("event.auto_result")).toBe(false)
     expect(isFailure("event.saved")).toBe(false)
+    expect(isFailure("event.global_stations_failed")).toBe(true)
+    expect(isFailure("event.global_stations_fetch_failed")).toBe(true)
+    expect(isFailure("event.global_stations_none")).toBe(true)
+    expect(isFailure("event.global_stations_no_data")).toBe(true)
+    expect(isFailure("event.global_stations_added")).toBe(false)
+    expect(isFailure("event.global_stations_added_missing")).toBe(false)
+    expect(isFailure("event.global_stations_all_in_scope")).toBe(false)
   })
 
   it("gives the disabled reason: busy elsewhere, the prerequisite, else local", () => {
@@ -565,6 +588,76 @@ describe("messages", () => {
         args: {},
       })
     ).toBe("add rows")
+  })
+})
+
+describe("add global stations", () => {
+  const ready = { block: null, suggested: false }
+
+  it("runs when the engine has no reason against it", () => {
+    expect(
+      globalStationsAction({ pending: null, global_stations: ready }, t)
+    ).toEqual({
+      disabled: false,
+      running: false,
+      title: "adds stations",
+      suggest: false,
+    })
+  })
+
+  it("shows the engine's reason, and busy while another job runs", () => {
+    const noFdsn = {
+      block: { key: "event.global_stations_no_fdsn", args: {} },
+      suggested: true,
+    }
+    expect(
+      globalStationsAction({ pending: null, global_stations: noFdsn }, t)
+    ).toEqual({
+      disabled: true,
+      running: false,
+      title: "no FDSN",
+      suggest: true,
+    })
+    expect(
+      globalStationsAction({ pending: "magnitudes", global_stations: ready }, t)
+    ).toMatchObject({ disabled: true, running: false, title: "wait" })
+  })
+
+  it("is running while its own job lists and fetches", () => {
+    expect(
+      globalStationsAction(
+        {
+          pending: "global_stations",
+          global_stations: { block: busy, suggested: true },
+        },
+        t
+      )
+    ).toEqual({
+      disabled: true,
+      running: true,
+      title: "adds stations",
+      suggest: true,
+    })
+  })
+
+  it("offers it after a global location until every station is in the scope", () => {
+    const suggested = { block: null, suggested: true }
+    expect(
+      globalStationsAction({ pending: null, global_stations: suggested }, t)
+        .suggest
+    ).toBe(true)
+    const allIn = {
+      block: { key: "event.global_stations_all_in_scope", args: {} },
+      suggested: true,
+    }
+    expect(
+      globalStationsAction({ pending: null, global_stations: allIn }, t)
+    ).toEqual({
+      disabled: true,
+      running: false,
+      title: "all in",
+      suggest: false,
+    })
   })
 })
 

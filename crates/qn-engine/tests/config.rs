@@ -1622,6 +1622,20 @@ fn workspace_widths_default_round_trip_and_range() {
     .expect("the limits");
 }
 
+/// `sources()` reads the list alone, in priority order: the built-ins at
+/// first, an upserted source after them at once.
+#[test]
+fn sources_reads_the_stored_list() {
+    let cs = store();
+    assert_eq!(cs.sources().expect("sources"), builtin_sources());
+    upsert(&cs, custom_source("extra")).expect("upsert");
+    let sources = cs.sources().expect("sources");
+    assert_eq!(sources, cs.view().expect("view").sources);
+    let ids: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids.last(), Some(&"extra"));
+    assert_eq!(sources.len(), builtin_sources().len() + 1);
+}
+
 /// `general()` reads the section alone; a `set{general}` is seen there at
 /// once.
 #[test]

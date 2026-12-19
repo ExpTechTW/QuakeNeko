@@ -5,6 +5,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   EllipsisIcon,
+  GlobeIcon,
   RefreshCwIcon,
   XIcon,
 } from "lucide-react"
@@ -40,6 +41,7 @@ import {
 } from "@/event/MagnitudeSection.tsx"
 import {
   disabledReason,
+  globalStationsAction,
   headerChip,
   runningSection,
   type Section,
@@ -94,9 +96,11 @@ const SECTION_TITLE: Record<ReviewSection, string> = {
  * The review inspector (docs/UI_REDESIGN.md 3.2), the manual window's right
  * column under its header (state chip, `‹ #n ›`, 退出事件, `⋯`, fold):
  *   1 摘要: magnitude, quality, depth, RMS, GAP, P/S counts (the origin card);
- *   2 規模: 計算規模, the magnitudes, focal mechanism and waveform fit;
+ *   2 規模: 計算規模 and 加入全球測站, the magnitudes, focal mechanism and
+ *     waveform fit;
  *   3 挑選: the picks table with undo/redo and the auto-pick method;
- *   4 定位: the velocity model, 重新定位, the stale banner, details, arrivals.
+ *   4 定位: the velocity model, 重新定位, the stale banner, 加入全球測站's
+ *     offer after a location in a global table, details, arrivals.
  * Always in this order and all at once, one under another in one column
  * that scrolls, at every window width. Under them, at the bottom of the
  * column with their own scrolling, the event lists (the workspace's events,
@@ -476,7 +480,8 @@ function InspectorSection({
 /**
  * 4 定位: the velocity model (with station terms and 3-D tables), 重新定位,
  * the stale banner after a pick edit (or, before the first location, its
- * countdown), then the details and arrivals of the location.
+ * countdown), 加入全球測站's offer after a location in a global table, then
+ * the details and arrivals of the location.
  */
 function LocateBody({
   event,
@@ -524,6 +529,20 @@ function LocateBody({
         </Button>
       </div>
       <OriginStaleBanner event={event} t={t} />
+      {globalStationsAction(event, t).suggest ? (
+        <div
+          data-global-stations-offer
+          className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-[5px] border bg-raised/35 px-2.5 py-1.5"
+        >
+          <p
+            data-ui="label"
+            className="min-w-0 flex-1 text-ui-sm leading-tight text-muted-foreground"
+          >
+            {t("event.global_stations_suggest")}
+          </p>
+          <GlobalStationsButton event={event} t={t} place="locate" />
+        </div>
+      ) : null}
       <UnlocatedStatus event={event} t={t} />
       <LocateDetailsCard event={event} t={t} showSolver={false} send={send} />
       {event.origin !== null ? (
@@ -538,7 +557,10 @@ function LocateBody({
   )
 }
 
-/** 2 規模: 計算規模, then the magnitudes, focal mechanism and waveform fit. */
+/**
+ * 2 規模: 計算規模 and 加入全球測站, then the magnitudes, focal mechanism and
+ * waveform fit.
+ */
 function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
   const events = useEventActions()
   const locked = event.pending !== null
@@ -550,7 +572,7 @@ function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
       : null
   return (
     <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <Button
           data-ui="control"
           data-action="compute-magnitudes"
@@ -562,6 +584,7 @@ function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
         >
           {t("inspector.run_magnitude")}
         </Button>
+        <GlobalStationsButton event={event} t={t} place="magnitude" />
       </div>
       {!hasOrigin && event.magnitudes.length === 0 ? (
         <p data-ui="label" className="text-ui-sm text-muted-foreground">
@@ -572,6 +595,45 @@ function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
       <FocalMechanismCard event={event} t={t} />
       <WaveformFitCard event={event} t={t} />
     </div>
+  )
+}
+
+/**
+ * 加入全球測站 (`add_global_stations`): the engine lists the global stations,
+ * adds them to the scope and computes the magnitudes. Disabled with the
+ * reason as its tooltip ([`globalStationsAction`]); a spinner while it runs.
+ * `place` tells the 2 規模 button from the 4 定位 offer's.
+ */
+function GlobalStationsButton({
+  event,
+  t,
+  place,
+}: {
+  event: EventView
+  t: Translate
+  place: "magnitude" | "locate"
+}) {
+  const events = useEventActions()
+  const action = globalStationsAction(event, t)
+  return (
+    <Button
+      data-ui="control"
+      data-action="add-global-stations"
+      data-place={place}
+      data-running={action.running ? "" : undefined}
+      size="xs"
+      variant="outline"
+      disabled={action.disabled}
+      title={action.title}
+      onClick={() => events.command({ type: "add_global_stations" })}
+    >
+      {action.running ? (
+        <Spinner className="size-3" />
+      ) : (
+        <GlobeIcon className="size-3" />
+      )}
+      {t("event.add_global_stations")}
+    </Button>
   )
 }
 

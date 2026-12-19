@@ -18,6 +18,8 @@ const en: Record<string, string> = {
   "job.associating": "Associating picks",
   "job.locating": "Locating",
   "job.magnitudes": "Computing magnitudes",
+  "job.global_query": "Querying global stations",
+  "job.global_adding": "Adding global stations",
   "job.stations": "{done} / {total} stations",
   "job.channels": "{done} / {total} channels",
   "history.loading": "Fetching historical waveforms from FDSN…",
@@ -44,7 +46,19 @@ it("fills a counted stage with its unit and the others with a bare count, each w
     percent: "63%",
     fraction: 5 / 8,
   })
-  for (const stage of ["model", "associating", "locating", "magnitudes"]) {
+  expect(jobText({ stage: "global_adding", done: 6, total: 24 }, t)).toEqual({
+    stage: "Adding global stations",
+    count: "6 / 24 stations",
+    percent: "25%",
+    fraction: 6 / 24,
+  })
+  for (const stage of [
+    "model",
+    "associating",
+    "locating",
+    "magnitudes",
+    "global_query",
+  ]) {
     expect(jobText({ stage, done: 3, total: 8 }, t)).toEqual({
       stage: en[`job.${stage}`],
       count: "3 / 8",
@@ -80,6 +94,8 @@ it("is indeterminate when the engine has no total", () => {
     "associating",
     "locating",
     "magnitudes",
+    "global_query",
+    "global_adding",
   ]) {
     expect(jobText({ stage, done: 0, total: 0 }, t)).toEqual({
       stage: en[`job.${stage}`],

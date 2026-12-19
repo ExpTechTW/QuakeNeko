@@ -50,7 +50,7 @@ use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
 pub(super) const MAGNITUDE_VIEWER: &str = "magnitudes";
 
 /// Each channel's extra span, as [`Actor::magnitude_spans`] holds them.
-type Spans = BTreeMap<Nslc, (Epoch, Epoch)>;
+pub(super) type Spans = BTreeMap<Nslc, (Epoch, Epoch)>;
 
 pub(super) struct ActiveJob {
     id: u64,
@@ -153,6 +153,14 @@ pub(super) struct MagnitudeJob {
     data_dir: Option<PathBuf>,
 }
 
+#[cfg(test)]
+impl MagnitudeJob {
+    /// The records the job reads.
+    pub(super) fn traces(&self) -> &[Trace] {
+        &self.traces
+    }
+}
+
 pub(super) enum AnalysisResult {
     Cancelled,
     Pick(Result<AutoOutcome, MessageView>),
@@ -194,6 +202,22 @@ impl Actor {
         self.compute_magnitudes_with(spans);
     }
 
+    /// [`Self::compute_magnitudes`] after 加入全球測站
+    /// ([`Self::add_global_stations`]): `note`, what was added, shows while
+    /// the job waits and runs and comes back when it succeeds, as a
+    /// location's note does ([`Self::magnitude_note`]); a failure's message,
+    /// or the channels without data, replace it.
+    pub(super) fn compute_magnitudes_noting(&mut self, note: MessageView) {
+        self.session.note(note.clone());
+        let spans = if self.session.magnitude_block().is_none() {
+            self.teleseismic_spans()
+        } else {
+            Spans::new()
+        };
+        self.magnitude_note = Some(note);
+        self.compute_magnitudes_with(spans);
+    }
+
     /// [`Self::compute_magnitudes`] with the teleseismic spans worked out.
     fn compute_magnitudes_with(&mut self, spans: Spans) {
         if let Some(why) = self.session.magnitude_block() {
@@ -210,24 +234,30 @@ impl Actor {
         self.pump_magnitudes();
     }
 
-    /// After a desk location: when the session fetches from an archive and
-    /// some scope vertical's teleseismic span for the new origin is not
-    /// loaded yet (the store would still fetch part of it,
-    /// [`crate::store::ChannelStore::would_fetch`]), the magnitudes are
-    /// computed again exactly as [`crate::EngineCommand::ComputeMagnitudes`]
-    /// does: waiting for the spans, with its progress and messages. With
-    /// every span loaded, or nothing to fetch, the location's own
-    /// magnitudes stand. The location's note comes back when the job
-    /// succeeds ([`Self::magnitude_note`]); a failure's message replaces it.
-    fn magnitudes_after_locate(&mut self) {
-        if !self.fetches_archive() || self.session.is_busy() {
+    /// After a desk location: when some scope vertical's teleseismic span
+    /// for the new origin is not loaded yet, the magnitudes are computed
+    /// again exactly as [`crate::EngineCommand::ComputeMagnitudes`] does:
+    /// waiting for the spans, with its progress and messages. Not loaded:
+    /// where the session fetches from an archive, the store would still
+    /// fetch part of it ([`crate::store::ChannelStore::would_fetch`]); in a
+    /// review desk with a history service, its records lack part of it
+    /// ([`Self::desk_pieces`]). With every span loaded, or nothing to fetch
+    /// from, the location's own magnitudes stand. The location's note comes
+    /// back when the job succeeds ([`Self::magnitude_note`]); a failure's
+    /// message replaces it.
+    pub(super) fn magnitudes_after_locate(&mut self) {
+        if self.session.is_busy() {
             return;
         }
         let spans = self.teleseismic_spans();
-        let now = self.effective_now();
-        let unloaded = spans
-            .iter()
-            .any(|(nslc, &(t0, t1))| self.store.would_fetch(nslc, t0, t1, now));
+        let unloaded = if self.fetches_archive() {
+            let now = self.effective_now();
+            spans
+                .iter()
+                .any(|(nslc, &(t0, t1))| self.store.would_fetch(nslc, t0, t1, now))
+        } else {
+            self.desk_span_service().is_some() && !self.desk_pieces(&spans).is_empty()
+        };
         if unloaded {
             self.magnitude_note = self.session.message().cloned();
             self.compute_magnitudes_with(spans);
@@ -237,13 +267,15 @@ impl Actor {
     /// Channels that settled without samples, and channels whose
     /// teleseismic span the archive did not fill, are named in the result's
     /// message; they do not stop the computation. Once it starts the store
-    /// no longer loads the spans.
+    /// no longer loads the spans. A review desk first fetches the spans its
+    /// records lack ([`Self::desk_spans_pending`]).
     fn pump_magnitudes(&mut self) {
         if !self.session.magnitudes_waiting || self.active.is_some() {
             return;
         }
+        let desk_fetching = self.desk_spans_pending();
         let now = self.settle_now();
-        if self.stations.is_empty() && self.stations_pending {
+        if desk_fetching || (self.stations.is_empty() && self.stations_pending) {
             self.announce_loading(now);
             return;
         }
@@ -281,16 +313,39 @@ impl Actor {
     }
 
     /// Each scope vertical's record for the teleseismic magnitudes
-    /// ([`qn_magnitude::required_span`] with the job's settings) at a station
-    /// 2° or more from the current event's epicentre: P its earliest P pick,
-    /// else the magnitudes' travel times ([`MagnitudeTravelTimes`]: the
-    /// regional 1-D model ([`Self::magnitude_1d`]) out to 1000 km and the
-    /// desk's global table beyond, or that table for every station when the
-    /// origin was located in it).
-    /// Nearer stations, horizontal and acceleration channels (the
-    /// teleseismic scales read vertical seismometers), stations without
-    /// coordinates and an event without an origin have none.
+    /// ([`Self::spans_for`]). Horizontal and acceleration channels (the
+    /// teleseismic scales read vertical seismometers) and stations without
+    /// coordinates have none.
     fn teleseismic_spans(&self) -> Spans {
+        let receivers: Vec<(&Nslc, &Station)> = self
+            .session
+            .channels()
+            .iter()
+            .filter(|nslc| teleseismic_vertical(nslc))
+            .filter_map(|nslc| {
+                let id = nslc.station_id();
+                self.stations
+                    .iter()
+                    .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())
+                    .map(|station| (nslc, station))
+            })
+            .collect();
+        self.spans_for(receivers)
+    }
+
+    /// The record each of `receivers` (a channel and its station) needs for
+    /// the teleseismic magnitudes ([`qn_magnitude::required_span`] with the
+    /// job's settings) at a station 2° or more from the current event's
+    /// epicentre: P its earliest P pick, else the magnitudes' travel times
+    /// ([`MagnitudeTravelTimes`]: the regional 1-D model
+    /// ([`Self::magnitude_1d`]) out to 1000 km and the desk's global table
+    /// beyond, or that table for every station when the origin was located
+    /// in it). Nearer stations, stations without coordinates and an event
+    /// without an origin have none.
+    pub(super) fn spans_for<'a>(
+        &self,
+        receivers: impl IntoIterator<Item = (&'a Nslc, &'a Station)>,
+    ) -> Spans {
         let mut spans = Spans::new();
         let event = self.session.event();
         let Some(origin) = event.origin.as_ref() else {
@@ -300,13 +355,11 @@ impl Actor {
         if !(hypo.time.is_finite() && hypo.lat.is_finite() && hypo.lon.is_finite()) {
             return spans;
         }
-        let channels: Vec<&Nslc> = self
-            .session
-            .channels()
-            .iter()
-            .filter(|nslc| teleseismic_vertical(nslc))
+        let receivers: Vec<(&Nslc, &Station)> = receivers
+            .into_iter()
+            .filter(|(_, s)| s.lat.is_finite() && s.lon.is_finite())
             .collect();
-        if channels.is_empty() {
+        if receivers.is_empty() {
             return spans;
         }
         let regional = self.magnitude_1d(Some(origin)).ok();
@@ -338,15 +391,8 @@ impl Actor {
             depth_km: hypo.depth_km,
         };
         let cfg = MagnitudeConfig::default();
-        for nslc in channels {
+        for (nslc, station) in receivers {
             let id = nslc.station_id();
-            let Some(station) = self
-                .stations
-                .iter()
-                .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())
-            else {
-                continue;
-            };
             let deg = geo::distance_deg(hypo.lat, hypo.lon, station.lat, station.lon);
             let km = geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon);
             let tp = picked.get(&id).copied().or_else(|| {
@@ -399,6 +445,7 @@ impl Actor {
     /// waits (cancelled or dropped).
     fn end_magnitude_wait(&mut self) {
         self.magnitude_note = None;
+        self.desk_spans.drop_run();
         if self.magnitude_spans.is_empty() {
             return;
         }
@@ -407,14 +454,17 @@ impl Actor {
     }
 
     /// `missing`, plus the scope channels whose teleseismic span holds no
-    /// samples outside the scope window once the archive has answered (its
-    /// read failed or found nothing), in scope order. A span that lies in
-    /// the window, or has not begun, names nothing.
+    /// samples outside the scope window once the archive (or a desk's
+    /// history service) has answered (its read failed or found nothing), in
+    /// scope order. A span that lies in the window, or has not begun, names
+    /// nothing; nor does any span in a desk of imported files alone.
     fn with_unfilled_spans(&self, missing: Vec<Nslc>, now: Epoch) -> Vec<Nslc> {
         let Some(window) = self.session.window() else {
             return missing;
         };
-        if self.magnitude_spans.is_empty() || !self.fetches_archive() {
+        if self.magnitude_spans.is_empty()
+            || !(self.fetches_archive() || self.desk_span_service().is_some())
+        {
             return missing;
         }
         let unfilled = |nslc: &Nslc| {
@@ -556,11 +606,14 @@ impl Actor {
         spans
     }
 
-    /// Whether the archive still owes `nslc` part of its [`Self::wait_spans`].
+    /// Whether the archive still owes `nslc` part of its [`Self::wait_spans`],
+    /// or a desk's fetch of its teleseismic span has not answered.
     fn owed(&self, nslc: &Nslc, now: Epoch) -> bool {
-        self.wait_spans(nslc)
-            .into_iter()
-            .any(|(t0, t1)| self.store.archive_pending(nslc, t0, t1, now))
+        self.desk_spans.owes(nslc)
+            || self
+                .wait_spans(nslc)
+                .into_iter()
+                .any(|(t0, t1)| self.store.archive_pending(nslc, t0, t1, now))
     }
 
     /// Whether some samples of `nslc` in `[t0, t1]` are held.
@@ -575,7 +628,7 @@ impl Actor {
     /// has reached its total, are sent at once. Entering `picking` lists
     /// every scope station as waiting; from then on its count comes from the
     /// rows (see [`Self::on_analysis_row`]).
-    fn update_progress(&mut self, stage: &str, done: u32, total: u32) {
+    pub(super) fn update_progress(&mut self, stage: &str, done: u32, total: u32) {
         let current = self.session.progress();
         let same = current.is_some_and(|progress| {
             progress.stage == stage && progress.done == done && progress.total == total
@@ -624,7 +677,7 @@ impl Actor {
         }
     }
 
-    fn reset_progress_gate(&mut self) {
+    pub(super) fn reset_progress_gate(&mut self) {
         self.progress_dirty = false;
         self.emitted_stage = None;
         self.last_progress_emit = None;
@@ -643,6 +696,7 @@ impl Actor {
             job.cancel.store(true, Ordering::SeqCst);
         }
         self.session.stop_running();
+        self.global_stations.drop_run();
         self.end_magnitude_wait();
         self.reset_progress_gate();
     }
@@ -655,6 +709,7 @@ impl Actor {
             return;
         }
         if self.session.autopick || self.session.magnitudes_waiting || self.session.is_busy() {
+            self.global_stations.drop_run();
             self.reset_progress_gate();
             self.session.finish_cancelled();
             self.end_magnitude_wait();

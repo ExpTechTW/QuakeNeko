@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
-use qn_core::{Epoch, Nslc, Station, Trace};
+use qn_core::{Epoch, Hypocenter, Nslc, Station, Trace};
 use qn_net::{
     DataRequest, EventQuery, EventSummary, FdsnClient, SeedLinkConn, StationQuery, WaveServerClient,
 };
@@ -17,6 +17,7 @@ use crate::sources::DataSourceConfig;
 
 use super::api::HistoryProgressView;
 use super::discovery::{discover_seedlink_host, discover_source_streams};
+use super::global_stations::{GlobalListing, SpanRequest, fetch_spans, list_global_stations};
 use super::history_fetch::fetch_history_targets;
 use super::history_probe::HistoryFetchTarget;
 use super::history_progress::HistoryProgressTracker;
@@ -83,6 +84,33 @@ pub(super) enum Job {
         t0: Epoch,
         t1: Epoch,
     },
+    /// 加入全球測站's station query ([`crate::global_stations::station_query`])
+    /// to each service in order until one lists a global station for an
+    /// origin at `hypo` ([`list_global_stations`]).
+    GlobalStations {
+        seq: u64,
+        clients: Vec<FdsnClient>,
+        query: StationQuery,
+        hypo: Hypocenter,
+    },
+    /// 加入全球測站's records and responses of the chosen channels
+    /// ([`fetch_spans`]).
+    GlobalFetch {
+        seq: u64,
+        client: Box<FdsnClient>,
+        requests: Vec<SpanRequest>,
+        /// Fetch the records too (a review desk); else only the responses.
+        waveforms: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    /// The review desk's teleseismic spans its records lack, with their
+    /// responses ([`fetch_spans`]).
+    DeskSpans {
+        seq: u64,
+        client: Box<FdsnClient>,
+        requests: Vec<SpanRequest>,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
 pub(super) enum JobOut {
@@ -132,6 +160,31 @@ pub(super) enum JobOut {
         traces: Result<Vec<Trace>, String>,
         stations: Vec<Station>,
         report: Option<HistoryReport>,
+    },
+    GlobalStations {
+        seq: u64,
+        listing: GlobalListing,
+    },
+    /// Stations of a [`Job::GlobalFetch`] done out of all of them.
+    GlobalProgress {
+        seq: u64,
+        done: u32,
+        total: u32,
+    },
+    GlobalFetch {
+        seq: u64,
+        traces: Result<Vec<Trace>, String>,
+        stations: Vec<Station>,
+    },
+    /// The channels of a [`Job::DeskSpans`] request that answered.
+    DeskProgress {
+        seq: u64,
+        channels: Vec<Nslc>,
+    },
+    DeskSpans {
+        seq: u64,
+        traces: Result<Vec<Trace>, String>,
+        stations: Vec<Station>,
     },
 }
 
@@ -327,6 +380,52 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                     traces,
                     stations,
                     report,
+                }
+            }
+            Job::GlobalStations {
+                seq,
+                clients,
+                query,
+                hypo,
+            } => JobOut::GlobalStations {
+                seq,
+                listing: list_global_stations(&clients, &query, &hypo),
+            },
+            Job::GlobalFetch {
+                seq,
+                client,
+                requests,
+                waveforms,
+                cancel,
+            } => {
+                let report = |_: &[Nslc], done: u32, total: u32| {
+                    let _ = tx.send(JobOut::GlobalProgress { seq, done, total });
+                };
+                let (traces, stations) =
+                    fetch_spans(&client, &requests, waveforms, &cancel, &report);
+                JobOut::GlobalFetch {
+                    seq,
+                    traces,
+                    stations,
+                }
+            }
+            Job::DeskSpans {
+                seq,
+                client,
+                requests,
+                cancel,
+            } => {
+                let report = |channels: &[Nslc], _: u32, _: u32| {
+                    let _ = tx.send(JobOut::DeskProgress {
+                        seq,
+                        channels: channels.to_vec(),
+                    });
+                };
+                let (traces, stations) = fetch_spans(&client, &requests, true, &cancel, &report);
+                JobOut::DeskSpans {
+                    seq,
+                    traces,
+                    stations,
                 }
             }
         };

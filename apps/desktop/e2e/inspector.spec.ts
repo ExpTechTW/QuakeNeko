@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs"
 import { expect, test, type Locator, type Page } from "@playwright/test"
 
 import {
+  BUSY,
   commandsOf,
   event,
   eventItem,
@@ -634,6 +635,94 @@ test("a pick edit after the location shows ⚠ 挑選已變更 in 4 定位, besi
     locate: "true",
     magnitude: "true",
   })
+})
+
+test("加入全球測站 in 2 規模: refused with the engine's reason, sent, running in the job bar, then its note; 4 定位 offers it after a global location", async ({
+  page,
+}) => {
+  await openManual(page)
+  const button = section(page, "magnitude").locator(
+    "[data-action=add-global-stations]"
+  )
+  const offer = section(page, "locate").locator("[data-global-stations-offer]")
+
+  // Before a location: refused, the tooltip says why, and nothing is offered.
+  await pushEvent(page, event({ picks: PICKS, prerequisites: READY }))
+  await expect(button).toBeVisible()
+  await expect(button).toContainText("加入全球測站")
+  await expect(button).toBeDisabled()
+  await expect(button).toHaveAttribute("title", "請先定位")
+  await expect(offer).toHaveCount(0)
+
+  // Located in a global table: it runs, and 4 定位 offers it too.
+  const global = { block: null, suggested: true }
+  await pushEvent(page, event({ ...LOCATED, global_stations: global }))
+  await expect(button).toBeEnabled()
+  await expect(button).toHaveAttribute("title", /IU、II、IC、CU、GT/)
+  await expect(offer).toContainText("以全球走時表定位")
+  await expect(offer.locator("[data-action=add-global-stations]")).toBeEnabled()
+  await button.click()
+  await expect
+    .poll(async () => (await commandsOf(page, "add_global_stations")).length)
+    .toBe(1)
+  expect(await commandsOf(page, "auto_pick")).toEqual([])
+  expect(await commandsOf(page, "locate")).toEqual([])
+
+  // While it fetches: a spinner, the job bar counts stations, and no
+  // 定位中 banner.
+  await pushEvent(
+    page,
+    event({
+      ...LOCATED,
+      pending: "global_stations",
+      progress: { stage: "global_adding", done: 6, total: 24, rows: [] },
+      prerequisites: { locate: BUSY, autopick: BUSY, magnitudes: BUSY },
+      global_stations: { block: BUSY, suggested: true },
+    })
+  )
+  await expect(button).toHaveAttribute("data-running", "")
+  await expect(button).toBeDisabled()
+  await expect(page.locator("[data-job-stage]")).toContainText("加入全球測站")
+  await expect(page.locator("[data-job-count]")).toContainText("6 / 24 站")
+  await expect(page.locator("[data-auto-locate-status]")).toHaveCount(0)
+
+  // Done: the note, and every station listed is in the scope now.
+  await pushEvent(
+    page,
+    event({
+      ...LOCATED,
+      message: {
+        key: "event.global_stations_added",
+        args: { count: "24", min: "2", max: "98", bins: "11", of: "12" },
+      },
+      global_stations: {
+        block: { key: "event.global_stations_all_in_scope", args: {} },
+        suggested: true,
+      },
+    })
+  )
+  await expect(inspector(page)).toContainText(
+    "已加入 24 個全球測站（2°–98°），方位涵蓋 11/12"
+  )
+  await expect(button).not.toHaveAttribute("data-running", "")
+  await expect(button).toBeDisabled()
+  await expect(button).toHaveAttribute("title", "找到的全球測站都已在範圍內")
+  await expect(offer).toHaveCount(0)
+
+  // A desk of imported files without an FDSN source.
+  await pushEvent(
+    page,
+    event({
+      ...LOCATED,
+      global_stations: {
+        block: { key: "event.global_stations_no_fdsn", args: {} },
+        suggested: false,
+      },
+    })
+  )
+  await expect(button).toBeDisabled()
+  await expect(button).toHaveAttribute("title", /沒有可查詢的 FDSN 測站服務/)
+  expect(await commandsOf(page, "add_global_stations")).toHaveLength(1)
 })
 
 for (const width of [1280, 1680, 1920]) {

@@ -257,6 +257,15 @@ pub enum EngineCommand {
         station_terms: bool,
     },
     ComputeMagnitudes,
+    /// 加入全球測站: ask the session's FDSN station service for the open
+    /// global broadband stations 2°–100° from the current origin
+    /// ([`crate::global_stations`]), add at most 30 of them for azimuthal
+    /// coverage to the scope (fetching their records and responses in a
+    /// review desk; a streaming engine's store loads them), then compute
+    /// the magnitudes. Refused with a message without an origin, without an
+    /// FDSN service, while a job runs, or when every station found is in
+    /// the scope already. No picking and no relocation.
+    AddGlobalStations,
     /// Stop the running auto-pick, locate, or magnitude job, or a pick that is
     /// still waiting for waveforms. Picks and the origin are left as they are.
     CancelJob,

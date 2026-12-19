@@ -46,6 +46,7 @@ event_commands! {
     AutoPick { channels: Vec<Nslc>, t0: f64, t1: f64 },
     Locate { model: String, station_terms: bool },
     ComputeMagnitudes,
+    AddGlobalStations,
     CancelJob,
     BuildTables3d,
     RefreshCatalog,
@@ -233,6 +234,10 @@ mod tests {
         assert_eq!(
             command(json!({"type": "compute_magnitudes"})),
             EngineCommand::ComputeMagnitudes
+        );
+        assert_eq!(
+            command(json!({"type": "add_global_stations"})),
+            EngineCommand::AddGlobalStations
         );
         assert_eq!(
             command(json!({"type": "cancel_job"})),

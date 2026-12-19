@@ -7,6 +7,7 @@ use std::time::Duration;
 use qn_core::{Epoch, Nslc, Station, Trace};
 
 use crate::history::{HistoryFallbackSource, HistoryReport};
+use crate::sources::SourceProtocol;
 use crate::stations::{build_offline_stations, enrich_stations_from_response_db};
 
 use super::Actor;
@@ -87,6 +88,8 @@ impl Actor {
 
         if !append {
             self.abandon_job();
+            self.desk_spans.forget();
+            self.history_fdsn = None;
             self.store.clear();
             self.subscribed.clear();
             self.stations.clear();
@@ -170,6 +173,7 @@ impl Actor {
         self.store.set_offline(true);
         self.store.set_live(Vec::<Nslc>::new());
         self.abandon_job();
+        self.history_fdsn = history_fdsn_endpoint(&targets, &fallback_sources);
 
         let timeout = self.cfg.fdsn_timeout.max(Duration::from_secs(60));
 
@@ -257,6 +261,7 @@ impl Actor {
             Some((s0, s1)) => (s0.min(t0), s1.max(t1)),
             None => {
                 self.abandon_job();
+                self.desk_spans.forget();
                 self.store.clear();
                 self.subscribed.clear();
                 self.stations.clear();
@@ -266,21 +271,7 @@ impl Actor {
                 (t0, t1)
             }
         };
-        self.offline_span = Some(span);
-
-        let (rates, _) = self.ingest_traces(decoded, (f64::INFINITY, f64::NEG_INFINITY));
-
-        // What the fetch learned reaches every engine (docs/STATE.md D20);
-        // what they learned fills the rest. Merged, the stations already
-        // loaded go in without what the response store filled, which is
-        // filled again for the whole span.
-        self.station_registry.record(&fetched_stations);
-        let mut hints = fetched_stations;
-        if held.is_some() {
-            hints.extend(self.response_fills.stripped(&self.stations));
-        }
-        self.rebuild_offline_stations(hints, &rates, 0.5 * (span.0 + span.1));
-        self.emit_data_changed();
+        self.take_fetched(decoded, fetched_stations, span, held.is_some());
         self.emit_history(HistoryView::ready(
             t0,
             t1,
@@ -296,6 +287,31 @@ impl Actor {
         } else {
             self.event_replaced();
         }
+    }
+
+    /// Puts fetched `traces` in the store as offline data over `span`, the
+    /// whole offline span from now on, and `fetched_stations` in the shared
+    /// registry, then rebuilds the stations. What the fetch learned reaches
+    /// every engine (docs/STATE.md D20); what they learned fills the rest.
+    /// `merged` (the data held stays): the stations already loaded go in
+    /// without what the response store filled, which is filled again for
+    /// the whole span. A history fetch and 加入全球測站 both end here.
+    pub(super) fn take_fetched(
+        &mut self,
+        traces: Vec<Trace>,
+        fetched_stations: Vec<Station>,
+        span: (Epoch, Epoch),
+        merged: bool,
+    ) {
+        self.offline_span = Some(span);
+        let (rates, _) = self.ingest_traces(traces, (f64::INFINITY, f64::NEG_INFINITY));
+        self.station_registry.record(&fetched_stations);
+        let mut hints = fetched_stations;
+        if merged {
+            hints.extend(self.response_fills.stripped(&self.stations));
+        }
+        self.rebuild_offline_stations(hints, &rates, 0.5 * (span.0 + span.1));
+        self.emit_data_changed();
     }
 
     /// The span of the offline data held when it overlaps or touches
@@ -373,6 +389,23 @@ impl Actor {
     }
 }
 
+/// The FDSN service a history fetch reads: its first FDSN target (a SeedLink
+/// source's history goes to its paired FDSN), else its first fallback
+/// source. `None` when it names none (wave servers only).
+fn history_fdsn_endpoint(
+    targets: &[HistoryFetchTarget],
+    fallbacks: &[HistoryFallbackSource],
+) -> Option<String> {
+    targets
+        .iter()
+        .filter(|t| matches!(t.protocol, SourceProtocol::Fdsn | SourceProtocol::Seedlink))
+        .filter(|t| !t.channels.is_empty())
+        .map(|t| t.endpoint.trim())
+        .chain(fallbacks.iter().map(|f| f.endpoint.trim()))
+        .find(|endpoint| !endpoint.is_empty())
+        .map(str::to_string)
+}
+
 impl HistoryView {
     /// A fetch that failed or was refused; `span` is `None` when the asked
     /// range was not a valid one.
@@ -440,7 +473,6 @@ mod tests {
     use qn_core::Phase;
 
     use crate::service::{EngineConfig, ManualClock};
-    use crate::sources::SourceProtocol;
 
     const T0: Epoch = 1_700_000_000.0;
 
@@ -567,6 +599,7 @@ mod tests {
         actor.fetch_history(T0, T0 + 60.0, vec![target(vec![nacb_z()])], Vec::new());
         assert!(actor.offline_mode);
         assert_eq!(actor.history_seq, 1);
+        assert_eq!(actor.history_fdsn.as_deref(), Some("http://127.0.0.1:9"));
         assert_eq!(history_states(&rx), vec![loading.clone()]);
         let Ok(Job::HistoryFetch {
             seq,
@@ -922,7 +955,9 @@ mod tests {
         );
         assert_eq!(again.traces, 5);
 
+        actor.history_fdsn = Some("http://127.0.0.1:9".into());
         actor.load_mseed(vec![a], false);
+        assert_eq!(actor.history_fdsn, None, "files alone name no service");
         let events: Vec<EngineEvent> = rx.try_iter().collect();
         assert_eq!(
             loaded(&events),
@@ -936,5 +971,50 @@ mod tests {
         );
         assert!(actor.session.workspace().picks().is_empty(), "replaced");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A history fetch's station service: its first FDSN or SeedLink target
+    /// with channels, else its first fallback; a wave server is none.
+    #[test]
+    fn the_history_fdsn_endpoint_is_the_first_fdsn_target_else_a_fallback() {
+        let fallback = HistoryFallbackSource {
+            id: "es".into(),
+            name: "EarthScope".into(),
+            endpoint: " https://service.earthscope.org ".into(),
+        };
+        let wave = HistoryFetchTarget {
+            protocol: SourceProtocol::Winston,
+            endpoint: "wave.example:16022".into(),
+            ..target(vec![nacb_z()])
+        };
+        let empty = HistoryFetchTarget {
+            endpoint: "http://empty.example".into(),
+            ..target(Vec::new())
+        };
+        let seedlink = HistoryFetchTarget {
+            protocol: SourceProtocol::Seedlink,
+            endpoint: "http://paired.example".into(),
+            ..target(vec![nacb_z()])
+        };
+        assert_eq!(
+            history_fdsn_endpoint(
+                &[
+                    wave.clone(),
+                    empty.clone(),
+                    seedlink,
+                    target(vec![nacb_z()])
+                ],
+                std::slice::from_ref(&fallback),
+            )
+            .as_deref(),
+            Some("http://paired.example")
+        );
+        assert_eq!(
+            history_fdsn_endpoint(&[wave.clone(), empty], std::slice::from_ref(&fallback))
+                .as_deref(),
+            Some("https://service.earthscope.org")
+        );
+        assert_eq!(history_fdsn_endpoint(&[wave], &[]), None);
+        assert_eq!(history_fdsn_endpoint(&[], &[]), None);
     }
 }

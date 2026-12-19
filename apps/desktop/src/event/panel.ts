@@ -565,7 +565,18 @@ const LOCATE_KEYS = new Set([
   "event.need_picks",
 ])
 
-const MAGNITUDE_KEYS = new Set(["event.no_magnitude", "event.locate_first"])
+const MAGNITUDE_KEYS = new Set([
+  "event.no_magnitude",
+  "event.locate_first",
+  "event.global_stations_added",
+  "event.global_stations_added_missing",
+  "event.global_stations_failed",
+  "event.global_stations_fetch_failed",
+  "event.global_stations_none",
+  "event.global_stations_no_data",
+  "event.global_stations_all_in_scope",
+  "event.global_stations_no_fdsn",
+])
 
 /**
  * Where the engine's message for the last action goes. Keys that belong to
@@ -611,6 +622,10 @@ const FAILURE_KEYS = new Set([
   "event.no_station_coordinates",
   "event.no_stations_for_tables",
   "event.no_magnitude",
+  "event.global_stations_failed",
+  "event.global_stations_fetch_failed",
+  "event.global_stations_none",
+  "event.global_stations_no_data",
 ])
 
 /** Failures are drawn in `--danger`. */
@@ -677,6 +692,48 @@ export function disabledReason(
     return messageText(prerequisite, t)
   }
   return messageText(local, t)
+}
+
+/** The pending job of 加入全球測站 (`add_global_stations`) while it lists and fetches. */
+const GLOBAL_STATIONS = "global_stations"
+const ALL_IN_SCOPE = "event.global_stations_all_in_scope"
+
+/** How 加入全球測站 is drawn: the 2 規模 button and the 4 定位 offer. */
+export interface GlobalStationsAction {
+  /** Disabled: running, or refused for `title`'s reason. */
+  disabled: boolean
+  /** Running: listing or fetching the stations. */
+  running: boolean
+  /** The tooltip: why it cannot run (the engine's `block`), else what it does. */
+  title: string
+  /**
+   * The 4 定位 section offers it: the origin was located in a global table
+   * and some listed station is not in the scope yet.
+   */
+  suggest: boolean
+}
+
+/**
+ * 加入全球測站 from the engine's `global_stations`: refused while any job
+ * runs (its own shows as running), and for the engine's reason otherwise.
+ */
+export function globalStationsAction(
+  event: Pick<EventView, "pending" | "global_stations">,
+  t: Translate
+): GlobalStationsAction {
+  const running = event.pending === GLOBAL_STATIONS
+  const block = event.global_stations.block
+  const reason = running
+    ? null
+    : event.pending !== null
+      ? t(BUSY)
+      : messageText(block, t)
+  return {
+    disabled: running || reason !== null,
+    running,
+    title: reason ?? t("event.add_global_stations_tip"),
+    suggest: event.global_stations.suggested && block?.key !== ALL_IN_SCOPE,
+  }
 }
 
 // ------------------------------------------------------------------ picks

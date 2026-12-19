@@ -57,14 +57,15 @@ export interface JobText extends ProgressFigures {
 /**
  * What the job bar draws for one engine progress notice: the stage, and
  * once the engine has a total its count (in channels while loading, in
- * stations while picking, a bare `done / total` otherwise) and percentage.
+ * stations while picking or adding global stations, a bare `done / total`
+ * otherwise) and percentage.
  */
 export function jobText(
   progress: JobProgress,
   t: (key: string) => string
 ): JobText {
   const countKey =
-    progress.stage === "picking"
+    progress.stage === "picking" || progress.stage === "global_adding"
       ? "job.stations"
       : progress.stage === "loading"
         ? "job.channels"

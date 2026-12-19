@@ -43,6 +43,7 @@ impl Actor {
 
     pub(super) fn emit_event(&mut self) {
         let mut view = self.session.view();
+        view.global_stations.block = self.global_stations_block();
         if let Some(origin) = view.origin.as_mut()
             && let Some(depth_km) = origin.depth_km
             && let Some(layered) = self.circle_model()
@@ -231,7 +232,7 @@ impl Actor {
     /// 150 s`, else `first pick − 60 s .. last pick + 120 s`, else the
     /// catalogue time `− 30 s .. + 150 s`, clamped so it ends at now. `None`
     /// when the event has nothing that places it in time.
-    fn current_scope(&self) -> Option<Scope> {
+    pub(super) fn current_scope(&self) -> Option<Scope> {
         let ws = self.session.workspace();
         let event = ws.current();
         let picks: Vec<&Pick> = ws.event_picks(&event.id).map(|entry| &entry.pick).collect();

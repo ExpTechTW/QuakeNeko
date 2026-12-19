@@ -2606,6 +2606,14 @@ impl ConfigStore {
             .read(|conn| Ok(Stored::<Subscriptions>::load(conn)?.value))
     }
 
+    /// The `sources` section's list alone, in priority order: a review desk
+    /// without a history fetch finds its FDSN station service here
+    /// (加入全球測站).
+    pub fn sources(&self) -> Result<Vec<DataSourceConfig>, StoreError> {
+        self.store
+            .read(|conn| Ok(Stored::<SourcesSettings>::load(conn)?.value.sources))
+    }
+
     /// The `general` section alone: the desktop shell reads
     /// `run_in_background` and `hardware_acceleration` from it (P17).
     pub fn general(&self) -> Result<GeneralSettings, StoreError> {

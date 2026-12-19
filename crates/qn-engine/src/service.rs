@@ -14,9 +14,11 @@ mod autolocate;
 mod catalog;
 mod channel_info;
 mod clock;
+mod desk_spans;
 mod discovery;
 mod event_ops;
 mod frames;
+mod global_stations;
 mod handle;
 mod history_config;
 mod history_fetch;
@@ -277,6 +279,13 @@ struct Actor {
     /// a desk location started the magnitude job itself: the job's
     /// successful end shows it again instead of clearing the message.
     magnitude_note: Option<MessageView>,
+    /// 加入全球測站: the request under way and the stations the station
+    /// service last listed ([`global_stations::GlobalStations`]).
+    global_stations: global_stations::GlobalStations,
+    /// The review desk's teleseismic spans its records lack, being fetched
+    /// for a magnitude job, and those already asked for
+    /// ([`desk_spans::DeskSpans`]).
+    desk_spans: desk_spans::DeskSpans,
     last_progress_emit: Option<Instant>,
     progress_dirty: bool,
     last_stats_now: Option<Epoch>,
@@ -360,6 +369,10 @@ struct Actor {
     offline_span: Option<(Epoch, Epoch)>,
     offline_traces: usize,
     history_seq: u64,
+    /// The FDSN service the last history fetch read (its first FDSN
+    /// target, else its first fallback): the review desk's station service
+    /// for 加入全球測站. Cleared when imported files replace the data.
+    history_fdsn: Option<String>,
     last_station_qc: Vec<StationQcIssue>,
     last_channel_qc: Vec<ChannelQcIssue>,
     last_qc_scan_now: Option<Epoch>,
@@ -408,6 +421,8 @@ impl Actor {
             scope_settled: BTreeSet::new(),
             magnitude_spans: BTreeMap::new(),
             magnitude_note: None,
+            global_stations: global_stations::GlobalStations::default(),
+            desk_spans: desk_spans::DeskSpans::default(),
             last_progress_emit: None,
             progress_dirty: false,
             last_stats_now: None,
@@ -455,6 +470,7 @@ impl Actor {
             offline_span: None,
             offline_traces: 0,
             history_seq: 0,
+            history_fdsn: None,
             last_station_qc: Vec::new(),
             last_channel_qc: Vec::new(),
             last_qc_scan_now: None,
@@ -787,6 +803,7 @@ impl Actor {
                 }
                 self.compute_magnitudes();
             }
+            EngineCommand::AddGlobalStations => self.add_global_stations(),
             EngineCommand::CancelJob => self.cancel_requested(),
             EngineCommand::BuildTables3d => self.build_tables(),
             EngineCommand::RefreshCatalog => self.poll_catalog(true),
@@ -867,6 +884,21 @@ impl Actor {
                 stations,
                 report,
             } => self.on_history_fetch(seq, t0, t1, traces, stations, report),
+            JobOut::GlobalStations { seq, listing } => self.on_global_query(seq, listing),
+            JobOut::GlobalProgress { seq, done, total } => {
+                self.on_global_progress(seq, done, total);
+            }
+            JobOut::GlobalFetch {
+                seq,
+                traces,
+                stations,
+            } => self.on_global_fetch(seq, traces, stations),
+            JobOut::DeskProgress { seq, channels } => self.on_desk_progress(seq, &channels),
+            JobOut::DeskSpans {
+                seq,
+                traces,
+                stations,
+            } => self.on_desk_fetch(seq, traces, stations),
         }
     }
 
@@ -1101,9 +1133,11 @@ mod tests {
         source!("service/catalog.rs"),
         source!("service/channel_info.rs"),
         source!("service/clock.rs"),
+        source!("service/desk_spans.rs"),
         source!("service/discovery.rs"),
         source!("service/event_ops.rs"),
         source!("service/frames.rs"),
+        source!("service/global_stations.rs"),
         source!("service/handle.rs"),
         source!("service/history_config.rs"),
         source!("service/history_fetch.rs"),

@@ -723,7 +723,22 @@ unfolds it, and only the user folds it.
   header (a button in an `h3`, `aria-expanded`):
   - *1 摘要*: the origin card (magnitude, quality, time, lat/lon, depth, RMS, GAP, P/S
     counts and stations; map, copy, share; the catalogue reference), or `尚未定位`;
-  - *2 規模*: `計算規模`, the magnitude table, focal mechanism and waveform fit;
+  - *2 規模*: `計算規模`, `加入全球測站`, the magnitude table, focal mechanism and waveform
+    fit. `加入全球測站` (`add_global_stations`) asks the FDSN station services in order
+    (the session's FDSN sources, the desk's last history service, the enabled sources in
+    the settings, each once) until one lists global broadband verticals (IU, II, IC, CU,
+    GT; BHZ, else HHZ) operating at the origin time 2°–100° away, keeps one station of
+    those within 5 km of each other (the higher network, a regular code over an `X`
+    test code), takes at most 30 spread over 12 azimuth bins
+    (`crates/qn-engine/src/global_stations.rs`), fetches each one's teleseismic span and
+    response, adds those with data to the scope and computes the magnitudes, with the note
+    `已加入 n 個全球測站（a°–b°），方位涵蓋 k/12`. Nothing is picked or relocated. It is
+    refused, with the reason as its tooltip, without an origin, while a job runs, without
+    an FDSN station service (a desk of imported files and no FDSN source) and once every
+    station listed is in the scope; after a location in a global table *4 定位* offers it
+    too. A desk's magnitudes (`計算規模`, or after a location) first fetch, from its last
+    history service, the part of each distant station's teleseismic span its records lack,
+    counted in the loading progress; a desk of imported files reads what the files hold;
   - *3 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo
     and redo, and `未關聯挑選 n 筆` under it;
   - *4 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner

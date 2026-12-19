@@ -370,7 +370,7 @@ fn fetch_history_waveforms(
 /// (never replacing a stored epoch), and returns parsed `Station` PAZ
 /// metadata. The write names the `response_epochs` table, so every window and
 /// engine hears of it (docs/STATE.md D18).
-fn fetch_and_cache_fdsn_responses(
+pub(super) fn fetch_and_cache_fdsn_responses(
     target_idx: usize,
     client: &FdsnClient,
     endpoint: &str,
@@ -553,7 +553,7 @@ fn merge_station_into(existing: &mut Station, incoming: Station) {
 
 /// Merges each of `incoming` into the station of `target` with its id
 /// ([`merge_station_into`]), or adds it at the end.
-fn merge_station_responses(target: &mut Vec<Station>, incoming: Vec<Station>) {
+pub(super) fn merge_station_responses(target: &mut Vec<Station>, incoming: Vec<Station>) {
     for st in incoming {
         match target.iter_mut().find(|s| s.id == st.id) {
             Some(existing) => merge_station_into(existing, st),

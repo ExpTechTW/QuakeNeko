@@ -124,10 +124,12 @@ it("records an event command", async () => {
     t0: 10,
     t1: 20,
   })
+  await engine.event({ type: "add_global_stations" })
   await engine.event({ type: "cancel_job" })
   expect(engine.events).toEqual([
     { type: "load_catalog_event", id: "us1" },
     { type: "auto_pick", channels: [nslc], t0: 10, t1: 20 },
+    { type: "add_global_stations" },
     { type: "cancel_job" },
   ])
 })
@@ -691,6 +693,7 @@ it("refuses event switches and pick edits while a job runs; adding cancels it", 
 
   const view = await run({ type: "new_event" })
   expect(view).toMatchObject({ pending: null, progress: null })
+  expect(view.global_stations).toEqual(emptyEventView().global_stations)
   expect(view.current_id).toBe("e1")
 })
 

@@ -207,6 +207,14 @@ export type EventCommand =
     }
   | { type: "locate"; model: string; station_terms: boolean }
   | { type: "compute_magnitudes" }
+  /**
+   * 加入全球測站: the session's FDSN station service lists the global
+   * broadband stations 2°–100° from the origin, at most 30 are added to the
+   * scope for azimuthal coverage (with their records and responses), then
+   * the magnitudes are computed. Its progress stages are `global_query` and
+   * `global_adding`; `global_stations` in the view says when it is refused.
+   */
+  | { type: "add_global_stations" }
   | { type: "cancel_job" }
   | { type: "build_tables3d" }
   | { type: "refresh_catalog" }
@@ -533,7 +541,14 @@ export interface CmtView {
  * each has its label `job.<stage>`.
  */
 export type JobStage =
-  "loading" | "model" | "picking" | "associating" | "locating" | "magnitudes"
+  | "loading"
+  | "model"
+  | "picking"
+  | "associating"
+  | "locating"
+  | "magnitudes"
+  | "global_query"
+  | "global_adding"
 
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {
@@ -672,6 +687,7 @@ export interface EventView {
     autopick: MessageView | null
     magnitudes: MessageView | null
   }
+  global_stations: GlobalStationsView
   pending: string | null
   /** Set only while `pending` is set. Null when nothing is running. */
   progress: ProgressView | null
@@ -688,6 +704,19 @@ export interface EventView {
     failed: number
   }
   fallback_1d: boolean
+}
+
+/** Mirrors `GlobalStationsView`: 加入全球測站 (`add_global_stations`) in the view. */
+export interface GlobalStationsView {
+  /**
+   * Why it cannot run now: `event.busy`, `event.locate_first`,
+   * `event.global_stations_all_in_scope` (every station listed for this
+   * origin is in the scope or gave nothing), `event.global_stations_no_fdsn`
+   * (no FDSN station service); null when it can.
+   */
+  block: MessageView | null
+  /** The origin was located in a global table: the locate section offers it. */
+  suggested: boolean
 }
 
 /** One catalogue earthquake. Missing numbers arrive as JSON null. */
@@ -4209,6 +4238,7 @@ export class MockEngine implements EngineClient {
       case "auto_pick":
       case "locate":
       case "compute_magnitudes":
+      case "add_global_stations":
       case "undo":
       case "redo":
       case "cancel_job":
@@ -4795,6 +4825,10 @@ export function emptyEventView(extra: Partial<EventView> = {}): EventView {
       autopick: null,
       magnitudes: { key: "event.locate_first", args: {} },
     },
+    global_stations: {
+      block: { key: "event.locate_first", args: {} },
+      suggested: false,
+    },
     pending: null,
     progress: null,
     message: null,
@@ -4990,6 +5024,7 @@ function freshPrerequisites(): Partial<EventView> {
     pending: null,
     progress: null,
     prerequisites: emptyEventView().prerequisites,
+    global_stations: emptyEventView().global_stations,
   }
 }
 

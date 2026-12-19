@@ -281,6 +281,10 @@ const CHANGED: { [K in keyof EventView]-?: EventView[K] } = {
     autopick: { key: "event.busy", args: {} },
     magnitudes: null,
   },
+  global_stations: {
+    block: { key: "event.global_stations_all_in_scope", args: {} },
+    suggested: true,
+  },
   pending: "locating",
   progress: step(9),
   message: { key: "event.cancelled", args: {} },

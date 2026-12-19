@@ -445,8 +445,12 @@ pub struct EventView {
     pub magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
     pub cmt: Option<CmtView>,
     pub prerequisites: PrerequisiteView,
+    /// 加入全球測站 (`EngineCommand::AddGlobalStations`) for the current
+    /// event.
+    pub global_stations: GlobalStationsView,
     /// `loading` while waveforms or stations are still arriving, otherwise the
-    /// running job: `picking`, `locating`, or `magnitudes`.
+    /// running job: `picking`, `locating`, `magnitudes`, or
+    /// `global_stations` while 加入全球測站 queries and fetches.
     pub pending: Option<String>,
     /// Set only while [`Self::pending`] is set. `None` when nothing is running.
     pub progress: Option<ProgressView>,
@@ -692,6 +696,20 @@ pub struct PrerequisiteView {
     pub locate: Option<MessageView>,
     pub autopick: Option<MessageView>,
     pub magnitudes: Option<MessageView>,
+}
+
+/// Whether 加入全球測站 can run for the current event, and whether the
+/// locate section offers it. Mirrors `GlobalStationsView` in
+/// `apps/desktop/src/engine/client.ts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GlobalStationsView {
+    /// Why it cannot run now (a job runs, no origin, no FDSN station
+    /// service, every station found already in the scope); `None` when it
+    /// can.
+    pub block: Option<MessageView>,
+    /// The origin was located in a global travel-time table: the locate
+    /// section offers 加入全球測站 beside its note.
+    pub suggested: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1477,6 +1495,14 @@ impl EventSession {
         let by_event = ws.picks_by_event();
         let picks_of = |id: &str| by_event.get(id).map_or(&[][..], Vec::as_slice);
         let current_picks = picks_of(current_id);
+        let prerequisites = self.prerequisites_for(current_picks);
+        let global_stations = GlobalStationsView {
+            block: prerequisites.magnitudes.clone(),
+            suggested: current
+                .origin
+                .as_ref()
+                .is_some_and(qn_pipeline::magnitude::located_globally),
+        };
         EventView {
             revision: self.revision,
             dirty: current.dirty,
@@ -1534,7 +1560,8 @@ impl EventSession {
                 .collect(),
             magnitude_diagnostics: current.magnitude_diagnostics.clone(),
             cmt: current.cmt.as_ref().map(cmt_view),
-            prerequisites: self.prerequisites_for(current_picks),
+            prerequisites,
+            global_stations,
             pending: self.pending.clone(),
             progress: self.progress.clone(),
             message: self.message.clone(),
@@ -2142,6 +2169,44 @@ mod tests {
         // Other events' picks do not count for the current one.
         session.new_event();
         assert!(session.view().prerequisites.locate.is_some());
+    }
+
+    /// 加入全球測站 in the view: refused like the magnitudes (no origin, a
+    /// job running), offered in the locate section's note when the origin
+    /// was located in a global table.
+    #[test]
+    fn global_stations_follow_the_magnitudes_and_suggest_a_global_location() {
+        let mut session = EventSession::default();
+        assert_eq!(
+            session.view().global_stations,
+            GlobalStationsView {
+                block: Some(MessageView::new("event.locate_first")),
+                suggested: false,
+            }
+        );
+        for (model, suggested) in [("AK135", true), ("IASP91", true), ("TW-H14", false)] {
+            session.set_origin(
+                Origin {
+                    velocity_model: model.into(),
+                    ..located(0.1)
+                },
+                Vec::new(),
+                false,
+            );
+            assert_eq!(
+                session.view().global_stations,
+                GlobalStationsView {
+                    block: None,
+                    suggested,
+                },
+                "{model}"
+            );
+        }
+        session.mark_pending("global_stations");
+        assert_eq!(
+            session.view().global_stations.block,
+            Some(MessageView::new("event.busy"))
+        );
     }
 
     #[test]
@@ -3232,6 +3297,7 @@ mod tests {
                 "dirty",
                 "events",
                 "fallback_1d",
+                "global_stations",
                 "magnitudes",
                 "magnitudes_stale",
                 "message",
