@@ -66,6 +66,9 @@ pub(super) struct ActiveJob {
     /// A magnitude job a location started: the location's note, shown
     /// again when the job ends without a message of its own.
     note: Option<MessageView>,
+    /// A location: the magnitudes that were due when it read its inputs
+    /// ([`Actor::take_magnitude_due`]), due again when it fails.
+    due: Option<Instant>,
 }
 
 impl ActiveJob {
@@ -171,7 +174,32 @@ impl ActiveJob {
             missing: Vec::new(),
             target: None,
             note: None,
+            due: None,
         }
+    }
+
+    /// The job's id, as its result names it.
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+#[cfg(test)]
+impl Located {
+    /// A location at `origin` in AK135, without arrivals, note or
+    /// magnitudes.
+    pub(super) fn for_test(origin: Origin) -> Box<Self> {
+        Box::new(Self {
+            origin,
+            arrivals: Vec::new(),
+            fallback_1d: false,
+            global: None,
+            models: ModelNames {
+                model: "AK135".into(),
+                far_model: None,
+            },
+            magnitudes: MagnitudeOutcome::default(),
+        })
     }
 }
 
@@ -238,18 +266,26 @@ impl Actor {
         }
     }
 
-    /// Magnitudes read the scope's waveforms, so they wait for the window to
-    /// settle like auto-pick does, and for each scope vertical's teleseismic
-    /// span ([`Self::teleseismic_spans`]) where the session fetches from an
-    /// archive. Without a scope there is nothing to wait for.
+    /// The magnitudes measured again because their inputs changed
+    /// ([`super::magnitude_due`]). They read the scope's waveforms, so they
+    /// wait for the window to settle like auto-pick does, and for each scope
+    /// vertical's teleseismic span ([`Self::teleseismic_spans`]) where the
+    /// session fetches from an archive. Without a scope there is nothing to
+    /// wait for. The message shown comes back when they succeed, as a
+    /// location's note does ([`Self::magnitude_note`]), unless the next
+    /// result would contradict it ([`super::magnitude_due::carries_over`]).
     pub(super) fn compute_magnitudes(&mut self) {
-        self.magnitude_note = None;
+        self.magnitude_note = self
+            .session
+            .message()
+            .filter(|message| super::magnitude_due::carries_over(message))
+            .cloned();
         let spans = if self.session.magnitude_block().is_none() {
             self.teleseismic_spans()
         } else {
             Spans::new()
         };
-        self.compute_magnitudes_with(spans);
+        self.measure_with(spans);
     }
 
     /// [`Self::compute_magnitudes`] after 加入全球測站
@@ -265,12 +301,28 @@ impl Actor {
             Spans::new()
         };
         self.magnitude_note = Some(note);
+        self.measure_with(spans);
+    }
+
+    /// The magnitude run over `spans`: it reads a snapshot of its inputs
+    /// and locks nothing while it waits and measures
+    /// ([`Self::begin_measuring`]). Refused, with the reason, without an
+    /// origin.
+    fn measure_with(&mut self, spans: Spans) {
+        if let Some(why) = self.session.magnitude_block() {
+            self.magnitude_note = None;
+            self.far = None;
+            self.say(why);
+            return;
+        }
+        self.begin_measuring();
         self.compute_magnitudes_with(spans);
     }
 
-    /// [`Self::compute_magnitudes`] with the teleseismic spans worked out.
-    /// The distant stations' records load the same way before they are
-    /// picked ([`Self::start_far_picks`]).
+    /// Waits for the scope's data and `spans`, then measures
+    /// ([`Self::start_magnitudes`]). The distant stations' records load the
+    /// same way before they are picked ([`Self::start_far_picks`]), as a job
+    /// that locks.
     pub(super) fn compute_magnitudes_with(&mut self, spans: Spans) {
         if let Some(why) = self.session.magnitude_block() {
             self.far = None;
@@ -289,7 +341,7 @@ impl Actor {
 
     /// After a desk location: when some scope vertical's teleseismic span
     /// for the new origin is not loaded yet, the magnitudes are computed
-    /// again exactly as [`crate::EngineCommand::ComputeMagnitudes`] does:
+    /// again as any magnitude job is ([`Self::compute_magnitudes_with`]):
     /// waiting for the spans, with its progress and messages. Not loaded:
     /// where the session fetches from an archive, the store would still
     /// fetch part of it ([`crate::store::ChannelStore::would_fetch`]); in a
@@ -313,7 +365,7 @@ impl Actor {
         };
         if unloaded {
             self.magnitude_note = self.session.message().cloned();
-            self.compute_magnitudes_with(spans);
+            self.measure_with(spans);
         }
     }
 
@@ -504,7 +556,7 @@ impl Actor {
 
     /// Stops loading the teleseismic spans of a magnitude job that no longer
     /// waits (cancelled or dropped).
-    fn end_magnitude_wait(&mut self) {
+    pub(super) fn end_magnitude_wait(&mut self) {
         self.magnitude_note = None;
         self.far = None;
         self.desk_spans.drop_run();
@@ -764,6 +816,7 @@ impl Actor {
     }
 
     pub(super) fn cancel_requested(&mut self) {
+        self.forget_magnitude_due();
         if let Some(job) = self.active.as_ref() {
             job.cancel.store(true, Ordering::SeqCst);
             // Positions held back by the pace describe a job that is stopping.
@@ -823,6 +876,7 @@ impl Actor {
             missing,
             target,
             note,
+            due,
             ..
         } = job;
         let target = target.unwrap_or_else(|| self.session.current_id().to_string());
@@ -840,7 +894,11 @@ impl Actor {
                 self.emit_event();
             }
             AnalysisResult::Pick(Ok(outcome)) => {
+                let measured = outcome.summary.measured.clone();
                 self.session.apply_auto(outcome, &missing);
+                if measured.iter().any(|id| id == self.session.current_id()) {
+                    self.magnitudes_measured();
+                }
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
@@ -860,6 +918,8 @@ impl Actor {
                 if let Some(note) = located.global {
                     self.session.note(note);
                 }
+                // The location measured the magnitudes from these inputs.
+                self.magnitudes_measured();
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
@@ -870,9 +930,18 @@ impl Actor {
                 }
             }
             AnalysisResult::Locate(Err(message)) => {
+                self.restore_magnitude_due(due);
                 self.fail(message);
             }
             AnalysisResult::Magnitudes(outcome) => {
+                if !self.measured_result_holds() {
+                    // The event's inputs changed while it measured: the
+                    // result is dropped, and measured again from them.
+                    self.session.stop_running();
+                    self.restore_magnitude_due(Some(Instant::now()));
+                    self.emit_event();
+                    return;
+                }
                 self.session.set_magnitudes_and_cmt_for(&target, outcome);
                 if !missing.is_empty() {
                     self.session.note(missing_message(&missing));
@@ -922,6 +991,7 @@ impl Actor {
             missing,
             target,
             note,
+            due: None,
         });
         if self.analysis_tx.send(job).is_err() {
             self.active = None;
@@ -1024,6 +1094,8 @@ impl Actor {
             self.say(why);
             return;
         }
+        // The magnitude run gives way: the location measures them itself.
+        self.supersede_magnitudes();
         let choice = match model_choice(&model, station_terms) {
             Ok(choice) => choice,
             Err(err) => {
@@ -1077,6 +1149,8 @@ impl Actor {
         let traces = self.locate_traces(&event, &Spans::new());
         let mag_model = self.resolve_1d().ok().map(Box::new);
         let data_dir = self.cfg.data_dir.clone();
+        // The location measures the magnitudes from these inputs too.
+        let due = self.take_magnitude_due();
         self.session.mark_pending("locating");
         self.update_progress("locating", 0, 0);
         let job = AnalysisJob::Locate(LocateJob {
@@ -1093,6 +1167,10 @@ impl Actor {
             fallback_1d,
         });
         self.launch(Vec::new(), job);
+        match self.active.as_mut() {
+            Some(active) => active.due = due,
+            None => self.restore_magnitude_due(due),
+        }
     }
 
     /// Waveforms for computing magnitudes & CMT: in offline file/history mode,
@@ -1156,9 +1234,35 @@ impl Actor {
     /// out to [`qn_pipeline::magnitude::REGIONAL_TT_MAX_KM`] and AK135
     /// beyond, or AK135 everywhere for an origin located in a global table.
     /// The job reads each channel's teleseismic span in `spans` with the
-    /// scope.
+    /// scope. When the event's inputs changed while the run waited, it is
+    /// dropped and due again ([`Self::measured_inputs_hold`]).
+    ///
+    /// With no samples to read there is nothing to measure: no job runs and
+    /// the event keeps the magnitudes it has, as a location without
+    /// waveforms keeps them. The channels without data are named; else the
+    /// message shown before comes back.
     fn start_magnitudes(&mut self, missing: Vec<Nslc>, spans: &Spans) {
+        if !self.measured_inputs_hold() {
+            self.drop_measuring();
+            self.restore_magnitude_due(Some(Instant::now()));
+            self.emit_event();
+            return;
+        }
         let event = self.session.event();
+        let traces = self.locate_traces(&event, spans);
+        if traces.is_empty() {
+            let note = self.magnitude_note.take();
+            self.far = None;
+            self.session.stop_waiting();
+            self.reset_progress_gate();
+            if !missing.is_empty() {
+                self.session.note(missing_message(&missing));
+            } else if let Some(note) = note {
+                self.session.note(note);
+            }
+            self.emit_event();
+            return;
+        }
         let resolved = match self.magnitude_1d(event.origin.as_ref()) {
             Ok(model) => model,
             Err(err) => {
@@ -1175,8 +1279,7 @@ impl Actor {
             .ok()
             .map(Box::new);
         let stations = self.stations.clone();
-        let traces = self.locate_traces(&event, spans);
-        self.session.mark_pending("magnitudes");
+        self.session.mark_measuring();
         self.update_progress("magnitudes", 0, 0);
         let job = AnalysisJob::Magnitudes(MagnitudeJob {
             head: self.next_job(),
@@ -1722,6 +1825,7 @@ mod tests {
             missing: Vec::new(),
             target: None,
             note: None,
+            due: None,
         });
         cancel
     }
@@ -2195,6 +2299,14 @@ mod tests {
     #[test]
     fn a_job_the_worker_cannot_take_fails() {
         let (mut actor, rx) = actor();
+        actor
+            .store
+            .insert_live(samples(&near(), 0.0, 60.0), 100_000.0);
+        actor.session.set_scope(Some(crate::event::Scope {
+            t0: 0.0,
+            t1: 60.0,
+            channels: vec![near()],
+        }));
         actor.start_magnitudes(Vec::new(), &Spans::new());
         assert!(actor.active.is_none());
         assert!(!actor.session.is_busy());
@@ -2708,7 +2820,12 @@ mod tests {
         located(&mut actor, None);
         assert!(actor.session.magnitudes_waiting && actor.active.is_none());
         assert_eq!(stage(&actor), Some(("loading".into(), 0, 3)));
-        assert_eq!(message(&actor).as_deref(), Some("event.loading"));
+        // It waits without a word and locks nothing.
+        assert_eq!(message(&actor), None);
+        let view = actor.session.view();
+        assert_eq!(view.pending, None);
+        assert_eq!(view.measuring.map(|m| m.stage).as_deref(), Some("loading"));
+        assert!(!actor.session.is_busy());
         assert_eq!(magnitude_windows_of(&actor), [(nacb(), span.0, span.1)]);
         serve(&mut actor);
         let job = magnitude_job(&jobs);
@@ -2796,19 +2913,64 @@ mod tests {
         assert_eq!(actor.session.message(), None);
     }
 
-    /// 計算規模 by hand clears whatever message was shown, as before.
+    /// The magnitudes measured again because their inputs changed keep the
+    /// message shown when they started, as a location's note survives; not
+    /// what the last measurement said, which the new one replaces.
     #[test]
-    fn a_manual_magnitude_job_still_clears_the_message() {
+    fn a_magnitude_job_keeps_the_message_it_started_under() {
         let (mut actor, _jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), near()]);
-        actor
-            .session
-            .note(MessageView::new("event.global_model_outside"));
+        let opened = MessageView::new("event.opened").arg("name", "x.json");
+        actor.session.note(opened.clone());
         actor.compute_magnitudes();
         serve(&mut actor);
         let job = actor.active.as_ref().expect("the job runs");
-        assert!(job.note.is_none());
+        assert_eq!(job.note.as_ref(), Some(&opened));
         let id = job.id;
         actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
-        assert_eq!(actor.session.message(), None);
+        assert_eq!(actor.session.message(), Some(&opened));
+
+        for last in ["event.no_magnitude", "event.cancelled"] {
+            let (mut actor, _jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), near()]);
+            actor.session.note(MessageView::new(last));
+            actor.compute_magnitudes();
+            serve(&mut actor);
+            let job = actor.active.as_ref().expect("the job runs");
+            assert!(job.note.is_none(), "{last}");
+            let id = job.id;
+            actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+            assert_eq!(actor.session.message(), None, "{last}");
+        }
+    }
+
+    /// Nothing held for the scope or the picks: no job runs, the event
+    /// keeps its magnitudes and the channels without data are named.
+    #[test]
+    fn a_magnitude_job_without_samples_keeps_the_magnitudes() {
+        let now = O + 3.0 * 3600.0;
+        let (mut actor, jobs, _events) = desk(now, &[nacb()]);
+        actor.sources.clear();
+        actor.offline_mode = true;
+        actor.store.set_offline(true);
+        let target = actor.session.current_id().to_string();
+        actor
+            .session
+            .set_magnitudes_and_cmt_for(&target, measured());
+        let values = |actor: &Actor| -> Vec<f64> {
+            actor
+                .session
+                .event()
+                .magnitudes
+                .iter()
+                .map(|m| m.value)
+                .collect()
+        };
+        assert_eq!(values(&actor), [7.0]);
+        actor.compute_magnitudes();
+        assert!(actor.active.is_none() && jobs.try_recv().is_err());
+        assert!(!actor.session.is_busy());
+        assert_eq!(values(&actor), [7.0]);
+        let note = actor.session.message().expect("the channels named");
+        assert_eq!(note.key, "event.no_data");
+        assert_eq!(note.args["channels"], nacb().to_string());
     }
 }

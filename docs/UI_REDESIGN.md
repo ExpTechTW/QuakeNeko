@@ -206,8 +206,9 @@ user changes them, and their widths persist (phase 5).
  catalogue / saved row ⏎ ─┘    ├─ loads the event's scope (stations, t0 − 30 s … t0 + 150 s),
                                │  fetch progress on the data scope chip
                                ├─ both side panels open; the right column shows 3 挑選
-                               └─ edit → stale banner → [重新定位] → [計算規模] → ⌘S (the saved
-                                  list updates everywhere; the wall's event row shows 已審閱)
+                               └─ edit → stale banner → [重新定位] (the magnitudes follow by
+                                  themselves) → ⌘S (the saved list updates everywhere; the
+                                  wall's event row shows 已審閱)
 ```
 
 `open_manual_window{tab, t0, t1, event}` (`src-tauri/src/commands/windows.rs`) takes the

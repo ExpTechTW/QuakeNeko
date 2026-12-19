@@ -135,6 +135,7 @@ impl Actor {
         } else {
             self.emit_event();
             self.emit_frames();
+            self.magnitudes_changed();
         }
     }
 
@@ -284,6 +285,7 @@ impl Actor {
         if held.is_some() {
             self.emit_event();
             self.emit_frames();
+            self.magnitudes_changed();
         } else {
             self.event_replaced();
         }

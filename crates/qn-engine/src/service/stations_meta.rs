@@ -106,9 +106,7 @@ impl Actor {
             // said; the rebuild fills from the store as it is now.
             self.rebuild_stations();
         }
-        if self.session.event().origin.is_some() && !self.session.is_busy() {
-            self.compute_magnitudes();
-        }
+        self.magnitudes_changed();
     }
 
     /// Keep this engine's located stations in the shared registry, so they
@@ -190,10 +188,14 @@ impl Actor {
         let at = self
             .offline_span
             .map_or(f64::NAN, |(t0, t1)| 0.5 * (t0 + t1));
+        let scope_before = self.scope_station_text();
         let mut changed = self.station_registry.fill_missing(&mut self.stations, at);
         changed |= fill_from_global_catalog(&mut self.stations);
         if !changed {
             return;
+        }
+        if self.scope_station_text() != scope_before {
+            self.magnitudes_changed();
         }
         self.auto_queue_tables();
         self.emit(EngineEvent::StationsUpdated {

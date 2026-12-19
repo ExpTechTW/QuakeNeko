@@ -45,7 +45,6 @@ event_commands! {
     Redo,
     AutoPick { channels: Vec<Nslc>, t0: f64, t1: f64 },
     Locate { model: String, station_terms: bool },
-    ComputeMagnitudes,
     AddGlobalStations,
     CancelJob,
     BuildTables3d,
@@ -232,10 +231,6 @@ mod tests {
             }
         );
         assert_eq!(
-            command(json!({"type": "compute_magnitudes"})),
-            EngineCommand::ComputeMagnitudes
-        );
-        assert_eq!(
             command(json!({"type": "add_global_stations"})),
             EngineCommand::AddGlobalStations
         );
@@ -281,7 +276,12 @@ mod tests {
             command(json!({"type": "list_saved_events"})),
             EngineCommand::ListSavedEvents
         );
-        for old in ["analyze_window", "close_event", "analyze_catalog_event"] {
+        for old in [
+            "analyze_window",
+            "close_event",
+            "analyze_catalog_event",
+            "compute_magnitudes",
+        ] {
             assert!(
                 serde_json::from_value::<EventCommand>(json!({"type": old})).is_err(),
                 "{old}"

@@ -216,12 +216,12 @@ test("the manual right column is the review inspector: four numbered sections in
   const relocate = section(page, "locate").locator("[data-action=relocate]")
   await expect(relocate).toHaveText("重新定位")
   await expect(relocate).toBeDisabled()
-  const compute = section(page, "magnitude").locator(
-    "[data-action=compute-magnitudes]"
-  )
-  await expect(compute).toHaveText("計算規模")
-  await expect(compute).toBeDisabled()
-  await expect(compute).toHaveAttribute("title", "請先定位")
+  // No button measures the magnitudes: the engine does once there is an
+  // origin, and whenever their inputs change.
+  await expect(
+    section(page, "magnitude").locator("[data-action=compute-magnitudes]")
+  ).toHaveCount(0)
+  await expect(section(page, "magnitude")).toContainText("請先定位")
 
   // Located: 1 摘要 has the magnitude, quality, depth, RMS, GAP and P/S
   // counts; 2 規模 the magnitudes; 3 挑選 the table; 4 定位 the details.
@@ -251,7 +251,7 @@ test("the manual right column is the review inspector: four numbered sections in
     magnitude: "true",
   })
 
-  // 重新定位 and 計算規模 send their commands.
+  // 重新定位 sends its command.
   const before = (await commandsOf(page, "locate")).length
   await expect(relocate).toBeEnabled()
   await relocate.click()
@@ -263,11 +263,6 @@ test("the manual right column is the review inspector: four numbered sections in
     model: "taiwan_h14_1d",
     station_terms: true,
   })
-  await expect(compute).toBeEnabled()
-  await compute.click()
-  await expect
-    .poll(() => commandsOf(page, "compute_magnitudes"))
-    .toEqual([{ type: "compute_magnitudes" }])
 })
 
 /**

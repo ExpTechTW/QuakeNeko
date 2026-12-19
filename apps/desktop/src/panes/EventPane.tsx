@@ -49,6 +49,7 @@ import {
 } from "@/event/panel.ts"
 import { PicksTabView } from "@/event/PicksSection.tsx"
 import { EventsTab } from "@/shell/EventsTab.tsx"
+import { jobText, type JobProgress } from "@/shell/job.ts"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
 import { useSection, useVelocityModels } from "@/state/config.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
@@ -96,8 +97,8 @@ const SECTION_TITLE: Record<ReviewSection, string> = {
  * The review inspector (docs/UI_REDESIGN.md 3.2), the manual window's right
  * column under its header (state chip, `‹ #n ›`, 退出事件, `⋯`, fold):
  *   1 摘要: magnitude, quality, depth, RMS, GAP, P/S counts (the origin card);
- *   2 規模: 計算規模 and 加入全球測站, the magnitudes, focal mechanism and
- *     waveform fit;
+ *   2 規模: 加入全球測站, the magnitudes (the engine measures them again
+ *     whenever their inputs change), focal mechanism and waveform fit;
  *   3 挑選: the picks table with undo/redo and the auto-pick method;
  *   4 定位: the velocity model, 重新定位, the stale banner, 加入全球測站's
  *     offer after a location in a global table, details, arrivals.
@@ -558,34 +559,22 @@ function LocateBody({
 }
 
 /**
- * 2 規模: 計算規模 and 加入全球測站, then the magnitudes, focal mechanism and
- * waveform fit.
+ * 2 規模: 加入全球測站, then the magnitudes, focal mechanism and waveform
+ * fit. No button measures them: the engine does whenever their inputs
+ * change (the origin, the picks, the scope's responses and data). While it
+ * does, the section says so (the engine's stage and count, nothing timed);
+ * the run locks nothing, so no control waits for it.
  */
 function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
-  const events = useEventActions()
-  const locked = event.pending !== null
   const hasOrigin = event.origin !== null
-  const reason = locked
-    ? t("event.busy")
-    : !hasOrigin
-      ? t("event.locate_first")
-      : null
   return (
     <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <Button
-          data-ui="control"
-          data-action="compute-magnitudes"
-          size="xs"
-          variant="outline"
-          disabled={reason !== null}
-          title={reason ?? t("inspector.run_magnitude")}
-          onClick={() => events.command({ type: "compute_magnitudes" })}
-        >
-          {t("inspector.run_magnitude")}
-        </Button>
         <GlobalStationsButton event={event} t={t} place="magnitude" />
       </div>
+      {event.measuring ? (
+        <MeasuringStatus progress={event.measuring} t={t} />
+      ) : null}
       {!hasOrigin && event.magnitudes.length === 0 ? (
         <p data-ui="label" className="text-ui-sm text-muted-foreground">
           {t("event.locate_first")}
@@ -595,6 +584,29 @@ function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
       <FocalMechanismCard event={event} t={t} />
       <WaveformFitCard event={event} t={t} />
     </div>
+  )
+}
+
+/** The magnitude run's stage and, once the engine counts, its count. */
+function MeasuringStatus({
+  progress,
+  t,
+}: {
+  progress: JobProgress
+  t: Translate
+}) {
+  const text = jobText(progress, t)
+  return (
+    <p
+      data-ui="label"
+      data-magnitudes-running={progress.stage}
+      className="flex min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground"
+    >
+      <Spinner className="size-3 shrink-0" />
+      <span className="truncate">
+        {text.count === null ? text.stage : `${text.stage} ${text.count}`}
+      </span>
+    </p>
   )
 }
 
@@ -797,19 +809,6 @@ export function EventMenu({
                 </Menu.Positioner>
               </Menu.Portal>
             </Menu.SubmenuRoot>
-            {isManual ? (
-              <Menu.Item
-                data-menu="recompute-magnitude"
-                className={MENU_ITEM}
-                disabled={locked || !hasOrigin}
-                title={
-                  busy ?? (!hasOrigin ? t("event.locate_first") : undefined)
-                }
-                onClick={() => events.command({ type: "compute_magnitudes" })}
-              >
-                <span className="flex-1">{t("inspector.run_magnitude")}</span>
-              </Menu.Item>
-            ) : null}
             <Menu.Item
               data-menu="share-image"
               className={MENU_ITEM}

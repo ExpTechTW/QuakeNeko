@@ -206,7 +206,6 @@ export type EventCommand =
       t1: number
     }
   | { type: "locate"; model: string; station_terms: boolean }
-  | { type: "compute_magnitudes" }
   /**
    * 加入全球測站: the session's FDSN station service lists the global
    * broadband stations 2°–100° from the origin, at most 30 are added to the
@@ -691,9 +690,19 @@ export interface EventView {
     magnitudes: MessageView | null
   }
   global_stations: GlobalStationsView
+  /**
+   * The job that locks edits, if one runs. The magnitude run is never here:
+   * it locks nothing (`measuring`).
+   */
   pending: string | null
   /** Set only while `pending` is set. Null when nothing is running. */
   progress: ProgressView | null
+  /**
+   * The magnitude run, while it waits for its data (`loading`) or measures
+   * (`magnitudes`). It locks nothing: the engine drops its result when the
+   * event changed meanwhile and measures again.
+   */
+  measuring?: ProgressView | null
   message: MessageView | null
   /** Picks the last auto-pick left unassociated; null before any auto-pick. */
   rejected: number | null
@@ -4240,7 +4249,6 @@ export class MockEngine implements EngineClient {
       case "open_auto_event":
       case "auto_pick":
       case "locate":
-      case "compute_magnitudes":
       case "add_global_stations":
       case "undo":
       case "redo":
@@ -4834,6 +4842,7 @@ export function emptyEventView(extra: Partial<EventView> = {}): EventView {
     },
     pending: null,
     progress: null,
+    measuring: null,
     message: null,
     rejected: null,
     associated: null,
@@ -5026,6 +5035,7 @@ function freshPrerequisites(): Partial<EventView> {
   return {
     pending: null,
     progress: null,
+    measuring: null,
     prerequisites: emptyEventView().prerequisites,
     global_stations: emptyEventView().global_stations,
   }

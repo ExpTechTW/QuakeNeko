@@ -240,7 +240,7 @@ test("a running job locks pick edits and leaves time navigation alone", async ({
   await allDimmed(page)
   // Every event action waits, except a new event: it cancels the job. The
   // actions sit in the review inspector: undo/redo in 3 挑選, 重新定位 in
-  // 4 定位, 計算規模 in 2 規模, the event steps and New in 清單 under them,
+  // 4 定位, 加入全球測站 in 2 規模, the event steps and New in 清單 under them,
   // the rest in the event menu.
   const actions = page.locator(
     "[data-event-panel] [data-action]:not([data-action=new-event])"
@@ -263,7 +263,6 @@ test("a running job locks pick edits and leaves time navigation alone", async ({
   for (const item of [
     "save",
     "export",
-    "recompute-magnitude",
     "remove-keep",
     "remove-all",
     "clear-workspace",

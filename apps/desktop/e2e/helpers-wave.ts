@@ -455,7 +455,11 @@ export function origin(extra: Partial<Origin> = {}): Origin {
 
 const BUSY = { key: "event.busy", args: {} }
 
-/** An event with a job running: `pending`, `progress` and busy prerequisites. */
+/**
+ * An event with a job running: `pending`, `progress` and busy prerequisites.
+ * The other stages (`magnitudes` too) are auto-pick's; the magnitude run
+ * itself is no job (`measuring`).
+ */
 export function running(
   stage: string,
   done: number,
@@ -463,9 +467,7 @@ export function running(
   extra: Partial<EventView> = {}
 ): EventView {
   const pending =
-    stage === "locating" || stage === "magnitudes" || stage === "loading"
-      ? stage
-      : "picking"
+    stage === "locating" || stage === "loading" ? stage : "picking"
   return eventView({
     pending,
     progress: { stage, done, total, rows: [] },

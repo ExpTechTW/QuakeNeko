@@ -508,7 +508,6 @@
   "inspector.result_picks": "{picks} 个 · {stations} 站",
   "inspector.rms": "RMS 残差",
   "inspector.run_auto": "自动拾取",
-  "inspector.run_magnitude": "计算震级",
   "inspector.station_terms": "台站校正",
   "inspector.stations": "台站数",
   "inspector.step_locate": "定位",

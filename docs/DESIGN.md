@@ -119,7 +119,8 @@ review desk: left panel on 資料 › 歷史, right column unfolded
   ├─ fetches origin − 30 s … + 150 s on the picks' stations (scope chip: 撈取中 42%)
   ├─ the fetch settles (ready or failed) → open_auto_event / open_event (catalogue: data only)
   ├─ 資料's query shows the scope (range, stations): 撈取 fetches it again until the user changes it
-  └─ edit picks → the location re-runs 5 s after the last edit (or 重新定位 at once) → 計算規模 → 儲存 ⌘S
+  └─ edit picks → the location re-runs 5 s after the last edit (or 重新定位 at once), measuring
+     the magnitudes (they follow every change of their inputs by themselves) → 儲存 ⌘S
      (the saved list updates in every window)
 ```
 
@@ -383,7 +384,7 @@ column that scrolls, at every window width):
 │ [測站 · 12 站]       │ ▌KMNB BHZ │~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~P▲~~~~~~~~~~~~~~                  │   03:43:20.000 UTC+8       │
 │ [⤓ 撈取歷史]         │ ▌20 Hz ±5k│                                                                │   深度 12 km RMS 0.18 8P/7S│
 │ 歷史波形 · 24 頻道   │ ▌NACB BHZ │~~~~~~~~~~~~~~~P▼~S~~~~~~~~~~~~~~~~~~~~~~~~~~~~                 │ ▾ 2 規模                   │
-│ · 1 站無資料         │ ▌20 Hz ±6k│               ¦ ¦                                              │   [計算規模]               │
+│ · 1 站無資料         │ ▌20 Hz ±6k│               ¦ ¦                                              │   [加入全球測站]           │
 │                      │ ▌SSLB BHZ │~~~~~~~~~~~~~~~~P~~~~S2~~~~~~~~~~~~~~~~~~~~~~~~~~               │   ML 3.30 ±0.20 · 6 站     │
 │                      │  …        │                                                                │ ▾ 3 挑選 15                │
 │                      │           │ 03:42:55   03:43:25   03:43:55   03:44:25                      │  15 筆 · 8 站 ⟲ ⟳          │
@@ -719,17 +720,44 @@ unfolds it, and only the user folds it.
   changed; `未儲存 ●` once changed; `已儲存` with the file name), a `‹ #n/m ›` switcher when
   the workspace has several events (its `#n/m` unfolds the event lists),
   `退出事件` when the event came from a source or replaced the rows (a new empty event), `⋯`
-  (新事件, 儲存, 匯出 ▸ HYPO71 / QuakeML / JSON, 計算規模, 分享定位圖片…, 開啟已儲存…, which
+  (新事件, 儲存, 匯出 ▸ HYPO71 / QuakeML / JSON, 分享定位圖片…, 開啟已儲存…, which
   unfolds the event lists, 移除事件（挑選改為未關聯）, 移除事件與挑選, 清空工作區) and the
   fold chevron.
-- Under it `定位中…` while a location or magnitude job runs, or the locate prerequisite
+- Under it `定位中…` while a location runs, or the locate prerequisite
   before the first location; then the engine's last message.
 - **Four numbered sections**, always all there and in this order, each folding by its
   header (a button in an `h3`, `aria-expanded`):
   - *1 摘要*: the origin card (magnitude, quality, time, lat/lon, depth, RMS, GAP, P/S
     counts and stations; map, copy, share; the catalogue reference), or `尚未定位`;
-  - *2 規模*: `計算規模`, `加入全球測站`, the magnitude table, focal mechanism and waveform
-    fit. `加入全球測站` (`add_global_stations`) asks the FDSN station services in order
+  - *2 規模*: `加入全球測站`, the magnitude table, focal mechanism and waveform fit. No
+    button, menu item or shortcut measures the magnitudes: the desk measures the current
+    event's by itself whenever their inputs change
+    (`crates/qn-engine/src/service/magnitude_due.rs`). A location measures them in its own
+    pass; any other change of the origin (undo, redo, an event opened, loaded or made
+    current) or of the picks (Mpd reads the P picks), of the scope stations' responses (a
+    response file kept 臨時 or 保存, FDSN responses cached, an epoch deleted: every engine
+    gets `RefreshResponses`) or of the scope's data (a history fetch over the data held,
+    files added) starts the magnitude job once no job waits or runs and the inputs have
+    stayed unchanged for 1 s (`EngineConfig::magnitude_settle`); while the origin is stale
+    and the picks allow a location, 7 s (`magnitude_relocate_settle`), past the automatic
+    relocation, whose own pass then takes the run's place. The run locks nothing: picks,
+    origin edits, undo and redo, switching events, 自動挑選 and 重新定位 stay available, and
+    *2 規模* shows the engine's stage while it waits for its data or measures (the view's
+    `measuring`, not `pending`; no job bar). It reads a snapshot of its inputs (the origin
+    and its model, the picks, a generation counting the scope's response and data changes)
+    and applies its result only when they still hold, before its job starts and when it
+    ends; otherwise the result is dropped and it runs once more with the latest state.
+    Switching events drops it at once; a job that locks (a location, auto-pick, 加入全球測站,
+    the distant stations' picking) supersedes it, and a location measures the magnitudes
+    in its own pass. Changes coalesce: however many come before the run, or while it runs,
+    make one run more, with the latest state. Without an origin nothing runs; cancelling a
+    job drops the run until the next change; a run that finds no samples keeps the
+    magnitudes the event has. 加入全球測站 measures them
+    itself, and the spans the magnitude job fetches for itself are part of that run, not a
+    change. The run keeps the message it started under (a location's or 加入全球測站's
+    note), and an event measured to the values it holds stays saved. The desk has no
+    magnitude settings (`MagnitudeConfig::default`); a live window's events keep the
+    monitor's real-time magnitudes. `加入全球測站` (`add_global_stations`) asks the FDSN station services in order
     (the session's FDSN sources, the desk's last history service, the enabled sources in
     the settings, each once) until one lists global broadband verticals (IU, II, IC, CU,
     GT; BHZ, else HHZ) operating at the origin time 2°–100° away, keeps one station of
@@ -753,9 +781,9 @@ unfolds it, and only the user folds it.
     refused, with the reason as its tooltip, without an origin, while a job runs, without
     an FDSN station service (a desk of imported files and no FDSN source) and once every
     station listed is in the scope; after a location in a global table *4 定位* offers it
-    too. A desk's magnitudes (`計算規模`, or after a location) first fetch, from its last
-    history service, the part of each distant station's teleseismic span its records lack,
-    counted in the loading progress; a desk of imported files reads what the files hold;
+    too. A desk's magnitude job (after a location, or when its inputs change) first
+    fetches, from its last history service, the part of each distant station's teleseismic
+    span its records lack, counted in the loading progress; a desk of imported files reads what the files hold;
   - *3 挑選 n*: the picks table (scrolls inside, at most half the window high) with undo
     and redo, and `未關聯挑選 n 筆` under it;
   - *4 定位*: the velocity model (station terms, 3-D tables), `重新定位`, the stale banner

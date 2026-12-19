@@ -508,7 +508,6 @@
   "inspector.result_picks": "{picks} picks · {stations} stations",
   "inspector.rms": "RMS residual",
   "inspector.run_auto": "Auto-pick",
-  "inspector.run_magnitude": "Compute magnitude",
   "inspector.station_terms": "Station terms",
   "inspector.stations": "Stations",
   "inspector.step_locate": "Locate",

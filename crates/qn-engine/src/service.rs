@@ -28,6 +28,7 @@ mod history_progress;
 mod intensity_map;
 mod jobs;
 mod live_sources;
+mod magnitude_due;
 mod monitor_config;
 mod monitor_glue;
 mod offline;
@@ -293,6 +294,9 @@ struct Actor {
     /// for a magnitude job, and those already asked for
     /// ([`desk_spans::DeskSpans`]).
     desk_spans: desk_spans::DeskSpans,
+    /// A review desk's magnitudes follow their inputs: what was read of
+    /// them and whether a run is due ([`magnitude_due::MagnitudeDue`]).
+    magnitude_due: magnitude_due::MagnitudeDue,
     last_progress_emit: Option<Instant>,
     progress_dirty: bool,
     last_stats_now: Option<Epoch>,
@@ -432,6 +436,7 @@ impl Actor {
             far: None,
             last_locate: None,
             desk_spans: desk_spans::DeskSpans::default(),
+            magnitude_due: magnitude_due::MagnitudeDue::default(),
             last_progress_emit: None,
             progress_dirty: false,
             last_stats_now: None,
@@ -567,12 +572,16 @@ impl Actor {
                 self.reap_host_link(&host_key);
             }
             self.flush_due_host_restarts();
+            self.follow_magnitude_inputs();
             if Instant::now() >= next_tick {
                 self.on_tick();
                 next_tick = Instant::now() + self.tick_period();
             }
             let now_inst = Instant::now();
             let mut wake_at = next_tick;
+            if let Some(due) = self.magnitude_wake() {
+                wake_at = wake_at.min(due);
+            }
             for link in self.host_links.values() {
                 if let Some(deadline) = link.restart_at
                     && deadline < wake_at
@@ -806,12 +815,6 @@ impl Actor {
                 }
                 self.last_locate = Some((model.clone(), station_terms));
                 self.start_locate(model, station_terms);
-            }
-            EngineCommand::ComputeMagnitudes => {
-                if self.refuse_if_busy() {
-                    return;
-                }
-                self.compute_magnitudes();
             }
             EngineCommand::AddGlobalStations => self.add_global_stations(),
             EngineCommand::CancelJob => self.cancel_requested(),
@@ -1157,6 +1160,7 @@ mod tests {
         source!("service/intensity_map.rs"),
         source!("service/jobs.rs"),
         source!("service/live_sources.rs"),
+        source!("service/magnitude_due.rs"),
         source!("service/monitor_config.rs"),
         source!("service/monitor_glue.rs"),
         source!("service/offline.rs"),

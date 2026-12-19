@@ -1620,7 +1620,6 @@ fn locked_commands() -> Vec<(&'static str, EngineCommand)> {
                 station_terms: false,
             },
         ),
-        ("magnitudes", EngineCommand::ComputeMagnitudes),
     ]
 }
 

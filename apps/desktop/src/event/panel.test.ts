@@ -130,7 +130,6 @@ it("maps the pending job to its section", () => {
   expect(runningSection("picking")).toBe("picks")
   expect(runningSection("far_picking")).toBe("picks")
   expect(runningSection("locating")).toBe("locate")
-  expect(runningSection("magnitudes")).toBe("magnitude")
   expect(runningSection("model")).toBeNull()
 })
 

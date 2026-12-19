@@ -411,7 +411,6 @@ test("⋯ 新事件 adds an empty event at once, and keeps an unsaved one in the
     /^新事件.N$/,
     /^儲存.S$/,
     "匯出",
-    "計算規模",
     "分享定位圖片…",
     "開啟已儲存…",
     "移除事件（挑選改為未關聯）",
@@ -1435,7 +1434,9 @@ test("a running job spins its action, locks edits, and leaves 新事件 enabled"
   await expect(page.locator("[data-station-terms]")).toBeDisabled()
   await expect(page.locator("[data-action=relocate]")).toBeDisabled()
   await showSection(page, "magnitude")
-  await expect(page.locator("[data-action=compute-magnitudes]")).toBeDisabled()
+  await expect(
+    page.locator("[data-action=add-global-stations][data-place=magnitude]")
+  ).toBeDisabled()
   // A new event cancels the job (the engine's rule): it stays enabled.
   await showLists(page)
   await expect(page.locator("[data-action=new-event]")).toBeEnabled()
@@ -1452,15 +1453,40 @@ test("a running job spins its action, locks edits, and leaves 新事件 enabled"
   )
   await page.keyboard.press("Escape")
 
-  // Locating and magnitudes run by themselves: the panel and the toolbar
-  // say so, and 自動挑選 waits.
-  for (const pending of ["locating", "magnitudes"]) {
-    await pushEvent(page, job(pending))
-    await expect(status).toHaveText("定位中…")
-    await expect(page.locator("[data-auto-locating]")).toHaveText("定位中…")
-    await expect(autopick).not.toHaveAttribute("data-running", "")
-    await expect(autopick).toBeDisabled()
-  }
+  // Locating runs by itself: the panel and the toolbar say so, and
+  // 自動挑選 waits.
+  await pushEvent(page, job("locating"))
+  await expect(status).toHaveText("定位中…")
+  await expect(page.locator("[data-auto-locating]")).toHaveText("定位中…")
+  await expect(autopick).not.toHaveAttribute("data-running", "")
+  await expect(autopick).toBeDisabled()
+
+  // The magnitude run locks nothing: 2 規模 says it measures, and the
+  // edits, 自動挑選 and 重新定位 stay available.
+  await pushEvent(
+    page,
+    event({
+      picks: PICKS,
+      prerequisites: READY,
+      origin: origin(),
+      measuring: { stage: "magnitudes", done: 0, total: 0, rows: [] },
+    })
+  )
+  await showSection(page, "magnitude")
+  await expect(page.locator("[data-magnitudes-running]")).toHaveText(
+    "計算規模中"
+  )
+  await expect(status).toHaveCount(0)
+  await expect(page.locator("[data-auto-locating]")).toHaveCount(0)
+  await expect(autopick).toBeEnabled()
+  await expect(
+    page.locator("[data-action=add-global-stations][data-place=magnitude]")
+  ).not.toHaveAttribute("title", "請先等目前的步驟完成")
+  await showSection(page, "locate")
+  await expect(page.locator("[data-action=relocate]")).toBeEnabled()
+  await showSection(page, "picks")
+  await expect(row.locator("[data-polarity]")).toBeEnabled()
+  await expect(page.locator("[data-action=undo]")).toBeEnabled()
 
   await pushEvent(
     page,

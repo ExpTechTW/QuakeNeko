@@ -8,9 +8,10 @@
 //! at most 30 are chosen for azimuthal coverage
 //! ([`crate::global_stations::select`]) and their records and responses
 //! fetched (`global_adding`, a count of stations); then they join the scope
-//! and the magnitudes are computed as [`crate::EngineCommand::ComputeMagnitudes`]
-//! does, waiting for their data with its loading counts where the session
-//! reads an archive. Nothing is picked and the event is not located again.
+//! and the magnitudes are computed as any magnitude job is
+//! ([`Actor::compute_magnitudes_noting`]), waiting for their data with its
+//! loading counts where the session reads an archive. Their P is picked and
+//! the event located again first when they read one ([`super::far_picks`]).
 //!
 //! A review desk holds only what it fetched, so its stations' records are
 //! fetched here, over each one's teleseismic span
@@ -291,6 +292,8 @@ impl Actor {
             self.say(why);
             return;
         }
+        // The magnitude run gives way: the chain measures them at its end.
+        self.supersede_magnitudes();
         let Some(hypo) = self.current_hypo() else {
             return;
         };
@@ -1010,12 +1013,21 @@ pub(super) mod tests {
         message(actor).map(|m| m.key)
     }
 
-    /// The progress stages the notices showed, in order, each once.
+    /// The magnitude run's stage, while it waits or measures; it locks
+    /// nothing.
+    pub(crate) fn measuring(actor: &Actor) -> Option<String> {
+        let view = actor.session.view();
+        assert_eq!(view.pending, None, "the magnitude run locks nothing");
+        view.measuring.map(|m| m.stage)
+    }
+
+    /// The progress stages the notices showed, in order, each once: the
+    /// jobs' and the magnitude run's.
     pub(crate) fn stages(events: &Receiver<EngineEvent>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for event in events.try_iter() {
             if let EngineEvent::EventChanged(view) = event
-                && let Some(progress) = &view.progress
+                && let Some(progress) = view.progress.as_ref().or(view.measuring.as_ref())
                 && out.last() != Some(&progress.stage)
             {
                 out.push(progress.stage.clone());
@@ -1107,7 +1119,7 @@ pub(super) mod tests {
             key(&actor).as_deref(),
             Some("event.global_stations_added_missing")
         );
-        assert_eq!(actor.session.view().pending.as_deref(), Some("magnitudes"));
+        assert_eq!(measuring(&actor).as_deref(), Some("magnitudes"));
         assert!(matches!(
             analysis.try_recv(),
             Ok(AnalysisJob::Magnitudes(_))

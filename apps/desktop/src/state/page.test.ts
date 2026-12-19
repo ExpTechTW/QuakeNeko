@@ -287,6 +287,7 @@ const CHANGED: { [K in keyof EventView]-?: EventView[K] } = {
   },
   pending: "locating",
   progress: step(9),
+  measuring: { stage: "magnitudes", done: 0, total: 0, rows: [] },
   message: { key: "event.cancelled", args: {} },
   rejected: 2,
   associated: 1,

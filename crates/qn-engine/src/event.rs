@@ -449,11 +449,18 @@ pub struct EventView {
     /// event.
     pub global_stations: GlobalStationsView,
     /// `loading` while waveforms or stations are still arriving, otherwise the
-    /// running job: `picking`, `locating`, `magnitudes`, or
-    /// `global_stations` while 加入全球測站 queries and fetches.
+    /// running job: `picking`, `locating`, `far_picking`, or
+    /// `global_stations` while 加入全球測站 queries and fetches. Edits and
+    /// further jobs wait while it is set. The magnitude run is never here:
+    /// it locks nothing ([`Self::measuring`]).
     pub pending: Option<String>,
     /// Set only while [`Self::pending`] is set. `None` when nothing is running.
     pub progress: Option<ProgressView>,
+    /// The magnitude run, while it waits for its data (`loading`) or
+    /// measures (`magnitudes`): its stage and count. It locks nothing; its
+    /// result is dropped when the event's inputs changed meanwhile
+    /// (`service::magnitude_due`).
+    pub measuring: Option<ProgressView>,
     pub message: Option<MessageView>,
     /// Picks the last auto-pick left unassociated.
     pub rejected: Option<usize>,
@@ -754,6 +761,9 @@ pub struct AutoSummary {
     pub unassociated: usize,
     /// The events created, by origin time.
     pub created: Vec<String>,
+    /// The events whose magnitudes the run measured: each one it created or
+    /// relocated.
+    pub measured: Vec<String>,
 }
 
 /// An auto-pick's result: the workspace after its steps, and what they did.
@@ -792,8 +802,12 @@ pub struct EventSession {
     tables: TableView,
     /// Set while [`crate::EngineCommand::AutoPick`] is waiting on the store.
     pub autopick: bool,
-    /// Set while [`crate::EngineCommand::ComputeMagnitudes`] is waiting on the store.
+    /// Set while a magnitude job (or the distant stations' picking) is
+    /// waiting on the store.
     pub magnitudes_waiting: bool,
+    /// The pending job is the magnitude run: shown as
+    /// [`EventView::measuring`], and refusing nothing ([`Self::is_busy`]).
+    measuring: bool,
     /// [`Self::overlay`] at this [`Self::revision`]: built on first use,
     /// dropped by every [`Self::touch`] and by new frame stations.
     overlay_cache: OnceLock<FrameOverlay>,
@@ -1199,7 +1213,10 @@ impl EventSession {
     pub fn mark_loading(&mut self) -> bool {
         let changed = self.pending.as_deref() != Some("loading");
         self.pending = Some("loading".into());
-        self.message = Some(MessageView::new("event.loading"));
+        // The magnitude run waits without a word: the event's message stays.
+        if !self.measuring {
+            self.message = Some(MessageView::new("event.loading"));
+        }
         self.touch();
         changed
     }
@@ -1207,6 +1224,7 @@ impl EventSession {
     /// A job starts. The "loading this window" note it may have shown while
     /// waiting no longer describes what the engine is doing, so it goes.
     pub fn mark_pending(&mut self, job: &str) {
+        self.measuring = false;
         self.pending = Some(job.into());
         if self
             .message
@@ -1335,18 +1353,54 @@ impl EventSession {
         self.progress.as_ref()
     }
 
-    /// A job is waiting on data or running. Edits and further jobs are refused.
+    /// A job is waiting on data or running. Edits and further jobs are
+    /// refused; not while the magnitude run is the job ([`Self::measuring`]).
     pub fn is_busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() && !self.measuring
+    }
+
+    /// The magnitude run starts: what it waits for and measures is shown
+    /// as [`EventView::measuring`], and nothing is refused meanwhile.
+    pub fn start_measuring(&mut self) {
+        self.measuring = true;
+        self.pending = None;
+        self.progress = None;
+        self.touch();
+    }
+
+    /// The magnitude run reads its data and measures.
+    pub fn mark_measuring(&mut self) {
+        self.measuring = true;
+        self.pending = Some("magnitudes".into());
+        self.touch();
+    }
+
+    /// Whether the magnitude run waits or measures.
+    pub fn measuring(&self) -> bool {
+        self.measuring
     }
 
     /// Drops the running-job flags without touching picks or the origin.
     pub fn stop_running(&mut self) {
         self.autopick = false;
         self.magnitudes_waiting = false;
+        self.measuring = false;
         self.pending = None;
         self.progress = None;
         self.touch();
+    }
+
+    /// A job that waited for data ends without running ([`Self::stop_running`]):
+    /// the "loading this window" note it showed while waiting goes too.
+    pub fn stop_waiting(&mut self) {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.key == "event.loading")
+        {
+            self.message = None;
+        }
+        self.stop_running();
     }
 
     /// The job was cancelled. Picks and the origin stay as they were.
@@ -1373,6 +1427,7 @@ impl EventSession {
     pub fn fail(&mut self, message: MessageView) {
         self.autopick = false;
         self.magnitudes_waiting = false;
+        self.measuring = false;
         self.pending = None;
         self.progress = None;
         self.message = Some(message);
@@ -1412,6 +1467,7 @@ impl EventSession {
     /// `channels`) when there were any.
     pub fn apply_auto(&mut self, outcome: AutoOutcome, missing: &[Nslc]) {
         self.autopick = false;
+        self.measuring = false;
         self.pending = None;
         self.progress = None;
         let AutoOutcome { workspace, summary } = outcome;
@@ -1434,6 +1490,7 @@ impl EventSession {
         arrivals: Vec<(String, ArrivalMark)>,
         fallback_1d: bool,
     ) {
+        self.measuring = false;
         self.pending = None;
         self.progress = None;
         if let Some(event) = self.ws.event_mut(target) {
@@ -1498,9 +1555,13 @@ impl EventSession {
     }
 
     /// Everything a magnitude job measured for event `target`: magnitudes,
-    /// diagnostics, flags and CMT. Clears its `magnitudes_stale`.
+    /// diagnostics, flags and CMT. Clears its `magnitudes_stale`. The event
+    /// becomes dirty only when that changes what it held: the magnitudes
+    /// are measured again whenever their inputs change, so an event opened
+    /// and measured to the same values stays as saved.
     pub fn set_magnitudes_and_cmt_for(&mut self, target: &str, outcome: MagnitudeOutcome) {
         self.magnitudes_waiting = false;
+        self.measuring = false;
         self.pending = None;
         self.progress = None;
         if outcome.magnitudes.is_empty() {
@@ -1509,12 +1570,15 @@ impl EventSession {
             self.message = None;
         }
         if let Some(event) = self.ws.event_mut(target) {
+            let changed = event.magnitudes_stale || !same_measurement(event, &outcome);
             event.magnitudes = outcome.magnitudes;
             event.magnitude_diagnostics = outcome.diagnostics;
             event.magnitude_qualifiers = outcome.qualifiers;
             event.cmt = outcome.cmt;
             event.magnitudes_stale = false;
-            event.dirty = true;
+            if changed {
+                event.dirty = true;
+            }
         }
         self.touch();
     }
@@ -1599,8 +1663,16 @@ impl EventSession {
             cmt: current.cmt.as_ref().map(cmt_view),
             prerequisites,
             global_stations,
-            pending: self.pending.clone(),
-            progress: self.progress.clone(),
+            pending: self.pending.clone().filter(|_| !self.measuring),
+            progress: self.progress.clone().filter(|_| !self.measuring),
+            measuring: self.measuring.then(|| {
+                self.progress.clone().unwrap_or_else(|| ProgressView {
+                    stage: self.pending.clone().unwrap_or_else(|| "loading".into()),
+                    done: 0,
+                    total: 0,
+                    rows: Vec::new(),
+                })
+            }),
             message: self.message.clone(),
             rejected: self.rejected,
             associated: self.associated,
@@ -1677,7 +1749,7 @@ impl EventSession {
     /// What blocks locate, auto-pick and magnitudes, given the current
     /// event's picks.
     fn prerequisites_for(&self, picks: &[&WsPick]) -> PrerequisiteView {
-        if self.pending.is_some() {
+        if self.is_busy() {
             let busy = Some(MessageView::new("event.busy"));
             return PrerequisiteView {
                 locate: busy.clone(),
@@ -1954,6 +2026,25 @@ fn letter(quality: char) -> String {
 }
 
 /// Channels named in a "no data" message, in order.
+/// Whether `outcome` is what `event` holds already: its magnitudes,
+/// diagnostics, flags and CMT. Compared as `Debug` text, so a NaN (an
+/// uncertainty not measured) equals itself.
+fn same_measurement(event: &WsEvent, outcome: &MagnitudeOutcome) -> bool {
+    let held = (
+        &event.magnitudes,
+        &event.magnitude_diagnostics,
+        &event.magnitude_qualifiers,
+        &event.cmt,
+    );
+    let measured = (
+        &outcome.magnitudes,
+        &outcome.diagnostics,
+        &outcome.qualifiers,
+        &outcome.cmt,
+    );
+    format!("{held:?}") == format!("{measured:?}")
+}
+
 pub fn missing_message(channels: &[Nslc]) -> MessageView {
     let names: Vec<String> = channels.iter().map(ToString::to_string).collect();
     MessageView::new("event.no_data").arg("channels", names.join(", "))
@@ -3226,6 +3317,7 @@ mod tests {
             associated: 41,
             unassociated: 18,
             created: Vec::new(),
+            measured: Vec::new(),
         };
         session.apply_auto(outcome(&session, found.clone()), &[]);
         let view = session.view();
@@ -3296,7 +3388,8 @@ mod tests {
                     events: 1,
                     associated: 1,
                     unassociated: 1,
-                    created: vec![id],
+                    created: vec![id.clone()],
+                    measured: vec![id],
                 },
             },
             &[],
@@ -3397,6 +3490,7 @@ mod tests {
                 "global_stations",
                 "magnitudes",
                 "magnitudes_stale",
+                "measuring",
                 "message",
                 "origin",
                 "origin_stale",
@@ -3674,6 +3768,32 @@ mod tests {
             1,
             "repeated new_event on blank events must never pile up #2 #3 #4 #5"
         );
+    }
+
+    /// The magnitudes follow their inputs, so a measurement repeating
+    /// what the event holds leaves a saved event saved; a new value, or
+    /// magnitudes gone stale, make it dirty.
+    #[test]
+    fn measuring_the_same_magnitudes_leaves_the_event_saved() {
+        let mut session = EventSession::default();
+        let target = session.current_id().to_string();
+        let measured = |value: f64| MagnitudeOutcome {
+            magnitudes: vec![magnitude(value)],
+            ..MagnitudeOutcome::default()
+        };
+        session.set_magnitudes_and_cmt_for(&target, measured(3.4));
+        session.mark_saved("a.json".into(), MessageView::new("event.saved"));
+        session.set_magnitudes_and_cmt_for(&target, measured(3.4));
+        assert!(!session.is_dirty(), "the same values");
+        session.set_magnitudes_and_cmt_for(&target, measured(3.5));
+        assert!(session.is_dirty(), "a new value");
+        session.mark_saved("a.json".into(), MessageView::new("event.saved"));
+        if let Some(event) = session.ws.event_mut(&target) {
+            event.magnitudes_stale = true;
+        }
+        session.set_magnitudes_and_cmt_for(&target, measured(3.5));
+        assert!(session.is_dirty(), "stale before");
+        assert!(!session.view().magnitudes_stale);
     }
 
     #[test]

@@ -52,6 +52,12 @@ fn pending_clear(event: &Value) -> bool {
     event.get("pending").is_none_or(Value::is_null)
 }
 
+/// No magnitude run waits or measures (it is not `pending`: it locks
+/// nothing).
+fn measuring_clear(event: &Value) -> bool {
+    event.get("measuring").is_none_or(Value::is_null)
+}
+
 fn message_key(event: &Value) -> Option<&str> {
     event.get("message")?.get("key")?.as_str()
 }
@@ -413,11 +419,10 @@ fn run_eventcheck(shell: &Shell) -> i32 {
     {
         return 1;
     }
-    if send_event(shell, "magnitudes", EngineCommand::ComputeMagnitudes).is_err() {
-        return 1;
-    }
+    // The location measures the magnitudes (and a desk measures them again
+    // once their inputs change): no command, only the wait.
     let event = match wait_event(shell, deadline, "magnitudes", |_shell, event| {
-        pending_clear(event) && magnitude_line(event).is_some()
+        pending_clear(event) && measuring_clear(event) && magnitude_line(event).is_some()
     }) {
         Ok(event) => event,
         Err(_) => return 1,

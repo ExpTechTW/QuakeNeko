@@ -191,6 +191,7 @@ impl Actor {
     /// loads them ([`Self::compute_magnitudes_with`]), then the analysis
     /// worker picks ([`Self::start_far_pick_job`]).
     pub(super) fn start_far_picks(&mut self, targets: Vec<FarTarget>, cause: FarCause) {
+        self.supersede_magnitudes();
         let spans: Spans = targets.iter().map(|t| (t.nslc.clone(), t.span())).collect();
         self.far = Some(FarState::Waiting { targets, cause });
         self.compute_magnitudes_with(spans);
@@ -465,7 +466,8 @@ mod tests {
     use crate::event::{AutoOutcome, AutoSummary};
     use crate::service::analysis::AnalysisJob;
     use crate::service::global_stations::tests::{
-        Desk, Listing, analyse, desk, hypo, key, listing, nacb, service, service_with, stages, work,
+        Desk, Listing, analyse, desk, hypo, key, listing, measuring, nacb, service, service_with,
+        stages, work,
     };
     use crate::service::jobs::Job;
 
@@ -676,7 +678,7 @@ mod tests {
         assert_eq!(note.args["picked"], picked.to_string());
         assert_eq!(note.args["model"], origin.velocity_model);
         drain(&mut actor, &jobs);
-        assert_eq!(actor.session.view().pending.as_deref(), Some("magnitudes"));
+        assert_eq!(measuring(&actor).as_deref(), Some("magnitudes"));
         assert!(matches!(
             analysis.try_recv(),
             Ok(AnalysisJob::Magnitudes(_))

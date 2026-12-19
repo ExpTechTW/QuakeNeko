@@ -1,8 +1,8 @@
 //! The review desk's teleseismic spans. A desk holds only what it fetched
 //! or imported, and a distant station's teleseismic magnitudes read a
 //! record far longer than a local event's window. So before a desk's
-//! magnitude job runs ([`crate::EngineCommand::ComputeMagnitudes`], or the
-//! one after a location), the part of each distant scope vertical's
+//! magnitude job runs (when their inputs change, [`super::magnitude_due`],
+//! or after a location), the part of each distant scope vertical's
 //! teleseismic span ([`Actor::spans_for`]) its record lacks is fetched,
 //! with the responses, from the service the desk's last history fetch read
 //! ([`Actor::history_fdsn`]), as 加入全球測站 fetches its stations

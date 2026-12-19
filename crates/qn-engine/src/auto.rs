@@ -319,7 +319,12 @@ pub(crate) fn integrate(
     if !measure_magnitudes(ws, ctx, &measure, progress) {
         return Ok(None);
     }
-    Ok(Some(finish(ws, &replaced, &absorbed, created)))
+    let measured = if ctx.magnitude.is_some() {
+        measure
+    } else {
+        Vec::new()
+    };
+    Ok(Some(finish(ws, &replaced, &absorbed, created, measured)))
 }
 
 /// Step 2: deletes the earlier automatic picks in the window on the scope
@@ -697,6 +702,7 @@ fn finish(
     replaced: &Replaced,
     absorbed: &Absorbed,
     created: Vec<String>,
+    measured: Vec<String>,
 ) -> AutoSummary {
     let new_ids = &replaced.new_ids;
     let associated = ws
@@ -723,6 +729,7 @@ fn finish(
         associated,
         unassociated,
         created,
+        measured,
     }
 }
 

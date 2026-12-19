@@ -508,7 +508,6 @@
   "inspector.result_picks": "{picks} 件 · {stations} 観測点",
   "inspector.rms": "RMS 残差",
   "inspector.run_auto": "自動ピック",
-  "inspector.run_magnitude": "マグニチュードを計算",
   "inspector.station_terms": "観測点補正",
   "inspector.stations": "観測点数",
   "inspector.step_locate": "震源決定",

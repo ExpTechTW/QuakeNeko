@@ -199,8 +199,6 @@ export function runningSection(pending: string | null): Section | null {
       return "picks"
     case "locating":
       return "locate"
-    case "magnitudes":
-      return "magnitude"
     default:
       return null
   }

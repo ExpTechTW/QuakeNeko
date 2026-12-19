@@ -73,6 +73,19 @@ pub struct EngineConfig {
     /// watch and a cancel lands while stations are still being read.
     #[doc(hidden)]
     pub step_delay: Duration,
+    /// How long a review desk's current event keeps the inputs of its
+    /// magnitudes (its origin and picks, the responses and data of its
+    /// scope) unchanged before they are measured again by themselves
+    /// (`service::magnitude_due`), so a burst of changes (undo pressed
+    /// several times, a folder of response files) measures once. 1 s in the
+    /// product; tests set zero.
+    pub magnitude_settle: Duration,
+    /// [`Self::magnitude_settle`] while the origin is stale and the picks
+    /// allow a location: the desk relocates by itself 5 s after the last
+    /// pick edit (`LOCATE_SETTLE_MS` in `src/event/autoLocate.ts`), and that
+    /// location measures the magnitudes (it would supersede a run started
+    /// before it), so they wait past it. 7 s in the product.
+    pub magnitude_relocate_settle: Duration,
     /// The process's one store, settings and clock (docs/STATE.md 3.2). The
     /// desktop shell gives every engine the same one. `None` in engine tests
     /// that do not need it.
@@ -115,6 +128,8 @@ impl Default for EngineConfig {
             table_params: BuildParams::default(),
             job_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
+            magnitude_settle: Duration::from_secs(1),
+            magnitude_relocate_settle: Duration::from_secs(7),
             shared: None,
             startup_steps: false,
         }
@@ -256,7 +271,6 @@ pub enum EngineCommand {
         model: String,
         station_terms: bool,
     },
-    ComputeMagnitudes,
     /// 加入全球測站: ask the session's FDSN station service for the open
     /// global broadband stations 2°–100° from the current origin
     /// ([`crate::global_stations`]), add at most 30 of them for azimuthal
@@ -267,7 +281,8 @@ pub enum EngineCommand {
     /// the scope already. No picking and no relocation.
     AddGlobalStations,
     /// Stop the running auto-pick, locate, or magnitude job, or a pick that is
-    /// still waiting for waveforms. Picks and the origin are left as they are.
+    /// still waiting for waveforms. Picks and the origin are left as they are,
+    /// and magnitudes that were due wait for the next change of their inputs.
     CancelJob,
     /// Queue 3-D travel-time tables for the event's stations. Locate uses the 1-D fallback until they exist.
     BuildTables3d,
@@ -351,9 +366,10 @@ pub enum EngineCommand {
     /// Fill the stations from the response store again after epochs were
     /// imported, downloaded, deleted or cleared: what the store filled
     /// before is taken out first, so a deleted or replaced epoch leaves
-    /// (docs/STATE.md D18). Recalculates magnitudes when the current event
-    /// has an origin. The desktop shell sends it to every engine on each
-    /// change of the store's `response_epochs` table.
+    /// (docs/STATE.md D18). A review desk then measures the current event's
+    /// magnitudes again when it has an origin (`service::magnitude_due`).
+    /// The desktop shell sends it to every engine on each change of the
+    /// store's `response_epochs` table, temporary epochs included.
     RefreshResponses {
         /// Kept for the command's shape; the engine always takes out what
         /// the store filled.

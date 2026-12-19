@@ -35,8 +35,10 @@ impl Actor {
         self.emit_event();
     }
 
-    /// Ends the waiting or running job with `message`, and shows it.
+    /// Ends the waiting or running job with `message`, and shows it. A
+    /// magnitude run waiting or measuring is dropped.
     pub(super) fn fail(&mut self, message: MessageView) {
+        self.drop_measuring();
         self.far = None;
         self.session.fail(message);
         self.emit_event();
@@ -294,6 +296,8 @@ impl Actor {
     }
 
     pub(super) fn auto_pick(&mut self, channels: Vec<Nslc>, t0: Epoch, t1: Epoch) {
+        // The magnitude run gives way to the auto-pick, which locks.
+        self.supersede_magnitudes();
         if channels.is_empty() {
             self.fail(MessageView::new("event.no_channels"));
             return;

@@ -508,7 +508,6 @@
   "inspector.result_picks": "{picks} 筆 · {stations} 站",
   "inspector.rms": "RMS 殘差",
   "inspector.run_auto": "自動挑選",
-  "inspector.run_magnitude": "計算規模",
   "inspector.station_terms": "測站校正",
   "inspector.stations": "測站數",
   "inspector.step_locate": "定位",

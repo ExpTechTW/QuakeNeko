@@ -16,7 +16,7 @@ use qn_engine::{
     EventView, FetchLimits, ManualClock,
 };
 
-use common::{Handler, HttpReply, MockHttp, MockSeedlink, warm_gf_store};
+use common::{Handler, HttpReply, MockHttp, MockSeedlink};
 
 const NOW: f64 = 1_700_000_000.0;
 
@@ -632,13 +632,12 @@ impl Drop for OpenOnDrop {
     }
 }
 
-/// Magnitudes read the scope's waveforms. Asked for while the archive is
-/// still answering, they wait (cancellably) and then name the empty channels.
+/// A streaming engine leaves an event's magnitudes to its monitor's
+/// real-time pipeline: located while the archive still holds the scope's
+/// data, the event gets none, and a change of the responses starts no
+/// magnitude job, not even once the data has come.
 #[test]
-fn magnitudes_wait_for_the_scope_data_after_load_catalog_event() {
-    // The magnitude job loads the Green's-function store on first use:
-    // seconds in a debug build, far longer on a loaded machine.
-    warm_gf_store();
+fn a_streaming_engine_measures_no_magnitudes_by_itself() {
     // Waits end on the engine's notices; this only bounds a failing test.
     let patience = Duration::from_secs(60);
     let time = NOW - 3_000.0;
@@ -682,6 +681,8 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
     let eng = Engine::spawn(
         EngineConfig {
             fdsn_timeout: Duration::from_secs(300),
+            // A desk would measure at once.
+            magnitude_settle: Duration::ZERO,
             ..catalog_config(&http.url)
         },
         clock as Arc<dyn EngineClock>,
@@ -746,59 +747,31 @@ TW|TPUB|23.3005|120.6296|370|TPUB|2000-01-01T00:00:00|
         archive_hits.load(Ordering::SeqCst) > 0
     }));
 
-    // Asked for while the archive still holds the request: they wait.
-    eng.send(EngineCommand::ComputeMagnitudes).unwrap();
-    let waiting = wait_event(&events, patience, |view| {
-        view.pending.as_deref() == Some("loading")
-    });
-    assert_eq!(waiting.progress.as_ref().unwrap().stage, "loading");
-    assert_eq!(waiting.progress.as_ref().unwrap().total, 3);
-    assert_eq!(
-        waiting.prerequisites.magnitudes.as_ref().unwrap().key,
-        "event.busy"
-    );
-    // Whatever the engine says for a while keeps it waiting.
-    let settle = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < settle {
-        if let Ok(EngineEvent::EventChanged(view)) = events.recv_timeout(Duration::from_millis(30))
-        {
-            assert_eq!(
-                view.pending.as_deref(),
-                Some("loading"),
-                "nothing computed yet"
-            );
-            assert!(view.magnitudes.is_empty());
+    assert!(located.magnitudes.is_empty(), "no samples to measure");
+
+    // No job, whatever the engine says for a while; nor once the data came.
+    let quiet = |events: &Receiver<EngineEvent>| {
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            if let Ok(EngineEvent::EventChanged(view)) =
+                events.recv_timeout(Duration::from_millis(30))
+            {
+                assert_eq!(view.pending, None, "no magnitude job");
+                assert!(view.magnitudes.is_empty());
+                assert_eq!(view.origin, located.origin);
+            }
         }
-    }
-
-    eng.send(EngineCommand::CancelJob).unwrap();
-    let cancelled = wait_event(&events, patience, |view| {
-        view.message
-            .as_ref()
-            .is_some_and(|message| message.key == "event.cancelled")
-    });
-    assert!(cancelled.pending.is_none() && cancelled.progress.is_none());
-    assert_eq!(cancelled.origin, located.origin);
-    assert!(cancelled.magnitudes.is_empty());
-
-    eng.send(EngineCommand::ComputeMagnitudes).unwrap();
-    let _ = wait_event(&events, patience, |view| {
-        view.pending.as_deref() == Some("loading")
-    });
+    };
+    eng.send(EngineCommand::RefreshResponses {
+        clear_missing: false,
+    })
+    .unwrap();
+    quiet(&events);
     release.store(true, Ordering::SeqCst);
-    let done = wait_event(&events, patience, |view| {
-        view.pending.is_none()
-            && view
-                .message
-                .as_ref()
-                .is_some_and(|message| message.key == "event.no_data")
-    });
-    let missing = done.message.unwrap().args["channels"].clone();
-    for nslc in &channels {
-        assert!(missing.contains(&nslc.to_string()), "{missing}");
-    }
-    assert!(done.magnitudes.is_empty(), "no samples settled");
-    assert!(!done.magnitudes_stale);
-    assert_eq!(done.origin, located.origin);
+    eng.send(EngineCommand::RefreshResponses {
+        clear_missing: false,
+    })
+    .unwrap();
+    quiet(&events);
     eng.shutdown();
 }
