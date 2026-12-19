@@ -1,15 +1,22 @@
 //! Pure-Rust 1920×1080 headless seismological location report renderer.
 //!
-//! Draws a high-resolution Dark or Light share card with:
-//! - Left panel (`0..1040 px`): Taiwan & East Asia vector basemap (`EQBM` v2),
-//!   lat/lon graticule, epicenter↔station raypaths, ERH error circle,
-//!   residual-colored station triangles with collision-avoided labels,
-//!   red epicenter `×`, scale bar, and legend.
-//! - Right card (`1060..1884 px`): QuakeNeko brand header, source & quality badges,
-//!   geocoded Taiwan place headline, origin time & coordinates, 3 hero metric tiles,
-//!   2×4 hypocenter/uncertainty grid, multi-magnitude strip + CMT focal-mechanism
-//!   beachball, multi-station vertical waveforms with P/S markers, and station
+//! Layout (docs/CHARTS.md is the style standard):
+//! - Map (`0..960 × 0..1000`): basemap, graticule labelled in degrees,
+//!   epicentre `×`, ERH circle, epicentre–station lines, stations by residual
+//!   class (status colour and triangle size) with their codes and, where they
+//!   fit, their residuals.
+//! - Legend band (`0..960 × 1000..1080`, outside the map data): every mark
+//!   class drawn, the residual thresholds in seconds, the scale bar and north.
+//! - Panel (`960..1920`): source badges and brand, place, origin time, the
+//!   headline magnitude and depth (with its error or held flag), the CMT
+//!   beachball, the other magnitudes, the hypocentre parameters, vertical
+//!   waveforms on one time axis with picked and theoretical P/S, and the
 //!   arrivals table.
+//!
+//! Colours copy the app's CSS tokens ([`TOKENS`]); text is zh-TW and every
+//! literal lives in [`words`].
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use tiny_skia::{
@@ -18,22 +25,367 @@ use tiny_skia::{
 };
 
 use crate::basemap::{Basemap, Ring, is_seam, lonlat_to_world, world_to_lonlat};
-use crate::beachball::draw_beachball;
+use crate::beachball::{BeachballColors, draw_beachball};
 use crate::text::{Align, Fonts, Style};
 
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 
-const MAP_W: f32 = 1040.0;
-const CARD_X: f32 = 1060.0;
-const CARD_Y: f32 = 34.0;
-const CARD_W: f32 = 826.0;
-const CARD_H: f32 = 1012.0;
-const CARD_PAD_X: f32 = 34.0;
-const CONTENT_X: f32 = CARD_X + CARD_PAD_X;
-const CONTENT_W: f32 = CARD_W - CARD_PAD_X * 2.0;
-const CONTENT_R: f32 = CONTENT_X + CONTENT_W;
+const H: f32 = HEIGHT as f32;
+const W: f32 = WIDTH as f32;
+/// The map's data area is `0..MAP_W × 0..MAP_H`; the legend band is below it.
+const MAP_W: f32 = 960.0;
+const MAP_H: f32 = 1000.0;
+const PANEL_X: f32 = MAP_W;
+const PAD: f32 = 32.0;
+const CONTENT_X: f32 = PANEL_X + PAD;
+const CONTENT_R: f32 = W - PAD;
+const CONTENT_W: f32 = CONTENT_R - CONTENT_X;
 const EARTH_RADIUS_KM: f64 = 6371.0;
+
+/// A station whose largest |residual| is at most this many seconds is "ok".
+pub const RESIDUAL_OK_MAX_S: f64 = 0.25;
+/// …at most this many seconds "warn"; above it "danger".
+pub const RESIDUAL_WARN_MAX_S: f64 = 0.60;
+
+// =============================================================================
+// Words: every literal the image prints (zh-TW)
+// =============================================================================
+
+mod words {
+    pub const BRAND: &str = "QuakeNeko";
+    pub const REPORT: &str = "地震定位分析報告";
+    pub const BASEMAP_CREDIT: &str = "底圖資料：ExpTech Studio";
+    pub const ORIGIN_TIME: &str = "發震時間";
+
+    pub const MAGNITUDE: &str = "規模";
+    pub const NO_MAGNITUDE: &str = "尚未計算規模";
+    pub const LOWER_BOUND: &str = "飽和下限";
+    pub const PREFERRED: &str = "較佳規模";
+    pub const OTHER_MAGNITUDES: &str = "其他規模";
+
+    pub const DEPTH: &str = "震源深度";
+    pub const DEPTH_FIXED: &str = "固定深度";
+    pub const FIXED: &str = "固定";
+    pub const DEPTH_VERY_SHALLOW: &str = "極淺層地震";
+    pub const DEPTH_SHALLOW: &str = "淺層地震";
+    pub const DEPTH_INTERMEDIATE: &str = "中層地震";
+    pub const DEPTH_DEEP: &str = "深層地震";
+
+    pub const CMT: &str = "震源機制 CMT";
+    pub const MW_STAR: &str = "Mw*";
+    pub const VR: &str = "VR";
+    pub const DC: &str = "DC";
+    pub const NP1: &str = "NP1";
+    pub const NP2: &str = "NP2";
+
+    pub const LATITUDE: &str = "緯度";
+    pub const LONGITUDE: &str = "經度";
+    pub const ERH: &str = "水平誤差 ERH";
+    pub const ERZ: &str = "垂直誤差 ERZ";
+    pub const RMS: &str = "走時殘差 RMS";
+    pub const GAP: &str = "方位空缺 GAP";
+    pub const DMIN: &str = "最近站距 DMIN";
+    pub const QUALITY: &str = "定位品質";
+    pub const QUALITY_FIT: &str = "擬合";
+    pub const QUALITY_GEOMETRY: &str = "幾何";
+    pub const STATIONS_USED: &str = "定位測站";
+    pub const PHASES_USED: &str = "定位相位";
+    pub const MODEL: &str = "速度模型";
+    pub const SCOPE_GLOBAL: &str = "全球模型";
+    pub const SCOPE_REGIONAL: &str = "區域模型";
+    pub const SCOPE_GENERIC: &str = "通用模型";
+
+    pub const WAVEFORMS: &str = "垂直向波形";
+    pub const NORMALISED: &str = "各道獨立正規化";
+    pub const BANDPASS: &str = "帶通";
+    pub const BANDPASS_PER_TRACE: &str = "帶通頻段見各道標示";
+    pub const PEAK: &str = "峰值";
+    pub const TIME_AXIS: &str = "發震後時間 (s)";
+    pub const PICKED: &str = "撿拾";
+    pub const THEORETICAL: &str = "理論";
+    pub const PHASE_P: &str = "P";
+    pub const PHASE_S: &str = "S";
+    pub const PHASE_P_PRED: &str = "~P";
+    pub const PHASE_S_PRED: &str = "~S";
+    pub const DELTA: &str = "Δ";
+
+    pub const ARRIVALS: &str = "測站到時";
+    pub const RESIDUAL_DEFINITION: &str = "殘差 = 觀測 − 理論";
+    pub const COL_STATION: &str = "測站";
+    pub const COL_PHASE: &str = "相";
+    pub const COL_TIME: &str = "到時";
+    pub const COL_DISTANCE: &str = "震央距 (km)";
+    pub const COL_AZIMUTH: &str = "方位 (°)";
+    pub const COL_RESIDUAL: &str = "殘差 (s)";
+    pub const COL_WEIGHT: &str = "權重";
+    pub const NOT_USED_SHORT: &str = "未用";
+
+    pub const EPICENTRE: &str = "震央";
+    pub const ERROR_CIRCLE: &str = "誤差圓 ERH";
+    pub const RAYPATH: &str = "震央–測站連線";
+    pub const STATION_RESIDUAL: &str = "測站最大 |殘差|";
+    pub const NOT_USED: &str = "未使用／無殘差";
+    pub const NORTH: &str = "N";
+
+    pub const KM: &str = "km";
+    pub const SECONDS: &str = "s";
+    pub const NONE: &str = "—";
+    pub const SEP: &str = " · ";
+
+    /// `6 站`
+    pub fn stations(n: usize) -> String {
+        format!("{n} 站")
+    }
+
+    /// `6 P + 5 S`
+    pub fn phases(p: usize, s: usize) -> String {
+        format!("{p} P + {s} S")
+    }
+
+    /// `共 11 筆 · 6 站定位`, or `顯示 20 / 共 31 筆 · 6 站定位`.
+    pub fn arrivals_count(shown: usize, total: usize, stations: usize) -> String {
+        if shown < total {
+            format!("顯示 {shown} / 共 {total} 筆 · {stations} 站定位")
+        } else {
+            format!("共 {total} 筆 · {stations} 站定位")
+        }
+    }
+
+    /// `另 11 筆未列出`
+    pub fn more_rows(n: usize) -> String {
+        format!("另 {n} 筆未列出")
+    }
+
+    /// `A（擬合 A · 幾何 B）`
+    pub fn quality(grade: &str, parts: &[String]) -> String {
+        if parts.is_empty() {
+            grade.to_string()
+        } else {
+            format!("{grade}（{}）", parts.join(SEP))
+        }
+    }
+
+    /// `深度 18.0 km · 5 站反演`
+    pub fn cmt_meta(depth_km: f64, stations: usize) -> String {
+        format!("深度 {depth_km:.1} km · {stations} 站反演")
+    }
+
+    /// The source badge texts the engine sends (`service/report.rs`).
+    #[cfg(test)]
+    pub const SOURCES: [&str; 5] = ["自動定位", "自動撿拾", "手動撿拾", "人工修正", "參考解"];
+    /// The revision badge texts the engine sends.
+    #[cfg(test)]
+    pub const REVISIONS: [&str; 2] = ["待更新", "更正報 #2"];
+
+    /// Every fixed literal above, for the font-coverage test.
+    #[cfg(test)]
+    pub const ALL: &[&str] = &[
+        BRAND,
+        REPORT,
+        BASEMAP_CREDIT,
+        ORIGIN_TIME,
+        MAGNITUDE,
+        NO_MAGNITUDE,
+        LOWER_BOUND,
+        PREFERRED,
+        OTHER_MAGNITUDES,
+        DEPTH,
+        DEPTH_FIXED,
+        FIXED,
+        DEPTH_VERY_SHALLOW,
+        DEPTH_SHALLOW,
+        DEPTH_INTERMEDIATE,
+        DEPTH_DEEP,
+        CMT,
+        MW_STAR,
+        VR,
+        DC,
+        NP1,
+        NP2,
+        LATITUDE,
+        LONGITUDE,
+        ERH,
+        ERZ,
+        RMS,
+        GAP,
+        DMIN,
+        QUALITY,
+        QUALITY_FIT,
+        QUALITY_GEOMETRY,
+        STATIONS_USED,
+        PHASES_USED,
+        MODEL,
+        SCOPE_GLOBAL,
+        SCOPE_REGIONAL,
+        SCOPE_GENERIC,
+        WAVEFORMS,
+        NORMALISED,
+        BANDPASS,
+        BANDPASS_PER_TRACE,
+        PEAK,
+        TIME_AXIS,
+        PICKED,
+        THEORETICAL,
+        PHASE_P,
+        PHASE_S,
+        PHASE_P_PRED,
+        PHASE_S_PRED,
+        DELTA,
+        ARRIVALS,
+        RESIDUAL_DEFINITION,
+        COL_STATION,
+        COL_PHASE,
+        COL_TIME,
+        COL_DISTANCE,
+        COL_AZIMUTH,
+        COL_RESIDUAL,
+        COL_WEIGHT,
+        NOT_USED_SHORT,
+        EPICENTRE,
+        ERROR_CIRCLE,
+        RAYPATH,
+        STATION_RESIDUAL,
+        NOT_USED,
+        NORTH,
+        "站筆共顯示另未列出深度反演（）≤≥±−–°·↑…",
+    ];
+}
+
+// =============================================================================
+// Colour tokens
+// =============================================================================
+
+/// Every colour the image uses: `(name, dark, light)`. A name starting with
+/// `--` is the CSS token of `apps/desktop/src/index.css` it copies (the
+/// `--chart-*` tokens as docs/CHARTS.md §1.1 lists them); a `map.*` name
+/// copies `PALETTE` (basemap) and the label `halo` / `text` colours of
+/// `apps/desktop/src/map/style.ts`.
+const TOKENS: &[(&str, u32, u32)] = &[
+    ("--background", 0x0a0c0e, 0xf6f7f8),
+    ("--panel", 0x0f1215, 0xedeff1),
+    ("--raised", 0x171b20, 0xe2e5e8),
+    ("--border", 0x252b31, 0xc9ced3),
+    ("--foreground", 0xd6dde4, 0x1b2025),
+    ("--muted-foreground", 0x7c8792, 0x56606a),
+    ("--dim", 0x525c66, 0x8a939c),
+    ("--accent", 0xe5a23a, 0x8a5806),
+    ("--ok", 0x3ecf7e, 0x157a45),
+    ("--warn", 0xe3c64a, 0x7a6000),
+    ("--danger", 0xf0564a, 0xb42318),
+    ("--phase-p", 0x38bdf8, 0x0369a1),
+    ("--phase-s", 0xc084fc, 0x7c3aed),
+    ("--phase-p-pred", 0x2dd4bf, 0x0e716a),
+    ("--phase-s-pred", 0xf472b6, 0xbe185d),
+    ("--trace", 0xcfe2f3, 0x1b2a38),
+    ("--chart-grid", 0x1a1f24, 0xdde1e5),
+    ("--chart-axis", 0x252b31, 0xc9ced3),
+    ("map.background", 0x1f2025, 0xe0e0e0),
+    ("map.fill", 0x3f4045, 0xadadad),
+    ("map.outline", 0xa9b4bc, 0x6b6b6b),
+    ("map.townOutline", 0x6a6b72, 0x9a9a9a),
+    ("map.halo", 0x212837, 0xf2f3f5),
+    ("map.text", 0xe8ecf2, 0x25282e),
+];
+
+/// `name` of [`TOKENS`] in `theme`.
+///
+/// # Panics
+///
+/// When `name` is not in [`TOKENS`]: a programmer error the palette test
+/// catches.
+fn token(theme: Theme, name: &str) -> Color {
+    let &(_, dark, light) = TOKENS
+        .iter()
+        .find(|(n, ..)| *n == name)
+        .unwrap_or_else(|| panic!("no colour token {name}"));
+    let v = match theme {
+        Theme::Dark => dark,
+        Theme::Light => light,
+    };
+    Color::from_rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255)
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    background: Color,
+    panel: Color,
+    raised: Color,
+    border: Color,
+    fg: Color,
+    muted: Color,
+    dim: Color,
+    accent: Color,
+    ok: Color,
+    warn: Color,
+    danger: Color,
+    phase_p: Color,
+    phase_s: Color,
+    phase_p_pred: Color,
+    phase_s_pred: Color,
+    trace: Color,
+    grid: Color,
+    axis: Color,
+    sea: Color,
+    land: Color,
+    coast: Color,
+    town: Color,
+    halo: Color,
+    map_text: Color,
+}
+
+impl Palette {
+    fn new(theme: Theme) -> Self {
+        let t = |name: &str| token(theme, name);
+        Self {
+            background: t("--background"),
+            panel: t("--panel"),
+            raised: t("--raised"),
+            border: t("--border"),
+            fg: t("--foreground"),
+            muted: t("--muted-foreground"),
+            dim: t("--dim"),
+            accent: t("--accent"),
+            ok: t("--ok"),
+            warn: t("--warn"),
+            danger: t("--danger"),
+            phase_p: t("--phase-p"),
+            phase_s: t("--phase-s"),
+            phase_p_pred: t("--phase-p-pred"),
+            phase_s_pred: t("--phase-s-pred"),
+            trace: t("--trace"),
+            grid: t("--chart-grid"),
+            axis: t("--chart-axis"),
+            sea: t("map.background"),
+            land: t("map.fill"),
+            coast: t("map.outline"),
+            town: t("map.townOutline"),
+            halo: t("map.halo"),
+            map_text: t("map.text"),
+        }
+    }
+
+    /// The beachball as `event/Beachball.tsx` draws it.
+    fn beachball(&self) -> BeachballColors {
+        BeachballColors {
+            compression: alpha(self.accent, 0.85),
+            dilatation: self.background,
+            planes: alpha(self.fg, 0.80),
+            rim: alpha(self.fg, 0.75),
+        }
+    }
+}
+
+/// `c` at `a` opacity.
+fn alpha(c: Color, a: f32) -> Color {
+    let mut out = c;
+    out.set_alpha(a.clamp(0.0, 1.0));
+    out
+}
+
+// =============================================================================
+// Input
+// =============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,9 +399,15 @@ pub struct StationPinInput {
     pub code: String,
     pub lat: f64,
     pub lon: f64,
+    /// The station has an arrival the location used.
     pub used: bool,
-    /// Mean absolute or signed residual in seconds for coloring (None if unused).
+    /// The station's used residual of largest magnitude, signed, in seconds
+    /// (`None`: not used, or no finite residual).
     pub residual_s: Option<f64>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,8 +418,12 @@ pub struct ArrivalRowInput {
     pub time_str: String,
     pub distance_km: f64,
     pub azimuth_deg: f64,
-    pub residual_s: f64,
+    /// Observed minus theoretical, seconds (`None`: unknown).
+    pub residual_s: Option<f64>,
     pub weight: f64,
+    /// The location used this arrival.
+    #[serde(default = "yes")]
+    pub used: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,23 +476,39 @@ pub struct WaveformStripInput {
     pub start_rel_s: f64,
     /// Window duration (seconds).
     pub duration_s: f64,
-    /// Normalized vertical-component samples in `[-1.0, 1.0]`.
+    /// Samples normalised to `[-1.0, 1.0]` by [`Self::peak_amplitude`].
     pub samples: Vec<f32>,
     /// P pick time relative to origin time (seconds), if available.
     pub p_rel_s: Option<f64>,
     /// S pick time relative to origin time (seconds), if available.
     pub s_rel_s: Option<f64>,
+    /// Theoretical P time relative to origin time (seconds), if known.
+    #[serde(default)]
+    pub p_pred_rel_s: Option<f64>,
+    /// Theoretical S time relative to origin time (seconds), if known.
+    #[serde(default)]
+    pub s_pred_rel_s: Option<f64>,
+    /// The plotted trace's peak |amplitude| in [`Self::amplitude_unit`]:
+    /// the value `±1.0` stands for.
+    #[serde(default)]
+    pub peak_amplitude: Option<f64>,
+    /// `counts`, or a physical unit when the input carries one.
+    #[serde(default)]
+    pub amplitude_unit: String,
+    /// The band-pass applied before plotting, `[low, high]` Hz.
+    #[serde(default)]
+    pub bandpass_hz: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocationReportInput {
-    /// Source badge label, e.g. `"自動定位"` or `"手動定位"`.
+    /// Source badge label, e.g. `"自動定位"` or `"手動撿拾"`.
     pub source_label: String,
     /// Optional revision badge, e.g. `"更正報 #2"`.
     pub revision_label: Option<String>,
     /// Optional place override (used if outside embedded Taiwan basemap polygons).
     pub place_override: Option<String>,
-    /// Origin time formatted for display, e.g. `"2026-12-13 17:39:06.87 UTC+8"`.
+    /// Origin time formatted for display, e.g. `"2026-12-13 17:39:06.87 (UTC+8)"`.
     pub origin_time_str: String,
     pub lat: f64,
     pub lon: f64,
@@ -149,7 +527,17 @@ pub struct LocationReportInput {
     pub used_stations: usize,
     /// Quality grade letter (`"A"`, `"B"`, `"C"`, `"D"`).
     pub quality: String,
+    /// The fit (RMS, errors) part of the grade.
+    #[serde(default)]
+    pub quality_fit: String,
+    /// The station-geometry (GAP, DMIN) part of the grade.
+    #[serde(default)]
+    pub quality_geometry: String,
     pub model_name: String,
+    /// The model's scope in the travel-time catalogue: `global`, `regional`,
+    /// `generic`, or empty when unknown.
+    #[serde(default)]
+    pub model_scope: String,
     pub preferred_mag_label: Option<String>,
     pub preferred_mag_value: Option<f64>,
     pub preferred_mag_err: Option<f64>,
@@ -165,127 +553,10 @@ pub struct LocationReportInput {
     pub app_version: String,
 }
 
-#[derive(Clone, Copy)]
-struct Palette {
-    sea: Color,
-    land: Color,
-    town_border: Color,
-    county_border: Color,
-    county_stroke_w: f32,
-    graticule: Color,
-    raypath: Color,
-    card: Color,
-    card_edge: Color,
-    surface: Color,
-    surface_edge: Color,
-    title: Color,
-    body: Color,
-    value: Color,
-    label: Color,
-    divider: Color,
-    pill_bg: Color,
-    halo: Color,
-    wave_bg: Color,
-    wave_line: Color,
-    wave_zero: Color,
-    accent: Color,
-    epicenter: Color,
-    epicenter_outline: Color,
-    p_color: Color,
-    s_color: Color,
-    res_good: Color,
-    res_mid: Color,
-    res_bad: Color,
-    unused_sta: Color,
-    beach_comp: Color,
-    beach_dilat: Color,
-    beach_stroke: Color,
-    shadow_alpha: f32,
-}
-
-fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
-    Color::from_rgba8(r, g, b, a)
-}
-
-fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::from_rgba8(r, g, b, 255)
-}
-
-fn palette(theme: Theme) -> Palette {
-    match theme {
-        Theme::Dark => Palette {
-            sea: rgb(0x20, 0x21, 0x27),
-            land: rgb(0x40, 0x41, 0x47),
-            town_border: rgb(0x55, 0x57, 0x5D),
-            county_border: rgb(0xA9, 0xB4, 0xBC),
-            county_stroke_w: 1.25,
-            graticule: rgba(0xFF, 0xFF, 0xFF, 22),
-            raypath: rgba(0x60, 0xA5, 0xFA, 90),
-            card: rgb(0x25, 0x27, 0x2E),
-            card_edge: rgba(0xFF, 0xFF, 0xFF, 24),
-            surface: rgb(0x2E, 0x31, 0x3A),
-            surface_edge: rgba(0xFF, 0xFF, 0xFF, 18),
-            title: rgb(0xF4, 0xF5, 0xF7),
-            body: rgb(0xCE, 0xD2, 0xD9),
-            value: rgb(0xFF, 0xFF, 0xFF),
-            label: rgb(0x96, 0x9C, 0xA6),
-            divider: rgb(0x3F, 0x43, 0x4E),
-            pill_bg: rgba(0x1E, 0x20, 0x26, 222),
-            halo: rgba(0x1B, 0x1C, 0x21, 235),
-            wave_bg: rgb(0x1D, 0x1F, 0x25),
-            wave_line: rgb(0xD8, 0xE2, 0xEE),
-            wave_zero: rgba(0xFF, 0xFF, 0xFF, 24),
-            accent: rgb(0xF5, 0x9E, 0x0B),
-            epicenter: rgb(0xEF, 0x44, 0x44),
-            epicenter_outline: rgb(0xFF, 0xFF, 0xFF),
-            p_color: rgb(0xF8, 0x71, 0x71),
-            s_color: rgb(0x34, 0xD3, 0x99),
-            res_good: rgb(0x22, 0xC5, 0x5E),
-            res_mid: rgb(0xF5, 0x9E, 0x0B),
-            res_bad: rgb(0xEF, 0x44, 0x44),
-            unused_sta: rgb(0x7B, 0x82, 0x90),
-            beach_comp: rgb(0xF5, 0x9E, 0x0B),
-            beach_dilat: rgb(0x22, 0x24, 0x2B),
-            beach_stroke: rgb(0xE5, 0xE7, 0xEB),
-            shadow_alpha: 0.34,
-        },
-        Theme::Light => Palette {
-            sea: rgb(0xE0, 0xE0, 0xE0),
-            land: rgb(0xAD, 0xAD, 0xAD),
-            town_border: rgb(0x9C, 0x9C, 0x9C),
-            county_border: rgb(0x75, 0x75, 0x75),
-            county_stroke_w: 1.55,
-            graticule: rgba(0x00, 0x00, 0x00, 22),
-            raypath: rgba(0x25, 0x63, 0xEB, 92),
-            card: rgb(0xFC, 0xFC, 0xFC),
-            card_edge: rgba(0x00, 0x00, 0x00, 18),
-            surface: rgb(0xF3, 0xF5, 0xF6),
-            surface_edge: rgba(0x00, 0x00, 0x00, 15),
-            title: rgb(0x16, 0x1D, 0x1D),
-            body: rgb(0x3B, 0x46, 0x47),
-            value: rgb(0x14, 0x26, 0x28),
-            label: rgb(0x5E, 0x70, 0x73),
-            divider: rgb(0xD2, 0xDA, 0xDC),
-            pill_bg: rgba(0xFC, 0xFC, 0xFC, 232),
-            halo: rgba(0xFC, 0xFC, 0xFC, 240),
-            wave_bg: rgb(0xF6, 0xF8, 0xF9),
-            wave_line: rgb(0x1E, 0x29, 0x3B),
-            wave_zero: rgba(0x00, 0x00, 0x00, 22),
-            accent: rgb(0xD9, 0x77, 0x06),
-            epicenter: rgb(0xE5, 0x39, 0x35),
-            epicenter_outline: rgb(0xFF, 0xFF, 0xFF),
-            p_color: rgb(0xDC, 0x26, 0x26),
-            s_color: rgb(0x05, 0x96, 0x69),
-            res_good: rgb(0x16, 0xA3, 0x4A),
-            res_mid: rgb(0xD9, 0x77, 0x06),
-            res_bad: rgb(0xDC, 0x26, 0x26),
-            unused_sta: rgb(0x64, 0x74, 0x8B),
-            beach_comp: rgb(0x1E, 0x29, 0x3B),
-            beach_dilat: rgb(0xFF, 0xFF, 0xFF),
-            beach_stroke: rgb(0x1E, 0x29, 0x3B),
-            shadow_alpha: 0.14,
-        },
-    }
+/// Drawing context: the palette and the fonts.
+struct Ctx<'a> {
+    pal: &'a Palette,
+    fonts: &'a Fonts,
 }
 
 /// Renders a 1920×1080 PNG report image completely headlessly in pure Rust.
@@ -295,22 +566,28 @@ pub fn render_location_report(
     fonts: &Fonts,
 ) -> Result<Vec<u8>, String> {
     let basemap = Basemap::embedded()?;
-    let pal = palette(theme);
+    let pal = Palette::new(theme);
+    let cx = Ctx { pal: &pal, fonts };
     let mut pixmap =
         Pixmap::new(WIDTH, HEIGHT).ok_or_else(|| "failed to allocate pixmap".to_string())?;
     pixmap.fill(pal.sea);
 
-    // 1. Left-side map canvas (drawn across the full background so the right card floats over it).
+    // 1. Map.
     let view = MapViewport::fit(input);
     draw_basemap(&mut pixmap, basemap, &view, &pal);
-    draw_graticule(&mut pixmap, &view, &pal, fonts);
-    draw_map_overlays(&mut pixmap, input, &view, &pal, fonts);
-    draw_scale_bar(&mut pixmap, &view, &pal, fonts);
-    draw_map_legend(&mut pixmap, &pal, fonts);
+    let graticule = plan_graticule(&view, fonts);
+    draw_graticule_lines(&mut pixmap, &graticule, &pal);
+    let plan = plan_map(input, &view, fonts, &graticule.reserved());
+    draw_map_marks(&mut pixmap, &cx, &plan);
+    draw_graticule_labels(&mut pixmap, &cx, &graticule);
 
-    // 2. Right-side floating rounded report card.
-    draw_card_container(&mut pixmap, &pal);
-    draw_card_content(&mut pixmap, input, basemap, &pal, fonts);
+    // 2. Panel and legend band, over whatever of the map lies beneath.
+    fill_rect(&mut pixmap, PANEL_X, 0.0, W - PANEL_X, H, pal.panel);
+    fill_rect(&mut pixmap, 0.0, MAP_H, MAP_W, H - MAP_H, pal.panel);
+    draw_vline(&mut pixmap, PANEL_X + 0.5, 0.0, H, pal.border, 1.0);
+    draw_hline(&mut pixmap, 0.0, MAP_W, MAP_H + 0.5, pal.border, 1.0);
+    draw_legend_band(&mut pixmap, &cx, &legend_entries(&plan), &view);
+    draw_panel(&mut pixmap, &cx, input, basemap);
 
     pixmap
         .encode_png()
@@ -318,7 +595,7 @@ pub fn render_location_report(
 }
 
 // =============================================================================
-// Map Viewport & Basemap Rendering
+// Map viewport & basemap
 // =============================================================================
 
 struct MapViewport {
@@ -369,26 +646,26 @@ impl MapViewport {
             }
         }
 
-        // Keep epicenter comfortably framed near center while showing all used stations.
+        // Keep the epicentre comfortably framed while showing all used stations.
         let half_x = (max_x - ex).abs().max((ex - min_x).abs());
         let half_y = (max_y - ey).abs().max((ey - min_y).abs());
         let span_x = (max_x - min_x).max(half_x * 1.45);
         let span_y = (max_y - min_y).max(half_y * 1.45);
 
-        // Minimum framing span ~2.2° latitude so Taiwan counties/coastlines keep clean margin.
-        let (_, y_n) = lonlat_to_world(input.lon, (input.lat + 1.1).min(82.0));
-        let (_, y_s) = lonlat_to_world(input.lon, (input.lat - 1.1).max(-82.0));
+        // Minimum framing span ~1.6° latitude so coastlines keep a clean margin.
+        let (_, y_n) = lonlat_to_world(input.lon, (input.lat + 0.8).min(82.0));
+        let (_, y_s) = lonlat_to_world(input.lon, (input.lat - 0.8).max(-82.0));
         let min_span = (y_s - y_n).abs();
 
-        let padded_w = (span_x.max(min_span) * 1.52).max(min_span);
-        let padded_h = (span_y.max(min_span) * 1.48).max(min_span);
+        let padded_w = (span_x.max(min_span) * 1.30).max(min_span);
+        let padded_h = (span_y.max(min_span) * 1.30).max(min_span);
 
-        let avail_w = f64::from(MAP_W) - 110.0;
-        let avail_h = f64::from(HEIGHT) - 150.0;
+        let avail_w = f64::from(MAP_W) - 120.0;
+        let avail_h = f64::from(MAP_H) - 120.0;
         let scale = (avail_w / padded_w).min(avail_h / padded_h);
 
-        // Blend bounding-box midpoint with epicenter (60% bbox midpoint, 40% epicenter)
-        // so the epicenter stays prominent while stations remain inside the map window.
+        // Blend the bounding-box midpoint with the epicentre so it stays
+        // prominent while the stations remain inside the map.
         let mid_x = (min_x + max_x) * 0.5;
         let mid_y = (min_y + max_y) * 0.5;
         let cx_w = mid_x * 0.65 + ex * 0.35;
@@ -400,7 +677,7 @@ impl MapViewport {
             cy_w,
             scale,
             center_px: MAP_W * 0.5,
-            center_py: (HEIGHT as f32) * 0.49,
+            center_py: MAP_H * 0.5,
             center_lat,
         }
     }
@@ -430,12 +707,9 @@ impl MapViewport {
 }
 
 fn draw_basemap(pixmap: &mut Pixmap, map: &Basemap, view: &MapViewport, pal: &Palette) {
-    // 1. Land fill (`map.land` holds East Asia outside Taiwan; `map.counties` + `map.towns`
-    // hold Taiwan's landmasses). Fill all three with `pal.land` so Taiwan contrasts sharply
-    // against the sea.
-    let mut land_paint = Paint::default();
-    land_paint.set_color(pal.land);
-    land_paint.anti_alias = true;
+    // Land: `map.land` holds East Asia outside Taiwan; `map.counties` and
+    // `map.towns` hold Taiwan.
+    let land_paint = paint(pal.land);
     for rings in [&map.land, &map.counties, &map.towns] {
         if let Some(path) = build_fill_path(rings, view) {
             pixmap.fill_path(
@@ -447,74 +721,35 @@ fn draw_basemap(pixmap: &mut Pixmap, map: &Basemap, view: &MapViewport, pal: &Pa
             );
         }
     }
-
-    // 1b. Subtle coastline outline on global/East Asia land polygons.
-    if let Some(path) = build_border_path(&map.land, view) {
-        let mut paint = Paint::default();
-        paint.set_color(pal.county_border);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 0.9,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-
-    // 2. Town boundaries (skipping tile clip seams)
-    if let Some(path) = build_border_path(&map.towns, view) {
-        let mut paint = Paint::default();
-        paint.set_color(pal.town_border);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 0.75,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-
-    // 3. County boundaries (skipping tile clip seams)
-    if let Some(path) = build_border_path(&map.counties, view) {
-        let mut paint = Paint::default();
-        paint.set_color(pal.county_border);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: pal.county_stroke_w,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    let round = |width: f32| Stroke {
+        width,
+        line_join: LineJoin::Round,
+        line_cap: LineCap::Round,
+        ..Stroke::default()
+    };
+    // Coastline of the land outside Taiwan, town and county boundaries
+    // (skipping tile clip seams), as the app's map draws them.
+    for (rings, color, width) in [
+        (&map.land, pal.coast, 0.9),
+        (&map.towns, pal.town, 0.75),
+        (&map.counties, pal.coast, 1.25),
+    ] {
+        if let Some(path) = build_border_path(rings, view) {
+            pixmap.stroke_path(
+                &path,
+                &paint(color),
+                &round(width),
+                Transform::identity(),
+                None,
+            );
+        }
     }
 }
 
 fn build_fill_path(rings: &[Ring], view: &MapViewport) -> Option<Path> {
     let mut pb = PathBuilder::new();
-    let max_x = WIDTH as f32 + 64.0;
-    let max_y = HEIGHT as f32 + 64.0;
     for ring in rings {
-        if ring.len() < 3 {
-            continue;
-        }
-        let mut any_visible = false;
-        let mut r_min_x = f32::INFINITY;
-        let mut r_max_x = f32::NEG_INFINITY;
-        let mut r_min_y = f32::INFINITY;
-        let mut r_max_y = f32::NEG_INFINITY;
-        for pt in ring {
-            let (px, py) = view.world_to_px(f64::from(pt[0]), f64::from(pt[1]));
-            r_min_x = r_min_x.min(px);
-            r_max_x = r_max_x.max(px);
-            r_min_y = r_min_y.min(py);
-            r_max_y = r_max_y.max(py);
-        }
-        if r_max_x >= -64.0 && r_min_x <= max_x && r_max_y >= -64.0 && r_min_y <= max_y {
-            any_visible = true;
-        }
-        if !any_visible {
+        if ring.len() < 3 || !ring_visible(ring, view) {
             continue;
         }
         for (i, pt) in ring.iter().enumerate() {
@@ -532,25 +767,9 @@ fn build_fill_path(rings: &[Ring], view: &MapViewport) -> Option<Path> {
 
 fn build_border_path(rings: &[Ring], view: &MapViewport) -> Option<Path> {
     let mut pb = PathBuilder::new();
-    let max_x = WIDTH as f32 + 64.0;
-    let max_y = HEIGHT as f32 + 64.0;
     for ring in rings {
         let n = ring.len();
-        if n < 2 {
-            continue;
-        }
-        let mut r_min_x = f32::INFINITY;
-        let mut r_max_x = f32::NEG_INFINITY;
-        let mut r_min_y = f32::INFINITY;
-        let mut r_max_y = f32::NEG_INFINITY;
-        for pt in ring {
-            let (px, py) = view.world_to_px(f64::from(pt[0]), f64::from(pt[1]));
-            r_min_x = r_min_x.min(px);
-            r_max_x = r_max_x.max(px);
-            r_min_y = r_min_y.min(py);
-            r_max_y = r_max_y.max(py);
-        }
-        if r_max_x < -64.0 || r_min_x > max_x || r_max_y < -64.0 || r_min_y > max_y {
+        if n < 2 || !ring_visible(ring, view) {
             continue;
         }
         for i in 0..n {
@@ -568,589 +787,850 @@ fn build_border_path(rings: &[Ring], view: &MapViewport) -> Option<Path> {
     pb.finish()
 }
 
-fn draw_graticule(pixmap: &mut Pixmap, view: &MapViewport, pal: &Palette, fonts: &Fonts) {
-    let (lon_min, lat_max) = view.px_to_lonlat(0.0, 0.0);
-    let (lon_max, lat_min) = view.px_to_lonlat(MAP_W, HEIGHT as f32);
-    let lat_span = (lat_max - lat_min).abs();
-    let step = if lat_span <= 1.8 {
-        0.5
-    } else if lat_span <= 5.5 {
-        1.0
-    } else if lat_span <= 12.0 {
-        2.0
-    } else {
-        5.0
-    };
+/// Whether any of `ring`'s bounding box lies on the map (with a margin).
+fn ring_visible(ring: &Ring, view: &MapViewport) -> bool {
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for pt in ring {
+        let (px, py) = view.world_to_px(f64::from(pt[0]), f64::from(pt[1]));
+        x0 = x0.min(px);
+        x1 = x1.max(px);
+        y0 = y0.min(py);
+        y1 = y1.max(py);
+    }
+    x1 >= -64.0 && x0 <= MAP_W + 64.0 && y1 >= -64.0 && y0 <= MAP_H + 64.0
+}
 
-    let mut pb = PathBuilder::new();
-    let mut lon = (lon_min / step).floor() * step;
-    while lon <= lon_max + step {
-        let (x, _) = view.lonlat_to_px(lon, view.center_lat);
-        if x > 18.0 && x < MAP_W - 18.0 {
-            pb.move_to(x, 0.0);
-            pb.line_to(x, HEIGHT as f32);
-        }
-        lon += step;
-    }
-    let mut lat = (lat_min / step).floor() * step;
-    while lat <= lat_max + step {
-        let (_, y) = view.lonlat_to_px(121.0, lat);
-        if y > 18.0 && y < HEIGHT as f32 - 18.0 {
-            pb.move_to(0.0, y);
-            pb.line_to(MAP_W, y);
-        }
-        lat += step;
-    }
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(pal.graticule);
-        let stroke = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
+// =============================================================================
+// Graticule
+// =============================================================================
 
-    let lbl_style = Style::new(13.0, pal.label);
-    let mut lon = (lon_min / step).floor() * step;
-    while lon <= lon_max + step {
-        let (x, _) = view.lonlat_to_px(lon, view.center_lat);
-        if x > 56.0 && x < MAP_W - 56.0 {
-            let txt = format_lon_short(lon, step);
-            fonts.draw_halo(
-                pixmap,
-                &txt,
-                x,
-                24.0,
-                Align::Center,
-                &lbl_style,
-                pal.halo,
-                3.0,
-            );
-        }
-        lon += step;
-    }
-    let mut lat = (lat_min / step).floor() * step;
-    while lat <= lat_max + step {
-        let (_, y) = view.lonlat_to_px(121.0, lat);
-        if y > 48.0 && y < HEIGHT as f32 - 96.0 {
-            let txt = format_lat_short(lat, step);
-            fonts.draw_halo(
-                pixmap,
-                &txt,
-                14.0,
-                y + 4.0,
-                Align::Left,
-                &lbl_style,
-                pal.halo,
-                3.0,
-            );
-        }
-        lat += step;
+struct GraticuleLabel {
+    text: String,
+    x: f32,
+    baseline: f32,
+    align: Align,
+    rect: [f32; 4],
+}
+
+struct Graticule {
+    /// Pixel x of each meridian drawn.
+    meridians: Vec<f32>,
+    /// Pixel y of each parallel drawn.
+    parallels: Vec<f32>,
+    labels: Vec<GraticuleLabel>,
+}
+
+impl Graticule {
+    /// The label boxes station labels must keep clear of.
+    fn reserved(&self) -> Vec<[f32; 4]> {
+        self.labels.iter().map(|l| l.rect).collect()
     }
 }
 
-fn draw_map_overlays(
-    pixmap: &mut Pixmap,
+const GRATICULE_LABEL_PX: f32 = 13.0;
+
+/// The graticule step in degrees for a map spanning `lat_span` degrees:
+/// the finest of 0.1 … 10 that draws at most 8 parallels.
+fn graticule_step(lat_span: f64) -> f64 {
+    [0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .find(|step| lat_span / step <= 8.0)
+        .unwrap_or(10.0)
+}
+
+/// `24°N`, `121.5°E`, `23.25°N`: as many decimals as `step` needs.
+fn degree_label(v: f64, step: f64, pos: char, neg: char) -> String {
+    let decimals = if step >= 1.0 {
+        0
+    } else if (step * 10.0).fract().abs() < 1e-9 {
+        1
+    } else {
+        2
+    };
+    let hemi = if v >= 0.0 { pos } else { neg };
+    format!("{:.*}°{hemi}", decimals, v.abs())
+}
+
+/// Meridians, parallels and their degree labels: longitudes along the top
+/// edge, latitudes along the left edge.
+fn plan_graticule(view: &MapViewport, fonts: &Fonts) -> Graticule {
+    let (lon_min, lat_max) = view.px_to_lonlat(0.0, 0.0);
+    let (lon_max, lat_min) = view.px_to_lonlat(MAP_W, MAP_H);
+    let step = graticule_step((lat_max - lat_min).abs());
+    let style = Style::new(GRATICULE_LABEL_PX, Color::BLACK);
+    let mut out = Graticule {
+        meridians: Vec::new(),
+        parallels: Vec::new(),
+        labels: Vec::new(),
+    };
+    let first = |v: f64| (v / step).ceil() as i64;
+    let last = |v: f64| (v / step).floor() as i64;
+    for k in first(lon_min)..=last(lon_max) {
+        let lon = k as f64 * step;
+        let (x, _) = view.lonlat_to_px(lon, view.center_lat);
+        if !(4.0..=MAP_W - 4.0).contains(&x) {
+            continue;
+        }
+        out.meridians.push(x);
+        if (70.0..=MAP_W - 40.0).contains(&x) {
+            let text = degree_label(lon, step, 'E', 'W');
+            let w = fonts.measure(&text, &style);
+            out.labels.push(GraticuleLabel {
+                rect: [x - w * 0.5 - 3.0, 8.0, x + w * 0.5 + 3.0, 28.0],
+                text,
+                x,
+                baseline: 23.0,
+                align: Align::Center,
+            });
+        }
+    }
+    for k in first(lat_min)..=last(lat_max) {
+        let lat = k as f64 * step;
+        let (_, y) = view.lonlat_to_px(0.0, lat);
+        if !(4.0..=MAP_H - 4.0).contains(&y) {
+            continue;
+        }
+        out.parallels.push(y);
+        if (44.0..=MAP_H - 24.0).contains(&y) {
+            let text = degree_label(lat, step, 'N', 'S');
+            let w = fonts.measure(&text, &style);
+            out.labels.push(GraticuleLabel {
+                rect: [8.0, y - 17.0, 14.0 + w + 3.0, y - 1.0],
+                text,
+                x: 12.0,
+                baseline: y - 5.0,
+                align: Align::Left,
+            });
+        }
+    }
+    out
+}
+
+fn draw_graticule_lines(pixmap: &mut Pixmap, g: &Graticule, pal: &Palette) {
+    let mut pb = PathBuilder::new();
+    for &x in &g.meridians {
+        pb.move_to(x, 0.0);
+        pb.line_to(x, MAP_H);
+    }
+    for &y in &g.parallels {
+        pb.move_to(0.0, y);
+        pb.line_to(MAP_W, y);
+    }
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &paint(alpha(pal.fg, 0.14)),
+            &Stroke {
+                width: 1.0,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn draw_graticule_labels(pixmap: &mut Pixmap, cx: &Ctx, g: &Graticule) {
+    let style = Style::new(GRATICULE_LABEL_PX, cx.pal.map_text);
+    for l in &g.labels {
+        cx.fonts.draw_halo(
+            pixmap,
+            &l.text,
+            l.x,
+            l.baseline,
+            l.align,
+            &style,
+            cx.pal.halo,
+            3.0,
+        );
+    }
+}
+
+// =============================================================================
+// Map marks: plan (testable) then draw
+// =============================================================================
+
+/// Every class of mark the map can draw; the legend names each one drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Mark {
+    Epicentre,
+    ErrorCircle,
+    Raypath,
+    ResidualOk,
+    ResidualWarn,
+    ResidualDanger,
+    /// Not used by the location, or no finite residual: hollow `--dim`.
+    NotUsed,
+}
+
+/// The mark of a station: by its largest |residual| when it was used and
+/// has one, else [`Mark::NotUsed`] (never a "good" mark).
+fn residual_mark(used: bool, residual_s: Option<f64>) -> Mark {
+    match residual_s {
+        Some(r) if used && r.is_finite() => {
+            let a = r.abs();
+            if a <= RESIDUAL_OK_MAX_S {
+                Mark::ResidualOk
+            } else if a <= RESIDUAL_WARN_MAX_S {
+                Mark::ResidualWarn
+            } else {
+                Mark::ResidualDanger
+            }
+        }
+        _ => Mark::NotUsed,
+    }
+}
+
+/// How a station mark is drawn: status colour and size, or hollow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TriangleStyle {
+    /// `None`: hollow.
+    fill: Option<Color>,
+    stroke: Color,
+    radius: f32,
+}
+
+/// The station triangle of `mark`: a status colour and a size that grows
+/// with the residual (the second channel); hollow `--dim` for a station not
+/// used.
+fn triangle_style(mark: Mark, pal: &Palette) -> TriangleStyle {
+    let radius = triangle_radius(mark);
+    let filled = |color: Color| TriangleStyle {
+        fill: Some(color),
+        stroke: pal.panel,
+        radius,
+    };
+    match mark {
+        Mark::ResidualOk => filled(pal.ok),
+        Mark::ResidualWarn => filled(pal.warn),
+        Mark::ResidualDanger => filled(pal.danger),
+        _ => TriangleStyle {
+            fill: None,
+            stroke: pal.dim,
+            radius,
+        },
+    }
+}
+
+/// A station triangle's size: it grows with the residual class.
+fn triangle_radius(mark: Mark) -> f32 {
+    match mark {
+        Mark::ResidualOk => 7.0,
+        Mark::ResidualWarn => 9.5,
+        Mark::ResidualDanger => 12.0,
+        _ => 6.0,
+    }
+}
+
+/// How severe a station's mark is, for label priority.
+fn severity(mark: Mark) -> u8 {
+    match mark {
+        Mark::ResidualDanger => 3,
+        Mark::ResidualWarn => 2,
+        Mark::ResidualOk => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MapLabel {
+    /// Left edge.
+    x: f32,
+    baseline: f32,
+    code: String,
+    /// `+0.32 s`, when it fits.
+    residual: Option<String>,
+    /// The box kept clear of other labels.
+    #[cfg_attr(not(test), allow(dead_code))]
+    rect: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+struct StationMark {
+    x: f32,
+    y: f32,
+    mark: Mark,
+    label: Option<MapLabel>,
+}
+
+struct MapPlan {
+    epicentre: (f32, f32),
+    /// The ERH circle's radius in pixels and its value in km, when drawn.
+    error_circle: Option<(f32, f64)>,
+    /// Station ends of the epicentre–station lines.
+    rays: Vec<(f32, f32)>,
+    /// In draw order: not used first, then by severity.
+    stations: Vec<StationMark>,
+}
+
+impl MapPlan {
+    /// Every mark class this plan draws.
+    fn drawn(&self) -> BTreeSet<Mark> {
+        let mut out = BTreeSet::from([Mark::Epicentre]);
+        if self.error_circle.is_some() {
+            out.insert(Mark::ErrorCircle);
+        }
+        if !self.rays.is_empty() {
+            out.insert(Mark::Raypath);
+        }
+        out.extend(self.stations.iter().map(|s| s.mark));
+        out
+    }
+}
+
+const STATION_LABEL_PX: f32 = 14.0;
+const RESIDUAL_LABEL_PX: f32 = 12.5;
+
+/// `+0.32 s`, `−0.18 s`.
+fn residual_label(r: f64) -> String {
+    format!("{} {}", signed(r, 2), words::SECONDS)
+}
+
+fn plan_map(
     input: &LocationReportInput,
     view: &MapViewport,
-    pal: &Palette,
     fonts: &Fonts,
-) {
+    reserved: &[[f32; 4]],
+) -> MapPlan {
     let (ex, ey) = view.lonlat_to_px(input.lon, input.lat);
+    let error_circle = input
+        .erh_km
+        .filter(|km| km.is_finite() && *km > 0.0)
+        .map(|km| (view.km_to_px(km, input.lat), km))
+        .filter(|(r, _)| (3.0..=MAP_H).contains(r));
+    let on_map =
+        |x: f32, y: f32| (8.0..=MAP_W - 8.0).contains(&x) && (8.0..=MAP_H - 8.0).contains(&y);
+    let near_map = |x: f32, y: f32| {
+        (-200.0..=MAP_W + 200.0).contains(&x) && (-200.0..=MAP_H + 200.0).contains(&y)
+    };
 
-    // 1. Raypaths from epicenter to used stations.
-    let mut ray_pb = PathBuilder::new();
-    for sta in &input.stations {
-        if !sta.used {
-            continue;
+    let mut rays = Vec::new();
+    // (mark, input index)
+    let mut stations: Vec<(StationMark, usize)> = Vec::new();
+    for (i, sta) in input.stations.iter().enumerate() {
+        let (x, y) = view.lonlat_to_px(sta.lon, sta.lat);
+        let mark = residual_mark(sta.used, sta.residual_s);
+        if mark != Mark::NotUsed && near_map(x, y) {
+            rays.push((x, y));
         }
-        let (sx, sy) = view.lonlat_to_px(sta.lon, sta.lat);
-        if !(-200.0..=MAP_W + 200.0).contains(&sx)
-            || !(-200.0..=HEIGHT as f32 + 200.0).contains(&sy)
-        {
-            continue;
+        if on_map(x, y) {
+            stations.push((
+                StationMark {
+                    x,
+                    y,
+                    mark,
+                    label: None,
+                },
+                i,
+            ));
         }
-        ray_pb.move_to(ex, ey);
-        ray_pb.line_to(sx, sy);
     }
-    if let Some(path) = ray_pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(pal.raypath);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.5,
-            dash: StrokeDash::new(vec![6.0, 5.0], 0.0),
-            ..Stroke::default()
+
+    // Labels: used stations, worst residual first, then nearest; each tries
+    // its code with its residual, then its code alone, at eight positions.
+    let mut boxes: Vec<[f32; 4]> = reserved.to_vec();
+    boxes.push([ex - 18.0, ey - 18.0, ex + 18.0, ey + 18.0]);
+    for (s, _) in &stations {
+        if s.mark != Mark::NotUsed {
+            let r = triangle_radius(s.mark) + 2.0;
+            boxes.push([s.x - r, s.y - r, s.x + r, s.y + r]);
+        }
+    }
+    let mut order: Vec<usize> = (0..stations.len())
+        .filter(|&k| stations[k].0.mark != Mark::NotUsed)
+        .collect();
+    let dist = |k: usize| {
+        let sta = &input.stations[stations[k].1];
+        haversine_km(input.lat, input.lon, sta.lat, sta.lon)
+    };
+    order.sort_by(|&a, &b| {
+        severity(stations[b].0.mark)
+            .cmp(&severity(stations[a].0.mark))
+            .then(dist(a).total_cmp(&dist(b)))
+    });
+    let code_style = Style::new(STATION_LABEL_PX, Color::BLACK);
+    let res_style = Style::new(RESIDUAL_LABEL_PX, Color::BLACK);
+    for k in order {
+        let (s, idx) = &stations[k];
+        let sta = &input.stations[*idx];
+        let r = triangle_radius(s.mark);
+        let code_w = fonts.measure(&sta.code, &code_style);
+        let residual = sta.residual_s.filter(|v| v.is_finite()).map(residual_label);
+        let texts: Vec<Option<String>> = match residual {
+            Some(res) => vec![Some(res), None],
+            None => vec![None],
         };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        let mut placed = None;
+        'texts: for res in texts {
+            let w = code_w
+                + res
+                    .as_ref()
+                    .map_or(0.0, |t| 5.0 + fonts.measure(t, &res_style));
+            let g = r + 5.0;
+            let candidates = [
+                (s.x + g, s.y + 5.0, Align::Left),
+                (s.x - g, s.y + 5.0, Align::Right),
+                (s.x, s.y - r - 7.0, Align::Center),
+                (s.x, s.y + r + 18.0, Align::Center),
+                (s.x + g - 2.0, s.y - r - 3.0, Align::Left),
+                (s.x - g + 2.0, s.y - r - 3.0, Align::Right),
+                (s.x + g - 2.0, s.y + r + 15.0, Align::Left),
+                (s.x - g + 2.0, s.y + r + 15.0, Align::Right),
+            ];
+            for (lx, baseline, align) in candidates {
+                let left = match align {
+                    Align::Left => lx,
+                    Align::Center => lx - w * 0.5,
+                    Align::Right => lx - w,
+                };
+                let rect = [left - 2.0, baseline - 14.0, left + w + 2.0, baseline + 4.0];
+                if rect[0] < 6.0 || rect[2] > MAP_W - 6.0 || rect[1] < 6.0 || rect[3] > MAP_H - 6.0
+                {
+                    continue;
+                }
+                if boxes.iter().any(|b| rects_overlap(rect, *b)) {
+                    continue;
+                }
+                boxes.push(rect);
+                placed = Some(MapLabel {
+                    x: left,
+                    baseline,
+                    code: sta.code.clone(),
+                    residual: res.clone(),
+                    rect,
+                });
+                break 'texts;
+            }
+        }
+        stations[k].0.label = placed;
     }
 
-    // 2. ERH horizontal error circle around epicenter (if reasonable size on screen).
-    if let Some(erh_km) = input.erh_km
-        && erh_km.is_finite()
-        && erh_km >= 0.3
-    {
-        let r_px = view.km_to_px(erh_km, input.lat);
-        if (6.0..=260.0).contains(&r_px)
-            && let Some(circle) = PathBuilder::from_circle(ex, ey, r_px)
-        {
-            let mut fill_p = Paint::default();
-            fill_p.set_color(rgba(0xEF, 0x44, 0x44, 34));
-            fill_p.anti_alias = true;
+    let mut stations: Vec<StationMark> = stations.into_iter().map(|(s, _)| s).collect();
+    stations.sort_by_key(|s| severity(s.mark));
+    MapPlan {
+        epicentre: (ex, ey),
+        error_circle,
+        rays,
+        stations,
+    }
+}
+
+fn draw_map_marks(pixmap: &mut Pixmap, cx: &Ctx, plan: &MapPlan) {
+    let pal = cx.pal;
+    let (ex, ey) = plan.epicentre;
+
+    // 1. Epicentre–station lines.
+    let mut pb = PathBuilder::new();
+    for &(sx, sy) in &plan.rays {
+        pb.move_to(ex, ey);
+        pb.line_to(sx, sy);
+    }
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &paint(raypath_color(pal)),
+            &Stroke {
+                width: 1.0,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // 2. ERH circle, as the app's map draws the current event's (its
+    // outline again over the epicentre, below).
+    if let Some((r, _)) = plan.error_circle {
+        draw_error_circle(pixmap, ex, ey, r, pal, true);
+    }
+
+    // 3. Stations, worst on top.
+    for s in &plan.stations {
+        draw_triangle(pixmap, s.x, s.y, &triangle_style(s.mark, pal), pal);
+    }
+
+    // 4. Labels.
+    let code_style = Style::new(STATION_LABEL_PX, pal.map_text);
+    let res_style = Style::new(RESIDUAL_LABEL_PX, pal.map_text);
+    for label in plan.stations.iter().filter_map(|s| s.label.as_ref()) {
+        let w = cx.fonts.draw_halo(
+            pixmap,
+            &label.code,
+            label.x,
+            label.baseline,
+            Align::Left,
+            &code_style,
+            pal.halo,
+            3.5,
+        );
+        if let Some(res) = &label.residual {
+            cx.fonts.draw_halo(
+                pixmap,
+                res,
+                label.x + w + 5.0,
+                label.baseline,
+                Align::Left,
+                &res_style,
+                pal.halo,
+                3.5,
+            );
+        }
+    }
+
+    // 5. Epicentre, and a small error circle's outline over it.
+    draw_epicentre(pixmap, ex, ey, 12.0, pal);
+    if let Some((r, _)) = plan.error_circle.filter(|(r, _)| *r < 16.0) {
+        draw_error_circle(pixmap, ex, ey, r, pal, false);
+    }
+}
+
+fn raypath_color(pal: &Palette) -> Color {
+    alpha(pal.muted, 0.6)
+}
+
+fn draw_error_circle(pixmap: &mut Pixmap, x: f32, y: f32, r: f32, pal: &Palette, fill: bool) {
+    if let Some(circle) = PathBuilder::from_circle(x, y, r) {
+        if fill {
             pixmap.fill_path(
                 &circle,
-                &fill_p,
+                &paint(alpha(pal.accent, 0.14)),
                 FillRule::Winding,
                 Transform::identity(),
                 None,
             );
-
-            let mut stroke_p = Paint::default();
-            stroke_p.set_color(rgba(0xEF, 0x44, 0x44, 180));
-            stroke_p.anti_alias = true;
-            let stroke = Stroke {
-                width: 1.6,
-                dash: StrokeDash::new(vec![7.0, 5.0], 0.0),
+        }
+        pixmap.stroke_path(
+            &circle,
+            &paint(pal.accent),
+            &Stroke {
+                width: 1.5,
+                dash: StrokeDash::new(vec![4.0, 3.0], 0.0),
                 ..Stroke::default()
-            };
-            pixmap.stroke_path(&circle, &stroke_p, &stroke, Transform::identity(), None);
-        }
-    }
-
-    // 3. Unused reference stations (small muted triangles).
-    for sta in &input.stations {
-        if sta.used {
-            continue;
-        }
-        let (sx, sy) = view.lonlat_to_px(sta.lon, sta.lat);
-        if !(10.0..=MAP_W - 10.0).contains(&sx) || !(10.0..=HEIGHT as f32 - 10.0).contains(&sy) {
-            continue;
-        }
-        draw_triangle(pixmap, sx, sy, 5.2, pal.unused_sta, pal.halo, 1.2);
-    }
-
-    // 4. Used stations (larger residual-colored triangles + collision-avoided labels).
-    let mut placed_boxes: Vec<[f32; 4]> = vec![
-        // Reserve epicenter area and bottom map pills.
-        [ex - 26.0, ey - 26.0, ex + 26.0, ey + 26.0],
-        [16.0, HEIGHT as f32 - 110.0, 320.0, HEIGHT as f32 - 16.0],
-        [
-            560.0,
-            HEIGHT as f32 - 110.0,
-            MAP_W - 12.0,
-            HEIGHT as f32 - 16.0,
-        ],
-    ];
-    let sta_lbl_style = Style::new(14.5, pal.title);
-
-    // Draw used stations sorted by distance so nearest stations claim label slots first.
-    let mut used_indices: Vec<usize> = input
-        .stations
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.used)
-        .map(|(i, _)| i)
-        .collect();
-    used_indices.sort_by(|&a, &b| {
-        let da = haversine_km(
-            input.lat,
-            input.lon,
-            input.stations[a].lat,
-            input.stations[a].lon,
+            },
+            Transform::identity(),
+            None,
         );
-        let db = haversine_km(
-            input.lat,
-            input.lon,
-            input.stations[b].lat,
-            input.stations[b].lon,
-        );
-        da.total_cmp(&db)
-    });
-
-    for idx in used_indices {
-        let sta = &input.stations[idx];
-        let (sx, sy) = view.lonlat_to_px(sta.lon, sta.lat);
-        if !(14.0..=MAP_W - 14.0).contains(&sx) || !(14.0..=HEIGHT as f32 - 14.0).contains(&sy) {
-            continue;
-        }
-        let color = residual_color(sta.residual_s, pal);
-        draw_triangle(pixmap, sx, sy, 8.6, color, pal.epicenter_outline, 1.8);
-
-        let w = fonts.measure(&sta.code, &sta_lbl_style);
-        let h = 16.0_f32;
-        let candidates = [
-            (sx + 15.0, sy + 5.0, Align::Left),
-            (sx - 15.0, sy + 5.0, Align::Right),
-            (sx, sy - 15.0, Align::Center),
-            (sx, sy + 25.0, Align::Center),
-            (sx + 15.0, sy - 10.0, Align::Left),
-            (sx - 15.0, sy - 10.0, Align::Right),
-            (sx + 15.0, sy + 20.0, Align::Left),
-            (sx - 15.0, sy + 20.0, Align::Right),
-        ];
-        for (lx, ly, align) in candidates {
-            let left = match align {
-                Align::Left => lx,
-                Align::Center => lx - w * 0.5,
-                Align::Right => lx - w,
-            };
-            let rect = [left - 3.0, ly - h, left + w + 3.0, ly + 4.0];
-            if rect[0] < 12.0
-                || rect[2] > MAP_W - 14.0
-                || rect[1] < 28.0
-                || rect[3] > HEIGHT as f32 - 20.0
-            {
-                continue;
-            }
-            if !placed_boxes.iter().any(|b| rects_overlap(rect, *b)) {
-                fonts.draw_halo(
-                    pixmap,
-                    &sta.code,
-                    lx,
-                    ly,
-                    align,
-                    &sta_lbl_style,
-                    pal.halo,
-                    3.8,
-                );
-                placed_boxes.push(rect);
-                break;
-            }
-        }
     }
-
-    // 5. Epicenter red `×` with crisp white outline (eq-report-pic signature mark).
-    draw_epicenter_cross(pixmap, ex, ey, pal);
 }
 
-fn draw_triangle(
-    pixmap: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    fill: Color,
-    outline: Color,
-    outline_w: f32,
-) {
+fn triangle_path(cx: f32, cy: f32, r: f32) -> Option<Path> {
     let mut pb = PathBuilder::new();
     pb.move_to(cx, cy - r * 1.05);
     pb.line_to(cx + r * 0.96, cy + r * 0.78);
     pb.line_to(cx - r * 0.96, cy + r * 0.78);
     pb.close();
-    if let Some(path) = pb.finish() {
-        let mut op = Paint::default();
-        op.set_color(outline);
-        op.anti_alias = true;
-        let stroke = Stroke {
-            width: outline_w * 2.0,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &op, &stroke, Transform::identity(), None);
+    pb.finish()
+}
 
-        let mut fp = Paint::default();
-        fp.set_color(fill);
-        fp.anti_alias = true;
-        pixmap.fill_path(&path, &fp, FillRule::Winding, Transform::identity(), None);
+/// A station triangle: filled with a 2 px ring in the surface colour, or
+/// hollow (`--dim` over a surface-coloured halo so it shows on any land).
+fn draw_triangle(pixmap: &mut Pixmap, cx: f32, cy: f32, style: &TriangleStyle, pal: &Palette) {
+    let Some(path) = triangle_path(cx, cy, style.radius) else {
+        return;
+    };
+    let round = |width: f32| Stroke {
+        width,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    match style.fill {
+        Some(fill) => {
+            pixmap.stroke_path(
+                &path,
+                &paint(style.stroke),
+                &round(4.0),
+                Transform::identity(),
+                None,
+            );
+            pixmap.fill_path(
+                &path,
+                &paint(fill),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        None => {
+            pixmap.stroke_path(
+                &path,
+                &paint(alpha(pal.panel, 0.8)),
+                &round(3.6),
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(
+                &path,
+                &paint(style.stroke),
+                &round(1.6),
+                Transform::identity(),
+                None,
+            );
+        }
     }
 }
 
-fn draw_epicenter_cross(pixmap: &mut Pixmap, cx: f32, cy: f32, pal: &Palette) {
-    // Soft outer halo ring
-    if let Some(ring) = PathBuilder::from_circle(cx, cy, 24.0) {
-        let mut p = Paint::default();
-        p.set_color(rgba(0xEF, 0x44, 0x44, 48));
-        p.anti_alias = true;
-        pixmap.fill_path(&ring, &p, FillRule::Winding, Transform::identity(), None);
-    }
-
-    let arm = 13.5_f32;
+/// The epicentre `×` in `--accent` (the app's current-event colour) with a
+/// surface-coloured outline.
+fn draw_epicentre(pixmap: &mut Pixmap, cx: f32, cy: f32, arm: f32, pal: &Palette) {
     let mut pb = PathBuilder::new();
     pb.move_to(cx - arm, cy - arm);
     pb.line_to(cx + arm, cy + arm);
     pb.move_to(cx + arm, cy - arm);
     pb.line_to(cx - arm, cy + arm);
     if let Some(path) = pb.finish() {
-        let mut wp = Paint::default();
-        wp.set_color(pal.epicenter_outline);
-        wp.anti_alias = true;
-        let outer = Stroke {
-            width: 10.5,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &wp, &outer, Transform::identity(), None);
-
-        let mut rp = Paint::default();
-        rp.set_color(pal.epicenter);
-        rp.anti_alias = true;
-        let inner = Stroke {
-            width: 5.5,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &rp, &inner, Transform::identity(), None);
+        let width = (arm * 0.42).max(2.6);
+        for (color, w) in [(pal.panel, width + 4.0), (pal.accent, width)] {
+            pixmap.stroke_path(
+                &path,
+                &paint(color),
+                &Stroke {
+                    width: w,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
     }
 }
 
-fn draw_scale_bar(pixmap: &mut Pixmap, view: &MapViewport, pal: &Palette, fonts: &Fonts) {
-    let candidates = [5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0];
-    let mut chosen_km = 50.0;
-    let mut bar_px = view.km_to_px(50.0, view.center_lat);
-    for km in candidates {
+// =============================================================================
+// Legend band
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+struct LegendEntry {
+    mark: Mark,
+    text: String,
+}
+
+/// The legend: every mark class `plan` draws, and with any residual class
+/// the whole residual scale, with its thresholds in seconds.
+fn legend_entries(plan: &MapPlan) -> Vec<LegendEntry> {
+    let drawn = plan.drawn();
+    let entry = |mark: Mark, text: String| LegendEntry { mark, text };
+    let mut out = Vec::new();
+    let residual_classes = [Mark::ResidualOk, Mark::ResidualWarn, Mark::ResidualDanger];
+    if residual_classes.iter().any(|m| drawn.contains(m)) {
+        out.push(entry(
+            Mark::ResidualOk,
+            format!("≤ {RESIDUAL_OK_MAX_S:.2} {}", words::SECONDS),
+        ));
+        out.push(entry(
+            Mark::ResidualWarn,
+            format!(
+                "{RESIDUAL_OK_MAX_S:.2}–{RESIDUAL_WARN_MAX_S:.2} {}",
+                words::SECONDS
+            ),
+        ));
+        out.push(entry(
+            Mark::ResidualDanger,
+            format!("> {RESIDUAL_WARN_MAX_S:.2} {}", words::SECONDS),
+        ));
+    }
+    if drawn.contains(&Mark::NotUsed) {
+        out.push(entry(Mark::NotUsed, words::NOT_USED.into()));
+    }
+    out.push(entry(Mark::Epicentre, words::EPICENTRE.into()));
+    if let Some((_, km)) = plan.error_circle {
+        out.push(entry(
+            Mark::ErrorCircle,
+            format!("{} {} {}", words::ERROR_CIRCLE, fixed(km, 2), words::KM),
+        ));
+    }
+    if drawn.contains(&Mark::Raypath) {
+        out.push(entry(Mark::Raypath, words::RAYPATH.into()));
+    }
+    out
+}
+
+const LEGEND_TEXT_PX: f32 = 14.0;
+
+/// The legend band under the map: station classes on the first row, the
+/// other marks on the second, the scale bar and north on the right.
+fn draw_legend_band(pixmap: &mut Pixmap, cx: &Ctx, entries: &[LegendEntry], view: &MapViewport) {
+    let pal = cx.pal;
+    let text = Style::new(LEGEND_TEXT_PX, pal.fg);
+    let rows = [MAP_H + 27.0, MAP_H + 58.0];
+    let x0 = 24.0;
+    let mut cursors = [x0, x0];
+
+    let station_row = |m: Mark| {
+        matches!(
+            m,
+            Mark::ResidualOk | Mark::ResidualWarn | Mark::ResidualDanger | Mark::NotUsed
+        )
+    };
+    if entries.iter().any(|e| station_row(e.mark)) {
+        let label = Style::new(13.0, pal.muted);
+        cursors[0] += cx.fonts.draw_mid(
+            pixmap,
+            words::STATION_RESIDUAL,
+            cursors[0],
+            rows[0],
+            Align::Left,
+            &label,
+        ) + 14.0;
+    }
+    for e in entries {
+        let row = usize::from(!station_row(e.mark));
+        let y = rows[row];
+        let kx = cursors[row] + 12.0;
+        match e.mark {
+            Mark::Epicentre => draw_epicentre(pixmap, kx, y, 6.0, pal),
+            Mark::ErrorCircle => draw_error_circle(pixmap, kx, y, 9.0, pal, true),
+            Mark::Raypath => {
+                draw_line(pixmap, kx - 11.0, y, kx + 11.0, y, raypath_color(pal), 1.5);
+            }
+            m => {
+                let style = triangle_style(m, pal);
+                draw_triangle(pixmap, kx, y + style.radius * 0.12, &style, pal);
+            }
+        }
+        cursors[row] += 30.0;
+        cursors[row] += cx
+            .fonts
+            .draw_mid(pixmap, &e.text, cursors[row], y, Align::Left, &text)
+            + 22.0;
+    }
+
+    draw_scale_bar(pixmap, cx, view, MAP_W - 24.0, MAP_H + 46.0);
+}
+
+/// A scale bar ending at `right`, with `0`, the half and the full length
+/// labelled, and a north arrow to its right.
+fn draw_scale_bar(pixmap: &mut Pixmap, cx: &Ctx, view: &MapViewport, right: f32, y: f32) {
+    let pal = cx.pal;
+    let mut chosen = (50.0, view.km_to_px(50.0, view.center_lat));
+    for km in [
+        5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0,
+    ] {
         let px = view.km_to_px(km, view.center_lat);
-        if (70.0..=190.0).contains(&px) {
-            chosen_km = km;
-            bar_px = px;
+        if (90.0..=200.0).contains(&px) {
+            chosen = (km, px);
             break;
         }
     }
-    bar_px = bar_px.clamp(60.0, 210.0);
-
-    let pill_w = bar_px + 78.0;
-    let pill_h = 46.0;
-    let x = 24.0;
-    let y = HEIGHT as f32 - 24.0 - pill_h;
-    fill_rounded_rect(pixmap, x, y, pill_w, pill_h, 12.0, pal.pill_bg);
-    stroke_rounded_rect(pixmap, x, y, pill_w, pill_h, 12.0, pal.card_edge, 1.0);
-
-    // Compass `N` indicator on left
-    let bx = x + 16.0;
-    let by = y + pill_h - 14.0;
-    let mut pb = PathBuilder::new();
-    pb.move_to(bx, by - 7.0);
-    pb.line_to(bx, by);
-    pb.line_to(bx + bar_px, by);
-    pb.line_to(bx + bar_px, by - 7.0);
-    if let Some(path) = pb.finish() {
-        let mut p = Paint::default();
-        p.set_color(pal.title);
-        p.anti_alias = true;
-        let stroke = Stroke {
-            width: 2.2,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &p, &stroke, Transform::identity(), None);
-    }
-
-    let lbl = format!("{:.0} km", chosen_km);
-    fonts.draw(
+    let (km, len) = (chosen.0, chosen.1.clamp(40.0, 240.0));
+    let arrow_w = 26.0;
+    let x1 = right - arrow_w - 16.0;
+    let x0 = x1 - len;
+    let half = (x0 + x1) * 0.5;
+    // Two-segment bar: first half filled, second outlined.
+    fill_rect(pixmap, x0, y - 3.0, len * 0.5, 6.0, pal.fg);
+    stroke_rect(pixmap, x0, y - 3.0, len, 6.0, pal.fg, 1.0);
+    let st = Style::new(12.0, pal.muted);
+    cx.fonts.draw(pixmap, "0", x0, y - 9.0, Align::Center, &st);
+    cx.fonts.draw(
         pixmap,
-        &lbl,
-        bx + bar_px * 0.5,
-        by - 10.0,
+        &trim_number(km * 0.5),
+        half,
+        y - 9.0,
         Align::Center,
-        &Style::new(13.5, pal.title),
+        &st,
     );
-    fonts.draw_mid(
+    cx.fonts.draw(
         pixmap,
-        "N ↑",
-        x + pill_w - 14.0,
-        y + pill_h * 0.5,
-        Align::Right,
-        &Style::new(14.0, pal.label),
+        &format!("{} {}", trim_number(km), words::KM),
+        x1,
+        y - 9.0,
+        Align::Center,
+        &st,
     );
-}
 
-fn draw_map_legend(pixmap: &mut Pixmap, pal: &Palette, fonts: &Fonts) {
-    let st = Style::new(13.0, pal.body);
-    let content_w = 12.0
-        + fonts.measure("震央", &st)
-        + 16.0
-        + 15.0
-        + fonts.measure("≤0.25s", &st)
-        + 13.0
-        + 15.0
-        + fonts.measure("≤0.6s", &st)
-        + 13.0
-        + 15.0
-        + fonts.measure(">0.6s", &st)
-        + 13.0
-        + 15.0
-        + fonts.measure("ERH", &st);
-    let pill_w = content_w + 36.0;
-    let pill_h = 46.0;
-    let x = MAP_W - 24.0 - pill_w;
-    let y = HEIGHT as f32 - 24.0 - pill_h;
-    fill_rounded_rect(pixmap, x, y, pill_w, pill_h, 12.0, pal.pill_bg);
-    stroke_rounded_rect(pixmap, x, y, pill_w, pill_h, 12.0, pal.card_edge, 1.0);
-
-    let mid_y = y + pill_h * 0.5;
-    let mut cur_x = x + 18.0;
-
-    // Red X symbol
+    // North arrow.
+    let ax = right - arrow_w * 0.5;
     let mut pb = PathBuilder::new();
-    pb.move_to(cur_x - 5.0, mid_y - 5.0);
-    pb.line_to(cur_x + 5.0, mid_y + 5.0);
-    pb.move_to(cur_x + 5.0, mid_y - 5.0);
-    pb.line_to(cur_x - 5.0, mid_y + 5.0);
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(pal.epicenter);
-        paint.anti_alias = true;
-        pixmap.stroke_path(
-            &p,
-            &paint,
-            &Stroke {
-                width: 2.6,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            },
+    pb.move_to(ax, y - 12.0);
+    pb.line_to(ax + 7.0, y + 8.0);
+    pb.line_to(ax, y + 3.0);
+    pb.line_to(ax - 7.0, y + 8.0);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        pixmap.fill_path(
+            &path,
+            &paint(pal.fg),
+            FillRule::Winding,
             Transform::identity(),
             None,
         );
     }
-    cur_x += 12.0;
-    cur_x += fonts.draw_mid(pixmap, "震央", cur_x, mid_y, Align::Left, &st) + 16.0;
-
-    // Residual-colored triangles
-    for (color, label) in [
-        (pal.res_good, "≤0.25s"),
-        (pal.res_mid, "≤0.6s"),
-        (pal.res_bad, ">0.6s"),
-    ] {
-        draw_triangle(
-            pixmap,
-            cur_x + 4.0,
-            mid_y + 1.0,
-            5.5,
-            color,
-            pal.epicenter_outline,
-            1.0,
-        );
-        cur_x += 15.0;
-        cur_x += fonts.draw_mid(pixmap, label, cur_x, mid_y, Align::Left, &st) + 13.0;
-    }
-
-    // ERH dashed circle
-    if let Some(c) = PathBuilder::from_circle(cur_x + 4.0, mid_y, 5.5) {
-        let mut p = Paint::default();
-        p.set_color(rgba(0xEF, 0x44, 0x44, 210));
-        p.anti_alias = true;
-        pixmap.stroke_path(
-            &c,
-            &p,
-            &Stroke {
-                width: 1.5,
-                dash: StrokeDash::new(vec![3.0, 2.0], 0.0),
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-    fonts.draw_mid(pixmap, "ERH", cur_x + 15.0, mid_y, Align::Left, &st);
-}
-
-// =============================================================================
-// Right Floating Report Card
-// =============================================================================
-
-fn draw_card_container(pixmap: &mut Pixmap, pal: &Palette) {
-    // Soft multi-pass drop shadow
-    for (spread, dy, alpha_mul) in [(16.0, 10.0, 0.28), (9.0, 5.0, 0.45), (4.0, 2.0, 0.65)] {
-        let a = ((pal.shadow_alpha * alpha_mul) * 255.0).round() as u8;
-        fill_rounded_rect(
-            pixmap,
-            CARD_X - spread * 0.4,
-            CARD_Y + dy - spread * 0.2,
-            CARD_W + spread * 0.8,
-            CARD_H + spread * 0.6,
-            34.0 + spread * 0.3,
-            rgba(0, 0, 0, a),
-        );
-    }
-    fill_rounded_rect(pixmap, CARD_X, CARD_Y, CARD_W, CARD_H, 32.0, pal.card);
-    stroke_rounded_rect(
+    cx.fonts.draw(
         pixmap,
-        CARD_X,
-        CARD_Y,
-        CARD_W,
-        CARD_H,
-        32.0,
-        pal.card_edge,
-        1.5,
+        words::NORTH,
+        ax,
+        y - 16.0,
+        Align::Center,
+        &Style::new(12.0, pal.fg).bold(),
     );
 }
 
-fn draw_card_content(
-    pixmap: &mut Pixmap,
-    input: &LocationReportInput,
-    basemap: &Basemap,
-    pal: &Palette,
-    fonts: &Fonts,
-) {
-    // --- 1. Header Row (y = 58..94) ---
-    let hdr_y = CARD_Y + 26.0;
-    let hdr_h = 34.0;
-    let hdr_mid = hdr_y + hdr_h * 0.5;
+// =============================================================================
+// Panel
+// =============================================================================
 
-    let src_color = source_badge_color(&input.source_label, pal);
-    let mut badge_x = CONTENT_X;
-    badge_x += draw_pill(
-        pixmap,
-        fonts,
-        badge_x,
-        hdr_y,
-        hdr_h,
-        &input.source_label,
-        src_color,
-        with_alpha(src_color, 34),
-        14.5,
-    ) + 10.0;
+const HERO_Y: f32 = 146.0;
+const HERO_H: f32 = 120.0;
+const GRID_ROW_H: f32 = 44.0;
+const SECTION_TITLE_PX: f32 = 16.0;
+const FOOTER_RULE_Y: f32 = H - 40.0;
 
-    let q_color = quality_color(&input.quality, pal);
-    let q_label = format!("品質 {}", input.quality);
-    badge_x += draw_pill(
-        pixmap,
-        fonts,
-        badge_x,
-        hdr_y,
-        hdr_h,
-        &q_label,
-        q_color,
-        with_alpha(q_color, 34),
-        14.5,
-    ) + 10.0;
+fn draw_panel(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, basemap: &Basemap) {
+    draw_header(pixmap, cx, input, basemap);
+    draw_hero(pixmap, cx, input);
+    let mut y = HERO_Y + HERO_H;
+    y = draw_other_magnitudes(pixmap, cx, input, y);
+    draw_hline(pixmap, CONTENT_X, CONTENT_R, y + 0.5, cx.pal.border, 1.0);
+    y = draw_parameters(pixmap, cx, input, y + 12.0);
+    draw_hline(pixmap, CONTENT_X, CONTENT_R, y + 0.5, cx.pal.border, 1.0);
+    y += 12.0;
 
-    if let Some(rev) = input.revision_label.as_deref().filter(|s| !s.is_empty()) {
-        draw_pill(
-            pixmap,
-            fonts,
-            badge_x,
-            hdr_y,
-            hdr_h,
-            rev,
-            pal.body,
-            pal.surface,
-            13.5,
-        );
+    let bottom = FOOTER_RULE_Y - 8.0;
+    let n_strips = strip_count(input, y, bottom);
+    let strips = &input.waveforms[..n_strips];
+    if let Some(window) = strip_window(strips) {
+        y = draw_waveforms(pixmap, cx, strips, window, y);
+        draw_hline(pixmap, CONTENT_X, CONTENT_R, y + 0.5, cx.pal.border, 1.0);
+        y += 12.0;
+    }
+    if !input.arrivals.is_empty() {
+        draw_arrivals(pixmap, cx, input, y, bottom);
+    }
+    draw_footer(pixmap, cx, input);
+}
+
+fn draw_header(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, basemap: &Basemap) {
+    let pal = cx.pal;
+    // Badges: where the location comes from, and its revision.
+    let mut x = CONTENT_X;
+    for label in std::iter::once(input.source_label.as_str())
+        .chain(input.revision_label.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        x += draw_badge(pixmap, cx, x, 22.0, 28.0, label) + 8.0;
     }
 
-    // Brand mark on right: NekoLogo + QuakeNeko
-    let brand_style = Style::new(22.0, pal.title);
-    let brand_w = fonts.measure("QuakeNeko", &brand_style);
-    fonts.draw_mid(
-        pixmap,
-        "QuakeNeko",
-        CONTENT_R,
-        hdr_mid,
-        Align::Right,
-        &brand_style,
-    );
+    // Brand.
+    let brand = Style::new(20.0, pal.fg).bold();
+    let brand_w = cx.fonts.measure(words::BRAND, &brand);
+    cx.fonts
+        .draw_mid(pixmap, words::BRAND, CONTENT_R, 36.0, Align::Right, &brand);
     draw_neko_logo(
         pixmap,
-        CONTENT_R - brand_w - 38.0,
-        hdr_mid - 15.0,
-        30.0,
-        pal.title,
+        CONTENT_R - brand_w - 34.0,
+        36.0 - 14.0,
+        28.0,
+        pal.fg,
         pal.accent,
     );
 
-    // --- 2. Headline Place & Origin Time (y = 104..186) ---
+    // Place.
     let place = basemap
         .describe_taiwan_place(input.lon, input.lat)
         .or_else(|| {
@@ -1160,428 +1640,172 @@ fn draw_card_content(
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| format!("{}  {}", format_lat(input.lat), format_lon(input.lon)));
-    let title_style = Style::new(34.0, pal.title);
-    let fitted_place = fonts.fit_text(&place, CONTENT_W, &title_style);
-    fonts.draw(
+    let title = Style::new(34.0, pal.fg).bold();
+    cx.fonts.draw(
         pixmap,
-        &fitted_place,
+        &cx.fonts.fit_text(&place, CONTENT_W, &title),
         CONTENT_X,
-        CARD_Y + 112.0,
+        96.0,
         Align::Left,
-        &title_style,
+        &title,
     );
 
-    let sub_y = CARD_Y + 144.0;
-    let sub_style = Style::new(16.5, pal.label);
-    fonts.draw(
+    // Origin time.
+    let lbl = Style::new(15.0, pal.muted);
+    let w = cx.fonts.draw(
+        pixmap,
+        words::ORIGIN_TIME,
+        CONTENT_X,
+        127.0,
+        Align::Left,
+        &lbl,
+    );
+    cx.fonts.draw(
         pixmap,
         &input.origin_time_str,
-        CONTENT_X,
-        sub_y,
+        CONTENT_X + w + 10.0,
+        127.0,
         Align::Left,
-        &sub_style,
+        &Style::new(18.0, pal.fg),
     );
-    let coord_str = format!("{}  {}", format_lat(input.lat), format_lon(input.lon));
-    fonts.draw(
+}
+
+/// A neutral badge (no status colour): its width.
+fn draw_badge(pixmap: &mut Pixmap, cx: &Ctx, x: f32, y: f32, h: f32, text: &str) -> f32 {
+    let st = Style::new(14.0, cx.pal.fg);
+    let w = cx.fonts.measure(text, &st) + 22.0;
+    fill_rounded_rect(pixmap, x, y, w, h, 4.0, cx.pal.raised);
+    stroke_rounded_rect(
         pixmap,
-        &coord_str,
-        CONTENT_R,
-        sub_y,
-        Align::Right,
-        &Style::new(16.5, pal.body),
+        x + 0.5,
+        y + 0.5,
+        w - 1.0,
+        h - 1.0,
+        4.0,
+        cx.pal.border,
+        1.0,
     );
+    cx.fonts
+        .draw_mid(pixmap, text, x + w * 0.5, y + h * 0.5, Align::Center, &st);
+    w
+}
 
-    // --- 3. 3-Column Hero Metrics Row (y = 194..286) ---
-    let hero_y = CARD_Y + 162.0;
-    let hero_h = 92.0;
-    let hero_gap = 14.0;
-    let hero_w = (CONTENT_W - hero_gap * 2.0) / 3.0;
+/// The headline row: magnitude, depth and (when solved) the CMT.
+fn draw_hero(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
+    let pal = cx.pal;
+    let y = HERO_Y;
+    let label = Style::new(14.0, pal.muted);
+    let note = Style::new(14.0, pal.muted);
 
-    // Tile 1: Preferred Magnitude
-    draw_hero_magnitude(pixmap, fonts, CONTENT_X, hero_y, hero_w, hero_h, input, pal);
-
-    // Tile 2: Depth
-    draw_hero_metric(
-        pixmap,
-        fonts,
-        CONTENT_X + hero_w + hero_gap,
-        hero_y,
-        hero_w,
-        hero_h,
-        "震源深度",
-        &depth_value_text(input),
-        "km",
-        &depth_note(input),
-        pal.value,
-        pal,
-    );
-
-    // Tile 3: RMS & Fit
-    let rms_note = format!(
-        "GAP {:.0}° · {} 站 {} 相",
-        input.gap_deg,
-        input.used_stations,
-        input.p_phases + input.s_phases
-    );
-    draw_hero_metric(
-        pixmap,
-        fonts,
-        CONTENT_X + (hero_w + hero_gap) * 2.0,
-        hero_y,
-        hero_w,
-        hero_h,
-        "均方根殘差 (RMS)",
-        &format!("{:.2}", input.rms_s),
-        "s",
-        &rms_note,
-        q_color,
-        pal,
-    );
-
-    // --- 4. 2×4 Hypocenter & Uncertainty Grid (y = 300..398) ---
-    let grid_y = hero_y + hero_h + 14.0;
-    let grid_h = 98.0;
-    draw_metrics_grid(
-        pixmap, fonts, CONTENT_X, grid_y, CONTENT_W, grid_h, input, pal,
-    );
-
-    // --- 5. Multi-Magnitude + Optional CMT Beachball ---
-    let mut cur_y = grid_y + grid_h + 14.0;
-    if let Some(cmt) = &input.cmt {
-        let sec_h = 132.0;
-        draw_mag_and_cmt_row(
-            pixmap,
-            fonts,
-            CONTENT_X,
-            cur_y,
-            CONTENT_W,
-            sec_h,
-            &input.magnitudes,
-            cmt,
-            pal,
-        );
-        cur_y += sec_h + 14.0;
-    } else if !input.magnitudes.is_empty() {
-        let sec_h = 62.0;
-        draw_mag_strip_only(
-            pixmap,
-            fonts,
-            CONTENT_X,
-            cur_y,
-            CONTENT_W,
-            sec_h,
-            &input.magnitudes,
-            pal,
-        );
-        cur_y += sec_h + 14.0;
-    }
-
-    // Footer anchor
-    let footer_div_y = CARD_Y + CARD_H - 44.0;
-    let avail_bottom = footer_div_y - 12.0;
-
-    // --- 6. Multi-Station Vertical Waveforms (if present) ---
-    if !input.waveforms.is_empty() {
-        let max_strips = if input.cmt.is_some() { 3 } else { 4 };
-        let strips = &input.waveforms[..input.waveforms.len().min(max_strips)];
-        let row_h = if input.cmt.is_some() { 40.0 } else { 44.0 };
-        let wf_box_h = 10.0 + (strips.len() as f32) * row_h + 6.0;
-        let wf_total_h = 22.0 + wf_box_h;
-        // Only draw waveforms if enough space remains for at least 3 arrival rows (or if no arrivals).
-        let min_arr_h = if input.arrivals.is_empty() {
-            0.0
-        } else {
-            118.0
-        };
-        if cur_y + wf_total_h + min_arr_h <= avail_bottom {
-            draw_waveforms_section(
-                pixmap, fonts, CONTENT_X, cur_y, CONTENT_W, row_h, strips, pal,
+    // Magnitude: type and value in the primary ink.
+    let x = CONTENT_X;
+    cx.fonts
+        .draw(pixmap, words::MAGNITUDE, x, y + 18.0, Align::Left, &label);
+    match input.preferred_mag_value.filter(|v| v.is_finite()) {
+        Some(v) => {
+            let mut tx = x;
+            if let Some(kind) = input
+                .preferred_mag_label
+                .as_deref()
+                .filter(|k| !k.is_empty())
+            {
+                tx += cx.fonts.draw(
+                    pixmap,
+                    kind,
+                    tx,
+                    y + 80.0,
+                    Align::Left,
+                    &Style::new(30.0, pal.fg),
+                ) + 10.0;
+            }
+            cx.fonts.draw(
+                pixmap,
+                &magnitude_text(v, input.preferred_mag_lower_bound),
+                tx,
+                y + 80.0,
+                Align::Left,
+                &Style::new(64.0, pal.fg).bold(),
             );
-            cur_y += wf_total_h + 12.0;
+        }
+        None => {
+            cx.fonts.draw(
+                pixmap,
+                words::NONE,
+                x,
+                y + 80.0,
+                Align::Left,
+                &Style::new(64.0, pal.muted).bold(),
+            );
         }
     }
-
-    // --- 7. Station Arrivals Table (fills remaining space neatly) ---
-    if !input.arrivals.is_empty() && cur_y + 72.0 <= avail_bottom {
-        draw_arrivals_table(
-            pixmap,
-            fonts,
-            CONTENT_X,
-            cur_y,
-            CONTENT_W,
-            avail_bottom - cur_y,
-            &input.arrivals,
-            pal,
-        );
-    }
-
-    // --- 8. Footer ---
-    draw_hline(pixmap, CONTENT_X, CONTENT_R, footer_div_y, pal.divider, 1.0);
-    let foot_y = footer_div_y + 27.0;
-    let left_foot = if input.app_version.trim().is_empty() {
-        "QuakeNeko · 地震定位分析報告".to_string()
-    } else {
-        format!("QuakeNeko {} · 地震定位分析報告", input.app_version)
-    };
-    fonts.draw(
+    cx.fonts.draw(
         pixmap,
-        &left_foot,
-        CONTENT_X,
-        foot_y,
+        &magnitude_note(input),
+        x,
+        y + 106.0,
         Align::Left,
-        &Style::new(13.5, pal.label),
-    );
-    fonts.draw(
-        pixmap,
-        "底圖資料：ExpTech Studio",
-        CONTENT_R,
-        foot_y,
-        Align::Right,
-        &Style::new(13.5, pal.label),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_hero_magnitude(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    input: &LocationReportInput,
-    pal: &Palette,
-) {
-    let mag_color = match input.preferred_mag_value {
-        Some(m) if m >= 6.0 => rgb(0xEF, 0x44, 0x44),
-        Some(m) if m >= 4.5 => pal.accent,
-        Some(_) => rgb(0x10, 0xB9, 0x81),
-        None => pal.label,
-    };
-    fill_rounded_rect(pixmap, x, y, w, h, 16.0, with_alpha(mag_color, 22));
-    stroke_rounded_rect(pixmap, x, y, w, h, 16.0, with_alpha(mag_color, 90), 1.3);
-
-    let top_lbl = match input.preferred_mag_label.as_deref() {
-        Some(k) if !k.is_empty() => format!("規模 ({k})"),
-        _ => "地震規模".to_string(),
-    };
-    fonts.draw(
-        pixmap,
-        &top_lbl,
-        x + 16.0,
-        y + 24.0,
-        Align::Left,
-        &Style::new(13.5, pal.label),
-    );
-
-    let val_str = match input.preferred_mag_value {
-        Some(v) if v.is_finite() => magnitude_text(v, input.preferred_mag_lower_bound),
-        _ => "—".to_string(),
-    };
-    fonts.draw(
-        pixmap,
-        &val_str,
-        x + 16.0,
-        y + 66.0,
-        Align::Left,
-        &Style::new(40.0, mag_color),
-    );
-
-    let mut note_parts: Vec<String> = Vec::new();
-    if input.preferred_mag_lower_bound && input.preferred_mag_value.is_some() {
-        note_parts.push("飽和下限".to_string());
-    }
-    if let Some(err) = input.preferred_mag_err
-        && err.is_finite()
-        && err > 0.0
-    {
-        note_parts.push(format!("±{err:.2}"));
-    }
-    if let Some(n) = input.preferred_mag_stations
-        && n > 0
-    {
-        note_parts.push(format!("{n} 站"));
-    }
-    let note = if note_parts.is_empty() {
-        if input.preferred_mag_value.is_some() {
-            "較佳規模".to_string()
-        } else {
-            "尚未計算規模".to_string()
-        }
-    } else {
-        note_parts.join(" · ")
-    };
-    fonts.draw(
-        pixmap,
         &note,
-        x + 16.0,
-        y + 84.0,
-        Align::Left,
-        &Style::new(12.5, pal.body),
     );
+
+    // Depth: value, unit, and its error or held flag.
+    let x = CONTENT_X + 300.0;
+    cx.fonts
+        .draw(pixmap, words::DEPTH, x, y + 18.0, Align::Left, &label);
+    let vw = cx.fonts.draw(
+        pixmap,
+        &depth_value_text(input),
+        x,
+        y + 80.0,
+        Align::Left,
+        &Style::new(52.0, pal.fg).bold(),
+    );
+    cx.fonts.draw(
+        pixmap,
+        words::KM,
+        x + vw + 8.0,
+        y + 80.0,
+        Align::Left,
+        &Style::new(22.0, pal.muted),
+    );
+    cx.fonts
+        .draw(pixmap, &depth_note(input), x, y + 106.0, Align::Left, &note);
+
+    // CMT.
+    if let Some(cmt) = &input.cmt {
+        draw_cmt(pixmap, cx, cmt, CONTENT_X + 548.0, y);
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_hero_metric(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    label: &str,
-    value: &str,
-    unit: &str,
-    note: &str,
-    val_color: Color,
-    pal: &Palette,
-) {
-    fill_rounded_rect(pixmap, x, y, w, h, 16.0, pal.surface);
-    stroke_rounded_rect(pixmap, x, y, w, h, 16.0, pal.surface_edge, 1.0);
-
-    fonts.draw(
-        pixmap,
-        label,
-        x + 16.0,
-        y + 24.0,
-        Align::Left,
-        &Style::new(13.5, pal.label),
-    );
-    let val_style = Style::new(38.0, val_color);
-    let vw = fonts.draw(pixmap, value, x + 16.0, y + 65.0, Align::Left, &val_style);
-    if !unit.is_empty() {
-        fonts.draw(
-            pixmap,
-            unit,
-            x + 16.0 + vw + 6.0,
-            y + 64.0,
-            Align::Left,
-            &Style::new(17.0, pal.label),
-        );
+/// The note under the headline magnitude.
+fn magnitude_note(input: &LocationReportInput) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if input.preferred_mag_lower_bound && input.preferred_mag_value.is_some() {
+        parts.push(words::LOWER_BOUND.into());
     }
-    let note_style = Style::new(12.5, pal.body);
-    let fitted = fonts.fit_text(note, w - 30.0, &note_style);
-    fonts.draw(
-        pixmap,
-        &fitted,
-        x + 16.0,
-        y + 84.0,
-        Align::Left,
-        &note_style,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_metrics_grid(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    input: &LocationReportInput,
-    pal: &Palette,
-) {
-    fill_rounded_rect(pixmap, x, y, w, h, 16.0, pal.surface);
-    stroke_rounded_rect(pixmap, x, y, w, h, 16.0, pal.surface_edge, 1.0);
-
-    let col_w = w / 4.0;
-    let row_h = h * 0.5;
-
-    // Subtle internal grid dividers
-    draw_hline(pixmap, x + 14.0, x + w - 14.0, y + row_h, pal.divider, 1.0);
-    for c in 1..4 {
-        let vx = x + col_w * (c as f32);
-        draw_vline(pixmap, vx, y + 10.0, y + h - 10.0, pal.divider, 1.0);
+    if let Some(err) = input
+        .preferred_mag_err
+        .filter(|e| e.is_finite() && *e > 0.0)
+    {
+        parts.push(format!("±{err:.2}"));
     }
-
-    let erh_str = input
-        .erh_km
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{v:.2} km"))
-        .unwrap_or_else(|| "—".into());
-    let erz_str = erz_text(input);
-    let gap_str = format!("{:.0}°", input.gap_deg);
-    let dmin_str = format!("{:.1} km", input.dmin_km);
-    let phases_str = format!("{} P / {} S", input.p_phases, input.s_phases);
-    let stas_str = format!("{} 站", input.used_stations);
-    let model_str = if input.model_name.trim().is_empty() {
-        "—".to_string()
+    if let Some(n) = input.preferred_mag_stations.filter(|n| *n > 0) {
+        parts.push(words::stations(n));
+    }
+    if parts.is_empty() {
+        if input.preferred_mag_value.is_some() {
+            words::PREFERRED.into()
+        } else {
+            words::NO_MAGNITUDE.into()
+        }
     } else {
-        input.model_name.clone()
-    };
-    let grade_str = format!("{} 級", input.quality);
-
-    let cells = [
-        ("水平誤差 ERH", erh_str),
-        ("垂直誤差 ERZ", erz_str),
-        ("方位空缺 GAP", gap_str),
-        ("最近站距 DMIN", dmin_str),
-        ("相位數 (P/S)", phases_str),
-        ("參與測站", stas_str),
-        ("速度模型", model_str),
-        ("定位評等", grade_str),
-    ];
-
-    let lbl_st = Style::new(12.0, pal.label);
-    let val_st = Style::new(16.5, pal.value);
-    for (idx, (lbl, val)) in cells.iter().enumerate() {
-        let col = idx % 4;
-        let row = idx / 4;
-        let cx = x + (col as f32) * col_w + 14.0;
-        let cy = y + (row as f32) * row_h;
-        fonts.draw(pixmap, lbl, cx, cy + 19.0, Align::Left, &lbl_st);
-        let fitted = fonts.fit_text(val, col_w - 24.0, &val_st);
-        fonts.draw(pixmap, &fitted, cx, cy + 40.0, Align::Left, &val_st);
+        parts.join(words::SEP)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_mag_and_cmt_row(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    mags: &[MagnitudeInput],
-    cmt: &CmtInput,
-    pal: &Palette,
-) {
-    let gap = 14.0;
-    let left_w = 342.0;
-    let right_w = w - left_w - gap;
-
-    // Left: multi-scale magnitude grid box
-    fill_rounded_rect(pixmap, x, y, left_w, h, 16.0, pal.surface);
-    stroke_rounded_rect(pixmap, x, y, left_w, h, 16.0, pal.surface_edge, 1.0);
-    fonts.draw(
-        pixmap,
-        "多尺度規模",
-        x + 14.0,
-        y + 23.0,
-        Align::Left,
-        &Style::new(13.5, pal.label),
-    );
-    let shown = &mags[..mags.len().min(6)];
-    let chip_w = (left_w - 28.0 - 16.0) / 3.0;
-    let chip_h = 42.0;
-    for (i, m) in shown.iter().enumerate() {
-        let col = i % 3;
-        let row = i / 3;
-        let cx = x + 14.0 + (col as f32) * (chip_w + 8.0);
-        let cy = y + 34.0 + (row as f32) * (chip_h + 8.0);
-        draw_mag_chip(pixmap, fonts, cx, cy, chip_w, chip_h, m, pal);
-    }
-
-    // Right: CMT Focal Mechanism Beachball Card
-    let rx = x + left_w + gap;
-    fill_rounded_rect(pixmap, rx, y, right_w, h, 16.0, pal.surface);
-    stroke_rounded_rect(pixmap, rx, y, right_w, h, 16.0, pal.surface_edge, 1.0);
-
-    let r = 46.0;
-    let bx = rx + 18.0 + r;
-    let by = y + h * 0.5;
+fn draw_cmt(pixmap: &mut Pixmap, cx: &Ctx, cmt: &CmtInput, x: f32, y: f32) {
+    let pal = cx.pal;
+    let r = 50.0;
+    let (bx, by) = (x + r + 2.0, y + HERO_H * 0.5);
     draw_beachball(
         pixmap,
         bx,
@@ -1590,238 +1814,634 @@ fn draw_mag_and_cmt_row(
         cmt.moment_tensor,
         Some((cmt.np1.strike_deg, cmt.np1.dip_deg)),
         Some((cmt.np2.strike_deg, cmt.np2.dip_deg)),
-        pal.beach_comp,
-        pal.beach_dilat,
-        pal.beach_stroke,
+        &pal.beachball(),
     );
-
-    let tx = bx + r + 18.0;
-    let max_tw = rx + right_w - tx - 14.0;
-    fonts.draw(
+    let tx = bx + r + 16.0;
+    let max_w = CONTENT_R - tx;
+    let fit = |text: &str, st: &Style| cx.fonts.fit_text(text, max_w, st);
+    let muted = Style::new(13.0, pal.muted);
+    let plane = Style::new(15.0, pal.fg);
+    cx.fonts.draw(
         pixmap,
-        "震源機制 (CMT)",
+        words::CMT,
         tx,
-        y + 25.0,
+        y + 18.0,
         Align::Left,
-        &Style::new(13.5, pal.label),
+        &Style::new(14.0, pal.muted),
     );
-    let summary = format!(
-        "Mw* {:.2}  ·  VR {:.0}%  ·  DC {:.0}%",
-        cmt.mw, cmt.variance_reduction, cmt.double_couple
-    );
-    let sum_st = Style::new(15.5, pal.value);
-    fonts.draw(
+    let mw = Style::new(18.0, pal.fg).bold();
+    let w = cx.fonts.draw(
         pixmap,
-        &fonts.fit_text(&summary, max_tw, &sum_st),
+        &format!("{} {:.2}", words::MW_STAR, cmt.mw),
         tx,
-        y + 52.0,
+        y + 42.0,
         Align::Left,
-        &sum_st,
+        &mw,
     );
-
-    let np1 = format!(
-        "NP1  {:.0}° / {:.0}° / {:.0}°",
-        cmt.np1.strike_deg, cmt.np1.dip_deg, cmt.np1.rake_deg
-    );
-    let np2 = format!(
-        "NP2  {:.0}° / {:.0}° / {:.0}°",
-        cmt.np2.strike_deg, cmt.np2.dip_deg, cmt.np2.rake_deg
-    );
-    let sub_st = Style::new(13.5, pal.body);
-    fonts.draw(
+    let fit_rest = |text: &str| cx.fonts.fit_text(text, max_w - w - 10.0, &muted);
+    cx.fonts.draw(
         pixmap,
-        &fonts.fit_text(&np1, max_tw, &sub_st),
-        tx,
-        y + 79.0,
+        &fit_rest(&format!(
+            "{} {:.0}%{}{} {:.0}%",
+            words::VR,
+            cmt.variance_reduction,
+            words::SEP,
+            words::DC,
+            cmt.double_couple
+        )),
+        tx + w + 10.0,
+        y + 42.0,
         Align::Left,
-        &sub_st,
+        &muted,
     );
-    fonts.draw(
-        pixmap,
-        &fonts.fit_text(&np2, max_tw, &sub_st),
-        tx,
-        y + 100.0,
-        Align::Left,
-        &sub_st,
-    );
-
-    let cmt_meta = format!("深度 {:.1} km · {} 站反演", cmt.depth_km, cmt.stations);
-    fonts.draw(
-        pixmap,
-        &cmt_meta,
-        tx,
-        y + 120.0,
-        Align::Left,
-        &Style::new(12.0, pal.label),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_mag_strip_only(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    mags: &[MagnitudeInput],
-    pal: &Palette,
-) {
-    fill_rounded_rect(pixmap, x, y, w, h, 14.0, pal.surface);
-    stroke_rounded_rect(pixmap, x, y, w, h, 14.0, pal.surface_edge, 1.0);
-    fonts.draw_mid(
-        pixmap,
-        "規模",
-        x + 16.0,
-        y + h * 0.5,
-        Align::Left,
-        &Style::new(14.0, pal.label),
-    );
-    let shown = &mags[..mags.len().min(6)];
-    let start_x = x + 64.0;
-    let avail = w - 78.0;
-    let gap = 8.0;
-    let chip_w = ((avail - gap * ((shown.len().max(1) - 1) as f32)) / (shown.len().max(1) as f32))
-        .min(116.0);
-    let chip_h = h - 18.0;
-    for (i, m) in shown.iter().enumerate() {
-        let cx = start_x + (i as f32) * (chip_w + gap);
-        draw_mag_chip(pixmap, fonts, cx, y + 9.0, chip_w, chip_h, m, pal);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_mag_chip(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    m: &MagnitudeInput,
-    pal: &Palette,
-) {
-    let bg = if m.preferred {
-        with_alpha(pal.accent, 34)
-    } else {
-        pal.wave_bg
-    };
-    let edge = if m.preferred {
-        with_alpha(pal.accent, 130)
-    } else {
-        pal.surface_edge
-    };
-    fill_rounded_rect(pixmap, x, y, w, h, 9.0, bg);
-    stroke_rounded_rect(pixmap, x, y, w, h, 9.0, edge, 1.0);
-
-    let lbl_color = if m.preferred { pal.accent } else { pal.label };
-    let val_color = if m.preferred { pal.accent } else { pal.value };
-    fonts.draw_mid(
-        pixmap,
-        &m.label,
-        x + 9.0,
-        y + h * 0.5,
-        Align::Left,
-        &Style::new(13.0, lbl_color),
-    );
-    fonts.draw_mid(
-        pixmap,
-        &magnitude_text(m.value, m.lower_bound),
-        x + w - 9.0,
-        y + h * 0.5,
-        Align::Right,
-        &Style::new(16.0, val_color),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_waveforms_section(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    row_h: f32,
-    strips: &[WaveformStripInput],
-    pal: &Palette,
-) {
-    fonts.draw(
-        pixmap,
-        "測站垂直向波形",
-        x + 2.0,
-        y + 15.0,
-        Align::Left,
-        &Style::new(14.0, pal.label),
-    );
-    if let Some(first) = strips.first() {
-        let win_txt = format!(
-            "發震時間 {:+.0}s ~ {:+.0}s  ·  紅 P / 綠 S",
-            first.start_rel_s,
-            first.start_rel_s + first.duration_s
-        );
-        fonts.draw(
+    for (np, name, baseline) in [(cmt.np1, words::NP1, 65.0), (cmt.np2, words::NP2, 86.0)] {
+        cx.fonts.draw(
             pixmap,
-            &win_txt,
-            x + w - 2.0,
-            y + 15.0,
-            Align::Right,
-            &Style::new(12.5, pal.label),
+            &fit(
+                &format!(
+                    "{name}  {:.0}° / {:.0}° / {:.0}°",
+                    np.strike_deg, np.dip_deg, np.rake_deg
+                ),
+                &plane,
+            ),
+            tx,
+            y + baseline,
+            Align::Left,
+            &plane,
         );
     }
+    cx.fonts.draw(
+        pixmap,
+        &fit(&words::cmt_meta(cmt.depth_km, cmt.stations), &muted),
+        tx,
+        y + 107.0,
+        Align::Left,
+        &muted,
+    );
+}
 
-    let box_y = y + 22.0;
-    let box_h = 10.0 + (strips.len() as f32) * row_h + 6.0;
-    fill_rounded_rect(pixmap, x, box_y, w, box_h, 14.0, pal.wave_bg);
-    stroke_rounded_rect(pixmap, x, box_y, w, box_h, 14.0, pal.surface_edge, 1.0);
+/// The other magnitudes on one line under the headline: its bottom.
+fn draw_other_magnitudes(
+    pixmap: &mut Pixmap,
+    cx: &Ctx,
+    input: &LocationReportInput,
+    y: f32,
+) -> f32 {
+    let others: Vec<&MagnitudeInput> = input
+        .magnitudes
+        .iter()
+        .filter(|m| !m.preferred && m.value.is_finite())
+        .collect();
+    if others.is_empty() {
+        return y + 10.0;
+    }
+    let pal = cx.pal;
+    let baseline = y + 24.0;
+    let mut x = CONTENT_X;
+    x += cx.fonts.draw(
+        pixmap,
+        words::OTHER_MAGNITUDES,
+        x,
+        baseline,
+        Align::Left,
+        &Style::new(14.0, pal.muted),
+    ) + 16.0;
+    let kind = Style::new(15.0, pal.muted);
+    let value = Style::new(17.0, pal.fg);
+    for m in others {
+        let v = magnitude_text(m.value, m.lower_bound);
+        let w = cx.fonts.measure(&m.label, &kind) + 6.0 + cx.fonts.measure(&v, &value);
+        if x + w > CONTENT_R {
+            break;
+        }
+        x += cx
+            .fonts
+            .draw(pixmap, &m.label, x, baseline, Align::Left, &kind)
+            + 6.0;
+        x += cx.fonts.draw(pixmap, &v, x, baseline, Align::Left, &value) + 24.0;
+    }
+    y + 38.0
+}
 
-    let label_col_w = 114.0;
-    let trace_x = x + label_col_w;
-    let trace_w = w - label_col_w - 14.0;
+/// One cell of the parameter grid.
+struct ParamCell {
+    label: &'static str,
+    value: String,
+    /// A status dot before the value.
+    status: Option<Color>,
+    /// Columns the cell spans.
+    span: usize,
+}
 
-    for (i, strip) in strips.iter().enumerate() {
-        let ry = box_y + 8.0 + (i as f32) * row_h;
-        let mid_y = ry + row_h * 0.5;
+/// The hypocentre parameter grid's cells, row by row (four columns).
+fn parameter_cells(input: &LocationReportInput, pal: &Palette) -> Vec<ParamCell> {
+    let cell = |label, value: String| ParamCell {
+        label,
+        value,
+        status: None,
+        span: 1,
+    };
+    let km = |v: Option<f64>| {
+        v.filter(|v| v.is_finite()).map_or_else(
+            || words::NONE.to_string(),
+            |v| format!("{} {}", fixed(v, 2), words::KM),
+        )
+    };
+    let quality = {
+        let grade = if input.quality.trim().is_empty() {
+            words::NONE
+        } else {
+            input.quality.as_str()
+        };
+        let parts: Vec<String> = [
+            (words::QUALITY_FIT, &input.quality_fit),
+            (words::QUALITY_GEOMETRY, &input.quality_geometry),
+        ]
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect();
+        words::quality(grade, &parts)
+    };
+    let model = {
+        let name = if input.model_name.trim().is_empty() {
+            words::NONE.to_string()
+        } else {
+            input.model_name.clone()
+        };
+        match input.model_scope.as_str() {
+            "global" => format!("{name}{}{}", words::SEP, words::SCOPE_GLOBAL),
+            "regional" => format!("{name}{}{}", words::SEP, words::SCOPE_REGIONAL),
+            "generic" => format!("{name}{}{}", words::SEP, words::SCOPE_GENERIC),
+            _ => name,
+        }
+    };
+    vec![
+        cell(words::LATITUDE, format_lat(input.lat)),
+        cell(words::LONGITUDE, format_lon(input.lon)),
+        cell(words::ERH, km(input.erh_km)),
+        cell(words::ERZ, erz_text(input)),
+        cell(
+            words::RMS,
+            format!("{} {}", fixed(input.rms_s, 2), words::SECONDS),
+        ),
+        cell(words::GAP, format!("{:.0}°", input.gap_deg)),
+        cell(
+            words::DMIN,
+            format!("{} {}", distance_text(input.dmin_km), words::KM),
+        ),
+        ParamCell {
+            label: words::QUALITY,
+            value: quality,
+            status: Some(quality_status(&input.quality, pal)),
+            span: 1,
+        },
+        cell(words::STATIONS_USED, words::stations(input.used_stations)),
+        cell(
+            words::PHASES_USED,
+            words::phases(input.p_phases, input.s_phases),
+        ),
+        ParamCell {
+            label: words::MODEL,
+            value: model,
+            status: None,
+            span: 2,
+        },
+    ]
+}
+
+/// The parameter grid: its bottom.
+fn draw_parameters(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y: f32) -> f32 {
+    let pal = cx.pal;
+    let col_w = CONTENT_W / 4.0;
+    let label = Style::new(13.0, pal.muted);
+    let value = Style::new(18.0, pal.fg);
+    let mut col = 0usize;
+    let mut row = 0usize;
+    for c in parameter_cells(input, pal) {
+        if col + c.span > 4 {
+            col = 0;
+            row += 1;
+        }
+        let x = CONTENT_X + col as f32 * col_w;
+        let top = y + row as f32 * GRID_ROW_H;
+        cx.fonts
+            .draw(pixmap, c.label, x, top + 14.0, Align::Left, &label);
+        let mut vx = x;
+        if let Some(status) = c.status {
+            if let Some(dot) = PathBuilder::from_circle(x + 5.0, top + 30.0, 5.0) {
+                pixmap.fill_path(
+                    &dot,
+                    &paint(status),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            vx += 16.0;
+        }
+        let max_w = col_w * c.span as f32 - (vx - x) - 14.0;
+        cx.fonts.draw(
+            pixmap,
+            &cx.fonts.fit_text(&c.value, max_w, &value),
+            vx,
+            top + 36.0,
+            Align::Left,
+            &value,
+        );
+        col += c.span;
+    }
+    y + (row + 1) as f32 * GRID_ROW_H + 6.0
+}
+
+/// The quality grade's status colour: A/B ok, C warn, D danger.
+fn quality_status(q: &str, pal: &Palette) -> Color {
+    match q.trim().chars().next() {
+        Some('A' | 'B') => pal.ok,
+        Some('C') => pal.warn,
+        _ => pal.danger,
+    }
+}
+
+// =============================================================================
+// Waveforms
+// =============================================================================
+
+const STRIP_H: f32 = 50.0;
+const STRIP_LABEL_W: f32 = 196.0;
+const STRIP_TITLE_H: f32 = 30.0;
+const STRIP_AXIS_H: f32 = 32.0;
+const MIN_TABLE_ROWS: usize = 6;
+const TABLE_TITLE_H: f32 = 28.0;
+const TABLE_HEADER_H: f32 = 26.0;
+const TABLE_ROW_H: f32 = 22.0;
+
+/// The height of a waveform block of `n` strips, with the rule under it.
+fn waves_height(n: usize) -> f32 {
+    if n == 0 {
+        0.0
+    } else {
+        STRIP_TITLE_H + n as f32 * STRIP_H + STRIP_AXIS_H + 12.0
+    }
+}
+
+/// How many strips to draw from `y`: up to three, a fourth only when the
+/// arrivals table below still holds every arrival, and fewer while the
+/// table would get under [`MIN_TABLE_ROWS`] rows.
+fn strip_count(input: &LocationReportInput, y: f32, bottom: f32) -> usize {
+    let needed = input.arrivals.len();
+    let rows_with = |n: usize| table_rows(bottom - (y + waves_height(n)));
+    let mut n = input.waveforms.len().min(4);
+    if n == 4 && needed > 2 * rows_with(4) {
+        n = 3;
+    }
+    while n > 0 && needed > 0 && rows_with(n) < MIN_TABLE_ROWS.min(needed) {
+        n -= 1;
+    }
+    n
+}
+
+/// Rows of the arrivals table in `h` px.
+fn table_rows(h: f32) -> usize {
+    ((h - TABLE_TITLE_H - TABLE_HEADER_H) / TABLE_ROW_H)
+        .floor()
+        .max(0.0) as usize
+}
+
+/// A phase mark on a strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseKind {
+    PickedP,
+    PickedS,
+    TheoreticalP,
+    TheoreticalS,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PhaseStyle {
+    color: Color,
+    dashed: bool,
+    label: &'static str,
+}
+
+/// CHARTS.md §1.2: picked P/S solid in the phase colours with a letter;
+/// theoretical dashed in the prediction colours, labelled `~P` / `~S`.
+fn phase_style(kind: PhaseKind, pal: &Palette) -> PhaseStyle {
+    match kind {
+        PhaseKind::PickedP => PhaseStyle {
+            color: pal.phase_p,
+            dashed: false,
+            label: words::PHASE_P,
+        },
+        PhaseKind::PickedS => PhaseStyle {
+            color: pal.phase_s,
+            dashed: false,
+            label: words::PHASE_S,
+        },
+        PhaseKind::TheoreticalP => PhaseStyle {
+            color: pal.phase_p_pred,
+            dashed: true,
+            label: words::PHASE_P_PRED,
+        },
+        PhaseKind::TheoreticalS => PhaseStyle {
+            color: pal.phase_s_pred,
+            dashed: true,
+            label: words::PHASE_S_PRED,
+        },
+    }
+}
+
+/// A tick of the strip time axis.
+#[derive(Clone, Debug, PartialEq)]
+struct AxisTick {
+    t: f64,
+    x: f32,
+    label: String,
+    /// The label survived the collision filter.
+    shown: bool,
+}
+
+/// Round time steps (CHARTS.md §2.3) from 0.1 s to 30 min.
+const TIME_STEPS_S: [f64; 17] = [
+    0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0,
+    3600.0, 7200.0,
+];
+
+/// The step of a time axis over `t0..t1`: the finest round step that gives
+/// at most seven ticks.
+fn time_step(t0: f64, t1: f64) -> f64 {
+    let count = |step: f64| ((t1 / step).floor() - (t0 / step).ceil()) as i64 + 1;
+    TIME_STEPS_S
+        .into_iter()
+        .find(|&s| count(s) <= 7)
+        .unwrap_or(7200.0)
+}
+
+/// The tick times of a time axis over `t0..t1`.
+fn time_ticks(t0: f64, t1: f64) -> Vec<f64> {
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return Vec::new();
+    }
+    let step = time_step(t0, t1);
+    let first = (t0 / step).ceil() as i64;
+    let last = (t1 / step).floor() as i64;
+    (first..=last).map(|k| k as f64 * step).collect()
+}
+
+/// `0`, `10`, `−5`, `2.5`: seconds after origin, decimals only below 1 s steps.
+fn tick_label(t: f64, step: f64) -> String {
+    let decimals = usize::from(step < 1.0);
+    let text = format!("{:.*}", decimals, t.abs());
+    if t < 0.0 && text.chars().any(|c| c.is_ascii_digit() && c != '0') {
+        format!("−{text}")
+    } else {
+        text
+    }
+}
+
+/// Which labels to keep so none lands on the previous kept one: the Rust
+/// twin of `keptTickLabels` (`wave/interact.ts`), on measured widths.
+/// `labels` are `(left, width)`, left to right.
+fn kept_tick_labels(labels: &[(f32, f32)], gap: f32) -> Vec<bool> {
+    let mut right = f32::NEG_INFINITY;
+    labels
+        .iter()
+        .map(|&(left, width)| {
+            if width > 0.0 && left >= right + gap {
+                right = left + width;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+const AXIS_LABEL_PX: f32 = 13.0;
+
+/// The strip time axis over `t0..t1` drawn across `x0..x0 + w`.
+fn strip_axis(t0: f64, t1: f64, x0: f32, w: f32, fonts: &Fonts) -> Vec<AxisTick> {
+    let ticks = time_ticks(t0, t1);
+    let step = time_step(t0, t1);
+    let style = Style::new(AXIS_LABEL_PX, Color::BLACK);
+    let mut out: Vec<AxisTick> = ticks
+        .into_iter()
+        .map(|t| AxisTick {
+            t,
+            x: x0 + ((t - t0) / (t1 - t0)) as f32 * w,
+            label: tick_label(t, step),
+            shown: false,
+        })
+        .collect();
+    let boxes: Vec<(f32, f32)> = out
+        .iter()
+        .map(|tick| {
+            let tw = fonts.measure(&tick.label, &style);
+            (tick.x - tw * 0.5, tw)
+        })
+        .collect();
+    for (tick, keep) in out.iter_mut().zip(kept_tick_labels(&boxes, 8.0)) {
+        // A label hanging past the plot's right edge is dropped too.
+        tick.shown = keep && tick.x + fonts.measure(&tick.label, &style) * 0.5 <= x0 + w + 2.0;
+    }
+    out
+}
+
+/// `1–10 Hz`
+fn band_text(band: [f64; 2]) -> String {
+    format!("{}–{} Hz", trim_number(band[0]), trim_number(band[1]))
+}
+
+/// The time window `strips` share: from the earliest start to the latest
+/// end, seconds after origin (`None` when empty or degenerate).
+fn strip_window(strips: &[WaveformStripInput]) -> Option<(f64, f64)> {
+    let t0 = strips
+        .iter()
+        .map(|s| s.start_rel_s)
+        .fold(f64::INFINITY, f64::min);
+    let t1 = strips
+        .iter()
+        .map(|s| s.start_rel_s + s.duration_s)
+        .fold(f64::NEG_INFINITY, f64::max);
+    (t0.is_finite() && t1.is_finite() && t1 > t0).then_some((t0, t1))
+}
+
+/// The waveform block: title with the filter, the phase legend, the strips
+/// and their time axis. Its bottom.
+fn draw_waveforms(
+    pixmap: &mut Pixmap,
+    cx: &Ctx,
+    strips: &[WaveformStripInput],
+    (t0, t1): (f64, f64),
+    y: f32,
+) -> f32 {
+    let pal = cx.pal;
+    let plot_x = CONTENT_X + STRIP_LABEL_W;
+    let plot_w = CONTENT_R - plot_x;
+    let to_x = |t: f64| plot_x + ((t - t0) / (t1 - t0)) as f32 * plot_w;
+    let in_window = |t: &f64| t.is_finite() && (t0..=t1).contains(t);
+
+    // Title and metadata: the filter, if one.
+    let bands: Vec<[f64; 2]> = {
+        let mut v: Vec<[f64; 2]> = strips.iter().filter_map(|s| s.bandpass_hz).collect();
+        v.dedup();
+        v
+    };
+    let uniform_band = bands.len() == 1 && strips.iter().all(|s| s.bandpass_hz.is_some());
+    let title_base = y + 18.0;
+    let mut x = CONTENT_X;
+    x += cx.fonts.draw(
+        pixmap,
+        words::WAVEFORMS,
+        x,
+        title_base,
+        Align::Left,
+        &Style::new(SECTION_TITLE_PX, pal.fg).bold(),
+    ) + 14.0;
+    let mut meta: Vec<String> = Vec::new();
+    if uniform_band {
+        meta.push(format!("{} {}", words::BANDPASS, band_text(bands[0])));
+    } else if !bands.is_empty() {
+        meta.push(words::BANDPASS_PER_TRACE.into());
+    }
+    meta.push(words::NORMALISED.into());
+    cx.fonts.draw(
+        pixmap,
+        &meta.join(words::SEP),
+        x,
+        title_base,
+        Align::Left,
+        &Style::new(13.0, pal.muted),
+    );
+
+    // Phase legend (right): the marks drawn.
+    let has_pred = strips.iter().any(|s| {
+        s.p_pred_rel_s.is_some_and(|t| in_window(&t))
+            || s.s_pred_rel_s.is_some_and(|t| in_window(&t))
+    });
+    let mut groups: Vec<(&[PhaseKind], &str)> =
+        vec![(&[PhaseKind::PickedP, PhaseKind::PickedS], words::PICKED)];
+    if has_pred {
+        groups.push((
+            &[PhaseKind::TheoreticalP, PhaseKind::TheoreticalS],
+            words::THEORETICAL,
+        ));
+    }
+    let legend_text = Style::new(13.0, pal.fg);
+    let chip_w = |label: &str| cx.fonts.measure(label, &chip_style(pal)) + 8.0;
+    let group_w = |kinds: &[PhaseKind], text: &str| {
+        kinds
+            .iter()
+            .map(|&k| 5.0 + chip_w(phase_style(k, pal).label) + 6.0)
+            .sum::<f32>()
+            + cx.fonts.measure(text, &legend_text)
+    };
+    let total: f32 =
+        groups.iter().map(|(k, t)| group_w(k, t)).sum::<f32>() + 18.0 * (groups.len() - 1) as f32;
+    let mut lx = CONTENT_R - total;
+    for (kinds, text) in &groups {
+        for &kind in *kinds {
+            let st = phase_style(kind, pal);
+            draw_phase_line(pixmap, lx + 1.0, title_base - 16.0, title_base + 5.0, &st);
+            lx += 5.0;
+            lx += draw_phase_chip(pixmap, cx, lx, title_base - 12.0, &st) + 6.0;
+        }
+        lx += cx
+            .fonts
+            .draw(pixmap, text, lx, title_base, Align::Left, &legend_text)
+            + 18.0;
+    }
+
+    // Plot area.
+    let top = y + STRIP_TITLE_H;
+    let plot_bottom = top + strips.len() as f32 * STRIP_H;
+    fill_rect(
+        pixmap,
+        plot_x,
+        top,
+        plot_w,
+        plot_bottom - top,
+        pal.background,
+    );
+    let axis = strip_axis(t0, t1, plot_x, plot_w, cx.fonts);
+    for tick in &axis {
+        let color = if tick.t == 0.0 { pal.axis } else { pal.grid };
+        draw_vline(pixmap, tick.x.round() + 0.5, top, plot_bottom, color, 1.0);
+    }
+
+    let station = Style::new(15.0, pal.fg);
+    let small = Style::new(13.0, pal.muted);
+    for (i, s) in strips.iter().enumerate() {
+        let ry = top + i as f32 * STRIP_H;
+        let mid = ry + STRIP_H * 0.5;
         if i > 0 {
-            draw_hline(pixmap, x + 10.0, x + w - 10.0, ry, pal.wave_zero, 1.0);
+            draw_hline(pixmap, plot_x, CONTENT_R, ry.round() + 0.5, pal.grid, 1.0);
+        }
+        draw_hline(pixmap, plot_x, CONTENT_R, mid.round() + 0.5, pal.axis, 1.0);
+
+        // Label: station · channel, Δ, peak amplitude with unit.
+        let sw = cx.fonts.draw(
+            pixmap,
+            &s.station,
+            CONTENT_X,
+            mid - 3.0,
+            Align::Left,
+            &station,
+        );
+        cx.fonts.draw(
+            pixmap,
+            &format!("{}{}", words::SEP, s.channel),
+            CONTENT_X + sw,
+            mid - 3.0,
+            Align::Left,
+            &small,
+        );
+        cx.fonts.draw(
+            pixmap,
+            &format!(
+                "{} {} {}",
+                words::DELTA,
+                distance_text(s.distance_km),
+                words::KM
+            ),
+            plot_x - 12.0,
+            mid - 3.0,
+            Align::Right,
+            &small,
+        );
+        let mut line2: Vec<String> = Vec::new();
+        if let Some(peak) = s.peak_amplitude.filter(|p| p.is_finite() && *p > 0.0) {
+            let unit = s.amplitude_unit.trim();
+            line2.push(if unit.is_empty() {
+                format!("{} {}", words::PEAK, format_significant(peak, 4))
+            } else {
+                format!("{} {} {unit}", words::PEAK, format_significant(peak, 4))
+            });
+        }
+        if !uniform_band && let Some(band) = s.bandpass_hz {
+            line2.push(band_text(band));
+        }
+        if !line2.is_empty() {
+            cx.fonts.draw(
+                pixmap,
+                &cx.fonts
+                    .fit_text(&line2.join(words::SEP), STRIP_LABEL_W - 12.0, &small),
+                CONTENT_X,
+                mid + 15.0,
+                Align::Left,
+                &small,
+            );
         }
 
-        // Left station info
-        fonts.draw(
-            pixmap,
-            &strip.station,
-            x + 12.0,
-            mid_y - 2.0,
-            Align::Left,
-            &Style::new(13.5, pal.title),
-        );
-        let meta = format!("{} · {:.0}km", strip.channel, strip.distance_km);
-        fonts.draw(
-            pixmap,
-            &meta,
-            x + 12.0,
-            mid_y + 13.0,
-            Align::Left,
-            &Style::new(11.0, pal.label),
-        );
-
-        // Zero baseline
-        draw_hline(
-            pixmap,
-            trace_x,
-            trace_x + trace_w,
-            mid_y,
-            pal.wave_zero,
-            1.0,
-        );
-
-        // Normalized trace polyline
-        if strip.samples.len() >= 2 {
-            let amp = row_h * 0.40;
-            let n = (strip.samples.len() - 1) as f32;
+        // Trace.
+        if s.samples.len() >= 2 && s.duration_s > 0.0 {
+            let amp = STRIP_H * 0.42;
+            let n = (s.samples.len() - 1) as f64;
             let mut pb = PathBuilder::new();
-            for (k, &s) in strip.samples.iter().enumerate() {
-                let px = trace_x + (k as f32 / n) * trace_w;
-                let py = mid_y - s.clamp(-1.0, 1.0) * amp;
+            for (k, &v) in s.samples.iter().enumerate() {
+                let t = s.start_rel_s + s.duration_s * k as f64 / n;
+                let px = to_x(t);
+                let py = mid - v.clamp(-1.0, 1.0) * amp;
                 if k == 0 {
                     pb.move_to(px, py);
                 } else {
@@ -1829,185 +2449,616 @@ fn draw_waveforms_section(
                 }
             }
             if let Some(path) = pb.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(pal.wave_line);
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: 1.25,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(
+                    &path,
+                    &paint(pal.trace),
+                    &Stroke {
+                        width: 1.2,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
             }
         }
 
-        // P & S pick vertical markers
-        if strip.duration_s > 0.0 {
-            for (rel_opt, color, tag) in [
-                (strip.p_rel_s, pal.p_color, "P"),
-                (strip.s_rel_s, pal.s_color, "S"),
-            ] {
-                if let Some(rel) = rel_opt {
-                    let frac = (rel - strip.start_rel_s) / strip.duration_s;
-                    if (0.0..=1.0).contains(&frac) {
-                        let px = trace_x + (frac as f32) * trace_w;
-                        draw_vline(pixmap, px, ry + 3.0, ry + row_h - 3.0, color, 1.6);
-                        fill_rounded_rect(pixmap, px + 2.0, ry + 3.0, 14.0, 13.0, 3.0, color);
-                        fonts.draw_mid(
-                            pixmap,
-                            tag,
-                            px + 9.0,
-                            ry + 9.5,
-                            Align::Center,
-                            &Style::new(10.0, rgb(0xFF, 0xFF, 0xFF)),
-                        );
-                    }
-                }
+        // Phase marks: picked chips at the top, theoretical at the bottom.
+        let mut top_boxes: Vec<[f32; 4]> = Vec::new();
+        let mut bottom_boxes: Vec<[f32; 4]> = Vec::new();
+        for (t, kind) in [
+            (s.p_pred_rel_s, PhaseKind::TheoreticalP),
+            (s.s_pred_rel_s, PhaseKind::TheoreticalS),
+            (s.p_rel_s, PhaseKind::PickedP),
+            (s.s_rel_s, PhaseKind::PickedS),
+        ] {
+            let Some(t) = t.filter(in_window) else {
+                continue;
+            };
+            let st = phase_style(kind, pal);
+            let px = to_x(t);
+            draw_phase_line(pixmap, px, ry + 1.0, ry + STRIP_H - 1.0, &st);
+            let w = chip_w(st.label);
+            let cxp = if px + 2.0 + w > CONTENT_R {
+                px - 2.0 - w
+            } else {
+                px + 2.0
+            };
+            let (boxes, mut cy) = if st.dashed {
+                (&mut bottom_boxes, ry + STRIP_H - 2.0 - CHIP_H)
+            } else {
+                (&mut top_boxes, ry + 2.0)
+            };
+            while boxes
+                .iter()
+                .any(|b| rects_overlap(*b, [cxp, cy, cxp + w, cy + CHIP_H]))
+            {
+                cy += if st.dashed {
+                    -CHIP_H - 1.0
+                } else {
+                    CHIP_H + 1.0
+                };
             }
+            boxes.push([cxp, cy, cxp + w, cy + CHIP_H]);
+            draw_phase_chip(pixmap, cx, cxp, cy, &st);
+        }
+    }
+
+    // Axis: line, ticks, labels, and its title under the station labels.
+    draw_hline(pixmap, plot_x, CONTENT_R, plot_bottom + 0.5, pal.axis, 1.0);
+    let tick_style = Style::new(AXIS_LABEL_PX, pal.muted);
+    for tick in &axis {
+        draw_vline(
+            pixmap,
+            tick.x.round() + 0.5,
+            plot_bottom,
+            plot_bottom + 5.0,
+            pal.axis,
+            1.0,
+        );
+        if tick.shown {
+            cx.fonts.draw(
+                pixmap,
+                &tick.label,
+                tick.x,
+                plot_bottom + 20.0,
+                Align::Center,
+                &tick_style,
+            );
+        }
+    }
+    cx.fonts.draw(
+        pixmap,
+        words::TIME_AXIS,
+        plot_x - 12.0,
+        plot_bottom + 20.0,
+        Align::Right,
+        &Style::new(13.0, pal.muted),
+    );
+    plot_bottom + STRIP_AXIS_H
+}
+
+const CHIP_H: f32 = 15.0;
+
+fn chip_style(pal: &Palette) -> Style {
+    Style::new(11.0, pal.background).bold()
+}
+
+fn draw_phase_line(pixmap: &mut Pixmap, x: f32, y0: f32, y1: f32, st: &PhaseStyle) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y0);
+    pb.line_to(x, y1);
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &paint(st.color),
+            &Stroke {
+                width: 1.5,
+                dash: if st.dashed {
+                    StrokeDash::new(vec![4.0, 3.0], 0.0)
+                } else {
+                    None
+                },
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+/// A phase letter chip filled with the phase colour, the letter in the
+/// surface colour: its width.
+fn draw_phase_chip(pixmap: &mut Pixmap, cx: &Ctx, x: f32, y: f32, st: &PhaseStyle) -> f32 {
+    let text = chip_style(cx.pal);
+    let w = cx.fonts.measure(st.label, &text) + 8.0;
+    fill_rounded_rect(pixmap, x, y, w, CHIP_H, 3.0, st.color);
+    cx.fonts.draw_mid(
+        pixmap,
+        st.label,
+        x + w * 0.5,
+        y + CHIP_H * 0.5,
+        Align::Center,
+        &text,
+    );
+    w
+}
+
+// =============================================================================
+// Arrivals
+// =============================================================================
+
+/// A column of the arrivals table.
+#[derive(Clone, Copy)]
+struct Column {
+    title: &'static str,
+    /// Anchor as a fraction of the group width.
+    at: f32,
+    align: Align,
+}
+
+/// The columns: with the arrival time when the table is one wide group.
+fn arrival_columns(with_time: bool) -> Vec<Column> {
+    let col = |title, at, align| Column { title, at, align };
+    if with_time {
+        vec![
+            col(words::COL_STATION, 0.01, Align::Left),
+            col(words::COL_PHASE, 0.13, Align::Center),
+            col(words::COL_TIME, 0.18, Align::Left),
+            col(words::COL_DISTANCE, 0.47, Align::Right),
+            col(words::COL_AZIMUTH, 0.59, Align::Right),
+            col(words::COL_RESIDUAL, 0.75, Align::Right),
+            col(words::COL_WEIGHT, 0.86, Align::Right),
+        ]
+    } else {
+        vec![
+            col(words::COL_STATION, 0.02, Align::Left),
+            col(words::COL_PHASE, 0.215, Align::Center),
+            col(words::COL_DISTANCE, 0.47, Align::Right),
+            col(words::COL_AZIMUTH, 0.615, Align::Right),
+            col(words::COL_RESIDUAL, 0.835, Align::Right),
+            col(words::COL_WEIGHT, 0.99, Align::Right),
+        ]
+    }
+}
+
+/// The cells of one arrival, in [`arrival_columns`] order.
+fn arrival_cells(a: &ArrivalRowInput, with_time: bool) -> Vec<String> {
+    let mut out = vec![a.station.clone(), a.phase.clone()];
+    if with_time {
+        out.push(a.time_str.clone());
+    }
+    out.push(distance_text(a.distance_km));
+    out.push(format!("{:.0}", a.azimuth_deg));
+    out.push(
+        a.residual_s
+            .filter(|r| r.is_finite())
+            .map_or_else(|| words::NONE.to_string(), |r| signed(r, 2)),
+    );
+    out.push(if a.used {
+        fixed(a.weight, 2)
+    } else {
+        words::NOT_USED_SHORT.to_string()
+    });
+    out
+}
+
+/// The arrivals table from `y` to `bottom`: one wide group (with arrival
+/// times) when every row fits, else two groups side by side.
+fn draw_arrivals(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y: f32, bottom: f32) {
+    let pal = cx.pal;
+    let rows = table_rows(bottom - y).max(1);
+    let total = input.arrivals.len();
+    let groups = if total <= rows { 1 } else { 2 };
+    let capacity = rows * groups;
+    let overflow = total > capacity;
+    let shown = if overflow { capacity - 1 } else { total };
+
+    // Title.
+    let base = y + 18.0;
+    let w = cx.fonts.draw(
+        pixmap,
+        words::ARRIVALS,
+        CONTENT_X,
+        base,
+        Align::Left,
+        &Style::new(SECTION_TITLE_PX, pal.fg).bold(),
+    );
+    let small = Style::new(13.0, pal.muted);
+    cx.fonts.draw(
+        pixmap,
+        &words::arrivals_count(shown, total, input.used_stations),
+        CONTENT_X + w + 14.0,
+        base,
+        Align::Left,
+        &small,
+    );
+    cx.fonts.draw(
+        pixmap,
+        words::RESIDUAL_DEFINITION,
+        CONTENT_R,
+        base,
+        Align::Right,
+        &small,
+    );
+
+    let gap = 24.0;
+    let group_w = (CONTENT_W - gap * (groups - 1) as f32) / groups as f32;
+    let with_time = groups == 1;
+    let columns = arrival_columns(with_time);
+    let header_y = y + TABLE_TITLE_H;
+    let body_y = header_y + TABLE_HEADER_H;
+    let head = Style::new(13.0, pal.muted);
+    let body = Style::new(14.0, pal.fg);
+    let body_dim = Style::new(14.0, pal.muted);
+    let res_col = columns
+        .iter()
+        .position(|c| c.title == words::COL_RESIDUAL)
+        .unwrap_or(0);
+    for g in 0..groups {
+        let gx = CONTENT_X + g as f32 * (group_w + gap);
+        for c in &columns {
+            cx.fonts.draw_mid(
+                pixmap,
+                c.title,
+                gx + c.at * group_w,
+                header_y + TABLE_HEADER_H * 0.5,
+                c.align,
+                &head,
+            );
+        }
+        draw_hline(pixmap, gx, gx + group_w, body_y - 0.5, pal.border, 1.0);
+        let start = g * rows;
+        let end = (start + rows).min(shown);
+        for (r, a) in input.arrivals[start.min(shown)..end].iter().enumerate() {
+            let ry = body_y + r as f32 * TABLE_ROW_H;
+            let mid = ry + TABLE_ROW_H * 0.5;
+            if r % 2 == 1 {
+                fill_rect(
+                    pixmap,
+                    gx,
+                    ry,
+                    group_w,
+                    TABLE_ROW_H,
+                    alpha(pal.background, 0.55),
+                );
+            }
+            let st = if a.used { &body } else { &body_dim };
+            for (c, text) in columns.iter().zip(arrival_cells(a, with_time)) {
+                cx.fonts
+                    .draw_mid(pixmap, &text, gx + c.at * group_w, mid, c.align, st);
+            }
+            // The residual's class mark, as on the map.
+            let mark = residual_mark(a.used, a.residual_s);
+            let style = triangle_style(mark, pal);
+            let r_px = style.radius * 0.55;
+            let mx = gx + columns[res_col].at * group_w - 62.0;
+            draw_triangle(
+                pixmap,
+                mx,
+                mid + r_px * 0.12,
+                &TriangleStyle {
+                    radius: r_px,
+                    ..style
+                },
+                pal,
+            );
+        }
+        if overflow && g == groups - 1 {
+            let ry = body_y + (shown - start) as f32 * TABLE_ROW_H;
+            cx.fonts.draw_mid(
+                pixmap,
+                &words::more_rows(total - shown),
+                gx + columns[0].at * group_w,
+                ry + TABLE_ROW_H * 0.5,
+                Align::Left,
+                &body_dim,
+            );
         }
     }
 }
 
+fn draw_footer(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
+    let pal = cx.pal;
+    draw_hline(
+        pixmap,
+        CONTENT_X,
+        CONTENT_R,
+        FOOTER_RULE_Y + 0.5,
+        pal.border,
+        1.0,
+    );
+    let st = Style::new(13.0, pal.muted);
+    let base = FOOTER_RULE_Y + 25.0;
+    let left = if input.app_version.trim().is_empty() {
+        format!("{}{}{}", words::BRAND, words::SEP, words::REPORT)
+    } else {
+        format!(
+            "{} {}{}{}",
+            words::BRAND,
+            input.app_version,
+            words::SEP,
+            words::REPORT
+        )
+    };
+    cx.fonts
+        .draw(pixmap, &left, CONTENT_X, base, Align::Left, &st);
+    cx.fonts.draw(
+        pixmap,
+        words::BASEMAP_CREDIT,
+        CONTENT_R,
+        base,
+        Align::Right,
+        &st,
+    );
+}
+
+// =============================================================================
+// Numbers and text helpers
+// =============================================================================
+
+/// The depth headline: `19.7`, or a held depth as held (`33`).
+fn depth_value_text(input: &LocationReportInput) -> String {
+    let text = format!("{:.1}", input.depth_km);
+    match text.strip_suffix(".0") {
+        Some(whole) if input.depth_fixed => whole.to_string(),
+        _ => text,
+    }
+}
+
+/// The note under the depth: the depth class and the ERZ (`淺層地震 · ±2.2
+/// km`), or `固定深度` for a held depth (neither applies to it).
+fn depth_note(input: &LocationReportInput) -> String {
+    if input.depth_fixed {
+        return words::DEPTH_FIXED.to_string();
+    }
+    match input.erz_km {
+        Some(erz) if erz.is_finite() => {
+            format!(
+                "{}{}±{erz:.1} {}",
+                depth_class(input.depth_km),
+                words::SEP,
+                words::KM
+            )
+        }
+        _ => depth_class(input.depth_km).to_string(),
+    }
+}
+
+/// The ERZ cell: `2.15 km`, `固定` for a held depth, `—` when unknown.
+fn erz_text(input: &LocationReportInput) -> String {
+    if input.depth_fixed {
+        return words::FIXED.to_string();
+    }
+    input.erz_km.filter(|v| v.is_finite()).map_or_else(
+        || words::NONE.into(),
+        |v| format!("{} {}", fixed(v, 2), words::KM),
+    )
+}
+
+fn depth_class(depth_km: f64) -> &'static str {
+    if depth_km < 30.0 {
+        words::DEPTH_VERY_SHALLOW
+    } else if depth_km < 70.0 {
+        words::DEPTH_SHALLOW
+    } else if depth_km < 300.0 {
+        words::DEPTH_INTERMEDIATE
+    } else {
+        words::DEPTH_DEEP
+    }
+}
+
+fn format_lat(lat: f64) -> String {
+    let hemi = if lat >= 0.0 { 'N' } else { 'S' };
+    format!("{:.4}°{hemi}", lat.abs())
+}
+
+fn format_lon(lon: f64) -> String {
+    let hemi = if lon >= 0.0 { 'E' } else { 'W' };
+    format!("{:.4}°{hemi}", lon.abs())
+}
+
+/// `v` with `decimals` decimals, `—` when not finite.
+fn fixed(v: f64, decimals: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.decimals$}")
+    } else {
+        words::NONE.to_string()
+    }
+}
+
+/// `+0.32`, `−0.18` (a true minus, as wide as the plus and the digits), and
+/// `+0.00` for anything that rounds to zero.
+fn signed(v: f64, decimals: usize) -> String {
+    let text = format!("{:.*}", decimals, v.abs());
+    if v < 0.0 && text.chars().any(|c| c.is_ascii_digit() && c != '0') {
+        format!("−{text}")
+    } else {
+        format!("+{text}")
+    }
+}
+
+/// `25`, `2.5`: a round number without trailing zeros.
+fn trim_number(v: f64) -> String {
+    let text = format!("{v:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A distance in km: one decimal under 100 km, whole above (CHARTS.md §4).
+fn distance_text(km: f64) -> String {
+    if !km.is_finite() {
+        words::NONE.to_string()
+    } else if km.abs() < 100.0 {
+        format!("{km:.1}")
+    } else {
+        format!("{km:.0}")
+    }
+}
+
+/// `v` with `sig` significant digits in plain decimals: the Rust twin of
+/// `formatSignificant` (`lib/significant.ts`). 512.3, 12.34, 0.003400; a
+/// value of `sig` or more integer digits whole (12345); `0`; `—`.
+fn format_significant(v: f64, sig: usize) -> String {
+    if !v.is_finite() {
+        return words::NONE.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let digits = sig.max(1);
+    if v.abs() >= 10f64.powi(digits as i32 - 1) {
+        return format!("{v:.0}");
+    }
+    // Round first, so 999.96 becomes 1000 and takes no decimals.
+    let sci = format!("{:.*e}", digits - 1, v);
+    let rounded: f64 = sci.parse().unwrap_or(v);
+    let exponent: i32 = sci
+        .split('e')
+        .nth(1)
+        .and_then(|e| e.parse().ok())
+        .unwrap_or(0);
+    let decimals = (digits as i32 - 1 - exponent).clamp(0, 100) as usize;
+    format!("{rounded:.decimals$}")
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * EARTH_RADIUS_KM * a.sqrt().min(1.0).asin()
+}
+
+// =============================================================================
+// Drawing primitives
+// =============================================================================
+
+fn paint(color: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(color);
+    p.anti_alias = true;
+    p
+}
+
+fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+        let mut p = paint(color);
+        p.anti_alias = false;
+        pixmap.fill_rect(rect, &p, Transform::identity(), None);
+    }
+}
+
+fn stroke_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
+    if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+        pixmap.stroke_path(
+            &PathBuilder::from_rect(rect),
+            &paint(color),
+            &Stroke {
+                width,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn draw_line(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, color: Color, width: f32) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &paint(color),
+            &Stroke {
+                width,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn draw_hline(pixmap: &mut Pixmap, x0: f32, x1: f32, y: f32, color: Color, width: f32) {
+    draw_line(pixmap, x0, y, x1, y, color, width);
+}
+
+fn draw_vline(pixmap: &mut Pixmap, x: f32, y0: f32, y1: f32, color: Color, width: f32) {
+    draw_line(pixmap, x, y0, x, y1, color, width);
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.01 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let k = r * 0.552_284_8;
+    let x1 = x + w;
+    let y1 = y + h;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x1 - r, y);
+    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    pb.line_to(x + r, y1);
+    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        pixmap.fill_path(
+            &path,
+            &paint(color),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_arrivals_table(
+fn stroke_rounded_rect(
     pixmap: &mut Pixmap,
-    fonts: &Fonts,
     x: f32,
     y: f32,
     w: f32,
-    max_h: f32,
-    arrivals: &[ArrivalRowInput],
-    pal: &Palette,
+    h: f32,
+    r: f32,
+    color: Color,
+    width: f32,
 ) {
-    let header_bar_h = 26.0;
-    let row_h = 23.0;
-    let table_top = y + 22.0;
-    let avail_rows_h = (max_h - 22.0 - header_bar_h - 8.0).max(0.0);
-    let max_rows = ((avail_rows_h / row_h).floor() as usize).clamp(1, 10);
-    let shown = &arrivals[..arrivals.len().min(max_rows)];
-
-    fonts.draw(
-        pixmap,
-        "測站到時與殘差",
-        x + 2.0,
-        y + 15.0,
-        Align::Left,
-        &Style::new(14.0, pal.label),
-    );
-    let count_lbl = if arrivals.len() > shown.len() {
-        format!("顯示最近 {} 筆 / 共 {} 筆", shown.len(), arrivals.len())
-    } else {
-        format!("共 {} 筆到時", arrivals.len())
-    };
-    fonts.draw(
-        pixmap,
-        &count_lbl,
-        x + w - 2.0,
-        y + 15.0,
-        Align::Right,
-        &Style::new(12.5, pal.label),
-    );
-
-    let box_h = header_bar_h + (shown.len() as f32) * row_h + 6.0;
-    fill_rounded_rect(pixmap, x, table_top, w, box_h, 14.0, pal.surface);
-    stroke_rounded_rect(pixmap, x, table_top, w, box_h, 14.0, pal.surface_edge, 1.0);
-
-    // Column anchors inside [x + 16, x + w - 16]
-    let c_sta = x + 16.0;
-    let c_phase = x + 132.0;
-    let c_time = x + 210.0;
-    let c_dist = x + 435.0;
-    let c_az = x + 530.0;
-    let c_res = x + 645.0;
-    let c_wt = x + w - 16.0;
-
-    let hdr_mid = table_top + header_bar_h * 0.5 + 1.0;
-    let hdr_st = Style::new(12.0, pal.label);
-    fonts.draw_mid(pixmap, "測站", c_sta, hdr_mid, Align::Left, &hdr_st);
-    fonts.draw_mid(pixmap, "相", c_phase, hdr_mid, Align::Center, &hdr_st);
-    fonts.draw_mid(pixmap, "到時", c_time, hdr_mid, Align::Left, &hdr_st);
-    fonts.draw_mid(pixmap, "震央距", c_dist, hdr_mid, Align::Right, &hdr_st);
-    fonts.draw_mid(pixmap, "方位", c_az, hdr_mid, Align::Right, &hdr_st);
-    fonts.draw_mid(pixmap, "殘差", c_res, hdr_mid, Align::Right, &hdr_st);
-    fonts.draw_mid(pixmap, "權重", c_wt, hdr_mid, Align::Right, &hdr_st);
-
-    draw_hline(
-        pixmap,
-        x + 10.0,
-        x + w - 10.0,
-        table_top + header_bar_h,
-        pal.divider,
-        1.0,
-    );
-
-    let body_st = Style::new(13.0, pal.body);
-    let sta_st = Style::new(13.5, pal.title);
-    for (i, row) in shown.iter().enumerate() {
-        let ry = table_top + header_bar_h + 2.0 + (i as f32) * row_h;
-        let mid = ry + row_h * 0.5;
-        if i % 2 == 1 {
-            fill_rounded_rect(
-                pixmap,
-                x + 6.0,
-                ry,
-                w - 12.0,
-                row_h,
-                5.0,
-                with_alpha(pal.divider, 38),
-            );
-        }
-        let sta_fit = fonts.fit_text(&row.station, 96.0, &sta_st);
-        fonts.draw_mid(pixmap, &sta_fit, c_sta, mid, Align::Left, &sta_st);
-
-        let ph_color = if row.phase.starts_with('P') {
-            pal.p_color
-        } else {
-            pal.s_color
-        };
-        fonts.draw_mid(
-            pixmap,
-            &row.phase,
-            c_phase,
-            mid,
-            Align::Center,
-            &Style::new(13.5, ph_color),
-        );
-        fonts.draw_mid(pixmap, &row.time_str, c_time, mid, Align::Left, &body_st);
-        fonts.draw_mid(
-            pixmap,
-            &format!("{:.1} km", row.distance_km),
-            c_dist,
-            mid,
-            Align::Right,
-            &body_st,
-        );
-        fonts.draw_mid(
-            pixmap,
-            &format!("{:.0}°", row.azimuth_deg),
-            c_az,
-            mid,
-            Align::Right,
-            &body_st,
-        );
-
-        let r_col = residual_color(Some(row.residual_s), pal);
-        fonts.draw_mid(
-            pixmap,
-            &format!("{:+.2} s", row.residual_s),
-            c_res,
-            mid,
-            Align::Right,
-            &Style::new(13.0, r_col),
-        );
-        fonts.draw_mid(
-            pixmap,
-            &format!("{:.2}", row.weight),
-            c_wt,
-            mid,
-            Align::Right,
-            &Style::new(12.5, pal.label),
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        pixmap.stroke_path(
+            &path,
+            &paint(color),
+            &Stroke {
+                width,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
         );
     }
+}
+
+fn with_alpha(c: Color, alpha: u8) -> Color {
+    Color::from_rgba8(
+        (c.red() * 255.0).round() as u8,
+        (c.green() * 255.0).round() as u8,
+        (c.blue() * 255.0).round() as u8,
+        alpha,
+    )
 }
 
 // =============================================================================
@@ -2141,283 +3192,29 @@ fn draw_neko_logo(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, fg: Color, acc
     }
 }
 
-// =============================================================================
-// Drawing Primitives & Helpers
-// =============================================================================
-
-#[allow(clippy::too_many_arguments)]
-fn draw_pill(
-    pixmap: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    h: f32,
-    text: &str,
-    fg: Color,
-    bg: Color,
-    size: f32,
-) -> f32 {
-    let st = Style::new(size, fg);
-    let tw = fonts.measure(text, &st);
-    let w = tw + 26.0;
-    fill_rounded_rect(pixmap, x, y, w, h, h * 0.5, bg);
-    stroke_rounded_rect(pixmap, x, y, w, h, h * 0.5, with_alpha(fg, 85), 1.1);
-    fonts.draw_mid(pixmap, text, x + w * 0.5, y + h * 0.5, Align::Center, &st);
-    w
-}
-
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    if r <= 0.01 {
-        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
-    }
-    let k = r * 0.552_284_8;
-    let x1 = x + w;
-    let y1 = y + h;
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x1 - r, y);
-    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
-    pb.line_to(x1, y1 - r);
-    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
-    pb.line_to(x + r, y1);
-    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    pb.close();
-    pb.finish()
-}
-
-fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let mut p = Paint::default();
-        p.set_color(color);
-        p.anti_alias = true;
-        pixmap.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stroke_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    color: Color,
-    width: f32,
-) {
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let mut p = Paint::default();
-        p.set_color(color);
-        p.anti_alias = true;
-        pixmap.stroke_path(
-            &path,
-            &p,
-            &Stroke {
-                width,
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn draw_hline(pixmap: &mut Pixmap, x0: f32, x1: f32, y: f32, color: Color, width: f32) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(x0, y);
-    pb.line_to(x1, y);
-    if let Some(path) = pb.finish() {
-        let mut p = Paint::default();
-        p.set_color(color);
-        pixmap.stroke_path(
-            &path,
-            &p,
-            &Stroke {
-                width,
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn draw_vline(pixmap: &mut Pixmap, x: f32, y0: f32, y1: f32, color: Color, width: f32) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(x, y0);
-    pb.line_to(x, y1);
-    if let Some(path) = pb.finish() {
-        let mut p = Paint::default();
-        p.set_color(color);
-        pixmap.stroke_path(
-            &path,
-            &p,
-            &Stroke {
-                width,
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn with_alpha(c: Color, alpha: u8) -> Color {
-    Color::from_rgba8(
-        (c.red() * 255.0).round() as u8,
-        (c.green() * 255.0).round() as u8,
-        (c.blue() * 255.0).round() as u8,
-        alpha,
-    )
-}
-
-fn residual_color(res: Option<f64>, pal: &Palette) -> Color {
-    match res {
-        Some(r) if r.is_finite() => {
-            let a = r.abs();
-            if a <= 0.25 {
-                pal.res_good
-            } else if a <= 0.60 {
-                pal.res_mid
-            } else {
-                pal.res_bad
-            }
-        }
-        _ => pal.res_good,
-    }
-}
-
-fn source_badge_color(label: &str, pal: &Palette) -> Color {
-    match label {
-        "自動定位" => pal.accent,
-        "自動撿拾" => {
-            if pal.shadow_alpha > 0.2 {
-                rgb(0x38, 0xBD, 0xF8)
-            } else {
-                rgb(0x02, 0x84, 0xC7)
-            }
-        }
-        "手動撿拾" => pal.s_color,
-        _ => pal.accent,
-    }
-}
-
-fn quality_color(q: &str, pal: &Palette) -> Color {
-    match q.chars().next().unwrap_or('D') {
-        'A' => pal.res_good,
-        'B' => rgb(0x06, 0xB6, 0xD4),
-        'C' => pal.res_mid,
-        _ => pal.res_bad,
-    }
-}
-
-/// The depth tile's value: `19.7`, or a held depth as held (`33`).
-fn depth_value_text(input: &LocationReportInput) -> String {
-    let text = format!("{:.1}", input.depth_km);
-    match text.strip_suffix(".0") {
-        Some(whole) if input.depth_fixed => whole.to_string(),
-        _ => text,
-    }
-}
-
-/// The depth tile's note: the depth class and the ERZ (`淺層地震 · ±2.2
-/// km`), or `固定深度` for a held depth (neither applies to it).
-fn depth_note(input: &LocationReportInput) -> String {
-    if input.depth_fixed {
-        return "固定深度".to_string();
-    }
-    match input.erz_km {
-        Some(erz) if erz.is_finite() => {
-            format!("{} · ±{erz:.1} km", depth_class_zh(input.depth_km))
-        }
-        _ => depth_class_zh(input.depth_km).to_string(),
-    }
-}
-
-/// The ERZ cell: `2.15 km`, `固定` for a held depth, `—` when unknown.
-fn erz_text(input: &LocationReportInput) -> String {
-    if input.depth_fixed {
-        return "固定".to_string();
-    }
-    input
-        .erz_km
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{v:.2} km"))
-        .unwrap_or_else(|| "—".into())
-}
-
-fn depth_class_zh(depth_km: f64) -> &'static str {
-    if depth_km < 30.0 {
-        "極淺層地震"
-    } else if depth_km < 70.0 {
-        "淺層地震"
-    } else if depth_km < 300.0 {
-        "中層地震"
-    } else {
-        "深層地震"
-    }
-}
-
-fn format_lat(lat: f64) -> String {
-    let hemi = if lat >= 0.0 { 'N' } else { 'S' };
-    format!("{:.4}°{hemi}", lat.abs())
-}
-
-fn format_lon(lon: f64) -> String {
-    let hemi = if lon >= 0.0 { 'E' } else { 'W' };
-    format!("{:.4}°{hemi}", lon.abs())
-}
-
-fn format_lat_short(lat: f64, step: f64) -> String {
-    let hemi = if lat >= 0.0 { 'N' } else { 'S' };
-    if step < 1.0 {
-        format!("{:.1}°{hemi}", lat.abs())
-    } else {
-        format!("{:.0}°{hemi}", lat.abs())
-    }
-}
-
-fn format_lon_short(lon: f64, step: f64) -> String {
-    let hemi = if lon >= 0.0 { 'E' } else { 'W' };
-    if step < 1.0 {
-        format!("{:.1}°{hemi}", lon.abs())
-    } else {
-        format!("{:.0}°{hemi}", lon.abs())
-    }
-}
-
-fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
-}
-
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let dlat = (lat2 - lat1).to_radians();
-    let dlon = (lon2 - lon1).to_radians();
-    let a = (dlat * 0.5).sin().powi(2)
-        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
-    2.0 * EARTH_RADIUS_KM * a.sqrt().min(1.0).asin()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn test_fonts() -> Fonts {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-        let f1 = std::fs::read(root.join("mplus-2p-bold.ttf")).expect("read mplus-2p-bold.ttf");
-        let f2 =
-            std::fs::read(root.join("NotoSansTC-Black.ttf")).expect("read NotoSansTC-Black.ttf");
-        Fonts::new(vec![f1, f2]).expect("parse bundled fonts")
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    fn synth_wave(p_rel: f64, s_rel: f64) -> Vec<f32> {
-        let n = 360usize;
-        let start = -6.0_f64;
-        let dur = 50.0_f64;
+    fn test_fonts() -> Fonts {
+        let dir = repo_root().join("assets/fonts");
+        let read = |name: &str| {
+            std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        Fonts::with_weights(
+            vec![read("NotoSansCJKtc-Regular-subset.otf")],
+            vec![read("mplus-2p-bold.ttf"), read("NotoSansTC-Black.ttf")],
+        )
+        .expect("parse bundled fonts")
+    }
+
+    fn synth_wave(start: f64, dur: f64, p_rel: f64, s_rel: f64) -> Vec<f32> {
+        let n = 720usize;
         (0..n)
             .map(|i| {
                 let t = start + dur * (i as f64 / (n - 1) as f64);
@@ -2435,7 +3232,310 @@ mod tests {
             .collect()
     }
 
+    /// `(code, lat, lon, Δ km, azimuth °, P residual, S residual)`: CWASN
+    /// stations around a Hualien event at 23.8557°N 121.5667°E, 19.7 km
+    /// (positions from `assets/stations/GDMSstations.csv`).
+    #[allow(clippy::type_complexity)]
+    const SAMPLE_STATIONS: &[(&str, f64, f64, f64, f64, Option<f64>, Option<f64>)] = &[
+        (
+            "ENLB",
+            23.9036,
+            121.6017,
+            6.4,
+            34.0,
+            Some(0.04),
+            Some(-0.09),
+        ),
+        (
+            "SHUL",
+            23.7875,
+            121.5627,
+            7.6,
+            183.0,
+            Some(-0.06),
+            Some(0.11),
+        ),
+        (
+            "ESL",
+            23.8120,
+            121.4416,
+            13.6,
+            249.0,
+            Some(0.12),
+            Some(0.21),
+        ),
+        (
+            "HWA",
+            23.9750,
+            121.6135,
+            14.1,
+            20.0,
+            Some(-0.03),
+            Some(-0.14),
+        ),
+        ("ETM", 23.9659, 121.4928, 14.4, 329.0, Some(0.09), None),
+        (
+            "EGC",
+            23.7078,
+            121.5476,
+            16.6,
+            187.0,
+            Some(-0.18),
+            Some(-0.31),
+        ),
+        (
+            "EGFH",
+            23.6689,
+            121.4275,
+            25.1,
+            214.0,
+            Some(0.22),
+            Some(0.38),
+        ),
+        (
+            "ETLH",
+            24.2068,
+            121.4817,
+            40.0,
+            348.0,
+            Some(-0.11),
+            Some(0.17),
+        ),
+        (
+            "EHYH",
+            23.4940,
+            121.3451,
+            46.1,
+            209.0,
+            Some(0.27),
+            Some(0.44),
+        ),
+        (
+            "EHP",
+            24.3090,
+            121.7494,
+            53.7,
+            20.0,
+            Some(0.05),
+            Some(-0.23),
+        ),
+        (
+            "ECB",
+            23.3163,
+            121.4512,
+            61.1,
+            191.0,
+            Some(-0.36),
+            Some(-0.71),
+        ),
+        ("EYUL", 23.3472, 121.3191, 61.9, 204.0, Some(0.19), None),
+        (
+            "WPL",
+            24.0124,
+            120.9573,
+            64.3,
+            286.0,
+            Some(0.31),
+            Some(0.58),
+        ),
+        (
+            "SML",
+            23.8813,
+            120.9082,
+            67.0,
+            273.0,
+            Some(0.14),
+            Some(0.26),
+        ),
+        (
+            "NNS",
+            24.4374,
+            121.3813,
+            67.4,
+            344.0,
+            Some(-0.21),
+            Some(0.12),
+        ),
+    ];
+
+    /// `hh:mm:ss.cc` of `rel` seconds after 17:39:06.87.
+    fn clock(rel: f64) -> String {
+        let cs = ((17.0 * 3600.0 + 39.0 * 60.0 + 6.87 + rel) * 100.0).round() as i64;
+        format!(
+            "{:02}:{:02}:{:02}.{:02}",
+            cs / 360_000,
+            cs / 6_000 % 60,
+            cs / 100 % 60,
+            cs % 100
+        )
+    }
+
+    /// P and S travel times at `dist_km` for a 19.7 km focus.
+    fn travel(dist_km: f64) -> (f64, f64) {
+        let r = dist_km.hypot(19.7);
+        (r / 5.9, r / 3.45)
+    }
+
+    fn cmt() -> CmtInput {
+        // Pure double-couple moment tensor in North-East-Down `[mnn, mee, mdd, mne, mnd, med]`
+        // from NP1 (205° / 42° / 76°) via Aki & Richards (4.24).
+        let (s, d, r) = (
+            205.0_f64.to_radians(),
+            42.0_f64.to_radians(),
+            76.0_f64.to_radians(),
+        );
+        let mnn =
+            -(d.sin() * r.cos() * (2.0 * s).sin() + (2.0 * d).sin() * r.sin() * s.sin().powi(2));
+        let mee = d.sin() * r.cos() * (2.0 * s).sin() - (2.0 * d).sin() * r.sin() * s.cos().powi(2);
+        let mdd = (2.0 * d).sin() * r.sin();
+        let mne =
+            d.sin() * r.cos() * (2.0 * s).cos() + 0.5 * (2.0 * d).sin() * r.sin() * (2.0 * s).sin();
+        let mnd = -(d.cos() * r.cos() * s.cos() + (2.0 * d).cos() * r.sin() * s.sin());
+        let med = -(d.cos() * r.cos() * s.sin() - (2.0 * d).cos() * r.sin() * s.cos());
+        CmtInput {
+            mw: 5.1,
+            variance_reduction: 78.4,
+            double_couple: 86.2,
+            depth_km: 18.0,
+            stations: 5,
+            moment_tensor: [mnn, mee, mdd, mne, mnd, med],
+            np1: FocalPlaneInput {
+                strike_deg: 205.0,
+                dip_deg: 42.0,
+                rake_deg: 76.0,
+            },
+            np2: FocalPlaneInput {
+                strike_deg: 43.0,
+                dip_deg: 49.0,
+                rake_deg: 102.0,
+            },
+        }
+    }
+
+    fn mag(label: &str, value: f64, preferred: bool) -> MagnitudeInput {
+        MagnitudeInput {
+            label: label.into(),
+            value,
+            uncertainty: None,
+            stations: Some(6),
+            preferred,
+            lower_bound: false,
+        }
+    }
+
+    /// A realistic Hualien event: 15 CWASN stations with P and S, one
+    /// station whose residuals are unknown, one rejected arrival, four
+    /// strips with picked and theoretical phases, six magnitudes and a CMT.
     fn sample_report() -> LocationReportInput {
+        let mut stations = Vec::new();
+        let mut arrivals = Vec::new();
+        for &(code, lat, lon, dist, az, p_res, s_res) in SAMPLE_STATIONS {
+            let (tp, ts) = travel(dist);
+            for (phase, tt, res) in [("P", tp, p_res), ("S", ts, s_res)] {
+                if phase == "S" && res.is_none() {
+                    continue;
+                }
+                arrivals.push(ArrivalRowInput {
+                    station: code.into(),
+                    phase: phase.into(),
+                    time_str: clock(tt + res.unwrap_or(0.0)),
+                    distance_km: dist,
+                    azimuth_deg: az,
+                    residual_s: res,
+                    weight: (1.0 - res.unwrap_or(0.0).abs()).clamp(0.2, 1.0),
+                    used: true,
+                });
+            }
+            let worst = [p_res, s_res]
+                .into_iter()
+                .flatten()
+                .max_by(|a, b| a.abs().total_cmp(&b.abs()));
+            stations.push(StationPinInput {
+                code: code.into(),
+                lat,
+                lon,
+                used: true,
+                residual_s: worst,
+            });
+        }
+        // Used, but with no finite residual.
+        stations.push(StationPinInput {
+            code: "ENA".into(),
+            lat: 24.4259,
+            lon: 121.7490,
+            used: true,
+            residual_s: None,
+        });
+        arrivals.push(ArrivalRowInput {
+            station: "ENA".into(),
+            phase: "P".into(),
+            time_str: clock(travel(66.0).0),
+            distance_km: 66.0,
+            azimuth_deg: 16.0,
+            residual_s: None,
+            weight: 0.5,
+            used: true,
+        });
+        // A rejected arrival.
+        stations.push(StationPinInput {
+            code: "EAH".into(),
+            lat: 24.3294,
+            lon: 121.7393,
+            used: false,
+            residual_s: None,
+        });
+        arrivals.push(ArrivalRowInput {
+            station: "EAH".into(),
+            phase: "P".into(),
+            time_str: clock(travel(55.5).0 + 2.4),
+            distance_km: 55.5,
+            azimuth_deg: 18.0,
+            residual_s: Some(2.4),
+            weight: 0.0,
+            used: false,
+        });
+        // Inventory stations without arrivals.
+        for (code, lat, lon) in [
+            ("TWGB", 22.82, 121.08),
+            ("KMNB", 24.46, 118.39),
+            ("TATO", 24.97, 121.50),
+            ("ELD", 23.18, 121.03),
+        ] {
+            stations.push(StationPinInput {
+                code: code.into(),
+                lat,
+                lon,
+                used: false,
+                residual_s: None,
+            });
+        }
+        arrivals.sort_by(|a, b| a.distance_km.total_cmp(&b.distance_km));
+
+        let waveforms = SAMPLE_STATIONS[..4]
+            .iter()
+            .zip([182_340.0, 95_210.0, 40_455.0, 63_120.0])
+            .map(|(&(code, _, _, dist, _, p_res, s_res), peak)| {
+                let (tp, ts) = travel(dist);
+                let p = tp + p_res.unwrap_or(0.0);
+                let s = ts + s_res.unwrap_or(0.0);
+                WaveformStripInput {
+                    station: code.into(),
+                    channel: "HHZ".into(),
+                    distance_km: dist,
+                    start_rel_s: -6.0,
+                    duration_s: 50.0,
+                    samples: synth_wave(-6.0, 50.0, p, s),
+                    p_rel_s: Some(p),
+                    s_rel_s: Some(s),
+                    p_pred_rel_s: Some(tp),
+                    s_pred_rel_s: Some(ts),
+                    peak_amplitude: Some(peak),
+                    amplitude_unit: "counts".into(),
+                    bandpass_hz: Some([1.0, 10.0]),
+                }
+            })
+            .collect();
+
         LocationReportInput {
             source_label: "自動定位".into(),
             revision_label: Some("更正報 #2".into()),
@@ -2449,260 +3549,40 @@ mod tests {
             erh_km: Some(1.42),
             erz_km: Some(2.15),
             gap_deg: 78.0,
-            dmin_km: 14.3,
-            p_phases: 6,
-            s_phases: 5,
-            used_stations: 6,
+            dmin_km: 6.4,
+            p_phases: 16,
+            s_phases: 13,
+            used_stations: 16,
             quality: "A".into(),
+            quality_fit: "A".into(),
+            quality_geometry: "B".into(),
             model_name: "TW-PS-H14 3-D".into(),
+            model_scope: "regional".into(),
             preferred_mag_label: Some("ML".into()),
             preferred_mag_value: Some(5.2),
             preferred_mag_err: Some(0.16),
-            preferred_mag_stations: Some(6),
+            preferred_mag_stations: Some(14),
             preferred_mag_lower_bound: false,
             magnitudes: vec![
-                MagnitudeInput {
-                    label: "ML".into(),
-                    value: 5.2,
-                    uncertainty: Some(0.16),
-                    stations: Some(6),
-                    preferred: true,
-                    lower_bound: false,
-                },
-                MagnitudeInput {
-                    label: "ML*".into(),
-                    value: 5.1,
-                    uncertainty: Some(0.19),
-                    stations: Some(6),
-                    preferred: false,
-                    lower_bound: false,
-                },
-                MagnitudeInput {
-                    label: "Mw".into(),
-                    value: 5.0,
-                    uncertainty: Some(0.12),
-                    stations: Some(5),
-                    preferred: false,
-                    lower_bound: false,
-                },
-                MagnitudeInput {
-                    label: "Mw*".into(),
-                    value: 5.1,
-                    uncertainty: None,
-                    stations: Some(5),
-                    preferred: false,
-                    lower_bound: false,
-                },
-                MagnitudeInput {
-                    label: "Mpd".into(),
-                    value: 5.3,
-                    uncertainty: None,
-                    stations: Some(5),
-                    preferred: false,
-                    lower_bound: false,
-                },
-                MagnitudeInput {
-                    label: "Md".into(),
-                    value: 4.9,
-                    uncertainty: None,
-                    stations: Some(4),
-                    preferred: false,
-                    lower_bound: false,
-                },
+                mag("ML", 5.2, true),
+                mag("ML*", 5.1, false),
+                mag("Mw", 5.0, false),
+                mag("Mw*", 5.1, false),
+                mag("Mpd", 5.3, false),
+                mag("Md", 4.9, false),
             ],
-            cmt: Some({
-                // Pure double-couple moment tensor in North-East-Down `[mnn, mee, mdd, mne, mnd, med]`
-                // from NP1 (205° / 42° / 76°) via Aki & Richards (4.24).
-                let (s, d, r) = (
-                    205.0_f64.to_radians(),
-                    42.0_f64.to_radians(),
-                    76.0_f64.to_radians(),
-                );
-                let mnn = -(d.sin() * r.cos() * (2.0 * s).sin()
-                    + (2.0 * d).sin() * r.sin() * s.sin().powi(2));
-                let mee = d.sin() * r.cos() * (2.0 * s).sin()
-                    - (2.0 * d).sin() * r.sin() * s.cos().powi(2);
-                let mdd = (2.0 * d).sin() * r.sin();
-                let mne = d.sin() * r.cos() * (2.0 * s).cos()
-                    + 0.5 * (2.0 * d).sin() * r.sin() * (2.0 * s).sin();
-                let mnd = -(d.cos() * r.cos() * s.cos() + (2.0 * d).cos() * r.sin() * s.sin());
-                let med = -(d.cos() * r.cos() * s.sin() - (2.0 * d).cos() * r.sin() * s.cos());
-                CmtInput {
-                    mw: 5.1,
-                    variance_reduction: 78.4,
-                    double_couple: 86.2,
-                    depth_km: 18.0,
-                    stations: 5,
-                    moment_tensor: [mnn, mee, mdd, mne, mnd, med],
-                    np1: FocalPlaneInput {
-                        strike_deg: 205.0,
-                        dip_deg: 42.0,
-                        rake_deg: 76.0,
-                    },
-                    np2: FocalPlaneInput {
-                        strike_deg: 43.0,
-                        dip_deg: 49.0,
-                        rake_deg: 102.0,
-                    },
-                }
-            }),
-            stations: vec![
-                StationPinInput {
-                    code: "NACB".into(),
-                    lat: 24.17,
-                    lon: 121.59,
-                    used: true,
-                    residual_s: Some(0.11),
-                },
-                StationPinInput {
-                    code: "YULB".into(),
-                    lat: 23.39,
-                    lon: 121.30,
-                    used: true,
-                    residual_s: Some(-0.18),
-                },
-                StationPinInput {
-                    code: "SSLB".into(),
-                    lat: 23.79,
-                    lon: 120.95,
-                    used: true,
-                    residual_s: Some(0.32),
-                },
-                StationPinInput {
-                    code: "YHNB".into(),
-                    lat: 24.67,
-                    lon: 121.38,
-                    used: true,
-                    residual_s: Some(-0.22),
-                },
-                StationPinInput {
-                    code: "TPUB".into(),
-                    lat: 23.30,
-                    lon: 120.63,
-                    used: true,
-                    residual_s: Some(0.68),
-                },
-                StationPinInput {
-                    code: "TATO".into(),
-                    lat: 24.97,
-                    lon: 121.50,
-                    used: true,
-                    residual_s: Some(0.15),
-                },
-                StationPinInput {
-                    code: "TWGB".into(),
-                    lat: 22.82,
-                    lon: 121.08,
-                    used: false,
-                    residual_s: None,
-                },
-                StationPinInput {
-                    code: "KMNB".into(),
-                    lat: 24.46,
-                    lon: 118.39,
-                    used: false,
-                    residual_s: None,
-                },
-            ],
-            arrivals: vec![
-                ArrivalRowInput {
-                    station: "NACB".into(),
-                    phase: "P".into(),
-                    time_str: "17:39:13.20".into(),
-                    distance_km: 35.1,
-                    azimuth_deg: 4.0,
-                    residual_s: 0.11,
-                    weight: 1.00,
-                },
-                ArrivalRowInput {
-                    station: "NACB".into(),
-                    phase: "S".into(),
-                    time_str: "17:39:18.02".into(),
-                    distance_km: 35.1,
-                    azimuth_deg: 4.0,
-                    residual_s: -0.14,
-                    weight: 0.85,
-                },
-                ArrivalRowInput {
-                    station: "YULB".into(),
-                    phase: "P".into(),
-                    time_str: "17:39:16.41".into(),
-                    distance_km: 58.3,
-                    azimuth_deg: 208.0,
-                    residual_s: -0.18,
-                    weight: 0.96,
-                },
-                ArrivalRowInput {
-                    station: "SSLB".into(),
-                    phase: "P".into(),
-                    time_str: "17:39:17.28".into(),
-                    distance_km: 63.1,
-                    azimuth_deg: 263.0,
-                    residual_s: 0.32,
-                    weight: 0.78,
-                },
-                ArrivalRowInput {
-                    station: "YHNB".into(),
-                    phase: "P".into(),
-                    time_str: "17:39:21.54".into(),
-                    distance_km: 92.4,
-                    azimuth_deg: 348.0,
-                    residual_s: -0.22,
-                    weight: 0.90,
-                },
-                ArrivalRowInput {
-                    station: "TPUB".into(),
-                    phase: "S".into(),
-                    time_str: "17:39:38.90".into(),
-                    distance_km: 113.8,
-                    azimuth_deg: 237.0,
-                    residual_s: 0.68,
-                    weight: 0.52,
-                },
-                ArrivalRowInput {
-                    station: "TATO".into(),
-                    phase: "P".into(),
-                    time_str: "17:39:26.15".into(),
-                    distance_km: 124.2,
-                    azimuth_deg: 357.0,
-                    residual_s: 0.15,
-                    weight: 0.92,
-                },
-            ],
-            waveforms: vec![
-                WaveformStripInput {
-                    station: "NACB".into(),
-                    channel: "BHZ".into(),
-                    distance_km: 35.1,
-                    start_rel_s: -6.0,
-                    duration_s: 50.0,
-                    samples: synth_wave(6.3, 11.1),
-                    p_rel_s: Some(6.3),
-                    s_rel_s: Some(11.1),
-                },
-                WaveformStripInput {
-                    station: "YULB".into(),
-                    channel: "BHZ".into(),
-                    distance_km: 58.3,
-                    start_rel_s: -6.0,
-                    duration_s: 50.0,
-                    samples: synth_wave(9.5, 16.8),
-                    p_rel_s: Some(9.5),
-                    s_rel_s: Some(16.8),
-                },
-                WaveformStripInput {
-                    station: "SSLB".into(),
-                    channel: "BHZ".into(),
-                    distance_km: 63.1,
-                    start_rel_s: -6.0,
-                    duration_s: 50.0,
-                    samples: synth_wave(10.4, 18.2),
-                    p_rel_s: Some(10.4),
-                    s_rel_s: Some(18.2),
-                },
-            ],
-            app_version: "26w50f".into(),
+            cmt: Some(cmt()),
+            stations,
+            arrivals,
+            waveforms,
+            app_version: "26w51b".into(),
         }
+    }
+
+    fn is_png_1920x1080(png: &[u8]) -> bool {
+        png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+            && u32::from_be_bytes([png[16], png[17], png[18], png[19]]) == WIDTH
+            && u32::from_be_bytes([png[20], png[21], png[22], png[23]]) == HEIGHT
     }
 
     /// A lower bound reads `≥6.6`, a value `6.6`; both render.
@@ -2715,8 +3595,9 @@ mod tests {
         report.preferred_mag_value = Some(6.58);
         report.preferred_mag_lower_bound = true;
         report.magnitudes[2].lower_bound = true;
+        assert_eq!(magnitude_note(&report), "飽和下限 · ±0.16 · 14 站");
         let png = render_location_report(&report, Theme::Dark, &test_fonts()).expect("render");
-        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(is_png_1920x1080(&png));
     }
 
     /// A held depth reads as held and fixed, without a depth error.
@@ -2738,27 +3619,507 @@ mod tests {
         report.depth_km = 7.5;
         assert_eq!(depth_value_text(&report), "7.5");
         let png = render_location_report(&report, Theme::Light, &test_fonts()).expect("render");
-        assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+        assert!(is_png_1920x1080(&png));
     }
 
     #[test]
     fn renders_valid_1920x1080_dark_and_light_pngs() {
         let fonts = test_fonts();
-        let report = sample_report();
-        for (theme, name) in [
-            (Theme::Dark, "report_dark.png"),
-            (Theme::Light, "report_light.png"),
-        ] {
+        let mut report = sample_report();
+        for theme in [Theme::Dark, Theme::Light] {
             let png = render_location_report(&report, theme, &fonts).expect("render png");
-            assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
-            let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
-            let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
-            assert_eq!((w, h), (WIDTH, HEIGHT));
-            if let Ok(dir) = std::env::var("QN_REPORT_DUMP_DIR") {
-                let path = PathBuf::from(dir).join(name);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, &png).unwrap();
+            assert!(is_png_1920x1080(&png));
+        }
+        // Strips with no time span draw no waveform block.
+        let mut flat = report.clone();
+        for w in &mut flat.waveforms {
+            w.duration_s = 0.0;
+        }
+        let png = render_location_report(&flat, Theme::Light, &fonts).expect("render png");
+        assert!(is_png_1920x1080(&png));
+        // And with nothing optional: no CMT, waveforms, arrivals or magnitudes.
+        report.cmt = None;
+        report.waveforms.clear();
+        report.arrivals.clear();
+        report.magnitudes.clear();
+        report.preferred_mag_value = None;
+        report.erh_km = None;
+        report.stations.clear();
+        let png = render_location_report(&report, Theme::Dark, &fonts).expect("render png");
+        assert!(is_png_1920x1080(&png));
+    }
+
+    /// Light and dark PNGs of the sample event, written to
+    /// `QN_REPORT_DUMP_DIR` (or the temporary directory) for a look.
+    #[test]
+    fn writes_light_and_dark_pngs_of_a_realistic_event() {
+        let fonts = test_fonts();
+        let report = sample_report();
+        let dir = std::env::var_os("QN_REPORT_DUMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("qn-report"));
+        std::fs::create_dir_all(&dir).expect("create the dump directory");
+        for (theme, name) in [(Theme::Light, "light.png"), (Theme::Dark, "dark.png")] {
+            let png = render_location_report(&report, theme, &fonts).expect("render png");
+            assert!(is_png_1920x1080(&png));
+            std::fs::write(dir.join(name), &png).expect("write the PNG");
+        }
+    }
+
+    /// The palette is the app's: each `--` token as `index.css` declares it
+    /// in both themes, or (a chart token not in the stylesheet yet) as
+    /// docs/CHARTS.md §1.1 lists it.
+    #[test]
+    fn the_palette_copies_the_css_tokens() {
+        let css = std::fs::read_to_string(repo_root().join("apps/desktop/src/index.css"))
+            .expect("read index.css");
+        let charts =
+            std::fs::read_to_string(repo_root().join("docs/CHARTS.md")).expect("read CHARTS.md");
+        let block = |selector: &str| -> Vec<(String, String)> {
+            let start = css.find(selector).expect("theme block");
+            let open = start + css[start..].find('{').expect("open");
+            let close = open + css[open..].find('}').expect("close");
+            css[open + 1..close]
+                .split(';')
+                .filter_map(|decl| {
+                    let (k, v) = decl.split_once(':')?;
+                    let k = k.trim();
+                    k.starts_with("--")
+                        .then(|| (k.to_string(), v.trim().to_string()))
+                })
+                .collect()
+        };
+        let themes = [
+            (Theme::Dark, block(":root,\n.dark {")),
+            (Theme::Light, block("\n.light {")),
+        ];
+        let resolve = |decls: &[(String, String)], mut v: String| {
+            for _ in 0..8 {
+                let Some(inner) = v.strip_prefix("var(").and_then(|s| s.strip_suffix(')')) else {
+                    break;
+                };
+                let inner = inner.trim().to_string();
+                v = decls
+                    .iter()
+                    .find(|(k, _)| *k == inner)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or(v);
+            }
+            v.to_ascii_lowercase()
+        };
+        let hex = |c: Color| {
+            let u = c.to_color_u8();
+            format!("#{:02x}{:02x}{:02x}", u.red(), u.green(), u.blue())
+        };
+        let mut from_charts = 0;
+        for &(name, ..) in TOKENS.iter().filter(|(n, ..)| n.starts_with("--")) {
+            for (i, (theme, decls)) in themes.iter().enumerate() {
+                let want = match decls.iter().find(|(k, _)| k == name) {
+                    Some((_, v)) => resolve(decls, v.clone()),
+                    None => {
+                        from_charts += 1;
+                        let row = charts
+                            .lines()
+                            .find(|l| l.starts_with(&format!("| `{name}` |")))
+                            .unwrap_or_else(|| {
+                                panic!("{name} is neither in index.css nor CHARTS.md")
+                            });
+                        let cells: Vec<&str> =
+                            row.split('|').map(|c| c.trim().trim_matches('`')).collect();
+                        resolve(decls, cells[2 + i].to_string())
+                    }
+                };
+                assert_eq!(hex(token(*theme, name)), want, "{name} {theme:?}");
             }
         }
+        assert!(from_charts <= 4, "most tokens come from the stylesheet");
+        // Every palette field resolves (a typo panics).
+        for theme in [Theme::Dark, Theme::Light] {
+            let _ = Palette::new(theme);
+        }
+    }
+
+    /// A station with no residual, or not used, is a hollow `--dim`
+    /// triangle, never a "good" one.
+    #[test]
+    fn a_missing_residual_is_drawn_hollow_not_good() {
+        assert_eq!(residual_mark(true, None), Mark::NotUsed);
+        assert_eq!(residual_mark(true, Some(f64::NAN)), Mark::NotUsed);
+        assert_eq!(residual_mark(false, Some(0.05)), Mark::NotUsed);
+        assert_eq!(residual_mark(true, Some(0.05)), Mark::ResidualOk);
+        for theme in [Theme::Dark, Theme::Light] {
+            let pal = Palette::new(theme);
+            let hollow = triangle_style(Mark::NotUsed, &pal);
+            assert_eq!(hollow.fill, None);
+            assert_eq!(hollow.stroke, pal.dim);
+        }
+        // In the sample, ENA (used, no residual) and EAH (rejected) are
+        // planned hollow.
+        let report = sample_report();
+        let view = MapViewport::fit(&report);
+        let plan = plan_map(&report, &view, &test_fonts(), &[]);
+        for code in ["ENA", "EAH"] {
+            let sta = report
+                .stations
+                .iter()
+                .find(|s| s.code == code)
+                .expect("station");
+            let (x, y) = view.lonlat_to_px(sta.lon, sta.lat);
+            let mark = plan
+                .stations
+                .iter()
+                .find(|s| (s.x - x).abs() < 0.01 && (s.y - y).abs() < 0.01)
+                .expect("on the map");
+            assert_eq!(mark.mark, Mark::NotUsed, "{code}");
+            assert!(mark.label.is_none(), "{code} is not labelled as used");
+        }
+    }
+
+    /// Residual classes differ in status colour and in size (the second
+    /// channel), and the thresholds are 0.25 s and 0.60 s.
+    #[test]
+    fn residual_classes_differ_in_colour_and_size() {
+        assert_eq!(residual_mark(true, Some(-0.25)), Mark::ResidualOk);
+        assert_eq!(residual_mark(true, Some(0.26)), Mark::ResidualWarn);
+        assert_eq!(residual_mark(true, Some(-0.60)), Mark::ResidualWarn);
+        assert_eq!(residual_mark(true, Some(0.61)), Mark::ResidualDanger);
+        let pal = Palette::new(Theme::Dark);
+        let [ok, warn, danger] = [Mark::ResidualOk, Mark::ResidualWarn, Mark::ResidualDanger]
+            .map(|m| triangle_style(m, &pal));
+        assert_eq!(
+            [ok.fill, warn.fill, danger.fill],
+            [Some(pal.ok), Some(pal.warn), Some(pal.danger)]
+        );
+        assert!(ok.radius < warn.radius && warn.radius < danger.radius);
+        assert!(triangle_style(Mark::NotUsed, &pal).radius >= 4.0);
+    }
+
+    /// The legend names every mark class the map draws, states the
+    /// thresholds in seconds and the ERH value.
+    #[test]
+    fn the_legend_lists_every_mark_class_drawn() {
+        let report = sample_report();
+        let view = MapViewport::fit(&report);
+        let plan = plan_map(&report, &view, &test_fonts(), &[]);
+        let drawn = plan.drawn();
+        let legend = legend_entries(&plan);
+        for mark in &drawn {
+            assert!(
+                legend.iter().any(|e| e.mark == *mark),
+                "{mark:?} is drawn but not in the legend"
+            );
+        }
+        assert!(drawn.contains(&Mark::NotUsed) && drawn.contains(&Mark::ErrorCircle));
+        assert!(drawn.contains(&Mark::ResidualDanger), "ECB −0.71 s");
+        let texts: Vec<&str> = legend.iter().map(|e| e.text.as_str()).collect();
+        assert!(texts.contains(&"≤ 0.25 s"), "{texts:?}");
+        assert!(texts.contains(&"0.25–0.60 s"), "{texts:?}");
+        assert!(texts.contains(&"> 0.60 s"), "{texts:?}");
+        assert!(texts.contains(&"誤差圓 ERH 1.42 km"), "{texts:?}");
+        assert!(texts.contains(&"未使用／無殘差"), "{texts:?}");
+
+        // No residual class drawn: no residual scale, no raypath.
+        let mut quiet = report.clone();
+        for s in &mut quiet.stations {
+            s.used = false;
+        }
+        quiet.erh_km = None;
+        let plan = plan_map(&quiet, &view, &test_fonts(), &[]);
+        let marks: Vec<Mark> = legend_entries(&plan).iter().map(|e| e.mark).collect();
+        assert_eq!(marks, vec![Mark::NotUsed, Mark::Epicentre]);
+    }
+
+    /// Station labels carry the residual where it fits, never overlap one
+    /// another, and stay on the map.
+    #[test]
+    fn station_labels_do_not_collide() {
+        let report = sample_report();
+        let view = MapViewport::fit(&report);
+        let fonts = test_fonts();
+        let graticule = plan_graticule(&view, &fonts);
+        let plan = plan_map(&report, &view, &fonts, &graticule.reserved());
+        let labels: Vec<&MapLabel> = plan
+            .stations
+            .iter()
+            .filter_map(|s| s.label.as_ref())
+            .collect();
+        assert!(labels.len() >= 10, "most stations are labelled");
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.residual.as_deref() == Some("−0.71 s")),
+            "ECB"
+        );
+        for (i, a) in labels.iter().enumerate() {
+            assert!(
+                a.rect[0] >= 0.0 && a.rect[2] <= MAP_W && a.rect[1] >= 0.0 && a.rect[3] <= MAP_H
+            );
+            for b in &labels[i + 1..] {
+                assert!(!rects_overlap(a.rect, b.rect), "{} / {}", a.code, b.code);
+            }
+            for g in &graticule.labels {
+                assert!(!rects_overlap(a.rect, g.rect), "{} / {}", a.code, g.text);
+            }
+        }
+    }
+
+    /// The graticule is labelled in degrees at a round step.
+    #[test]
+    fn the_graticule_is_labelled_in_degrees() {
+        assert_eq!(graticule_step(2.4), 0.5);
+        assert_eq!(graticule_step(1.2), 0.2);
+        assert_eq!(graticule_step(30.0), 5.0);
+        assert_eq!(degree_label(121.5, 0.5, 'E', 'W'), "121.5°E");
+        assert_eq!(degree_label(24.0, 1.0, 'N', 'S'), "24°N");
+        assert_eq!(degree_label(-23.25, 0.25, 'N', 'S'), "23.25°S");
+        let report = sample_report();
+        let g = plan_graticule(&MapViewport::fit(&report), &test_fonts());
+        assert!(g.labels.iter().filter(|l| l.text.ends_with('E')).count() >= 2);
+        assert!(g.labels.iter().filter(|l| l.text.ends_with('N')).count() >= 2);
+    }
+
+    /// The strip time axis has round ticks in seconds after origin, with a
+    /// tick at 0, and its labels survive the collision filter.
+    #[test]
+    fn the_strip_time_axis_has_round_ticks() {
+        assert_eq!(time_ticks(-6.0, 44.0), vec![0.0, 10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(
+            time_ticks(-6.0, 90.0),
+            vec![0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0]
+        );
+        assert_eq!(
+            time_ticks(-1.0, 2.0),
+            vec![-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0]
+        );
+        assert!(time_ticks(5.0, 5.0).is_empty());
+        for (t0, t1) in [
+            (-6.0, 30.0),
+            (-6.0, 44.0),
+            (-6.0, 90.0),
+            (0.0, 600.0),
+            (-2.0, 3.0),
+        ] {
+            let n = time_ticks(t0, t1).len();
+            assert!((3..=7).contains(&n), "{t0}..{t1}: {n} ticks");
+        }
+        assert_eq!(tick_label(-5.0, 5.0), "−5");
+        assert_eq!(tick_label(0.0, 10.0), "0");
+        assert_eq!(tick_label(-0.5, 0.5), "−0.5");
+        assert_eq!(tick_label(-0.0, 0.5), "0.0");
+
+        let report = sample_report();
+        assert_eq!(strip_window(&report.waveforms), Some((-6.0, 44.0)));
+        assert_eq!(strip_window(&[]), None);
+        let mut flat = report.waveforms[0].clone();
+        flat.duration_s = 0.0;
+        assert_eq!(strip_window(std::slice::from_ref(&flat)), None);
+
+        let fonts = test_fonts();
+        let axis = strip_axis(-6.0, 44.0, 1188.0, 700.0, &fonts);
+        let shown: Vec<&str> = axis
+            .iter()
+            .filter(|t| t.shown)
+            .map(|t| t.label.as_str())
+            .collect();
+        assert_eq!(shown, ["0", "10", "20", "30", "40"]);
+        assert!(axis.windows(2).all(|w| w[0].x < w[1].x));
+        assert!((axis[0].x - (1188.0 + 6.0 / 50.0 * 700.0)).abs() < 0.01);
+    }
+
+    /// Tick labels that would touch the previous kept one are dropped.
+    #[test]
+    fn tick_labels_never_overlap() {
+        assert_eq!(
+            kept_tick_labels(
+                &[
+                    (0.0, 20.0),
+                    (25.0, 20.0),
+                    (30.0, 20.0),
+                    (60.0, 0.0),
+                    (70.0, 10.0)
+                ],
+                4.0
+            ),
+            [true, true, false, false, true]
+        );
+        // A crowded axis keeps every other label at worst.
+        let fonts = test_fonts();
+        let axis = strip_axis(-6.0, 44.0, 0.0, 60.0, &fonts);
+        let style = Style::new(AXIS_LABEL_PX, Color::BLACK);
+        let kept: Vec<&AxisTick> = axis.iter().filter(|t| t.shown).collect();
+        for w in kept.windows(2) {
+            let right = w[0].x + fonts.measure(&w[0].label, &style) * 0.5;
+            let left = w[1].x - fonts.measure(&w[1].label, &style) * 0.5;
+            assert!(left >= right + 8.0);
+        }
+    }
+
+    /// Picked P/S are solid in the phase colours with a letter; theoretical
+    /// ones dashed in the prediction colours, labelled `~P` / `~S`.
+    #[test]
+    fn phase_marks_follow_the_app() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let pal = Palette::new(theme);
+            let p = phase_style(PhaseKind::PickedP, &pal);
+            let s = phase_style(PhaseKind::PickedS, &pal);
+            let tp = phase_style(PhaseKind::TheoreticalP, &pal);
+            let ts = phase_style(PhaseKind::TheoreticalS, &pal);
+            assert_eq!((p.color, p.dashed, p.label), (pal.phase_p, false, "P"));
+            assert_eq!((s.color, s.dashed, s.label), (pal.phase_s, false, "S"));
+            assert_eq!(
+                (tp.color, tp.dashed, tp.label),
+                (pal.phase_p_pred, true, "~P")
+            );
+            assert_eq!(
+                (ts.color, ts.dashed, ts.label),
+                (pal.phase_s_pred, true, "~S")
+            );
+        }
+        // P is blue and S purple, as in the app (not red and green).
+        let pal = Palette::new(Theme::Dark);
+        let u = pal.phase_p.to_color_u8();
+        assert!(u.blue() > u.red() && u.blue() > u.green());
+        let u = pal.phase_s.to_color_u8();
+        assert!(u.blue() > u.green() && u.red() > u.green());
+    }
+
+    /// The beachball wears the app's colours.
+    #[test]
+    fn the_beachball_matches_the_app() {
+        let pal = Palette::new(Theme::Light);
+        let b = pal.beachball();
+        assert_eq!(b.compression, alpha(pal.accent, 0.85));
+        assert_eq!(b.dilatation, pal.background);
+        assert_eq!(b.planes, alpha(pal.fg, 0.80));
+        assert_eq!(b.rim, alpha(pal.fg, 0.75));
+    }
+
+    /// Numbers read as in the app: significant digits, a true minus,
+    /// distances with one decimal under 100 km.
+    #[test]
+    fn numbers_read_like_the_app() {
+        assert_eq!(format_significant(512.34, 4), "512.3");
+        assert_eq!(format_significant(12.344, 4), "12.34");
+        assert_eq!(format_significant(0.0034, 4), "0.003400");
+        assert_eq!(format_significant(182_340.0, 4), "182340");
+        assert_eq!(format_significant(999.96, 4), "1000");
+        assert_eq!(format_significant(0.0, 4), "0");
+        assert_eq!(format_significant(f64::NAN, 4), "—");
+        assert_eq!(signed(0.324, 2), "+0.32");
+        assert_eq!(signed(-0.18, 2), "−0.18");
+        assert_eq!(signed(-0.001, 2), "+0.00");
+        assert_eq!(distance_text(35.14), "35.1");
+        assert_eq!(distance_text(124.6), "125");
+        assert_eq!(trim_number(25.0), "25");
+        assert_eq!(trim_number(2.5), "2.5");
+        assert_eq!(band_text([1.0, 8.2]), "1–8.2 Hz");
+    }
+
+    /// The hypocentre grid carries every parameter, the model with its
+    /// scope and the quality with its parts.
+    #[test]
+    fn the_parameter_grid_carries_every_parameter() {
+        let report = sample_report();
+        let pal = Palette::new(Theme::Dark);
+        let cells = parameter_cells(&report, &pal);
+        let get = |label: &str| {
+            cells
+                .iter()
+                .find(|c| c.label == label)
+                .map(|c| c.value.clone())
+                .unwrap_or_else(|| panic!("{label}"))
+        };
+        assert_eq!(get(words::LATITUDE), "23.8557°N");
+        assert_eq!(get(words::LONGITUDE), "121.5667°E");
+        assert_eq!(get(words::ERH), "1.42 km");
+        assert_eq!(get(words::ERZ), "2.15 km");
+        assert_eq!(get(words::RMS), "0.18 s");
+        assert_eq!(get(words::GAP), "78°");
+        assert_eq!(get(words::DMIN), "6.4 km");
+        assert_eq!(get(words::QUALITY), "A（擬合 A · 幾何 B）");
+        assert_eq!(get(words::STATIONS_USED), "16 站");
+        assert_eq!(get(words::PHASES_USED), "16 P + 13 S");
+        assert_eq!(get(words::MODEL), "TW-PS-H14 3-D · 區域模型");
+        let spans: usize = cells.iter().map(|c| c.span).sum();
+        assert_eq!(spans, 12, "three full rows of four");
+        let mut global = report.clone();
+        global.model_name = "AK135".into();
+        global.model_scope = "global".into();
+        let cells = parameter_cells(&global, &pal);
+        assert!(cells.iter().any(|c| c.value == "AK135 · 全球模型"));
+    }
+
+    /// The arrivals table: unused rows say so, unknown residuals are `—`,
+    /// and a long table splits into two groups (without the time column).
+    #[test]
+    fn the_arrivals_table_shows_every_row_kind() {
+        let report = sample_report();
+        let rejected = report.arrivals.iter().find(|a| !a.used).expect("rejected");
+        let cells = arrival_cells(rejected, false);
+        assert_eq!(cells, ["EAH", "P", "55.5", "18", "+2.40", "未用"]);
+        assert_eq!(
+            residual_mark(rejected.used, rejected.residual_s),
+            Mark::NotUsed
+        );
+        let unknown = report
+            .arrivals
+            .iter()
+            .find(|a| a.residual_s.is_none())
+            .expect("unknown residual");
+        assert_eq!(arrival_cells(unknown, true)[5], "—");
+        assert_eq!(
+            arrival_columns(true).len(),
+            arrival_cells(unknown, true).len()
+        );
+        assert_eq!(
+            arrival_columns(false).len(),
+            arrival_cells(unknown, false).len()
+        );
+    }
+
+    /// Strips give way when the arrivals table would be too short.
+    #[test]
+    fn strips_give_way_to_a_long_arrivals_table() {
+        let mut report = sample_report();
+        let (y, bottom) = (466.0, FOOTER_RULE_Y - 8.0);
+        // 31 arrivals do not fit beside four strips: three.
+        assert_eq!(strip_count(&report, y, bottom), 3);
+        let extra = report.arrivals.clone();
+        report.arrivals.extend(extra);
+        assert_eq!(strip_count(&report, y, bottom), 3);
+        // Too little room: strips give way to MIN_TABLE_ROWS rows.
+        assert_eq!(strip_count(&report, 800.0, bottom), 0);
+        assert!(table_rows(bottom - 800.0) >= MIN_TABLE_ROWS);
+        report.arrivals.truncate(3);
+        assert_eq!(strip_count(&report, y, bottom), 4);
+        report.waveforms.truncate(1);
+        assert_eq!(strip_count(&report, y, bottom), 1);
+    }
+
+    /// The regular face has every character the report prints: the
+    /// literals, the badges the engine sends and every township name (and
+    /// so every offshore description) of the basemap.
+    #[test]
+    fn the_regular_face_covers_every_literal_and_town_name() {
+        let fonts = test_fonts();
+        assert!(fonts.has_own(crate::text::Weight::Regular));
+        let basemap = Basemap::embedded().expect("basemap");
+        let mut missing: BTreeSet<char> = BTreeSet::new();
+        let texts = words::ALL
+            .iter()
+            .chain(&words::SOURCES)
+            .chain(&words::REVISIONS)
+            .map(|s| s.to_string())
+            .chain(basemap.town_names.iter().cloned())
+            .chain(["北方東北方東方東南方南方西南方西方西北方近海外海".to_string()]);
+        for text in texts {
+            for ch in text.chars().filter(|c| !c.is_whitespace()) {
+                if !fonts.covers(crate::text::Weight::Regular, ch) {
+                    missing.insert(ch);
+                }
+            }
+        }
+        let missing: String = missing.into_iter().collect();
+        assert!(missing.is_empty(), "the regular face lacks: {missing}");
     }
 }

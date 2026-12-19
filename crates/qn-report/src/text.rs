@@ -4,9 +4,26 @@
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-/// Owned TrueType font bytes in fallback priority order (`Send + Sync`).
+/// Owned TrueType / OpenType font bytes (`Send + Sync`) with one fallback
+/// chain per [`Weight`]: a character is drawn from the first face of the
+/// style's chain that has it.
 pub struct Fonts {
     faces: Vec<Vec<u8>>,
+    /// `faces[..n_regular]` are the regular faces, the rest the bold ones.
+    n_regular: usize,
+    /// Face indices in fallback order for [`Weight::Regular`].
+    regular: Vec<usize>,
+    /// Face indices in fallback order for [`Weight::Bold`].
+    bold: Vec<usize>,
+}
+
+/// The weight a [`Style`] asks for: regular for body text, bold for titles
+/// and headline numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Weight {
+    #[default]
+    Regular,
+    Bold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,22 +37,24 @@ pub enum Align {
 pub struct Style {
     pub size: f32,
     pub color: Color,
-    pub primary: usize,
+    pub weight: Weight,
     pub tracking: f32,
 }
 
 impl Style {
+    /// Regular text of `size` px in `color`.
     pub fn new(size: f32, color: Color) -> Self {
         Self {
             size,
             color,
-            primary: 0,
+            weight: Weight::Regular,
             tracking: 0.0,
         }
     }
 
-    pub fn primary(mut self, idx: usize) -> Self {
-        self.primary = idx;
+    /// The same style in bold.
+    pub fn bold(mut self) -> Self {
+        self.weight = Weight::Bold;
         self
     }
 
@@ -46,15 +65,63 @@ impl Style {
 }
 
 impl Fonts {
+    /// One fallback chain, `faces` in priority order, for both weights.
     pub fn new(faces: Vec<Vec<u8>>) -> Result<Self, String> {
-        let valid: Vec<Vec<u8>> = faces
-            .into_iter()
-            .filter(|b| Face::parse(b, 0).is_ok())
-            .collect();
-        if valid.is_empty() {
+        Self::with_weights(Vec::new(), faces)
+    }
+
+    /// Regular faces for body text and bold faces for titles, each in
+    /// priority order. Either list may be empty: a weight with no face of
+    /// its own uses the other's. A character missing from every face of a
+    /// weight falls back to the other weight's faces.
+    pub fn with_weights(regular: Vec<Vec<u8>>, bold: Vec<Vec<u8>>) -> Result<Self, String> {
+        let valid = |list: Vec<Vec<u8>>| -> Vec<Vec<u8>> {
+            list.into_iter()
+                .filter(|b| Face::parse(b, 0).is_ok())
+                .collect()
+        };
+        let regular = valid(regular);
+        let bold = valid(bold);
+        if regular.is_empty() && bold.is_empty() {
             return Err("no valid TrueType fonts supplied".into());
         }
-        Ok(Self { faces: valid })
+        let n_regular = regular.len();
+        let n_bold = bold.len();
+        let regular_idx: Vec<usize> = (0..n_regular).collect();
+        let bold_idx: Vec<usize> = (n_regular..n_regular + n_bold).collect();
+        let mut faces = regular;
+        faces.extend(bold);
+        Ok(Self {
+            faces,
+            n_regular,
+            regular: regular_idx.iter().chain(&bold_idx).copied().collect(),
+            bold: bold_idx.iter().chain(&regular_idx).copied().collect(),
+        })
+    }
+
+    /// Whether `weight` has a face of its own, not only the other weight's
+    /// faces as fallback.
+    pub fn has_own(&self, weight: Weight) -> bool {
+        match weight {
+            Weight::Regular => self.n_regular > 0,
+            Weight::Bold => self.faces.len() > self.n_regular,
+        }
+    }
+
+    /// Whether the first face of `weight`'s chain has a glyph for `ch`.
+    pub fn covers(&self, weight: Weight, ch: char) -> bool {
+        let faces = self.parse_faces();
+        let chain = self.chain(weight);
+        chain
+            .first()
+            .is_some_and(|&i| glyph_id_at(&faces, i, ch).is_some())
+    }
+
+    fn chain(&self, weight: Weight) -> &[usize] {
+        match weight {
+            Weight::Regular => &self.regular,
+            Weight::Bold => &self.bold,
+        }
     }
 
     fn parse_faces(&self) -> Vec<Option<Face<'_>>> {
@@ -63,7 +130,15 @@ impl Fonts {
 
     pub fn measure(&self, text: &str, style: &Style) -> f32 {
         let faces = self.parse_faces();
-        walk(&faces, text, 0.0, 0.0, style, None)
+        walk(
+            &faces,
+            self.chain(style.weight),
+            text,
+            0.0,
+            0.0,
+            style,
+            None,
+        )
     }
 
     /// Truncates `text` with `…` so its rendered width does not exceed `max_w`.
@@ -95,8 +170,23 @@ impl Fonts {
         style: &Style,
     ) -> f32 {
         let faces = self.parse_faces();
-        let width = walk(&faces, text, 0.0, 0.0, style, None);
-        if let Some(path) = outline_at(&faces, text, anchor_x(x, width, align), baseline, style) {
+        let width = walk(
+            &faces,
+            self.chain(style.weight),
+            text,
+            0.0,
+            0.0,
+            style,
+            None,
+        );
+        if let Some(path) = outline_at(
+            &faces,
+            self.chain(style.weight),
+            text,
+            anchor_x(x, width, align),
+            baseline,
+            style,
+        ) {
             let mut paint = Paint::default();
             paint.set_color(style.color);
             paint.anti_alias = true;
@@ -121,10 +211,25 @@ impl Fonts {
         style: &Style,
     ) -> f32 {
         let faces = self.parse_faces();
-        let cap = cap_height_of(&faces, style);
+        let cap = cap_height_of(&faces, self.chain(style.weight), style);
         let baseline = mid_y + cap * 0.5;
-        let width = walk(&faces, text, 0.0, 0.0, style, None);
-        if let Some(path) = outline_at(&faces, text, anchor_x(x, width, align), baseline, style) {
+        let width = walk(
+            &faces,
+            self.chain(style.weight),
+            text,
+            0.0,
+            0.0,
+            style,
+            None,
+        );
+        if let Some(path) = outline_at(
+            &faces,
+            self.chain(style.weight),
+            text,
+            anchor_x(x, width, align),
+            baseline,
+            style,
+        ) {
             let mut paint = Paint::default();
             paint.set_color(style.color);
             paint.anti_alias = true;
@@ -153,8 +258,23 @@ impl Fonts {
         halo_width: f32,
     ) -> f32 {
         let faces = self.parse_faces();
-        let width = walk(&faces, text, 0.0, 0.0, style, None);
-        if let Some(path) = outline_at(&faces, text, anchor_x(x, width, align), baseline, style) {
+        let width = walk(
+            &faces,
+            self.chain(style.weight),
+            text,
+            0.0,
+            0.0,
+            style,
+            None,
+        );
+        if let Some(path) = outline_at(
+            &faces,
+            self.chain(style.weight),
+            text,
+            anchor_x(x, width, align),
+            baseline,
+            style,
+        ) {
             let mut hp = Paint::default();
             hp.set_color(halo);
             hp.anti_alias = true;
@@ -183,42 +303,28 @@ fn anchor_x(x: f32, width: f32, align: Align) -> f32 {
     }
 }
 
-fn resolved_primary(len: usize, primary: usize) -> usize {
-    if primary < len { primary } else { 0 }
-}
-
 fn glyph_id_at(faces: &[Option<Face<'_>>], index: usize, ch: char) -> Option<GlyphId> {
     let face = faces.get(index)?.as_ref()?;
     let id = face.glyph_index(ch)?;
     (id.0 != 0).then_some(id)
 }
 
-fn find_glyph(faces: &[Option<Face<'_>>], ch: char, primary: usize) -> Option<(usize, GlyphId)> {
-    let len = faces.len();
-    if len == 0 {
-        return None;
-    }
-    let p = resolved_primary(len, primary);
-    if let Some(id) = glyph_id_at(faces, p, ch) {
-        return Some((p, id));
-    }
-    for idx in 0..len {
-        if idx != p
-            && let Some(id) = glyph_id_at(faces, idx, ch)
-        {
-            return Some((idx, id));
-        }
-    }
-    None
+fn find_glyph(faces: &[Option<Face<'_>>], chain: &[usize], ch: char) -> Option<(usize, GlyphId)> {
+    chain
+        .iter()
+        .find_map(|&idx| glyph_id_at(faces, idx, ch).map(|id| (idx, id)))
 }
 
 fn em_scale(face: &Face<'_>, size: f32) -> f32 {
     size / f32::from(face.units_per_em())
 }
 
-fn cap_height_of(faces: &[Option<Face<'_>>], style: &Style) -> f32 {
-    let p = resolved_primary(faces.len(), style.primary);
-    let Some(face) = faces.get(p).and_then(|s| s.as_ref()) else {
+fn cap_height_of(faces: &[Option<Face<'_>>], chain: &[usize], style: &Style) -> f32 {
+    let Some(face) = chain
+        .first()
+        .and_then(|&p| faces.get(p))
+        .and_then(|s| s.as_ref())
+    else {
         return style.size * 0.72;
     };
     let scale = em_scale(face, style.size);
@@ -232,18 +338,20 @@ fn cap_height_of(faces: &[Option<Face<'_>>], style: &Style) -> f32 {
 
 fn outline_at(
     faces: &[Option<Face<'_>>],
+    chain: &[usize],
     text: &str,
     left: f32,
     baseline: f32,
     style: &Style,
 ) -> Option<Path> {
     let mut pb = PathBuilder::new();
-    let _ = walk(faces, text, left, baseline, style, Some(&mut pb));
+    let _ = walk(faces, chain, text, left, baseline, style, Some(&mut pb));
     pb.finish()
 }
 
 fn walk(
     faces: &[Option<Face<'_>>],
+    chain: &[usize],
     text: &str,
     left: f32,
     baseline: f32,
@@ -262,7 +370,7 @@ fn walk(
             width += style.tracking;
         }
         started = true;
-        let adv = match find_glyph(faces, ch, style.primary) {
+        let adv = match find_glyph(faces, chain, ch) {
             Some((idx, gid)) => {
                 if let Some(face) = faces.get(idx).and_then(|s| s.as_ref()) {
                     let scale = em_scale(face, style.size);
@@ -334,5 +442,68 @@ impl OutlineBuilder for OutlineSink<'_> {
 
     fn close(&mut self) {
         self.builder.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn font(name: &str) -> Vec<u8> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// Each weight draws from its own faces first and falls back to the
+    /// other weight's for a character it lacks.
+    #[test]
+    fn each_weight_draws_from_its_own_faces_first() {
+        let fonts = Fonts::with_weights(
+            vec![font("NotoSansCJKtc-Regular-subset.otf")],
+            vec![font("mplus-2p-bold.ttf")],
+        )
+        .expect("fonts");
+        assert!(fonts.has_own(Weight::Regular) && fonts.has_own(Weight::Bold));
+        let regular = Style::new(20.0, Color::BLACK);
+        let bold = Style::new(20.0, Color::BLACK).bold();
+        assert_eq!(bold.weight, Weight::Bold);
+        assert_eq!(regular.weight, Weight::Regular);
+        // Different faces: the same text measures differently.
+        assert!((fonts.measure("5.2 km", &regular) - fonts.measure("5.2 km", &bold)).abs() > 0.5);
+        assert!(fonts.covers(Weight::Regular, '震'));
+        assert!(fonts.covers(Weight::Bold, '震'));
+        assert!(!fonts.covers(Weight::Regular, '\u{1F600}'));
+        // Kana are not in the regular subset: both weights take M+ 2p's.
+        assert!(!fonts.covers(Weight::Regular, 'あ'));
+        assert_eq!(fonts.measure("あ", &regular), fonts.measure("あ", &bold));
+    }
+
+    /// One chain serves both weights; no valid face is an error.
+    #[test]
+    fn one_chain_serves_both_weights() {
+        let fonts = Fonts::new(vec![font("mplus-2p-bold.ttf")]).expect("fonts");
+        assert!(!fonts.has_own(Weight::Regular));
+        assert!(fonts.has_own(Weight::Bold));
+        let regular = Style::new(18.0, Color::BLACK);
+        assert_eq!(
+            fonts.measure("ML 5.2", &regular),
+            fonts.measure("ML 5.2", &regular.bold())
+        );
+        assert!(Fonts::new(vec![b"not a font".to_vec()]).is_err());
+        assert!(Fonts::with_weights(Vec::new(), Vec::new()).is_err());
+    }
+
+    /// `fit_text` keeps text that fits and cuts the rest with `…`.
+    #[test]
+    fn fit_text_cuts_with_an_ellipsis() {
+        let fonts = Fonts::new(vec![font("mplus-2p-bold.ttf")]).expect("fonts");
+        let st = Style::new(16.0, Color::BLACK);
+        assert_eq!(fonts.fit_text("NACB", 200.0, &st), "NACB");
+        let cut = fonts.fit_text("TW-PS-H14 3-D regional model", 80.0, &st);
+        assert!(cut.ends_with('…'));
+        assert!(fonts.measure(&cut, &st) <= 80.0);
     }
 }

@@ -23,7 +23,11 @@ include!(concat!(env!("OUT_DIR"), "/traveltime_assets.rs"));
 pub const TRAVELTIME_DIR: &str = "traveltime";
 
 const GF_STORE_FILENAME: &str = "gf_taiwan_reg.bin.zst";
-const REPORT_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"];
+/// The report's regular face (body text): Noto Sans CJK TC Regular, subset
+/// to Big5 level 1 (`assets/fonts/README.md`).
+const REPORT_REGULAR_FONT_FILES: &[&str] = &["NotoSansCJKtc-Regular-subset.otf"];
+/// The report's bold faces (titles, headline numbers), in fallback order.
+const REPORT_BOLD_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"];
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
 static REPORT_FONTS_CACHE: OnceLock<Result<Arc<qn_report::Fonts>, String>> = OnceLock::new();
@@ -94,7 +98,8 @@ pub fn load_gf_store(data_dir: Option<&Path>) -> Option<Arc<GfStore>> {
         .clone()
 }
 
-/// Lazily loads and caches the TrueType fonts for pure-Rust headless report rendering.
+/// Lazily loads and caches the fonts of the report image: the regular face
+/// for body text and the bold faces for titles.
 pub fn load_report_fonts(data_dir: Option<&Path>) -> Result<Arc<qn_report::Fonts>, String> {
     REPORT_FONTS_CACHE
         .get_or_init(|| {
@@ -108,20 +113,25 @@ pub fn load_report_fonts(data_dir: Option<&Path>) -> Result<Arc<qn_report::Fonts
             }
             dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
 
-            let mut loaded: Vec<Vec<u8>> = Vec::new();
-            for name in REPORT_FONT_FILES {
-                for dir in &dirs {
-                    let p = dir.join(name);
-                    if p.is_file()
-                        && let Ok(bytes) = std::fs::read(&p)
-                    {
-                        log::info!("report: loaded font {}", p.display());
-                        loaded.push(bytes);
-                        break;
+            let load = |names: &[&str]| -> Vec<Vec<u8>> {
+                let mut loaded: Vec<Vec<u8>> = Vec::new();
+                for name in names {
+                    for dir in &dirs {
+                        let p = dir.join(name);
+                        if p.is_file()
+                            && let Ok(bytes) = std::fs::read(&p)
+                        {
+                            log::info!("report: loaded font {}", p.display());
+                            loaded.push(bytes);
+                            break;
+                        }
                     }
                 }
-            }
-            if loaded.is_empty() {
+                loaded
+            };
+            let regular = load(REPORT_REGULAR_FONT_FILES);
+            let mut bold = load(REPORT_BOLD_FONT_FILES);
+            if bold.is_empty() {
                 // OS fallback fonts if bundled fonts are missing.
                 for sys in [
                     "/System/Library/Fonts/PingFang.ttc",
@@ -132,11 +142,11 @@ pub fn load_report_fonts(data_dir: Option<&Path>) -> Result<Arc<qn_report::Fonts
                     "C:\\Windows\\Fonts\\arialbd.ttf",
                 ] {
                     if let Ok(bytes) = std::fs::read(sys) {
-                        loaded.push(bytes);
+                        bold.push(bytes);
                     }
                 }
             }
-            qn_report::Fonts::new(loaded).map(Arc::new)
+            qn_report::Fonts::with_weights(regular, bold).map(Arc::new)
         })
         .clone()
 }

@@ -1,18 +1,19 @@
 //! Pure-Rust headless seismological location report image renderer (1920×1080 PNG).
 //!
-//! Inspired by ExpTech Studio's `eq-report-pic`: uses `tiny-skia` and `ttf-parser`
-//! with zero C dependencies to render publication-grade Dark & Light share cards
-//! containing:
-//! - High-resolution Taiwan & East Asia vector basemap (`EQBM` v2)
-//! - Epicenter `×` with ERH circle, station triangles colored by P/S residual,
-//!   raypaths, lat/lon graticule, and scale bar
-//! - Detailed hypocenter metrics (origin time, coordinates, depth, RMS, ERH, ERZ,
-//!   GAP, DMIN, phase count, quality grade, velocity model)
-//! - Full magnitude suite (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`, `Md`, `Mj`, `mb`,
-//!   `mB_BB`, `Ms_20`, `Ms_BB`; six chips at most) + vector CMT
-//!   focal-mechanism beachball (`NP1`/`NP2`, `VR`, `DC`)
-//! - Multi-station normalized vertical waveforms with P/S pick markers
-//! - Compact station arrivals table
+//! Uses `tiny-skia` and `ttf-parser` with no C dependencies. The image, in
+//! the app's colours (docs/CHARTS.md) for its dark or light theme, holds:
+//! - a Taiwan & East Asia vector basemap (`EQBM` v2) with a graticule in
+//!   degrees, the epicentre `×`, the ERH circle, epicentre–station lines,
+//!   stations by residual class (status colour and size; hollow when not
+//!   used) with their residuals, and a legend band with the thresholds, the
+//!   scale bar and north;
+//! - the hypocentre: place, origin time, magnitude and depth (with its error
+//!   or held flag), the other magnitudes (`ML`, `ML*`, `Mw`, `Mw*`, `Mpd`,
+//!   `Md`, `Mj`, `mb`, `mB_BB`, `Ms_20`, `Ms_BB`), a CMT beachball, and the
+//!   parameters (ERH, ERZ, RMS, GAP, DMIN, quality, stations, phases, model);
+//! - vertical waveforms on one time axis (seconds after origin) with picked
+//!   and theoretical P/S, peak amplitudes and the filter;
+//! - the arrivals table (distance, azimuth, residual, weight).
 
 pub mod basemap;
 pub mod beachball;
@@ -24,4 +25,4 @@ pub use render::{
     ArrivalRowInput, CmtInput, FocalPlaneInput, HEIGHT, LocationReportInput, MagnitudeInput,
     StationPinInput, Theme, WIDTH, WaveformStripInput, render_location_report,
 };
-pub use text::{Align, Fonts, Style};
+pub use text::{Align, Fonts, Style, Weight};

@@ -4,11 +4,24 @@
 use std::f64::consts::PI;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
+/// The colours of a beachball, as the app's `event/Beachball.tsx` draws it:
+/// compression `--accent` at 85 %, dilatation `--background`, nodal planes
+/// `--foreground` at 80 %, the rim `--foreground` at 75 %.
+#[derive(Clone, Copy, Debug)]
+pub struct BeachballColors {
+    pub compression: Color,
+    pub dilatation: Color,
+    pub planes: Color,
+    pub rim: Color,
+}
+
 /// Draws an anti-aliased focal-mechanism beachball centred at `(cx, cy)` with radius `r`.
 ///
 /// `mt` is the 6-component North-East-Down moment tensor `[mnn, mee, mdd, mne, mnd, med]`
 /// matching `qn_core::CmtSolution::mt`. Compressional quadrants ($g^T M g > 0$)
-/// are filled with `comp_color`, dilatational quadrants with `dilat_color`.
+/// are filled with `colors.compression`, dilatational ones with
+/// `colors.dilatation`. Line widths follow the app's: nodal planes 4.5 % and
+/// the rim 5.5 % of the radius.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_beachball(
     pixmap: &mut Pixmap,
@@ -18,10 +31,10 @@ pub fn draw_beachball(
     mt: [f64; 6],
     plane1: Option<(f64, f64)>,
     plane2: Option<(f64, f64)>,
-    comp_color: Color,
-    dilat_color: Color,
-    stroke_color: Color,
+    colors: &BeachballColors,
 ) {
+    let comp_color = colors.compression;
+    let dilat_color = colors.dilatation;
     let [mnn, mee, mdd, mne, mnd, med] = mt;
     let max_m = mt.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     if !(max_m.is_finite() && max_m > 0.0) {
@@ -109,23 +122,26 @@ pub fn draw_beachball(
 
     // 3. Draw nodal plane great-circle arcs (NP1 & NP2).
     let mut sp = Paint::default();
-    sp.set_color(stroke_color);
+    sp.set_color(colors.planes);
     sp.anti_alias = true;
     let plane_stroke = Stroke {
-        width: 1.5,
+        width: (r * 0.045).max(1.0),
         ..Stroke::default()
     };
     for (strike, dip) in [plane1, plane2].into_iter().flatten() {
         draw_nodal_plane(pixmap, cx, cy, r, strike, dip, &sp, &plane_stroke);
     }
 
-    // 4. Crisp outer rim.
+    // 4. Outer rim.
     if let Some(circle) = PathBuilder::from_circle(cx, cy, r) {
+        let mut rp = Paint::default();
+        rp.set_color(colors.rim);
+        rp.anti_alias = true;
         let rim_stroke = Stroke {
-            width: 2.0,
+            width: (r * 0.055).max(1.0),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&circle, &sp, &rim_stroke, Transform::identity(), None);
+        pixmap.stroke_path(&circle, &rp, &rim_stroke, Transform::identity(), None);
     }
 }
 

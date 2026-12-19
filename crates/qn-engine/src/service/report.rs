@@ -108,18 +108,20 @@ impl Actor {
             })
         });
 
-        // Map station code -> mean signed residual across used arrivals.
-        let mut sta_res: std::collections::HashMap<String, (f64, usize)> =
+        // Station code -> its used residual of largest magnitude (signed),
+        // and whether any of its arrivals was used.
+        let mut sta_res: std::collections::HashMap<String, Option<f64>> =
             std::collections::HashMap::new();
         for arr in &origin.arrivals {
             if !arr.used {
                 continue;
             }
             let sta_code = arr.nslc.split('.').nth(1).unwrap_or(&arr.nslc).to_string();
-            let entry = sta_res.entry(sta_code).or_insert((0.0, 0));
-            if let Some(r) = arr.residual.filter(|v| v.is_finite()) {
-                entry.0 += r;
-                entry.1 += 1;
+            let entry = sta_res.entry(sta_code).or_insert(None);
+            if let Some(r) = arr.residual.filter(|v| v.is_finite())
+                && entry.is_none_or(|worst| r.abs() > worst.abs())
+            {
+                *entry = Some(r);
             }
         }
 
@@ -130,7 +132,7 @@ impl Actor {
                 continue;
             }
             let (used, residual_s) = match sta_res.get(&st.id.sta) {
-                Some(&(sum, cnt)) => (true, (cnt > 0).then_some(sum / cnt as f64)),
+                Some(&worst) => (true, worst),
                 None => (false, None),
             };
             stations.push(qn_report::StationPinInput {
@@ -142,11 +144,10 @@ impl Actor {
             });
         }
 
-        // Build arrivals table sorted by epicentral distance.
+        // The arrivals table, used and rejected, by epicentral distance.
         let mut arrivals: Vec<qn_report::ArrivalRowInput> = origin
             .arrivals
             .iter()
-            .filter(|a| a.used)
             .map(|a| {
                 let sta_code = a.nslc.split('.').nth(1).unwrap_or(&a.nslc).to_string();
                 let phase = a.phase.clone().unwrap_or_else(|| "P".into());
@@ -169,8 +170,9 @@ impl Actor {
                     time_str,
                     distance_km: a.distance_km.unwrap_or(0.0),
                     azimuth_deg: a.azimuth.unwrap_or(0.0),
-                    residual_s: a.residual.unwrap_or(0.0),
+                    residual_s: a.residual.filter(|v| v.is_finite()),
                     weight: a.weight.unwrap_or(0.0),
+                    used: a.used,
                 }
             })
             .collect();
@@ -180,7 +182,16 @@ impl Actor {
                 .then_with(|| a.phase.cmp(&b.phase))
         });
 
-        let waveforms = self.build_report_waveforms(origin_t, &arrivals, &view.picks);
+        let waveforms = self.build_report_waveforms(
+            origin_t,
+            &arrivals,
+            &view.picks,
+            &self.session.frame_overlay().arrivals,
+        );
+        let model_scope = qn_velocity::Catalog::bundled()
+            .find(&origin.velocity_model)
+            .map(|m| m.scope.to_string())
+            .unwrap_or_default();
 
         let input = qn_report::LocationReportInput {
             source_label,
@@ -207,7 +218,10 @@ impl Actor {
             s_phases: origin.n_s,
             used_stations: origin.n_stations,
             quality: origin.quality.clone(),
+            quality_fit: origin.quality_fit.clone(),
+            quality_geometry: origin.quality_geometry.clone(),
             model_name: origin.velocity_model.clone(),
+            model_scope,
             preferred_mag_label: pref.map(|m| m.mag_type.clone()),
             preferred_mag_value: pref.and_then(|m| m.value),
             preferred_mag_err: pref.and_then(|m| m.uncertainty.filter(|v| v.is_finite())),
@@ -223,14 +237,19 @@ impl Actor {
         Ok(input)
     }
 
+    /// Vertical strips of the nearest stations with a used arrival (up to
+    /// four), on one window from 6 s before the origin: band-passed, each
+    /// normalised by its peak (sent with its unit), with the picked and the
+    /// theoretical (`predicted`, keyed `NET.STA`) P and S.
     fn build_report_waveforms(
         &self,
         origin_t: f64,
         arrivals: &[qn_report::ArrivalRowInput],
         picks: &[crate::PickItem],
+        predicted: &[(String, crate::frame::ArrivalMark)],
     ) -> Vec<qn_report::WaveformStripInput> {
         let mut chosen_stations: Vec<(String, f64)> = Vec::new();
-        for a in arrivals {
+        for a in arrivals.iter().filter(|a| a.used) {
             if chosen_stations.iter().any(|(s, _)| s == &a.station) {
                 continue;
             }
@@ -288,10 +307,10 @@ impl Actor {
                 _ => 6,
             });
 
-            let Some((nslc, samples)) = candidates.into_iter().find_map(|n| {
+            let Some((nslc, strip)) = candidates.into_iter().find_map(|n| {
                 let buf = self.store.buffer(&n)?;
                 let traces = buf.extract(t0, t1);
-                let s = rasterize_report_trace(&traces, origin_t + start_rel_s, duration_s, 360)?;
+                let s = rasterize_report_trace(&traces, origin_t + start_rel_s, duration_s, 720)?;
                 Some((n, s))
             }) else {
                 continue;
@@ -305,6 +324,14 @@ impl Actor {
                 .iter()
                 .find(|p| p.nslc.split('.').nth(1) == Some(sta.as_str()) && p.phase == "S")
                 .map(|p| p.time - origin_t);
+            let station_id = format!("{}.{}", nslc.net, nslc.sta);
+            let predicted_rel = |phase: &str| {
+                predicted
+                    .iter()
+                    .find(|(id, m)| *id == station_id && m.phase == phase)
+                    .map(|(_, m)| m.time - origin_t)
+                    .filter(|t| t.is_finite())
+            };
 
             out.push(qn_report::WaveformStripInput {
                 station: sta,
@@ -312,9 +339,14 @@ impl Actor {
                 distance_km: dist_km,
                 start_rel_s,
                 duration_s,
-                samples,
+                samples: strip.samples,
                 p_rel_s,
                 s_rel_s,
+                p_pred_rel_s: predicted_rel("P"),
+                s_pred_rel_s: predicted_rel("S"),
+                peak_amplitude: Some(strip.peak).filter(|p| *p > 0.0),
+                amplitude_unit: "counts".into(),
+                bandpass_hz: strip.bandpass_hz,
             });
         }
         out
@@ -461,18 +493,33 @@ fn format_hms_tz(epoch_s: f64, tz_offset_secs: i32) -> String {
     }
 }
 
+/// A strip's trace as the report draws it.
+#[derive(Debug, PartialEq)]
+struct RasterStrip {
+    /// Per-bin extremes normalised by `peak`, in `[-1, 1]`.
+    samples: Vec<f32>,
+    /// The filtered trace's peak |value| (counts): what `±1` stands for.
+    peak: f64,
+    /// The band-pass applied, `[low, high]` Hz (`None`: demeaned only).
+    bandpass_hz: Option<[f64; 2]>,
+}
+
+/// `traces` demeaned, band-passed 1–10 Hz (below 82 % of Nyquist) and
+/// reduced to the signed extreme of each of `bins` bins over
+/// `t0..t0 + duration_s`, normalised by the peak.
 fn rasterize_report_trace(
     traces: &[qn_core::Trace],
     t0: f64,
     duration_s: f64,
     bins: usize,
-) -> Option<Vec<f32>> {
+) -> Option<RasterStrip> {
     if traces.is_empty() || !duration_s.is_finite() || duration_s <= 0.0 || bins < 4 {
         return None;
     }
     let mut best_mag = vec![0.0_f64; bins];
     let mut best_val = vec![0.0_f64; bins];
     let mut any_sample = false;
+    let mut bandpass_hz = None;
 
     for tr in traces {
         if tr.data.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 {
@@ -481,15 +528,13 @@ fn rasterize_report_trace(
         let mut vals: Vec<f64> = tr.data.iter().map(|&v| f64::from(v)).collect();
         qn_dsp::demean(&mut vals);
         let nyq = tr.rate * 0.5;
+        let band = (1.0, (10.0_f64).min(nyq * 0.82));
         if vals.len() >= 32
             && nyq > 4.0
-            && let Ok(sos) = qn_dsp::butter(
-                2,
-                qn_dsp::Band::Bandpass(1.0, (10.0_f64).min(nyq * 0.82)),
-                tr.rate,
-            )
+            && let Ok(sos) = qn_dsp::butter(2, qn_dsp::Band::Bandpass(band.0, band.1), tr.rate)
+            && qn_dsp::sosfiltfilt(&sos, &mut vals).is_ok()
         {
-            let _ = qn_dsp::sosfiltfilt(&sos, &mut vals);
+            bandpass_hz.get_or_insert([band.0, (band.1 * 10.0).round() / 10.0]);
         }
         let dt = 1.0 / tr.rate;
         let start = tr.start;
@@ -516,14 +561,20 @@ fn rasterize_report_trace(
     }
     let peak = best_mag.iter().copied().fold(0.0_f64, f64::max);
     if !peak.is_finite() || peak <= 0.0 {
-        return Some(vec![0.0_f32; bins]);
+        return Some(RasterStrip {
+            samples: vec![0.0_f32; bins],
+            peak: 0.0,
+            bandpass_hz,
+        });
     }
-    Some(
-        best_val
+    Some(RasterStrip {
+        samples: best_val
             .into_iter()
             .map(|v| (v / peak).clamp(-1.0, 1.0) as f32)
             .collect(),
-    )
+        peak,
+        bandpass_hz,
+    })
 }
 
 /// How many magnitude chips the report image draws (`qn_report`'s layout).
@@ -659,7 +710,7 @@ mod tests {
             n_stations: 3,
             n_p: 3,
             n_s: 1,
-            velocity_model: "H14 1-D".into(),
+            velocity_model: "Taiwan H14 1-D".into(),
             ..Origin::default()
         };
         origin.hypo.time = t;
@@ -879,8 +930,8 @@ mod tests {
     fn the_report_png_of_a_fixed_event_is_pinned() {
         let mut actor = located_actor();
         for (theme, pinned) in [
-            (qn_report::Theme::Dark, (364_173, 0xbe8d_9ad4_e921_4fad)),
-            (qn_report::Theme::Light, (284_010, 0x2a9b_c672_3e96_0c47)),
+            (qn_report::Theme::Dark, (434_745, 0xde05_c428_143f_e7f6)),
+            (qn_report::Theme::Light, (330_575, 0xc528_4c2b_c0ef_3def)),
         ] {
             let png = render(&mut actor, theme).expect("a PNG");
             assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
@@ -905,6 +956,78 @@ mod tests {
                 assert_eq!((png.len(), fnv1a(&png)), pinned, "{theme:?}");
             }
         }
+    }
+
+    /// The input carries what the image draws: rejected arrivals marked,
+    /// each station's worst residual, the grade's parts, the model's scope,
+    /// and strips with their peak, unit, band and theoretical phases.
+    #[test]
+    fn the_report_input_carries_what_the_image_needs() {
+        let actor = located_actor();
+        let input = actor
+            .report_input(8 * 3600, "26w51a".into())
+            .expect("the input");
+
+        let rejected: Vec<_> = input.arrivals.iter().filter(|a| !a.used).collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(
+            (
+                rejected[0].station.as_str(),
+                rejected[0].phase.as_str(),
+                rejected[0].residual_s
+            ),
+            ("SSLB", "S", Some(2.5))
+        );
+        assert_eq!(input.arrivals.len(), 5);
+
+        let station = |code: &str| {
+            input
+                .stations
+                .iter()
+                .find(|s| s.code == code)
+                .unwrap_or_else(|| panic!("{code}"))
+        };
+        assert_eq!(station("NACB").residual_s, Some(-0.14), "P −0.12, S −0.14");
+        assert_eq!(
+            station("SSLB").residual_s,
+            Some(0.32),
+            "the rejected S is left out"
+        );
+        assert!(station("YULB").used);
+
+        assert_eq!(input.quality, "B");
+        assert_eq!(
+            (input.quality_fit.as_str(), input.quality_geometry.as_str()),
+            ("A", "B")
+        );
+        assert_eq!(input.model_name, "Taiwan H14 1-D");
+        assert_eq!(input.model_scope, "regional");
+
+        let strip = |code: &str| {
+            input
+                .waveforms
+                .iter()
+                .find(|w| w.station == code)
+                .unwrap_or_else(|| panic!("{code}"))
+        };
+        let nacb = strip("NACB");
+        assert_eq!(nacb.amplitude_unit, "counts");
+        assert!(nacb.peak_amplitude.is_some_and(|p| p > 1.0));
+        assert_eq!(
+            nacb.bandpass_hz,
+            Some([1.0, 8.2]),
+            "20 Hz: below 82 % of Nyquist"
+        );
+        assert_eq!(strip("SSLB").bandpass_hz, Some([1.0, 10.0]), "100 Hz");
+        let p_pred = nacb.p_pred_rel_s.expect("the location's P at NACB");
+        assert!((p_pred - 6.2).abs() < 1e-6, "{p_pred}");
+        assert_eq!(nacb.s_pred_rel_s, None);
+        assert!((nacb.p_rel_s.expect("picked P") - 6.3).abs() < 1e-6);
+        assert!(nacb.samples.iter().all(|v| (-1.0..=1.0).contains(v)));
+        assert!(
+            nacb.samples.iter().any(|v| v.abs() == 1.0),
+            "normalised by the peak"
+        );
     }
 
     #[test]
