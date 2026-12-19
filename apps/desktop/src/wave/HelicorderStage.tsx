@@ -50,7 +50,7 @@ import { labelWidthPx, resolveSpectroDb } from "./spectro.ts"
 import { SpectroDbControl } from "./SpectroDbControl.tsx"
 import { gridBackground } from "./timeStrip.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
-import { XyChrome } from "./XyChrome.tsx"
+import { XyChrome, XyGrid } from "./XyChrome.tsx"
 import {
   bandSegments,
   channelText,
@@ -674,6 +674,15 @@ export const HelicorderStage = memo(function HelicorderStage({
                   aria-hidden
                   className="pointer-events-none absolute inset-0"
                   style={grid}
+                />
+              ) : null}
+              {isXy && frame?.rows[0] ? (
+                <XyGrid
+                  row={frame.rows[0]}
+                  rowTop={0}
+                  rowH={plotHeight}
+                  plotWidth={width.css}
+                  dpr={window.devicePixelRatio || 1}
                 />
               ) : null}
               <WaveCanvas

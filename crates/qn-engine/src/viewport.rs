@@ -1307,7 +1307,8 @@ fn encode_draw(
                 let drawn = row.xy.as_ref();
                 let pairs = drawn.map(|item| item.points.clone()).unwrap_or_default();
                 let count = pairs.len() / 2;
-                let meta = drawn.map(|item| item.meta.clone());
+                let bearing = overlay.bearing(&row.nslc.station_id());
+                let meta = drawn.map(|item| item.meta.clone().with_event(bearing));
                 ("xy", count, pairs, None, meta)
             }
         };

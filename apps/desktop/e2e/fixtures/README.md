@@ -28,7 +28,11 @@ only when both rows have `count > 0`; otherwise the wait is logged and the run
 fails without writing it. The files stay under 500 KB.
 
 Each file is written only when it is absent, so a later run does not replace
-fixtures that are already there.
+fixtures that are already there. The JSON of the `xy-30m.bin` recorded before
+the XY rows took units was edited in place, its samples untouched: the axis
+keys became `axis.psd_counts`, `axis.east_counts` and `axis.north_counts`, each
+row gained `"units": "counts"`, and the tick lists the engine no longer sends
+were dropped. Delete the file and record again to replace it.
 
 Rebuild first, from `apps/desktop`:
 

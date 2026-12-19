@@ -14,6 +14,7 @@ mod helicorder;
 mod history;
 pub mod intensity_map;
 mod monitor;
+mod noise_model;
 pub mod pyramid;
 pub mod responses;
 mod saved;
@@ -47,9 +48,9 @@ pub use event::{
     nearest_station_channels, origin_unreliable, settled_count, with_all_components,
 };
 pub use frame::{
-    AxisTick, FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta,
-    HelicorderMeta, PickMark, RowMeta, SpanMeta, TickMeta, XyMeta, decode_frame, encode_frame,
-    fill_kept_rows, fill_spectro_patches, frame_viewport_id,
+    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta, HelicorderMeta,
+    PickMark, RowMeta, SpanMeta, TickMeta, WelchMeta, XyCurve, XyEvent, XyMeta, decode_frame,
+    encode_frame, fill_kept_rows, fill_spectro_patches, frame_viewport_id,
 };
 pub use helicorder::HelicorderSpec;
 pub use history::{

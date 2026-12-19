@@ -280,8 +280,13 @@ for (const theme of ["dark", "light"] as const) {
     await expect(
       page.getByText("Frequency (Hz)", { exact: true })
     ).toBeVisible()
-    await expect(page.getByText("East", { exact: true })).toBeVisible()
-    await expect(page.getByText("North", { exact: true })).toBeVisible()
+    await expect(
+      page.getByText("PSD (dB re 1 count²/Hz)", { exact: true })
+    ).toBeVisible()
+    await expect(page.getByText("East (counts)", { exact: true })).toBeVisible()
+    await expect(
+      page.getByText("North (counts)", { exact: true })
+    ).toBeVisible()
     await shoot(page, `xy-${theme}`)
   })
 

@@ -19,7 +19,7 @@ use qn_core::{
 use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeOutcome, MagnitudeQualifier};
 use serde::{Deserialize, Serialize};
 
-use crate::frame::ArrivalMark;
+use crate::frame::{ArrivalMark, XyEvent};
 use crate::workspace::{Workspace, WsEvent, WsPick};
 
 const UNDO_DEPTH: usize = 200;
@@ -279,6 +279,32 @@ pub fn nearest_station_channels(
 /// `value` when finite (the views send `null` for NaN and infinities).
 pub(crate) fn finite(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
+}
+
+/// The epicentre of `hypo` from each station: the back azimuth (degrees
+/// clockwise from north, from the station towards the epicentre) and the
+/// epicentral distance in km.
+fn station_bearings(
+    hypo: &Hypocenter,
+    stations: &[(StationId, f64, f64)],
+) -> Vec<(StationId, XyEvent)> {
+    if !(hypo.lat.is_finite() && hypo.lon.is_finite()) {
+        return Vec::new();
+    }
+    stations
+        .iter()
+        .map(|(id, lat, lon)| {
+            let (distance_km, _, back_azimuth_deg) =
+                qn_core::geo::distance_azimuth(hypo.lat, hypo.lon, *lat, *lon);
+            (
+                id.clone(),
+                XyEvent {
+                    back_azimuth_deg,
+                    distance_km,
+                },
+            )
+        })
+        .collect()
 }
 
 fn polarity_name(polarity: Polarity) -> &'static str {
@@ -677,11 +703,26 @@ pub struct TableView {
     pub failed: usize,
 }
 
-/// Picks and predicted arrivals attached to frame rows, keyed by `NET.STA`.
+/// Picks and predicted arrivals attached to frame rows, keyed by `NET.STA`,
+/// and the current origin seen from each station.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameOverlay {
     pub picks: Vec<(String, crate::frame::PickMark)>,
     pub arrivals: Vec<(String, ArrivalMark)>,
+    /// The current event's epicentre from every station the frames know the
+    /// coordinates of ([`EventSession::set_frame_stations`]). Empty while
+    /// the current event has no origin.
+    pub bearings: Vec<(StationId, XyEvent)>,
+}
+
+impl FrameOverlay {
+    /// The current event's epicentre seen from `station`, if both are known.
+    pub fn bearing(&self, station: &StationId) -> Option<XyEvent> {
+        self.bearings
+            .iter()
+            .find(|(id, _)| id == station)
+            .map(|(_, bearing)| *bearing)
+    }
 }
 
 /// What one auto-pick did, counted for its message.
@@ -736,8 +777,10 @@ pub struct EventSession {
     /// Set while [`crate::EngineCommand::ComputeMagnitudes`] is waiting on the store.
     pub magnitudes_waiting: bool,
     /// [`Self::overlay`] at this [`Self::revision`]: built on first use,
-    /// dropped by every [`Self::touch`].
+    /// dropped by every [`Self::touch`] and by new frame stations.
     overlay_cache: OnceLock<FrameOverlay>,
+    /// Stations with coordinates, for [`FrameOverlay::bearings`].
+    frame_stations: Vec<(StationId, f64, f64)>,
 }
 
 impl EventSession {
@@ -1523,7 +1566,31 @@ impl EventSession {
                 })
                 .collect(),
             arrivals: current.arrivals.clone(),
+            bearings: current
+                .origin
+                .as_ref()
+                .map(|origin| station_bearings(&origin.hypo, &self.frame_stations))
+                .unwrap_or_default(),
         }
+    }
+
+    /// The stations whose view of the current epicentre the frames carry
+    /// ([`FrameOverlay::bearings`]); those without finite coordinates are
+    /// left out. The frames call it on every tick: the same stations again
+    /// change nothing.
+    pub fn set_frame_stations(&mut self, stations: &[Station]) {
+        let located = || stations.iter().filter(|st| crate::stations::is_located(st));
+        let same = located().count() == self.frame_stations.len()
+            && located()
+                .zip(&self.frame_stations)
+                .all(|(st, (id, lat, lon))| st.id == *id && st.lat == *lat && st.lon == *lon);
+        if same {
+            return;
+        }
+        self.frame_stations = located()
+            .map(|st| (st.id.clone(), st.lat, st.lon))
+            .collect();
+        self.overlay_cache.take();
     }
 
     /// [`Self::overlay`], built once per revision. The frames ask for it on
@@ -3568,6 +3635,51 @@ mod tests {
         mw_only.set_magnitudes(vec![mag(MagType::Mw, 6.58)]);
         let listed = mw_only.view().events[0].magnitude.clone().unwrap();
         assert_eq!((listed.mag_type.as_str(), listed.lower_bound), ("Mw", true));
+    }
+
+    /// The frames see the current epicentre from each located station: an
+    /// epicentre one degree east of a station lies at back azimuth 90°, one
+    /// degree north at 0°, about 111 km away. No origin, no bearings; new
+    /// stations reach the cached overlay.
+    #[test]
+    fn the_overlay_carries_each_station_s_bearing_to_the_epicentre() {
+        let mut session = EventSession::default();
+        let west = Station::new("TW", "WEST", 23.0, 120.0, 0.0);
+        let south = Station::new("TW", "SOUT", 22.0, 121.0, 0.0);
+        let lost = Station::new("TW", "LOST", f64::NAN, 121.0, 0.0);
+        session.set_frame_stations(&[west.clone(), south.clone(), lost]);
+        assert!(session.frame_overlay().bearings.is_empty(), "no origin yet");
+        let mut origin = located(0.1);
+        origin.hypo.lat = 23.0;
+        origin.hypo.lon = 121.0;
+        session.set_origin(origin, Vec::new(), false);
+        let overlay = session.frame_overlay().clone();
+        assert_eq!(
+            overlay.bearings.len(),
+            2,
+            "the station without coordinates is left out"
+        );
+        let from_west = overlay.bearing(&west.id).unwrap();
+        assert!(
+            (from_west.back_azimuth_deg - 90.0).abs() < 0.3,
+            "{from_west:?}"
+        );
+        assert!((from_west.distance_km - 102.4).abs() < 1.0, "{from_west:?}");
+        let from_south = overlay.bearing(&south.id).unwrap();
+        assert!(from_south.back_azimuth_deg.abs() < 1e-6, "{from_south:?}");
+        assert!(
+            (from_south.distance_km - 111.2).abs() < 0.5,
+            "{from_south:?}"
+        );
+        assert_eq!(overlay.bearing(&StationId::new("TW", "LOST")), None);
+
+        let east = Station::new("TW", "EAST", 23.0, 122.0, 0.0);
+        session.set_frame_stations(&[west, south, east.clone()]);
+        let from_east = session.frame_overlay().bearing(&east.id).unwrap();
+        assert!(
+            (from_east.back_azimuth_deg - 270.0).abs() < 0.3,
+            "{from_east:?}"
+        );
     }
 
     /// What the frames would draw from the cache, primed before a call.

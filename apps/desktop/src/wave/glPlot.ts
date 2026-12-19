@@ -1,4 +1,5 @@
 import type { Frame, Row } from "@/engine/frame.ts"
+import { uiFontPx } from "@/lib/uiFont.ts"
 import {
   WaveResources,
   columnPlacement,
@@ -33,7 +34,7 @@ import {
   type SpectroDbRange,
   type SpectroPalette,
 } from "./spectro.ts"
-import { xFraction, xyPlotRect, yFraction } from "./xy.ts"
+import { xyLayout } from "./xy.ts"
 
 declare global {
   interface Window {
@@ -965,16 +966,10 @@ export class GlPlot implements PlotRenderer {
     }
     const rowH = place.rowCss
     const kind = xy.kind === "particle" ? "particle" : "spectra"
-    const rect = xyPlotRect(kind, cssW, rowH)
+    // The grid and frame are `XyGrid`, under the canvas: here only the curve.
+    const rect = xyLayout(kind, cssW, rowH, uiFontPx("micro")).rect
     if (rect.width < 1 || rect.height < 1) {
       return
-    }
-    const scale = {
-      xMin: xy.xMin,
-      xMax: xy.xMax,
-      yMin: xy.yMin,
-      yMax: xy.yMax,
-      xLog: xy.xLog,
     }
     const dprX = this.canvas.width / cssW
     const dprY = this.canvas.height / cssH
@@ -995,37 +990,6 @@ export class GlPlot implements PlotRenderer {
     const x1 = ((rect.left + rect.width) / cssW) * 2 - 1
     const yTop = 1 - ((rowTop + rect.top) / cssH) * 2
     const yBottom = 1 - ((rowTop + rect.top + rect.height) / cssH) * 2
-    const grid = plotInk().border
-    const pixelX = 2 / Math.max(this.canvas.width, 1)
-    const pixelY = 2 / Math.max(this.canvas.height, 1)
-    gl.bindVertexArray(this.quad)
-    gl.useProgram(this.solid)
-    gl.uniform4f(this.uSolid.uColor, grid[0], grid[1], grid[2], grid[3])
-    for (const tick of xy.xTicks) {
-      const fraction = xFraction(tick.v, scale)
-      if (fraction === null || fraction < 0 || fraction > 1) {
-        continue
-      }
-      const x = x0 + fraction * (x1 - x0)
-      gl.uniform4f(
-        this.uSolid.uRect,
-        x - pixelX / 2,
-        x + pixelX / 2,
-        yBottom,
-        yTop
-      )
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-    }
-    for (const tick of xy.yTicks) {
-      const fraction = yFraction(tick.v, scale)
-      if (fraction === null || fraction < 0 || fraction > 1) {
-        continue
-      }
-      const y = yBottom + fraction * (yTop - yBottom)
-      gl.uniform4f(this.uSolid.uRect, x0, x1, y - pixelY / 2, y + pixelY / 2)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-    }
-
     this.bindSegmentPairs(buffer)
     gl.useProgram(this.xySegments)
     gl.uniform1f(this.uXy.uXMin, xy.xMin)

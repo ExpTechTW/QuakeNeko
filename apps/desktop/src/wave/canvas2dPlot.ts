@@ -1,4 +1,5 @@
 import type { Frame, Row } from "@/engine/frame.ts"
+import { uiFontPx } from "@/lib/uiFont.ts"
 import { coverageFloats, snapLeft } from "./geometry.ts"
 import { GrowFloats } from "./grow.ts"
 import {
@@ -15,7 +16,7 @@ import {
   type SpectroDbRange,
   type SpectroPalette,
 } from "./spectro.ts"
-import { xFraction, xyPlotRect, yFraction } from "./xy.ts"
+import { xFraction, xyLayout, yFraction } from "./xy.ts"
 
 interface Spectro2dSlot {
   label: string
@@ -252,7 +253,6 @@ export class Canvas2dPlot implements PlotRenderer {
         topCss,
         rowCss,
         traceCss,
-        borderCss,
         undefined,
         palette,
         channelSpectroDb?.[row.label] ?? spectroDb
@@ -328,7 +328,6 @@ export class Canvas2dPlot implements PlotRenderer {
         index * rowCss,
         rowCss,
         rgbaToCss(heliLineInk(ink, index)),
-        borderCss,
         { yMin: -half, yMax: half },
         palette,
         spectroDb
@@ -424,7 +423,6 @@ export class Canvas2dPlot implements PlotRenderer {
     topCss: number,
     rowCss: number,
     traceCss: string,
-    borderCss: string,
     range?: { yMin: number; yMax: number },
     palette: SpectroPalette = "inferno",
     spectroDb?: SpectroDbRange
@@ -443,7 +441,7 @@ export class Canvas2dPlot implements PlotRenderer {
       return
     }
     if (row.mode === "xy") {
-      this.drawXy(row, cssW, topCss, rowCss, traceCss, borderCss)
+      this.drawXy(row, cssW, topCss, rowCss, traceCss)
       return
     }
     if (row.count === 0 || !(span > 0)) {
@@ -604,15 +602,15 @@ export class Canvas2dPlot implements PlotRenderer {
     cssW: number,
     topCss: number,
     rowCss: number,
-    traceCss: string,
-    borderCss: string
+    traceCss: string
   ): void {
     const xy = row.xy
     if (!xy || row.count < 2) {
       return
     }
     const kind = xy.kind === "particle" ? "particle" : "spectra"
-    const rect = xyPlotRect(kind, cssW, rowCss)
+    // The grid and frame are `XyGrid`, under the canvas: here only the curve.
+    const rect = xyLayout(kind, cssW, rowCss, uiFontPx("micro")).rect
     if (rect.width < 1 || rect.height < 1) {
       return
     }
@@ -630,25 +628,6 @@ export class Canvas2dPlot implements PlotRenderer {
     ctx.beginPath()
     ctx.rect(leftX, topY, rect.width, rect.height)
     ctx.clip()
-
-    ctx.fillStyle = borderCss
-    const linePx = 1 / Math.max(this.dpr, 1)
-    for (const tick of xy.xTicks) {
-      const fraction = xFraction(tick.v, scale)
-      if (fraction === null || fraction < 0 || fraction > 1) {
-        continue
-      }
-      const x = leftX + fraction * rect.width
-      ctx.fillRect(x - linePx / 2, topY, linePx, rect.height)
-    }
-    for (const tick of xy.yTicks) {
-      const fraction = yFraction(tick.v, scale)
-      if (fraction === null || fraction < 0 || fraction > 1) {
-        continue
-      }
-      const y = topY + (1 - fraction) * rect.height
-      ctx.fillRect(leftX, y - linePx / 2, rect.width, linePx)
-    }
 
     ctx.strokeStyle = traceCss
     ctx.lineWidth = 1.2

@@ -1,5 +1,7 @@
 /** Version-1 viewport frame. The layout matches `qn-engine`'s `frame` module. */
 
+import type { WaveFilter } from "./client.ts"
+
 export interface CoverageSpan {
   state: string
   t0: number
@@ -29,12 +31,33 @@ export interface FreqTick {
   label: string
 }
 
-export interface AxisTick {
-  v: number
-  label: string
+/** A Welch estimate: Hann windows of `segmentS` s, overlapping by `overlap` (a fraction), `segments` averaged. */
+export interface XyWelch {
+  segmentS: number
+  overlap: number
+  segments: number
 }
 
-/** Spectra or particle-motion axes. `xLabel` and `yLabel` are message keys. */
+/** A named reference curve (NLNM, NHNM): `[x, y]` points joined by straight lines on the row's axes. */
+export interface XyCurve {
+  name: string
+  points: [number, number][]
+}
+
+/** The current event seen from a particle-motion row's station. */
+export interface XyEvent {
+  backAzimuthDeg: number
+  distanceKm: number
+}
+
+/** Why a spectrum is or is not in acceleration (`qn-engine` `XyMeta::response`). */
+export type XyResponse = "removed" | "missing" | "out_of_range" | "unsupported"
+
+/**
+ * Spectra or particle-motion axes. `xLabel` and `yLabel` are message keys
+ * that name the unit. The rest says what the row was drawn from, for the
+ * chart's metadata line; each is absent when the engine does not know it.
+ */
 export interface XyAxes {
   /** `"spectra"` or `"particle"`. */
   kind: string
@@ -43,11 +66,32 @@ export interface XyAxes {
   yMin: number
   yMax: number
   xLog: boolean
-  xTicks: AxisTick[]
-  yTicks: AxisTick[]
   xLabel: string
   yLabel: string
+  /** `"counts"`, or `"acceleration"` for a spectrum in (m/s²)²/Hz. */
+  units: string
   missing: string[]
+  /** UTC epoch seconds of the first and last sample drawn. */
+  t0: number | null
+  t1: number | null
+  channels: string[]
+  filter: WaveFilter | null
+  welch: XyWelch | null
+  response: XyResponse | null
+  /** A spectrum's highest point, `[x, y]`. */
+  peak: [number, number] | null
+  references: XyCurve[]
+  event: XyEvent | null
+}
+
+const xyPayloads = new WeakMap<XyAxes, Float32Array>()
+
+/**
+ * The `[x, y]` pairs of the row these axes came with, so a readout given only
+ * the axes can read the curve under the pointer.
+ */
+export function xyPayload(xy: XyAxes): Float32Array | null {
+  return xyPayloads.get(xy) ?? null
 }
 
 /** Spectrogram geometry. `cols` and `bins` describe the cached grid, not a new one. */
@@ -150,11 +194,19 @@ interface XyJson {
   y_min: number
   y_max: number
   x_log: boolean
-  x_ticks?: { v: number; label: string }[]
-  y_ticks?: { v: number; label: string }[]
   x_label: string
   y_label: string
+  units: string
   missing?: string[]
+  t0?: number
+  t1?: number
+  channels?: string[]
+  filter?: WaveFilter
+  welch?: { segment_s: number; overlap: number; segments: number }
+  response?: XyResponse
+  peak?: [number, number]
+  references?: { name: string; points: [number, number][] }[]
+  event?: { back_azimuth_deg: number; distance_km: number }
 }
 
 interface GridJson {
@@ -303,6 +355,10 @@ export function decodeFrame(input: FrameInput): Frame {
     cursor += width
     const grid = row.grid
     const xy = row.xy
+    const axes = xy ? xyAxes(xy) : undefined
+    if (axes) {
+      xyPayloads.set(axes, slice)
+    }
     return {
       label: row.label,
       rate: row.rate,
@@ -335,27 +391,7 @@ export function decodeFrame(input: FrameInput): Frame {
               : {}),
           }
         : undefined,
-      xy: xy
-        ? {
-            kind: xy.kind,
-            xMin: xy.x_min,
-            xMax: xy.x_max,
-            yMin: xy.y_min,
-            yMax: xy.y_max,
-            xLog: xy.x_log,
-            xTicks: (xy.x_ticks ?? []).map((tick) => ({
-              v: tick.v,
-              label: tick.label,
-            })),
-            yTicks: (xy.y_ticks ?? []).map((tick) => ({
-              v: tick.v,
-              label: tick.label,
-            })),
-            xLabel: xy.x_label,
-            yLabel: xy.y_label,
-            missing: xy.missing ?? [],
-          }
-        : undefined,
+      xy: axes,
       kept: row.kept === true,
       samples: slice,
     } satisfies Row
@@ -394,4 +430,39 @@ export function coverageSeconds(row: Row, state: string): number {
     }
   }
   return total
+}
+
+function xyAxes(xy: XyJson): XyAxes {
+  return {
+    kind: xy.kind,
+    xMin: xy.x_min,
+    xMax: xy.x_max,
+    yMin: xy.y_min,
+    yMax: xy.y_max,
+    xLog: xy.x_log,
+    xLabel: xy.x_label,
+    yLabel: xy.y_label,
+    units: xy.units,
+    missing: xy.missing ?? [],
+    t0: xy.t0 ?? null,
+    t1: xy.t1 ?? null,
+    channels: xy.channels ?? [],
+    filter: xy.filter ?? null,
+    welch: xy.welch
+      ? {
+          segmentS: xy.welch.segment_s,
+          overlap: xy.welch.overlap,
+          segments: xy.welch.segments,
+        }
+      : null,
+    response: xy.response ?? null,
+    peak: xy.peak ?? null,
+    references: xy.references ?? [],
+    event: xy.event
+      ? {
+          backAzimuthDeg: xy.event.back_azimuth_deg,
+          distanceKm: xy.event.distance_km,
+        }
+      : null,
+  }
 }

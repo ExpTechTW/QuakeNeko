@@ -57,12 +57,14 @@
 //! that has to stand alone. Both fields are omitted on a whole grid.
 //!
 //! An `xy` row is a spectra or particle-motion polyline. It sets `xy` to
-//! `{kind, x_min, x_max, y_min, y_max, x_log, x_ticks, y_ticks, x_label,
-//! y_label, missing}`. `kind` is `"spectra"` or `"particle"`. `x_ticks` and
-//! `y_ticks` are `[{v, label}]`. `x_label` and `y_label` are message keys.
-//! `missing` lists particle-motion components that have no samples. The
-//! payload is `count` pairs of `(x, y)` as `f32`, the same layout as a
-//! polyline. `count` is 0 when the row has nothing to draw.
+//! `{kind, x_min, x_max, y_min, y_max, x_log, x_label, y_label, units,
+//! missing}` and, when known, `t0`, `t1`, `channels`, `filter`, `welch`,
+//! `response`, `peak`, `references` and `event` ([`XyMeta`]). `kind` is
+//! `"spectra"` or `"particle"`. `x_label` and `y_label` are message keys
+//! that carry the unit. `missing` lists particle-motion components that have
+//! no samples. The page lays out its own ticks. The payload is `count` pairs
+//! of `(x, y)` as `f32`, the same layout as a polyline. `count` is 0 when
+//! the row has nothing to draw.
 //!
 //! A helicorder wave line the engine already sent unchanged is `kept`: the
 //! row has `kept: true` and `count` 0, adds no samples, and the page keeps
@@ -155,11 +157,13 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Axes for one spectra or particle-motion row.
+/// Axes and labels for one spectra or particle-motion row.
 ///
 /// `kind` is `"spectra"` or `"particle"`. `x_label` and `y_label` are message
-/// keys. `missing` lists NSLCs a particle-motion row needs but has no samples for.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// keys, each naming its unit. `missing` lists NSLCs a particle-motion row
+/// needs but has no samples for. The other fields say what the row was drawn
+/// from, for the chart's metadata line, and are left out when unknown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct XyMeta {
     pub kind: String,
     pub x_min: f64,
@@ -167,21 +171,69 @@ pub struct XyMeta {
     pub y_min: f64,
     pub y_max: f64,
     pub x_log: bool,
-    #[serde(default)]
-    pub x_ticks: Vec<AxisTick>,
-    #[serde(default)]
-    pub y_ticks: Vec<AxisTick>,
     pub x_label: String,
     pub y_label: String,
+    /// `"counts"`, or `"acceleration"` for a spectrum in (m/s²)²/Hz after
+    /// the instrument response came off.
+    pub units: String,
     #[serde(default)]
     pub missing: Vec<String>,
+    /// UTC epoch seconds of the first and of the last sample drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t0: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t1: Option<f64>,
+    /// The channels read: the spectrum's own, or particle motion's north and
+    /// east (`1` and `2` on a station without `N` and `E`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    /// The display filter the samples went through. Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<crate::viewport::WaveFilter>,
+    /// How a spectrum was estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welch: Option<WelchMeta>,
+    /// A spectrum's instrument response: `"removed"`, or why the spectrum
+    /// stays in counts: `"missing"` (no epoch for the channel),
+    /// `"out_of_range"` (none in force at the window), `"unsupported"` (the
+    /// epoch does not turn counts into ground motion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+    /// A spectrum's highest point, `[x, y]` in the row's axes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<[f64; 2]>,
+    /// Reference curves in the row's axes: Peterson's NLNM and NHNM on a
+    /// spectrum in acceleration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<XyCurve>,
+    /// The current event seen from a particle-motion row's station.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<XyEvent>,
 }
 
-/// One tick on a spectra or particle-motion axis. `v` is in that axis's units.
+/// A Welch estimate: Hann windows of `segment_s` seconds overlapping by
+/// `overlap` (a fraction), `segments` of them averaged.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AxisTick {
-    pub v: f64,
-    pub label: String,
+pub struct WelchMeta {
+    pub segment_s: f64,
+    pub overlap: f64,
+    pub segments: usize,
+}
+
+/// A named reference curve: `[x, y]` points, joined by straight lines on
+/// the row's axes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct XyCurve {
+    pub name: String,
+    pub points: Vec<[f64; 2]>,
+}
+
+/// Where the current event's epicentre lies from a station: the back
+/// azimuth, degrees clockwise from north, and the epicentral distance, km.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct XyEvent {
+    pub back_azimuth_deg: f64,
+    pub distance_km: f64,
 }
 
 /// One frequency tick on a spectrogram row. `f` is hertz and never above `f_max`.

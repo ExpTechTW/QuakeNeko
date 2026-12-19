@@ -1447,6 +1447,7 @@ export function WaveStage({
                     rowPx={rowPx}
                     xs={gridXs}
                     dpr={dpr}
+                    plotWidth={plotWidth}
                   />
                 ) : null}
                 <div className="sticky top-0" style={{ height: viewportPx }}>

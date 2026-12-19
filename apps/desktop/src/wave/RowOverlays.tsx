@@ -21,7 +21,7 @@ import { amplitudeTicks, traceInsetPx, zeroLineY } from "./rowAxis.ts"
 import { spectroAxisLayout } from "./spectro.ts"
 import type { Edges } from "./stageGeometry.ts"
 import { gridBackground } from "./timeStrip.ts"
-import { XyChrome } from "./XyChrome.tsx"
+import { XyChrome, XyGrid } from "./XyChrome.tsx"
 
 /** A spectrogram row at least this tall names its colour scale's reference on the plot. */
 const SPECTRO_REF_MIN_PX = 48
@@ -84,7 +84,8 @@ export function ReadOverlay({
  * clear colour is transparent: on every visible time row a 1 px line in
  * `--chart-grid` at each major time tick (`xs`, CSS pixels from the plot's
  * left), and on a time series at least 40 px tall whose range holds zero, the
- * zero line. Spectra and particle-motion rows have axes of their own.
+ * zero line. Spectra and particle-motion rows get their own grid and frame
+ * (`XyGrid`) in this same layer, so the canvas holds only data.
  */
 export function PlotGrid({
   rows,
@@ -93,6 +94,7 @@ export function PlotGrid({
   rowPx,
   xs,
   dpr,
+  plotWidth,
 }: {
   rows: Row[]
   first: number
@@ -100,6 +102,8 @@ export function PlotGrid({
   rowPx: number
   xs: readonly number[]
   dpr: number
+  /** CSS pixels, for the XY rows' layout. */
+  plotWidth: number
 }) {
   const background = gridBackground(xs, "var(--chart-grid)", dpr)
   const inset = traceInsetPx(rowPx, dpr)
@@ -107,7 +111,20 @@ export function PlotGrid({
   const items = []
   for (let index = Math.max(0, first); index <= end; index += 1) {
     const row = rows[index]
-    if (!row || row.mode === "xy") {
+    if (!row) {
+      continue
+    }
+    if (row.mode === "xy") {
+      items.push(
+        <XyGrid
+          key={`grid-${index}-${row.label}`}
+          row={row}
+          rowTop={index * rowPx}
+          rowH={rowPx}
+          plotWidth={plotWidth}
+          dpr={dpr}
+        />
+      )
       continue
     }
     const zero = zeroLineY(row, rowPx, inset)

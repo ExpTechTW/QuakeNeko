@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url"
 
 import { expect, it } from "vitest"
 
-import { coverageSeconds, decodeFrame } from "./frame.ts"
+import { coverageSeconds, decodeFrame, xyPayload } from "./frame.ts"
 
 const fixtures = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -388,11 +388,26 @@ it("decodes an xy row beside a wave row", () => {
       y_min: -40,
       y_max: 0,
       x_log: true,
-      x_ticks: [{ v: 10, label: "10" }],
-      y_ticks: [{ v: 0, label: "0" }],
       x_label: "axis.frequency_hz",
-      y_label: "axis.power_db",
+      y_label: "axis.psd_acceleration",
+      units: "acceleration",
       missing: ["TW.NACB..BHE"],
+      t0: 12.5,
+      t1: 19.5,
+      channels: ["TW.NACB..BHZ"],
+      filter: { kind: "highpass", low_hz: 1 },
+      welch: { segment_s: 6.4, overlap: 0.5, segments: 17 },
+      response: "removed",
+      peak: [10, -12.5],
+      references: [
+        {
+          name: "NLNM",
+          points: [
+            [1, -166.4],
+            [10, -163.75],
+          ],
+        },
+      ],
     },
   }
   const meta = {
@@ -419,12 +434,30 @@ it("decodes an xy row beside a wave row", () => {
     yMin: -40,
     yMax: 0,
     xLog: true,
-    xTicks: [{ v: 10, label: "10" }],
-    yTicks: [{ v: 0, label: "0" }],
     xLabel: "axis.frequency_hz",
-    yLabel: "axis.power_db",
+    yLabel: "axis.psd_acceleration",
+    units: "acceleration",
     missing: ["TW.NACB..BHE"],
+    t0: 12.5,
+    t1: 19.5,
+    channels: ["TW.NACB..BHZ"],
+    filter: { kind: "highpass", low_hz: 1 },
+    welch: { segmentS: 6.4, overlap: 0.5, segments: 17 },
+    response: "removed",
+    peak: [10, -12.5],
+    references: [
+      {
+        name: "NLNM",
+        points: [
+          [1, -166.4],
+          [10, -163.75],
+        ],
+      },
+    ],
+    event: null,
   })
+  const axes = loaded.rows[1]?.xy
+  expect(axes && Array.from(xyPayload(axes) ?? [])).toEqual([3, 4, 5, 6])
   expect(loaded.rows[1]?.picks).toEqual([
     { phase: "P", time: 4, polarity: "up", weight: 1 },
   ])
@@ -445,8 +478,10 @@ it("decodes an xy row beside a wave row", () => {
               y_min: -1,
               y_max: 1,
               x_log: false,
-              x_label: "axis.east",
-              y_label: "axis.north",
+              x_label: "axis.east_counts",
+              y_label: "axis.north_counts",
+              units: "counts",
+              event: { back_azimuth_deg: 123.4, distance_km: 56.7 },
             },
           },
         ],
@@ -458,8 +493,19 @@ it("decodes an xy row beside a wave row", () => {
   expect(bare.rows[1]?.count).toBe(0)
   expect(bare.rows[1]?.samples).toHaveLength(0)
   expect(bare.rows[1]?.xy?.kind).toBe("particle")
-  expect(bare.rows[1]?.xy?.xTicks).toEqual([])
-  expect(bare.rows[1]?.xy?.missing).toEqual([])
+  expect(bare.rows[1]?.xy).toMatchObject({
+    units: "counts",
+    missing: [],
+    t0: null,
+    t1: null,
+    channels: [],
+    filter: null,
+    welch: null,
+    response: null,
+    peak: null,
+    references: [],
+    event: { backAzimuthDeg: 123.4, distanceKm: 56.7 },
+  })
 })
 
 it("decodes JSON byte-array and shared-buffer payloads from IPC fallbacks", () => {

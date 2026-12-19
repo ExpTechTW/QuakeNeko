@@ -54,6 +54,7 @@ impl Actor {
             self.emit(EngineEvent::CoverageChanged);
         }
         let now = self.effective_now();
+        self.session.set_frame_stations(&self.stations);
         let overlay = self.session.frame_overlay();
         for bytes in self.viewports.poll_frames(&self.store, now, overlay) {
             self.emit(EngineEvent::Frame(bytes));

@@ -2,7 +2,12 @@ import { mkdirSync } from "node:fs"
 
 import { expect, test, type Page } from "@playwright/test"
 
-import { XY_INSET, xyPlotRect, type PlotRect } from "../src/wave/xy.ts"
+import {
+  PARTICLE_TICK_MIN_PX,
+  xyLayout,
+  xyPlotRect,
+  type PlotRect,
+} from "../src/wave/xy.ts"
 import {
   assertWaveLayout,
   BHZ,
@@ -33,11 +38,8 @@ const WINDOW = { kind: "fixed", t0: 0, t1: SPAN }
 const shots = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-xy`
 const xy8 = `${process.env.QN_SHOTS_DIR ?? "test-results/shots"}/shots-xy8`
 
-type Tick = { v: number; label: string }
-
-function ticks(values: number[]): Tick[] {
-  return values.map((v) => ({ v, label: String(v) }))
-}
+/** `uiFontPx("micro")` at the harness's compact density: what the layout is built from. */
+const MICRO = 10
 
 function diagonal(
   x0: number,
@@ -59,8 +61,6 @@ function diagonal(
 function xyMeta(
   kind: "spectra" | "particle",
   range: [number, number, number, number],
-  xTicks: Tick[],
-  yTicks: Tick[],
   missing: string[] = []
 ) {
   return {
@@ -70,10 +70,9 @@ function xyMeta(
     y_min: range[2],
     y_max: range[3],
     x_log: kind === "spectra",
-    x_ticks: xTicks,
-    y_ticks: yTicks,
-    x_label: kind === "particle" ? "axis.east" : "axis.frequency_hz",
-    y_label: kind === "particle" ? "axis.north" : "axis.power_db",
+    x_label: kind === "particle" ? "axis.east_counts" : "axis.frequency_hz",
+    y_label: kind === "particle" ? "axis.north_counts" : "axis.psd_counts",
+    units: "counts",
     missing,
   }
 }
@@ -106,31 +105,20 @@ function waveRow(label: string): FrameRow {
   return xyRow(label, { mode: "columns", samples })
 }
 
-function spectraRow(
-  label: string,
-  xMax: number,
-  yTicks = ticks([-40, 0])
-): FrameRow {
+function spectraRow(label: string, xMax: number): FrameRow {
   return xyRow(label, {
     mode: "xy",
     samples: diagonal(1, 100, -40, 0, true),
     coverage: [{ state: "empty", t0: 0, t1: SPAN }],
-    xy: xyMeta(
-      "spectra",
-      [1, xMax, -40, 0],
-      xMax === 100 ? ticks([1, 10, 100]) : ticks([1, xMax]),
-      yTicks
-    ),
+    xy: xyMeta("spectra", [1, xMax, -40, 0]),
   })
 }
 
 function particleRow(label: string, amp = 1): FrameRow {
-  const axis =
-    amp === 1 ? ticks([-1, 0, 1]) : ticks([-amp, -amp / 2, 0, amp / 2, amp])
   return xyRow(label, {
     mode: "xy",
     samples: diagonal(-amp, amp, -amp, amp, false),
-    xy: xyMeta("particle", [-amp, amp, -amp, amp], axis, axis),
+    xy: xyMeta("particle", [-amp, amp, -amp, amp]),
   })
 }
 
@@ -166,8 +154,6 @@ function emptyFrame(): Buffer {
       xy: xyMeta(
         kind,
         kind === "spectra" ? [1, 100, -40, 0] : [-1, 1, -1, 1],
-        [],
-        [],
         missing
       ),
     })
@@ -182,9 +168,7 @@ function emptyFrame(): Buffer {
 function crowdedFrame(): Buffer {
   return frame(
     BHZ.map((label, index) =>
-      index % 2 === 1
-        ? particleRow(label, 7423)
-        : spectraRow(label, 100, ticks([-40, -30, -20, -10, 0]))
+      index % 2 === 1 ? particleRow(label, 7423) : spectraRow(label, 100)
     )
   )
 }
@@ -226,7 +210,8 @@ interface Probe {
 /**
  * Checks ink in the three-row draw frame: each probe is a point inside the
  * spectra (row 1) or particle (row 2) plot rectangle, and nothing opaque may
- * fall outside those rectangles in their rows.
+ * fall outside those rectangles in their rows. The canvas holds only the
+ * curves: the grid and frame are DOM under it (`XyGrid`).
  */
 async function ink(page: Page, probes: Probe[]): Promise<string> {
   const size = await page.evaluate((selector) => {
@@ -240,8 +225,8 @@ async function ink(page: Page, probes: Probe[]): Promise<string> {
   }
   const rowH = size.height / 3
   const rects = {
-    spectra: xyPlotRect("spectra", size.width, rowH),
-    particle: xyPlotRect("particle", size.width, rowH),
+    spectra: xyPlotRect("spectra", size.width, rowH, MICRO),
+    particle: xyPlotRect("particle", size.width, rowH, MICRO),
   }
   return page.evaluate(
     ({ selector, rects, rowH, probes }) => {
@@ -421,17 +406,26 @@ test("spectra and particle rows draw, redraw and read out x and y", async ({
   // Rows of 130 px (1280 x 800) hit the particle tick bug pinned below.
   await openDrawn(page, 1000)
   await expect(
-    page.locator("[data-xy-title='y']").filter({ hasText: "Power (dB)" })
+    page
+      .locator("[data-xy-title='y']")
+      .filter({ hasText: "PSD (dB re 1 count²/Hz)" })
   ).toBeVisible()
   await expect(
     page.locator("[data-xy-title='x']").filter({ hasText: "Frequency (Hz)" })
   ).toBeVisible()
   await expect(
-    page.locator("[data-xy-title='x']").filter({ hasText: "East" })
+    page.locator("[data-xy-title='x']").filter({ hasText: "East (counts)" })
   ).toBeVisible()
   await expect(
-    page.locator("[data-xy-title='y']").filter({ hasText: "North" })
+    page.locator("[data-xy-title='y']").filter({ hasText: "North (counts)" })
   ).toBeVisible()
+  // The direction of time: a hollow start and a filled end on the square.
+  await expect(page.locator("[data-xy-start]")).toHaveCount(1)
+  await expect(page.locator("[data-xy-end]")).toHaveCount(1)
+  await expect(page.locator("[data-xy-legend]")).toHaveCount(1)
+  // The grid and frame are DOM under the canvas (as on time rows), so the
+  // canvas probes below see only the curves.
+  await expect(page.locator("[data-xy-grid]")).toHaveCount(2)
   const box = await plotBox(page)
   const rowH = box.height / 3
   for (const tick of await page.locator("[data-xy-tick]").all()) {
@@ -484,16 +478,16 @@ test("spectra and particle rows draw, redraw and read out x and y", async ({
 
   await page.mouse.move(box.x + box.width * 0.55, box.y + rowH * 1.45)
   await expect(readout).toContainText("NACB BHZ")
-  await expect(detail).toContainText("Frequency (Hz)")
-  await expect(detail).toContainText("Power (dB)")
+  // The frequency in significant digits with its period, the spectrum's dB.
+  await expect(detail).toContainText(/\d Hz \([\d.]+ s\)\s+\u2212?\d+\.\d dB/)
   await expect(readout).not.toContainText(/\d{2}:\d{2}:\d{2}/)
   // The crosshair is a time line, so an xy row has none.
   await expect(page.locator("[data-crosshair]")).toHaveCount(0)
 
   await page.mouse.move(box.x + box.width * 0.5, box.y + rowH * 2.5)
   await expect(readout).toContainText("SSLB BHZ")
-  await expect(detail).toContainText("East")
-  await expect(detail).toContainText("North")
+  await expect(detail).toContainText("East (counts)")
+  await expect(detail).toContainText("North (counts)")
   await expect(readout).not.toContainText(/\d{2}:\d{2}:\d{2}/)
   await expect(page.locator("[role=tooltip]")).toHaveCount(0)
 
@@ -623,9 +617,8 @@ const SIZES = [
 
 for (const item of SIZES) {
   test(`xy rows fit ${item.width} ${item.theme}`, async ({ page }) => {
-    // At 1280 x 800 the rows are 130 px: too short for a labelled particle
-    // square (side 76 < 100), so it falls back to the titles-only square
-    // (side 102), which keeps no tick labels to land on "East".
+    // At 1280 x 800 the rows are 130 px: the particle square (side 78) is
+    // under 100 px, so it labels only its two end ticks.
     mkdirSync(shots, { recursive: true })
     await openXy(page, item)
     await pushFrame(page, drawFrame())
@@ -645,21 +638,23 @@ test("eight short xy rows keep tick labels from covering each other", async ({
   await pushFrame(page, crowdedFrame())
   const box = await plotBox(page)
   const rowH = box.height / 8
-  const labelledSide = Math.min(
-    Math.max(0, rowH - XY_INSET.top - XY_INSET.bottom),
-    Math.max(0, box.width - 4)
-  )
-  expect(labelledSide).toBeLessThan(100)
+  const side = xyLayout("particle", box.width, rowH, MICRO).rect.width
+  expect(side).toBeLessThan(PARTICLE_TICK_MIN_PX)
+  // A small square keeps its two end labels on each axis rather than none.
   for (const index of [1, 3, 5, 7]) {
-    await expect(
-      page.locator(`[data-xy-tick][data-xy-row="${index}"]`)
-    ).toHaveCount(0)
+    for (const axis of ["x", "y"]) {
+      const count = await page
+        .locator(`[data-xy-tick="${axis}"][data-xy-row="${index}"]`)
+        .count()
+      expect(count, `row ${index} ${axis}`).toBeGreaterThan(0)
+      expect(count, `row ${index} ${axis}`).toBeLessThanOrEqual(2)
+    }
     await expect(
       page.locator(`[data-xy-title="y"][data-xy-row="${index}"]`)
-    ).toHaveText("North")
+    ).toHaveText("North (counts)")
     await expect(
       page.locator(`[data-xy-title="x"][data-xy-row="${index}"]`)
-    ).toHaveText("East")
+    ).toHaveText("East (counts)")
   }
   await expect(page.locator("[data-xy-tick='y']").first()).toBeVisible()
   const tickBoxes = []
@@ -691,11 +686,12 @@ test("eight short xy rows keep tick labels from covering each other", async ({
 test("a spectra row at the 48 px minimum still draws its spectrum", async ({
   page,
 }) => {
-  // XY_INSET keeps 22 + 32 px for titles and ticks, more than a 48 px row, so
-  // a short spectra row uses the compact layout: the plot fills the space
-  // between the axis titles and drops its x tick labels. Without the old top
-  // pane, and with the wave toolbar always one 30 px line, the rows are that
-  // short only on a window about 520 px high.
+  // A labelled spectrum keeps a header line and two label lines, more than a
+  // 48 px row has room for, so a short spectra row uses the compact layout:
+  // the plot fills the space between the header and the x title, whose line
+  // also holds the end x labels. Without the old top pane, and with the wave
+  // toolbar always one 30 px line, the rows are that short only on a window
+  // about 520 px high.
   await openXy(page, { height: 520 })
   await pushFrame(page, crowdedFrame())
   await expect(
