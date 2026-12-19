@@ -462,6 +462,7 @@ describe("messages", () => {
     expect(messagePlace("event.auto_result_missing", "locate")).toBe("picks")
     expect(messagePlace("event.no_earthquake_missing", "header")).toBe("picks")
     expect(messagePlace("event.fallback_1d", "picks")).toBe("locate")
+    expect(messagePlace("event.regional_model", "picks")).toBe("locate")
     expect(messagePlace("event.no_magnitude", "picks")).toBe("magnitude")
     expect(messagePlace("event.no_such_event", "picks")).toBe("events")
     expect(messagePlace("event.no_such_pick", "locate")).toBe("picks")

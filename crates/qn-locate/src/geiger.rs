@@ -876,16 +876,30 @@ impl<'p, 'a> State<'p, 'a> {
 
 /// Widens XNEAR so the nearest `near_stations` arrivals keep full weight,
 /// and XFAR with it. Sorts `d`.
+///
+/// With [`LocateConfig::regional_window`], regional geometry — even the
+/// nearest arrival lies beyond the configured XFAR, so no station is near
+/// the source — keeps the configured window's shape instead of its 50 km
+/// taper: XFAR is pushed out to `XNEAR × x_far / x_near` (3 × XNEAR by
+/// default). Without it, a network 150–1000 km away keeps only its six
+/// nearest arrivals and the next 50 km (the 2026-12-18 M 7.1 east of
+/// Hokkaido on JMA's stations: 12 of 50 picks used). A local network has a
+/// station within XFAR and is not affected either way.
 fn window(cfg: &LocateConfig, d: &mut [f64]) -> (f64, f64) {
     let mut xnear = cfg.x_near;
+    let mut regional = false;
     if !d.is_empty() {
         d.sort_by(f64::total_cmp);
         let k = cfg.near_stations.min(d.len()).max(1) - 1;
         xnear = xnear.max(d[k]);
+        regional = cfg.regional_window && d[0] > cfg.x_far;
     }
     let mut xfar = cfg.x_far.max(xnear + 50.0);
     if cfg.far_factor > 0.0 {
         xfar = xfar.max(cfg.far_factor * xnear);
+    }
+    if regional {
+        xfar = xfar.max(xnear * cfg.x_far / cfg.x_near);
     }
     (xnear, xfar)
 }
@@ -1142,6 +1156,42 @@ mod tests {
             ..LocateConfig::default()
         };
         assert_eq!(window(&far, &mut []), (50.0, 200.0));
+    }
+
+    #[test]
+    fn regional_window_keeps_the_configured_shape() {
+        let cfg = LocateConfig {
+            regional_window: true,
+            ..LocateConfig::default()
+        };
+        // Every arrival beyond XFAR (150 km): XNEAR is the sixth nearest,
+        // XFAR three times that (x_far / x_near) …
+        let mut d = vec![
+            167.0, 180.0, 210.0, 212.0, 223.0, 235.0, 300.0, 450.0, 600.0, 800.0,
+        ];
+        assert_eq!(window(&cfg, &mut d), (235.0, 705.0));
+        // … where HypoGo's window (the default) ends 50 km past XNEAR.
+        assert_eq!(window(&LocateConfig::default(), &mut d), (235.0, 285.0));
+        // One arrival within XFAR is a local network: the 50 km taper stays.
+        let mut d = vec![
+            150.0, 180.0, 210.0, 212.0, 223.0, 235.0, 300.0, 450.0, 600.0, 800.0,
+        ];
+        assert_eq!(window(&cfg, &mut d), (235.0, 285.0));
+        // The ratio follows the configured window, and far_factor still
+        // pushes beyond it.
+        let wide = LocateConfig {
+            x_near: 100.0,
+            x_far: 150.0,
+            ..cfg.clone()
+        };
+        let mut d = vec![200.0; 8];
+        assert_eq!(window(&wide, &mut d), (200.0, 300.0));
+        let far = LocateConfig {
+            far_factor: 4.0,
+            ..cfg
+        };
+        let mut d = vec![200.0; 8];
+        assert_eq!(window(&far, &mut d), (200.0, 800.0));
     }
 
     #[test]

@@ -1,7 +1,12 @@
 //! The bundled IASP91 table (`assets/velocity/iasp91_tt.txt`) against
 //! standard and analytic values.
 
-use qn_velocity::{GLOBAL_TT_FILE, GlobalTravelTimes, load_global_travel_times};
+use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
+use qn_core::{Phase, geo};
+use qn_velocity::{
+    GLOBAL_TT_FILE, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS,
+    load_global_travel_times,
+};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
 
@@ -92,4 +97,209 @@ fn interpolates_between_nodes_and_rejects_outside() {
     assert_eq!(t.s(50.0, 700.1), None);
     assert_eq!(t.p(-1.0, 10.0), None);
     assert_eq!(t.s(10.0, -0.1), None);
+}
+
+/// The source of the 2026-12-18 M 7.1 east of Hokkaido (USGS us7000u727).
+const HOKKAIDO: Source = Source {
+    lat: 44.0264,
+    lon: 147.6085,
+    depth_km: 79.7,
+};
+
+/// A receiver at sea level `delta` degrees from `src` along `az` degrees.
+fn receiver_at(src: &Source, az: f64, delta: f64) -> Receiver {
+    let (lat, lon) = geo::destination(src.lat, src.lon, az, delta * geo::KM_PER_DEG);
+    Receiver {
+        id: "XX.TEST".into(),
+        lat,
+        lon,
+        elev_km: 0.0,
+    }
+}
+
+/// As a travel-time model the table gives its own time over the
+/// great-circle distance in degrees.
+#[test]
+fn travel_times_are_the_tables_at_the_great_circle_distance() {
+    let t = table();
+    assert_eq!(TravelTimeModel::name(&t), "IASP91");
+    for delta in [1.3, 2.0, 5.25, 7.4, 20.25, 61.0, 95.5] {
+        for az in [0.0, 117.0, 250.0] {
+            let rcv = receiver_at(&HOKKAIDO, az, delta);
+            let d =
+                geo::distance_km(HOKKAIDO.lat, HOKKAIDO.lon, rcv.lat, rcv.lon) / geo::KM_PER_DEG;
+            assert!((d - delta).abs() < 1e-6, "{d} {delta}");
+            for phase in [Phase::P, Phase::S] {
+                let got = t.travel_time(phase, &HOKKAIDO, &rcv).unwrap();
+                let want = t.time(phase, d, HOKKAIDO.depth_km).unwrap();
+                assert!((got.time - want).abs() < 1e-9, "{phase} {delta}° {az}°");
+            }
+        }
+    }
+}
+
+/// The partials are those of the interpolant: central differences of the
+/// time for the source moving 0.5 km east, north and down, inside one cell
+/// of the table.
+#[test]
+fn partials_match_finite_differences() {
+    let t = table();
+    let h = 0.5;
+    let dlat = h / geo::KM_PER_DEG;
+    for (delta, az, depth) in [
+        (2.25, 260.0, 55.0),
+        (5.25, 230.0, 27.5),
+        (20.25, 100.0, 142.5),
+        (61.25, 30.0, 485.0),
+    ] {
+        let src = Source {
+            depth_km: depth,
+            ..HOKKAIDO
+        };
+        let rcv = receiver_at(&src, az, delta);
+        let dlon = dlat / src.lat.to_radians().cos();
+        for phase in [Phase::P, Phase::S] {
+            let tt = |s: Source| t.travel_time(phase, &s, &rcv).unwrap().time;
+            let at = t.travel_time(phase, &src, &rcv).unwrap();
+            let east = (tt(Source {
+                lon: src.lon + dlon,
+                ..src
+            }) - tt(Source {
+                lon: src.lon - dlon,
+                ..src
+            })) / (2.0 * h);
+            let north = (tt(Source {
+                lat: src.lat + dlat,
+                ..src
+            }) - tt(Source {
+                lat: src.lat - dlat,
+                ..src
+            })) / (2.0 * h);
+            let down = (tt(Source {
+                depth_km: depth + h,
+                ..src
+            }) - tt(Source {
+                depth_km: depth - h,
+                ..src
+            })) / (2.0 * h);
+            let what = format!("{phase} {delta}° az {az}° {depth} km");
+            assert!(
+                (at.dtdx - east).abs() < 1e-4,
+                "{what}: {} vs {east}",
+                at.dtdx
+            );
+            assert!(
+                (at.dtdy - north).abs() < 1e-4,
+                "{what}: {} vs {north}",
+                at.dtdy
+            );
+            assert!(
+                (at.dtdz - down).abs() < 1e-9,
+                "{what}: {} vs {down}",
+                at.dtdz
+            );
+            // Moving toward the station shortens the path.
+            let toward = at.dtdx * az.to_radians().sin() + at.dtdy * az.to_radians().cos();
+            assert!(toward < 0.0, "{what}");
+        }
+    }
+}
+
+/// A station's height adds its path through IASP91's upper crust at the
+/// ray's slowness, which for a refracted ray is what the source saves by
+/// sinking as far into that crust (∂t/∂z at the surface, within the
+/// table's 0.1 s rounding over its 5 km step).
+#[test]
+fn station_height_adds_the_upper_crust_path() {
+    let t = table();
+    let src = Source {
+        depth_km: 2.5,
+        ..HOKKAIDO
+    };
+    for (phase, v0) in [(Phase::P, IASP91_SURFACE_VP), (Phase::S, IASP91_SURFACE_VS)] {
+        for delta in [3.25, 6.25, 9.75] {
+            let low = receiver_at(&src, 250.0, delta);
+            let high = Receiver {
+                elev_km: 1.2,
+                ..low.clone()
+            };
+            let a = t.travel_time(phase, &src, &low).unwrap();
+            let b = t.travel_time(phase, &src, &high).unwrap();
+            let it = t.interpolate(phase, delta, src.depth_km).unwrap();
+            let p = it.dt_ddelta / geo::KM_PER_DEG;
+            let eta = (1.0 / (v0 * v0) - p * p).sqrt();
+            assert!(p < 1.0 / v0, "{phase} {delta}°: a refracted ray");
+            assert!(
+                (b.time - a.time - 1.2 * eta).abs() < 1e-9,
+                "{phase} {delta}°"
+            );
+            assert!(
+                (eta + it.dt_dz).abs() < 0.03,
+                "{phase} {delta}°: {eta} vs {}",
+                -it.dt_dz
+            );
+            assert_eq!((a.dtdx, a.dtdy, a.dtdz), (b.dtdx, b.dtdy, b.dtdz));
+        }
+    }
+}
+
+/// Take-off angles: down-going to a distant station, up-going from a deep
+/// source to a near one.
+#[test]
+fn takeoff_angles() {
+    let t = table();
+    let shallow = Source {
+        depth_km: 10.0,
+        ..HOKKAIDO
+    };
+    let deep = Source {
+        depth_km: 600.0,
+        ..HOKKAIDO
+    };
+    let far = t
+        .travel_time(Phase::P, &shallow, &receiver_at(&shallow, 200.0, 40.0))
+        .unwrap();
+    assert!(
+        far.takeoff_deg > 0.0 && far.takeoff_deg < 90.0,
+        "{}",
+        far.takeoff_deg
+    );
+    let near = t
+        .travel_time(Phase::P, &deep, &receiver_at(&deep, 200.0, 2.0))
+        .unwrap();
+    assert!(
+        near.takeoff_deg > 90.0 && near.takeoff_deg < 180.0,
+        "{}",
+        near.takeoff_deg
+    );
+}
+
+/// Out of the table (beyond 100°, below 700 km) or non-finite: no time.
+#[test]
+fn outside_the_table_is_none() {
+    let t = table();
+    let rcv = receiver_at(&HOKKAIDO, 90.0, 50.0);
+    assert!(t.travel_time(Phase::P, &HOKKAIDO, &rcv).is_some());
+    let beyond = receiver_at(&HOKKAIDO, 90.0, 120.0);
+    assert!(t.travel_time(Phase::P, &HOKKAIDO, &beyond).is_none());
+    let too_deep = Source {
+        depth_km: 701.0,
+        ..HOKKAIDO
+    };
+    assert!(t.travel_time(Phase::S, &too_deep, &rcv).is_none());
+    let above = Source {
+        depth_km: -1.0,
+        ..HOKKAIDO
+    };
+    assert!(t.travel_time(Phase::P, &above, &rcv).is_none());
+    let nan = Source {
+        lat: f64::NAN,
+        ..HOKKAIDO
+    };
+    assert!(t.travel_time(Phase::P, &nan, &rcv).is_none());
+    let bad = Receiver {
+        elev_km: f64::INFINITY,
+        ..rcv
+    };
+    assert!(t.travel_time(Phase::P, &HOKKAIDO, &bad).is_none());
 }

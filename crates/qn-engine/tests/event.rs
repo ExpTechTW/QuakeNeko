@@ -977,6 +977,111 @@ fn autopick_waits_for_stations_while_discovery_runs() {
     eng.shutdown();
 }
 
+/// A network outside the Taiwan models (stations 170–800 km west of a
+/// source east of Hokkaido, all on one side) is located in IASP91 whatever
+/// Taiwan model is chosen, and the desk says so.
+#[test]
+fn locate_outside_taiwan_uses_iasp91() {
+    let table = qn_engine::assets::global_travel_times().expect("IASP91");
+    let (lat0, lon0, depth0, time0) = (44.0, 147.6, 40.0, 1_000.0);
+    let mut text = String::new();
+    let mut channels = Vec::new();
+    let mut picks = Vec::new();
+    for i in 0..8usize {
+        let az = 200.0 + 10.0 * ((i * 3) % 8) as f64;
+        let d = 170.0 + 90.0 * i as f64;
+        let (lat, lon) = qn_core::geo::destination(lat0, lon0, az, d);
+        let sta = format!("R{i}");
+        text.push_str(&format!(
+            "JP|{sta}|{lat:.5}|{lon:.5}|0|{sta}|2000-01-01T00:00:00|\n"
+        ));
+        let nslc = Nslc::new("JP", &sta, "", "HNZ");
+        let delta = d / qn_core::geo::KM_PER_DEG;
+        picks.push((
+            nslc.clone(),
+            Phase::P,
+            time0 + table.p(delta, depth0).unwrap(),
+        ));
+        if i.is_multiple_of(3) {
+            picks.push((
+                nslc.clone(),
+                Phase::S,
+                time0 + table.s(delta, depth0).unwrap(),
+            ));
+        }
+        channels.push(nslc);
+    }
+    let http = MockHttp::spawn(Arc::new(move |req| {
+        if req.target.contains("station") {
+            HttpReply::text(200, &text)
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+    let seedlink = MockSeedlink::spawn(None, Vec::new());
+    let clock = Arc::new(ManualClock::new(2_000.0));
+    let eng = Engine::spawn(test_config(), clock as Arc<dyn EngineClock>);
+    let events = eng.events();
+    eng.send(common::connect(common::seedlink_source(
+        "mock",
+        &seedlink.addr,
+        &http.url,
+        false,
+        channels.clone(),
+    )))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stations = 0usize;
+    while Instant::now() < deadline && stations < channels.len() {
+        if let Ok(EngineEvent::StationsUpdated { stations: list }) =
+            events.recv_timeout(Duration::from_millis(30))
+        {
+            stations = list.len();
+        }
+    }
+    assert_eq!(stations, channels.len(), "mock station text");
+    let n = picks.len();
+    for (nslc, phase, time) in picks {
+        eng.send(EngineCommand::PlacePick { nslc, phase, time })
+            .unwrap();
+    }
+    let ready = wait_view(&events, Duration::from_secs(2), |view| {
+        view.prerequisites.locate.is_none() && view.picks.len() == n
+    });
+    assert_eq!(ready.picks.len(), n);
+    eng.send(EngineCommand::Locate {
+        model: "taiwan_h14_1d".into(),
+        station_terms: true,
+    })
+    .unwrap();
+    let located = wait_view(&events, Duration::from_secs(20), |view| {
+        view.origin.is_some()
+            || view
+                .message
+                .as_ref()
+                .is_some_and(|m| m.key != "event.regional_model")
+    });
+    let why = format!("{:?}", located.message);
+    let origin = located.origin.clone().expect(&why);
+    assert_eq!(origin.velocity_model, "IASP91");
+    assert_eq!(
+        located.message.as_ref().map(|m| m.key.as_str()),
+        Some("event.regional_model")
+    );
+    assert!(!located.fallback_1d);
+    let (lat, lon) = (origin.lat.unwrap(), origin.lon.unwrap());
+    let off = qn_core::geo::distance_km(lat, lon, lat0, lon0);
+    assert!(off < 2.0, "{off} km: {origin:?}");
+    assert!(
+        (origin.depth_km.unwrap() - depth0).abs() < 3.0,
+        "{origin:?}"
+    );
+    assert!((origin.time.unwrap() - time0).abs() < 0.5, "{origin:?}");
+    // Every pick is used, the farthest 800 km away.
+    assert_eq!(origin.arrivals.iter().filter(|a| a.used).count(), n);
+    eng.shutdown();
+}
+
 #[test]
 fn locate_on_the_3d_model_falls_back_until_tables_exist() {
     let text = "\

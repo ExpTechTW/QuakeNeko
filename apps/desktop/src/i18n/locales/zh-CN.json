@@ -277,6 +277,7 @@
   "event.phasenet_model": "无法加载自动拾取模型（{path}）：{text}",
   "event.picker_not_built": "拾取器尚未准备好",
   "event.polarity_cycle": "极性 {value}，点击切换 ▲ ▼ ?",
+  "event.regional_model": "测站超出台湾模型范围，本次以 IASP91 定位",
   "event.relocate": "重新定位",
   "event.save_failed": "保存失败：{text}",
   "event.saved": "已保存：{path}",

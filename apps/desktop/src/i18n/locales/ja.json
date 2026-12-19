@@ -277,6 +277,7 @@
   "event.phasenet_model": "自動ピックモデルを読み込めません（{path}）：{text}",
   "event.picker_not_built": "ピッカーの準備ができていません",
   "event.polarity_cycle": "極性 {value}（クリックで ▲ ▼ ? を切り替え）",
+  "event.regional_model": "観測点が台湾モデルの範囲外のため、IASP91 で決定しました",
   "event.relocate": "震源を再決定",
   "event.save_failed": "保存できませんでした：{text}",
   "event.saved": "保存しました：{path}",

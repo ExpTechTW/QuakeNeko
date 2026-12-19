@@ -277,6 +277,7 @@
   "event.phasenet_model": "無法載入自動挑選模型（{path}）：{text}",
   "event.picker_not_built": "挑選器尚未準備好",
   "event.polarity_cycle": "極性 {value}，點一下切換 ▲ ▼ ?",
+  "event.regional_model": "測站超出台灣模型範圍，這次以 IASP91 定位",
   "event.relocate": "重新定位",
   "event.save_failed": "儲存失敗：{text}",
   "event.saved": "已儲存：{path}",

@@ -12,7 +12,7 @@ use qn_magnitude::MagnitudeConfig;
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
-use qn_pipeline::locate::{locate_with_model, theoretical_arrivals};
+use qn_pipeline::locate::{locate_regional, locate_with_model, theoretical_arrivals};
 use qn_pipeline::magnitude::{MagnitudeOutcome, compute_magnitudes_full};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
@@ -123,6 +123,8 @@ pub(super) struct Located {
     origin: Origin,
     arrivals: Vec<(String, ArrivalMark)>,
     fallback_1d: bool,
+    /// Located in IASP91 instead of the chosen Taiwan model.
+    regional: bool,
     magnitudes: MagnitudeOutcome,
 }
 
@@ -448,6 +450,9 @@ impl Actor {
                     located.fallback_1d,
                     located.magnitudes,
                 );
+                if located.regional {
+                    self.session.note(MessageView::new("event.regional_model"));
+                }
                 self.viewports.note_event();
                 self.emit_event();
                 self.emit_frames();
@@ -575,34 +580,39 @@ impl Actor {
                 return;
             }
         };
-        if choice.is_3d()
+        let start = self.session.start();
+        let regional = self.wants_global(&choice, start);
+        if !regional
+            && choice.is_3d()
             && let Some(registry) = &self.tables
         {
             registry.request_tables(&self.pick_stations());
             let progress = table_view(registry.table_progress());
             self.session.set_tables(progress);
         }
-        let resolved = {
+        let resolved = if regional {
+            self.registry.resolve_global(&choice)
+        } else {
             let registry = if choice.is_3d() {
                 self.tables.as_ref().unwrap_or(&self.registry)
             } else {
                 &self.registry
             };
-            match registry.resolve(&choice) {
-                Ok(model) => model,
-                Err(err) => {
-                    self.fail(error_text(err));
-                    return;
-                }
+            registry.resolve(&choice)
+        };
+        let resolved = match resolved {
+            Ok(model) => model,
+            Err(err) => {
+                self.fail(error_text(err));
+                return;
             }
         };
-        let fallback_1d = choice.is_3d() && resolved.tables_ready() == 0;
+        let fallback_1d = !regional && choice.is_3d() && resolved.tables_ready() == 0;
         let event = self.session.event();
         let stations = self.stations.clone();
         let traces = self.locate_traces(&event);
         let mag_model = self.resolve_1d().ok();
         let data_dir = self.cfg.data_dir.clone();
-        let start = self.session.start();
         self.session.mark_pending("locating");
         self.update_progress("locating", 0, 0);
         let job = AnalysisJob::Locate(LocateJob {
@@ -617,6 +627,26 @@ impl Actor {
             fallback_1d,
         });
         self.launch(Vec::new(), job);
+    }
+
+    /// Whether the desk locates in IASP91 instead of the chosen Taiwan
+    /// model: the event's picked stations mostly lie outside the Taiwan
+    /// models' coverage, or its start lies beyond their reach
+    /// ([`qn_pipeline::models::ModelRegistry::wants_global`]). A coverage
+    /// that cannot be read keeps the chosen model.
+    fn wants_global(&self, choice: &ModelChoice, start: Option<Hypocenter>) -> bool {
+        let stations: Vec<(f64, f64)> = self
+            .pick_stations()
+            .iter()
+            .map(|s| (s.lat, s.lon))
+            .collect();
+        let source = start.map(|h| (h.lat, h.lon));
+        self.registry
+            .wants_global(choice, &stations, source)
+            .unwrap_or_else(|err| {
+                log::warn!("velocity model coverage: {err}");
+                false
+            })
     }
 
     /// Waveforms for computing magnitudes & CMT: in offline file/history mode,
@@ -908,7 +938,14 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
         return;
     }
     let stations = StationIndex::new(job.stations.clone());
-    let located = locate_with_model(
+    // IASP91 (a network outside the Taiwan models) also starts from a grid
+    // search: the event's start may sit among the stations.
+    let locate = if job.model.global {
+        locate_regional
+    } else {
+        locate_with_model
+    };
+    let located = locate(
         &job.event,
         &stations,
         &job.model,
@@ -962,6 +999,7 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                     origin,
                     arrivals,
                     fallback_1d: job.fallback_1d,
+                    regional: job.model.global,
                     magnitudes,
                 }))),
             );

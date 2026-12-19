@@ -277,6 +277,7 @@
   "event.phasenet_model": "Couldn't load the picker model ({path}): {text}",
   "event.picker_not_built": "The picker isn't ready yet",
   "event.polarity_cycle": "Polarity {value}; click to cycle ▲ ▼ ?",
+  "event.regional_model": "The stations lie outside the Taiwan models; this location used IASP91",
   "event.relocate": "Relocate",
   "event.save_failed": "Couldn't save: {text}",
   "event.saved": "Saved: {path}",

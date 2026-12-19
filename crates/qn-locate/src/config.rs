@@ -51,6 +51,12 @@ pub struct LocateConfig {
     /// When positive, XFAR is also pushed out to `far_factor × XNEAR`.
     /// 0 = off (default).
     pub far_factor: f64,
+    /// For a network far from the source (even the nearest arrival beyond
+    /// `x_far`): XFAR is also pushed out to `XNEAR × x_far / x_near`, the
+    /// configured window's shape, instead of 50 km past XNEAR, which kept
+    /// only the nearest arrivals. Off by default (HypoGo); the regional
+    /// locate (IASP91) turns it on.
+    pub regional_window: bool,
     /// How many of the nearest **arrivals** (not stations: a station with P
     /// and S counts twice, as in HypoGo) keep full distance weight. Default 6.
     pub near_stations: usize,
@@ -116,6 +122,7 @@ impl Default for LocateConfig {
             x_near: 50.0,
             x_far: 150.0,
             far_factor: 0.0,
+            regional_window: false,
             near_stations: 6,
             max_dist_p: 0.0,
             max_dist_s: 0.0,

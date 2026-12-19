@@ -30,6 +30,9 @@ pub mod waveform_io;
 mod workspace;
 mod xy;
 
+#[cfg(test)]
+mod regional_check;
+
 pub use auto::{AutoContext, AutoWindow};
 pub use channel_analysis::{
     CalibrationMode, ChannelAnalysisReport, ComponentCalibrationInfo, GDMS_COUNTS_PER_GAL,

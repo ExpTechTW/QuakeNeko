@@ -88,6 +88,159 @@ pub fn locate_with_model(
     Ok(qn_locate::locate(model, &obs, start, cfg)?)
 }
 
+/// How far beyond its stations [`regional_start`] looks for a source, km:
+/// as far as the associator pairs picks with one
+/// ([`crate::assoc::TABLE_MAX_KM`]).
+pub const REGIONAL_SEARCH_KM: f64 = crate::assoc::TABLE_MAX_KM;
+/// [`regional_start`]'s coarse grid step, degrees.
+const REGIONAL_COARSE_DEG: f64 = 0.5;
+/// [`regional_start`]'s fine grid step, degrees, within one coarse step of
+/// the coarse best.
+const REGIONAL_FINE_DEG: f64 = 0.1;
+/// [`regional_start`]'s trial depths, km: crust, the IASP91 Moho, mantle.
+const REGIONAL_DEPTHS_KM: &[f64] = &[10.0, 35.0, 100.0];
+/// [`regional_start`]'s residuals count up to this much each, s.
+const REGIONAL_CAP_S: f64 = 3.0;
+
+/// Where a regional location should start: the best node of a grid search
+/// over the box of `obs`' stations widened by [`REGIONAL_SEARCH_KM`]
+/// (0.5°, then 0.1° around the best), at 10, 35 and 100 km, by the
+/// weighted L1 misfit of the residuals about their median (each capped at
+/// 3 s, an arrival out of `model`'s range counting the cap). The time is
+/// that median. `None` without four usable observations.
+///
+/// A network all on one side of a source 150 km or more away leaves the
+/// locator's own starts — the stations' centroid and beside the earliest P
+/// — in a minimum among the stations: from there the 2026-12-18 M 7.1 east
+/// of Hokkaido (JMA's stations) located 86 km from USGS on 11 of 50 picks.
+pub fn regional_start(model: &dyn TravelTimeModel, obs: &[Observation]) -> Option<Hypocenter> {
+    let usable: Vec<&Observation> = obs
+        .iter()
+        .filter(|o| {
+            o.weight > 0.0
+                && o.time.is_finite()
+                && o.receiver.lat.is_finite()
+                && o.receiver.lon.is_finite()
+        })
+        .collect();
+    if usable.len() < 4 {
+        return None;
+    }
+    let reach = REGIONAL_SEARCH_KM / qn_core::geo::KM_PER_DEG;
+    let (mut la0, mut la1) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut lo0, mut lo1) = (f64::INFINITY, f64::NEG_INFINITY);
+    for o in &usable {
+        la0 = la0.min(o.receiver.lat);
+        la1 = la1.max(o.receiver.lat);
+        lo0 = lo0.min(o.receiver.lon);
+        lo1 = lo1.max(o.receiver.lon);
+    }
+    let lat_min = (la0 - reach).max(-89.0);
+    let lat_max = (la1 + reach).min(89.0);
+    let widest = lat_min.abs().max(lat_max.abs()).to_radians().cos().max(0.1);
+    let (mut lon_min, mut lon_max) = (lo0 - reach / widest, lo1 + reach / widest);
+    if lon_max - lon_min >= 360.0 {
+        (lon_min, lon_max) = (-180.0, 180.0 - REGIONAL_COARSE_DEG);
+    }
+    let mut residuals = Vec::with_capacity(usable.len());
+    let mut misfit = |lat: f64, lon: f64, depth_km: f64| -> (f64, f64) {
+        let src = Source {
+            lat,
+            lon: qn_core::geo::normalize_lon(lon),
+            depth_km,
+        };
+        residuals.clear();
+        let mut missing = 0.0;
+        for o in &usable {
+            match model.travel_time(o.phase, &src, &o.receiver) {
+                Some(tt) if tt.time.is_finite() => residuals.push((o.time - tt.time, o.weight)),
+                _ => missing += o.weight,
+            }
+        }
+        if residuals.is_empty() {
+            return (f64::INFINITY, f64::NAN);
+        }
+        let mut sorted: Vec<f64> = residuals.iter().map(|r| r.0).collect();
+        sorted.sort_by(f64::total_cmp);
+        let t0 = sorted[sorted.len() / 2];
+        let sum = residuals
+            .iter()
+            .map(|(r, w)| w * (r - t0).abs().min(REGIONAL_CAP_S))
+            .sum::<f64>()
+            + missing * REGIONAL_CAP_S;
+        (sum, t0)
+    };
+    let mut search = |lat_a: f64, lat_b: f64, lon_a: f64, lon_b: f64, step: f64| {
+        let rows = ((lat_b - lat_a) / step).round().max(0.0) as i64;
+        let cols = ((lon_b - lon_a) / step).round().max(0.0) as i64;
+        let mut found = (f64::INFINITY, Hypocenter::default());
+        for i in 0..=rows {
+            let lat = lat_a + i as f64 * step;
+            for j in 0..=cols {
+                let lon = lon_a + j as f64 * step;
+                for &depth_km in REGIONAL_DEPTHS_KM {
+                    let (m, t0) = misfit(lat, lon, depth_km);
+                    if m < found.0 {
+                        found = (
+                            m,
+                            Hypocenter {
+                                time: t0,
+                                lat,
+                                lon: qn_core::geo::normalize_lon(lon),
+                                depth_km,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        found
+    };
+    let (coarse, c) = search(lat_min, lat_max, lon_min, lon_max, REGIONAL_COARSE_DEG);
+    if !coarse.is_finite() {
+        return None;
+    }
+    let d = REGIONAL_COARSE_DEG;
+    let (fine, f) = search(
+        c.lat - d,
+        c.lat + d,
+        c.lon - d,
+        c.lon + d,
+        REGIONAL_FINE_DEG,
+    );
+    Some(if fine <= coarse { f } else { c })
+}
+
+/// Locates `event` in a regional model (IASP91 for a network outside the
+/// Taiwan models): [`locate_with_model`] with the regional distance window
+/// ([`LocateConfig::regional_window`]) from `start` and from
+/// [`regional_start`], keeping the solution with the lower truncated
+/// misfit ([`qn_locate::Location::misfit`]).
+pub fn locate_regional(
+    event: &Event,
+    stations: &StationIndex,
+    model: &dyn TravelTimeModel,
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+) -> Result<Origin> {
+    let cfg = &LocateConfig {
+        regional_window: true,
+        ..cfg.clone()
+    };
+    let obs = observations(&event.picks, stations);
+    let given = qn_locate::locate_detailed(model, &obs, start, cfg);
+    let Some(grid) = regional_start(model, &obs) else {
+        return Ok(given?.origin);
+    };
+    let searched = qn_locate::locate_detailed(model, &obs, Some(grid), cfg);
+    match (given, searched) {
+        (Ok(a), Ok(b)) => Ok(if b.misfit < a.misfit { b } else { a }.origin),
+        (Ok(a), Err(_)) => Ok(a.origin),
+        (Err(_), Ok(b)) => Ok(b.origin),
+        (Err(e), Err(_)) => Err(e.into()),
+    }
+}
+
 /// The P and S arrivals `model` predicts at `stations` for `hypo` (station
 /// order, P before S), for markers on the waveforms.
 pub fn theoretical_arrivals(
@@ -675,5 +828,123 @@ mod tests {
             0.0
         );
         assert!(circle_radius(&model, Phase::P, f64::NAN, depth, elev, 0.0).is_nan());
+    }
+
+    /// The IASP91 table bundled under `assets/velocity`.
+    fn iasp91() -> qn_velocity::GlobalTravelTimes {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity");
+        qn_velocity::load_global_travel_times(&dir).unwrap()
+    }
+
+    /// A source east of Hokkaido and 24 stations 170–800 km west and
+    /// south-west of it, on land only (as JMA's network sees the
+    /// 2026-12-18 M 7.1), with their IASP91 P (and, on every fourth, S)
+    /// times plus `noise(i)` s.
+    fn regional(
+        model: &dyn TravelTimeModel,
+        noise: impl Fn(usize) -> f64,
+    ) -> (Hypocenter, StationIndex, Event) {
+        let truth = Hypocenter {
+            time: 1000.0,
+            lat: 44.0,
+            lon: 147.6,
+            depth_km: 40.0,
+        };
+        let mut stations = Vec::new();
+        for i in 0..24 {
+            let az = 200.0 + 80.0 * ((i * 7) % 24) as f64 / 23.0;
+            let d = 170.0 + 630.0 * i as f64 / 23.0;
+            let (lat, lon) = qn_core::geo::destination(truth.lat, truth.lon, az, d);
+            stations.push(Station::new("JP", &format!("R{i:02}"), lat, lon, 0.0));
+        }
+        let idx = StationIndex::new(stations);
+        let picks: Vec<Pick> = theoretical_arrivals(model, &truth, &idx)
+            .into_iter()
+            .filter_map(|a| {
+                let sta = a.receiver_id.split('.').nth(1).unwrap().to_owned();
+                let i: usize = sta[1..].parse().unwrap();
+                if a.phase == Phase::S && !i.is_multiple_of(4) {
+                    return None;
+                }
+                let cha = if a.phase == Phase::P { "HNZ" } else { "HNN" };
+                Some(Pick::manual(
+                    Nslc::new("JP", &sta, "", cha),
+                    a.phase,
+                    a.time + noise(i),
+                ))
+            })
+            .collect();
+        let event = Event {
+            picks,
+            ..Default::default()
+        };
+        (truth, idx, event)
+    }
+
+    fn off_km(h: &Hypocenter, truth: &Hypocenter) -> f64 {
+        qn_core::geo::distance_km(h.lat, h.lon, truth.lat, truth.lon)
+    }
+
+    #[test]
+    fn regional_start_finds_the_source_side() {
+        let table = iasp91();
+        let (truth, idx, event) = regional(&table, |_| 0.0);
+        let obs = observations(&event.picks, &idx);
+        let start = regional_start(&table, &obs).unwrap();
+        // Within a fine step and the depth grid's spacing; the time is the
+        // median residual there.
+        assert!(off_km(&start, &truth) < 15.0, "{start:?}");
+        assert!(REGIONAL_DEPTHS_KM.contains(&start.depth_km), "{start:?}");
+        assert!((start.time - truth.time).abs() < 5.0, "{start:?}");
+        // Too few usable observations: none.
+        let mut few = obs.clone();
+        for o in few.iter_mut().skip(3) {
+            o.weight = 0.0;
+        }
+        assert_eq!(regional_start(&table, &few), None);
+        assert_eq!(regional_start(&table, &[]), None);
+    }
+
+    #[test]
+    fn locate_regional_finds_a_one_sided_source_from_any_start() {
+        let table = iasp91();
+        let cfg = LocateConfig::default();
+        // Exact times: the source itself, whatever the start.
+        let (truth, idx, event) = regional(&table, |_| 0.0);
+        let among = Hypocenter {
+            lat: 42.0,
+            lon: 141.0,
+            depth_km: 10.0,
+            time: 0.0,
+        };
+        // The locator's own starts (the stations' centroid, beside the
+        // earliest P) stay in a minimum among the stations on a few
+        // arrivals.
+        let plain = locate_with_model(&event, &idx, &table, &cfg, None).unwrap();
+        assert!(off_km(&plain.hypo, &truth) > 100.0, "{:?}", plain.hypo);
+        assert!(plain.arrivals.iter().filter(|a| a.used).count() < 15);
+        for start in [None, Some(among), Some(truth)] {
+            let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
+            assert!(off_km(&o.hypo, &truth) < 1.0, "{start:?}: {:?}", o.hypo);
+            assert!(
+                (o.hypo.depth_km - truth.depth_km).abs() < 2.0,
+                "{:?}",
+                o.hypo
+            );
+            assert!((o.hypo.time - truth.time).abs() < 0.3, "{:?}", o.hypo);
+            assert_eq!(o.velocity_model, "IASP91");
+            // Every arrival in the distance window (none beyond 3 × XNEAR).
+            assert_eq!(o.arrivals.iter().filter(|a| a.used).count(), 30);
+        }
+        // ±0.5 s of reading error: still near the source, on every arrival.
+        let jitter = |i: usize| 0.5 * ((i * 37 % 11) as f64 / 5.0 - 1.0);
+        let (truth, idx, event) = regional(&table, jitter);
+        let o = locate_regional(&event, &idx, &table, &cfg, Some(among)).unwrap();
+        assert!(off_km(&o.hypo, &truth) < 15.0, "{:?}", o.hypo);
+        assert!(o.arrivals.iter().filter(|a| a.used).count() >= 28, "{o:?}");
+        // Too few picks is the locator's error.
+        let mut sparse = event.clone();
+        sparse.picks.truncate(3);
+        assert!(locate_regional(&sparse, &idx, &table, &cfg, None).is_err());
     }
 }

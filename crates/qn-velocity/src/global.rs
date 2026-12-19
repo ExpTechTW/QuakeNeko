@@ -9,15 +9,43 @@
 //! and depth, `P <depth> <t0> … <t(n−1)>` (P rows, then S rows, each in
 //! the order of `depths_km`): the first-arrival time in seconds at
 //! distances `0, step, 2·step, …` for a receiver at the surface.
+//!
+//! The table is also a [`TravelTimeModel`], so the locator can use it for
+//! regional and distant earthquakes: the epicentral distance in degrees is
+//! the great-circle distance over [`geo::KM_PER_DEG`], the partials come
+//! from the same bilinear interpolation as the time
+//! ([`GlobalTravelTimes::interpolate`]), and a station's height is added
+//! through IASP91's upper crust ([`IASP91_SURFACE_VP`],
+//! [`IASP91_SURFACE_VS`]).
 
 use std::path::Path;
 
-use qn_core::Phase;
+use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
+use qn_core::{Phase, geo};
 
 use crate::error::VelocityError;
 
 /// The bundled table's file name, in the velocity directory.
 pub const GLOBAL_TT_FILE: &str = "iasp91_tt.txt";
+
+/// IASP91's upper-crust P velocity (0–20 km), km/s: a station's height
+/// above sea level adds its path through this layer
+/// ([`GlobalTravelTimes`]'s [`TravelTimeModel`]).
+pub const IASP91_SURFACE_VP: f64 = 5.8;
+/// IASP91's upper-crust S velocity, km/s ([`IASP91_SURFACE_VP`]).
+pub const IASP91_SURFACE_VS: f64 = 3.36;
+
+/// A travel time with the partial derivatives of the interpolation it came
+/// from ([`GlobalTravelTimes::interpolate`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Interpolated {
+    /// Seconds ([`GlobalTravelTimes::time`]).
+    pub time: f64,
+    /// ∂t/∂Δ, s per degree.
+    pub dt_ddelta: f64,
+    /// ∂t/∂z for the source moving down, s/km.
+    pub dt_dz: f64,
+}
 
 /// First-arrival P and S times on a (distance, depth) grid.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +202,16 @@ impl GlobalTravelTimes {
     /// `None` outside `[0, max_delta_deg] × [0, max_depth_km]` or for a
     /// non-finite input.
     pub fn time(&self, phase: Phase, delta_deg: f64, depth_km: f64) -> Option<f64> {
+        self.interpolate(phase, delta_deg, depth_km).map(|i| i.time)
+    }
+
+    /// [`Self::time`] with the partial derivatives of the bilinear
+    /// interpolant at that point: inside a cell ∂t/∂Δ is the distance slope
+    /// of the two depth rows, blended by depth, and ∂t/∂z the difference of
+    /// the rows over the depth step. On a node the cell beyond it (in
+    /// distance, toward the larger distance; in depth, toward the deeper
+    /// node) gives the slopes, except at the table's far edges.
+    pub fn interpolate(&self, phase: Phase, delta_deg: f64, depth_km: f64) -> Option<Interpolated> {
         let table = match phase {
             Phase::P => &self.p,
             Phase::S => &self.s,
@@ -192,17 +230,29 @@ impl GlobalTravelTimes {
             .partition_point(|&z| z <= depth_km)
             .saturating_sub(1)
             .min(self.depths.len().saturating_sub(2));
-        let row = |k: usize| {
+        let cell = |k: usize| {
             let r = &table[k * self.n_delta..(k + 1) * self.n_delta];
-            r[i] + fx * (r[i + 1] - r[i])
+            (
+                r[i] + fx * (r[i + 1] - r[i]),
+                (r[i + 1] - r[i]) / self.delta_step,
+            )
         };
         if self.depths.len() == 1 {
-            return Some(row(0));
+            let (time, dt_ddelta) = cell(0);
+            return Some(Interpolated {
+                time,
+                dt_ddelta,
+                dt_dz: 0.0,
+            });
         }
         let (z0, z1) = (self.depths[k], self.depths[k + 1]);
         let fz = (depth_km - z0) / (z1 - z0);
-        let (a, b) = (row(k), row(k + 1));
-        Some(a + fz * (b - a))
+        let ((a, sa), (b, sb)) = (cell(k), cell(k + 1));
+        Some(Interpolated {
+            time: a + fz * (b - a),
+            dt_ddelta: sa + fz * (sb - sa),
+            dt_dz: (b - a) / (z1 - z0),
+        })
     }
 
     /// [`Self::time`] of P.
@@ -213,6 +263,58 @@ impl GlobalTravelTimes {
     /// [`Self::time`] of S.
     pub fn s(&self, delta_deg: f64, depth_km: f64) -> Option<f64> {
         self.time(Phase::S, delta_deg, depth_km)
+    }
+}
+
+impl TravelTimeModel for GlobalTravelTimes {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The table's time over the great-circle distance in degrees, plus the
+    /// station's height through IASP91's upper crust: `elev × η₀`, where
+    /// `η₀ = √(1/v₀² − p²)` is the vertical slowness there for the ray's
+    /// horizontal slowness `p` — what a flat model gains by thickening its
+    /// top layer under the station, as [`crate::LayeredModel`] does.
+    /// ∂t/∂x and ∂t/∂y are −p·(sin az, cos az) with az the source→station
+    /// azimuth and `p = ∂t/∂Δ / KM_PER_DEG` (the locator moves epicentres
+    /// over the surface sphere); ∂t/∂z is the table's. The take-off angle
+    /// is that of the slowness vector at the source's radius. `None` for
+    /// non-finite inputs or outside the table.
+    fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
+        let inputs = [
+            src.lat,
+            src.lon,
+            src.depth_km,
+            rcv.lat,
+            rcv.lon,
+            rcv.elev_km,
+        ];
+        if !inputs.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (dist, saz, caz) = geo::distance_and_azimuth_unit(src.lat, src.lon, rcv.lat, rcv.lon);
+        let it = self.interpolate(phase, dist / geo::KM_PER_DEG, src.depth_km)?;
+        let p = it.dt_ddelta / geo::KM_PER_DEG;
+        let v0 = match phase {
+            Phase::P => IASP91_SURFACE_VP,
+            Phase::S => IASP91_SURFACE_VS,
+        };
+        let eta0 = (1.0 / (v0 * v0) - p * p).max(0.0).sqrt();
+        let (dtdx, dtdy) = if dist > 0.0 {
+            (-p * saz, -p * caz)
+        } else {
+            (0.0, 0.0)
+        };
+        let radius = (geo::EARTH_RADIUS_KM - src.depth_km).max(1.0);
+        let p_src = it.dt_ddelta.to_degrees() / radius;
+        Some(TravelTime {
+            time: it.time + rcv.elev_km * eta0,
+            dtdx,
+            dtdy,
+            dtdz: it.dt_dz,
+            takeoff_deg: p_src.atan2(-it.dt_dz).to_degrees(),
+        })
     }
 }
 
