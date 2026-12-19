@@ -80,7 +80,7 @@ impl Actor {
     }
 
     /// Monitor stations, live of total, at the monitor clock. Live: data on
-    /// all three components within the store's live grace.
+    /// all its components within the store's live grace.
     fn monitor_counts(&self, engine_now: Epoch) -> (usize, usize) {
         let live_s = self.store.policy().live_grace_secs;
         match &self.monitor.replay {

@@ -157,6 +157,69 @@ picked 7 more clear S with the same events (one location, us7000twdk, moved
 events closer, 3 farther by 2–7 km, 4 unchanged. The cost is unchanged: the
 same windows run (12 ms a cycle for 13 instruments), plus a batch run over each hole.
 
+### Vertical-only stations in live (2026-12-20)
+
+The monitor took only instruments with three components, so a station that streams
+its vertical alone (or lost its horizontals) gave nothing live, while the desk picked
+it. The monitor now uses the desk's grouping (`GroupConfig`, `vertical_only: true`)
+except `min_coverage 0`: a vertical-only instrument is picked with Z copied to N and
+E, for P only (no S from it, `vertical_only_s` false). Per station the monitor takes
+the instrument with the most horizontals (`monitor_instruments`), and its stream key
+holds the components it has, so a station that gains or loses horizontals starts a
+fresh stream. Replay as above, with the horizontals of half the stations (even
+indices of the sorted codes), then all, dropped:
+
+| live | 3-C | half, before | half, after | all, before | all, after |
+|---|---|---|---|---|---|
+| clear P picked | 87/94 | 40/94 | 86/94 | 0/94 | 84/94 |
+| events declared | 11/11 | 9/11 | 11/11 | 0/11 | 11/11 |
+| location error median / max | 7.6 / 27.5 km | 10.7 / 32.5 | 9.8 / 31.8 | – | 9.4 / 29.0 |
+| quiet picks per station-hour | 1.82 | 1.56 (6 stations) | 1.18 | 0 | 0.74 |
+| quiet events | 2 | 0 | 2 (the same two) | 0 | 0 |
+
+The desk with the same stations: half 86/94 and 11/11, location 5.9 / 32.8 km; all
+85/94 and 11/11, 7.9 / 40.4 km, no quiet event. Without S the locations are a few km
+worse. The two quiet events had P and S at 4–5 stations; with every station
+vertical-only neither is declared.
+
+### Clear picks left out of their event (2026-12-20)
+
+After recall-first picking, a few clear P were picked but not in their event (live 3,
+desk 4). Each was traced through the judge (`QN_LIVEPICK_EXPLAIN=1` in the replay):
+
+1. desk, emsc20261029 TW.YHNB (177 km, P travel 28 s): the pick window. r = +2.38 s
+   at the event's origin, tolP 2.35 s; its time term would have been +0.44.
+2. live and desk, us6000uezb TW.TPUB (189 km): the pick window. r = +2.55 / +2.61 s
+   against 2.34 s; the pick is 0.18 s from the catalogue's 1-D P, the event 12 km off.
+3. desk, emsc20261013 TW.YULB: one P per station. The event holds YULB's P 2.74 s
+   earlier; this pick (+1.33 s, q 0.37) is a second trigger.
+4. live and desk, us7000twdk TW.YULB: one P per station. The event holds YULB's P
+   1.99 s earlier, and this pick is outside the window as well (r +1.95, tolP 1.87).
+5. live, us6000udef JP.YOJ: one P per station. The event holds YOJ's P 1.47 s
+   earlier.
+
+Cases 3–5 are right: the station's arrival is in the event, through its first
+trigger, and the replay now counts a station's P in the event within 3 s of the 1-D P
+as taken. Cases 1–2 are the window: with gdms-eq's `frac` 0.03 a P window at 28 s of
+travel is 2.34 s, while an event located 10–15 km off plus the 1-D model's error
+moves a 180–190 km station's prediction by 2.5 s. The windows now grow by
+0.045 of the travel time (tolP at 28 s: 2.34 → 2.76 s), so near stations keep tight
+windows; raising `tol_p` to 2 s took the same two picks with the same results. A pick
+the window now offers still has to bring evidence (`choose_pick`: ℓt + ℓa > 0).
+
+| not taken (live / desk) | 3-C | half | all |
+|---|---|---|---|
+| before (`frac` 0.03, any second trigger counted) | 3 / 4 | – | – |
+| `frac` 0.03, a station's P within 3 s counted | 1 / 2 | – | – |
+| after (`frac` 0.045) | 0 / 0 | 0 / 0 | 0 / 2 |
+
+Locations and the quiet hours did not change (live 7.6 / 27.5 km, desk 5.6 / 18.0 km;
+the same 2 quiet events, live LLR 10.6 and 10.0). The two left with every station
+vertical-only are the desk's: JP.YOJ for emsc20261013 is 3.96 s late (tolP 2.74, its
+time term −2.45, rightly left out), and PS.ISG for us7000twdk was in the window at
+the final origin (r +3.73, tolP 3.93) but outside at the location the last rescan ran
+from.
+
 ## Inputs (`Evidence`, built once per association run)
 
 All per station are keyed by `NET.STA`.
@@ -258,7 +321,9 @@ triggers". It is the sum over counting sites (a station alone is its own site) o
    - `f(r) = (1 − ε)·N(r; 0, σφ) + ε / (2·tolφ)`, with `ε = 0.05`;
    - `σP = 0.3 + 0.015·TP` s and `σS = 0.5 + 0.025·TS` s, which grow with travel time
      for model error;
-   - `tolφ` is the rescan tolerance.
+   - `tolφ = tol + frac·Tφ` is the rescan tolerance (`tol` 1.5 s for P and 2.5 s for S
+     as in gdms-eq, `frac` = `ASSOC_TOL_FRAC` = 0.045, see "Clear picks left out of
+     their event").
 2. *Triggered, amplitude* (P picks with Pd at `R ≤ 150 km`, when `M` is known):
 
    `ℓa = log N(log10 pd; log10 Pd_pred(M, R), σa) − log N(log10 pd; log10 noise[s] + 0.3, σn)`

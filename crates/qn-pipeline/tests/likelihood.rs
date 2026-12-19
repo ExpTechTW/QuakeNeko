@@ -609,6 +609,61 @@ fn a_gap_elsewhere_keeps_a_station_counting_but_a_gap_at_its_p_does_not() {
     }
 }
 
+/// A clear P (q 0.83) 165 km away (28 s of P travel), 2.55 s after its
+/// prediction from a first location that is off, as TPUB's was for the
+/// 2026-12-02 M4.4: the association's windows (`AutoLocateConfig`, 1.5 +
+/// 0.045·tt = 2.74 s) offer it, its evidence is positive and the event
+/// takes it; gdms-eq's analyst windows (0.03: 2.33 s) left it out. A pick
+/// 4 s off is still refused.
+#[test]
+fn a_clear_p_late_from_an_off_location_is_offered_to_the_event() {
+    let net = Net::new(&[
+        ("A", 10.0, 0.0),
+        ("B", 20.0, 120.0),
+        ("C", 30.0, 240.0),
+        ("FAR", 165.0, 60.0),
+    ]);
+    let h = hypo(10.0);
+    let assoc = qn_pipeline::workflow::AutoLocateConfig::default().likelihood_config();
+    let gdms = LikelihoodConfig::default();
+    let tt = net.travel(&h, "FAR").tp;
+    assert!((27.0..28.5).contains(&tt), "{tt}");
+    for (late, taken) in [(2.55, true), (4.0, false)] {
+        let site = |name, picks| Site {
+            name,
+            noise: Some(1e-7),
+            picks,
+            background: 0,
+            online: true,
+        };
+        let sites = vec![
+            site("A", vec![(Phase::P, 0.0, 0.9, None)]),
+            site("B", vec![(Phase::P, 0.1, 0.9, None)]),
+            site("C", vec![(Phase::P, -0.1, 0.9, None)]),
+            site("FAR", vec![(Phase::P, late, 0.83, None)]),
+        ];
+        let (picks, ev, mut cand) = scenario(&net, &h, &sites, Loc(0.1, 1.0, 1.5), SPAN);
+        let far: Vec<usize> = (0..picks.len())
+            .filter(|&i| picks[i].nslc.sta == "FAR")
+            .collect();
+        cand.picks.retain(|i| !far.contains(i));
+        let choose = |c: &LikelihoodConfig| {
+            choose_pick(
+                &sid("FAR"),
+                Phase::P,
+                &picks,
+                &far,
+                &cand,
+                &ev,
+                &net.tt(),
+                c,
+            )
+        };
+        assert_eq!(choose(&assoc), taken.then_some(far[0]), "{late} s late");
+        assert_eq!(choose(&gdms), None, "{late} s late, gdms-eq's windows");
+    }
+}
+
 /// Beyond the travel-time model's range (900 km) a station gives nothing:
 /// no silence however quiet, no time term for a pick that happens to fit,
 /// and `choose_pick` does not take that pick. Within 900 km but beyond the

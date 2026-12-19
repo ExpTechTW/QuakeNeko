@@ -654,13 +654,16 @@ struct Doc {
     picks: Vec<GoPick>,
 }
 
-/// The defaults with the vote floor the golden file was recorded with
-/// (`min_prob` 0.4, the S threshold then): since the picker's thresholds
-/// became recall-first the default floor follows them (0.2), which lets
-/// gdms-eq's 0.3–0.4 picks vote; the snapshot keeps pinning the code.
+/// The defaults with the vote floor and windows the golden file was
+/// recorded with (`min_prob` 0.4, the S threshold then; windows growing by
+/// 0.03 of the travel time): since the picker's thresholds became
+/// recall-first the default floor follows them (0.2), which lets gdms-eq's
+/// 0.3–0.4 picks vote, and the windows grow by `ASSOC_TOL_FRAC`; the
+/// snapshot keeps pinning the code.
 fn recorded_config() -> AutoLocateConfig {
     let mut cfg = AutoLocateConfig::default();
     cfg.assoc.min_prob = 0.4;
+    cfg.rescan.frac = 0.03;
     cfg
 }
 

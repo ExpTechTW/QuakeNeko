@@ -37,7 +37,8 @@
 //! `QN_LIVEPICK_VARIANTS` (comma list of variant names, default all) and
 //! `QN_LIVEPICK_ONLY` (comma list of window ids) narrow a run;
 //! `QN_LIVEPICK_LIVE=0`, `QN_LIVEPICK_DESK=0`, `QN_LIVEPICK_FAR=0` leave a
-//! path out.
+//! path out; `QN_LIVEPICK_VERTICAL=half` (every other station by code) or
+//! `all` drops those stations' horizontals, making them vertical-only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -620,6 +621,8 @@ fn nearest<'a>(
 struct LiveRun {
     /// Every pick the pool ever held (the last version of each).
     picks: Vec<Pick>,
+    /// When each pool pick was first there (monitor clock).
+    first_seen: HashMap<(Nslc, Phase, i64), Epoch>,
     /// The probe stream's candidates (gates off).
     probe: Vec<Pick>,
     /// Each instrument's committed spans (probe).
@@ -657,6 +660,7 @@ fn run_live(
     if let Some(p) = variant.min_prob {
         cfg.locate.assoc.min_prob = p;
     }
+    tune_locate(&mut cfg.locate);
     let group_cfg = cfg.group.clone();
     let mut monitor = Monitor::new(cfg).expect("monitor config");
     monitor.set_global_travel_times(crate::assets::global_travel_times(BundledModel::with_role(
@@ -726,6 +730,7 @@ fn run_live(
             run.triggered_cycles += usize::from(triggered);
             for p in monitor.pool().picks() {
                 pool.insert(key_of(p), p.clone());
+                run.first_seen.entry(key_of(p)).or_insert(now);
             }
             // The probe: the same instruments and grid, the gates off.
             let insts = group_traces(&traces, None, &group_cfg).unwrap_or_default();
@@ -778,6 +783,19 @@ fn run_live(
     run
 }
 
+/// `QN_LIVEPICK_TOLP` / `QN_LIVEPICK_TOLFRAC`: the rescan tolerance's P
+/// half-width at zero travel time and its growth with travel time, for
+/// trying other values (live and desk alike).
+fn tune_locate(locate: &mut AutoLocateConfig) {
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
+    if let Some(v) = env("QN_LIVEPICK_TOLP") {
+        locate.rescan.tol_p = v;
+    }
+    if let Some(v) = env("QN_LIVEPICK_TOLFRAC") {
+        locate.rescan.frac = v;
+    }
+}
+
 // ------------------------------------------------------------- desk
 
 struct DeskRun {
@@ -814,6 +832,7 @@ fn run_desk(
     if let Some(p) = variant.min_prob {
         locate.assoc.min_prob = p;
     }
+    tune_locate(&mut locate);
     let mut channels: Vec<Nslc> = traces.iter().map(|t| t.nslc.clone()).collect();
     channels.sort();
     channels.dedup();
@@ -895,6 +914,156 @@ fn run_far(traces: &[Trace], arr: &[Arrival], variant: &Variant) -> (usize, usiz
         }
     }
     (clear, hit, wrong)
+}
+
+/// Why each clear P that was picked is not in the event that matches the
+/// catalogue's: the rules of [`associate_and_judge`]'s pick choice
+/// ([`choose_pick`]: within tolP of the event's predicted P, largest
+/// evidence `ℓt + ℓa`, only if > 0), applied at the event's final origin
+/// with the window's evidence; and, live, when the pick reached the pool
+/// against when the event last changed. One line each.
+#[allow(clippy::too_many_arguments)]
+fn explain_not_taken(
+    label: &str,
+    w: &Window,
+    hypo: &Hypocenter,
+    arrivals: &[Arrival],
+    picks: &[Pick],
+    events: &[(qn_core::Event, Option<Epoch>)],
+    first_seen: Option<&HashMap<(Nslc, Phase, i64), Epoch>>,
+    traces: &[Trace],
+    index: &StationIndex,
+    model: &ResolvedModel,
+    locate: &AutoLocateConfig,
+) {
+    use qn_pipeline::likelihood::{
+        Candidate, EvidenceSource, ModelTravelTimes, Prior, TermKind, choose_pick, score,
+    };
+    let Some(e) = matching(hypo, events.iter().map(|(e, _)| e)) else {
+        return;
+    };
+    let updated = events
+        .iter()
+        .find(|(x, _)| x.id == e.id)
+        .and_then(|(_, t)| *t);
+    let Some(o) = e.origin.as_ref() else {
+        return;
+    };
+    let lcfg = locate.likelihood_config();
+    let mut all: Vec<Pick> = e.picks.clone();
+    for p in picks {
+        if !all.iter().any(|q| key_of(q) == key_of(p)) {
+            all.push(p.clone());
+        }
+    }
+    let own: Vec<usize> = (0..e.picks.len()).collect();
+    let span = w.data.1 - w.data.0;
+    let source = EvidenceSource::from_traces(traces, index, o.hypo.time, &all, span, span, &lcfg);
+    let ev = source.evidence(&all);
+    let tm: &dyn TravelTimeModel = model.model.as_ref();
+    let tt = ModelTravelTimes {
+        model: tm,
+        stations: index,
+    };
+    let prior = Prior::from_assoc(&locate.assoc, span.min(lcfg.occam_span_s));
+    let cand = Candidate::from_origin(o, own.clone());
+    let base = score(&cand, &all, &ev, &tt, &prior, &lcfg);
+    for a in arrivals
+        .iter()
+        .filter(|a| a.snr_p.is_some_and(|s| s >= CLEAR_SNR))
+    {
+        let Some(p) = nearest(picks.iter(), &a.station, Phase::P, a.tp) else {
+            continue;
+        };
+        if e.picks.iter().any(|q| {
+            q.phase == Phase::P
+                && q.nslc.station_id() == a.station
+                && (q.time - a.tp).abs() <= MATCH_S
+        }) {
+            continue;
+        }
+        let Some(i) = all.iter().position(|q| key_of(q) == key_of(p)) else {
+            continue;
+        };
+        let own_p = e
+            .picks
+            .iter()
+            .find(|q| q.phase == Phase::P && q.nslc.station_id() == a.station)
+            .map(|q| format!("{:+.2}", q.time - p.time));
+        let elsewhere = events
+            .iter()
+            .find(|(x, _)| x.id != e.id && x.picks.iter().any(|q| key_of(q) == key_of(p)))
+            .map(|(x, _)| x.id.clone());
+        let pred = index.get(&a.station).and_then(|st| {
+            let src = Source {
+                lat: o.hypo.lat,
+                lon: o.hypo.lon,
+                depth_km: o.hypo.depth_km,
+            };
+            tm.travel_time(Phase::P, &src, &receiver_of(st))
+                .map(|t| t.time)
+        });
+        let (r, tol, sigma) = pred.map_or((f64::NAN, f64::NAN, f64::NAN), |tt_p| {
+            (
+                p.time - (o.hypo.time + tt_p),
+                lcfg.tolerance(Phase::P, tt_p),
+                lcfg.sigma(Phase::P, tt_p),
+            )
+        });
+        let chosen = choose_pick(&a.station, Phase::P, &all, &[i], &cand, &ev, &tt, &lcfg);
+        let mut with = own.clone();
+        with.push(i);
+        let s_with = score(
+            &Candidate::from_origin(o, with),
+            &all,
+            &ev,
+            &tt,
+            &prior,
+            &lcfg,
+        );
+        let terms = |sc: &qn_pipeline::likelihood::Score| {
+            sc.per_station
+                .iter()
+                .find(|t| t.station == a.station)
+                .map(|t| match &t.kind {
+                    TermKind::Triggered { time, amp, .. } => {
+                        format!(
+                            "time {time:+.2} amp {}",
+                            amp.map_or("-".into(), |v| format!("{v:+.2}"))
+                        )
+                    }
+                    TermKind::Silent { pdet } => format!("silent pdet {pdet:?}"),
+                    TermKind::NotCounted(n) => format!("not counted {n:?}"),
+                })
+                .unwrap_or_else(|| "-".into())
+        };
+        let seen = first_seen.and_then(|f| f.get(&key_of(p))).map(|t| {
+            format!(
+                ", in the pool at {}, event last changed {}",
+                fmt_t(*t),
+                updated.map_or("-".into(), fmt_t)
+            )
+        });
+        eprintln!(
+            "    WHY [{label}] {} {}: P {:+.2} s from 1-D (prob {:.2}, snr {:.1}); event P there {:?}; in event {:?}; r {r:+.2} s vs tolP {tol:.2} (σP {sigma:.2}); choose_pick {}; with it {} (now {}), ΔLLR {:+.2}{}",
+            w.id,
+            a.station,
+            p.time - a.tp,
+            p.probability.unwrap_or(0.0),
+            p.snr.unwrap_or(0.0),
+            own_p,
+            elsewhere,
+            if chosen.is_some() {
+                "takes it"
+            } else {
+                "refuses"
+            },
+            terms(&s_with),
+            terms(&base),
+            s_with.llr - base.llr,
+            seen.unwrap_or_default()
+        );
+    }
 }
 
 // ------------------------------------------------------------- scoring
@@ -986,9 +1155,17 @@ fn score_event(
         let snr = a.snr_p.unwrap_or(0.0);
         let p = nearest(picks.iter(), &a.station, Phase::P, a.tp);
         let s = nearest(picks.iter(), &a.station, Phase::S, a.ts);
-        let assoc = p.is_some_and(|p| {
-            matched.is_some_and(|e| e.picks.iter().any(|q| key_of(q) == key_of(p)))
-        });
+        // In the event: it holds a P of the station within MATCH_S of the
+        // 1-D P (one P per station: a second trigger on the same arrival
+        // stays free).
+        let assoc = p.is_some()
+            && matched.is_some_and(|e| {
+                e.picks.iter().any(|q| {
+                    q.phase == Phase::P
+                        && q.nslc.station_id() == a.station
+                        && (q.time - a.tp).abs() <= MATCH_S
+                })
+            });
         let mut why = "";
         if snr >= CLEAR_SNR {
             tally.clear += 1;
@@ -1309,6 +1486,7 @@ fn live_and_desk_recall_on_real_data() {
     let live_on = std::env::var("QN_LIVEPICK_LIVE").as_deref() != Ok("0");
     let verbose = std::env::var("QN_LIVEPICK_VERBOSE").as_deref() == Ok("1");
     let far_on = std::env::var("QN_LIVEPICK_FAR").as_deref() != Ok("0");
+    let explain = std::env::var("QN_LIVEPICK_EXPLAIN").as_deref() == Ok("1");
     let stations = stations_of(&dir);
     eprintln!("{} stations with metadata", stations.len());
     let index = StationIndex::new(stations.clone());
@@ -1320,11 +1498,37 @@ fn live_and_desk_recall_on_real_data() {
         .into_iter()
         .filter(|w| only.as_ref().is_none_or(|o| o.iter().any(|x| x == w.id)))
         .collect();
+    let vertical = std::env::var("QN_LIVEPICK_VERTICAL").unwrap_or_default();
     let mut data = Vec::new();
     for w in &wins {
         let raw = records_of(&dir, w);
-        let traces = merged(&raw);
-        let pk = packets(&raw, latency, impair);
+        let mut traces = merged(&raw);
+        let mut pk = packets(&raw, latency, impair);
+        if !vertical.is_empty() {
+            let mut codes: Vec<String> = traces
+                .iter()
+                .map(|t| t.nslc.station_id().to_string())
+                .collect();
+            codes.sort();
+            codes.dedup();
+            let drop: HashSet<String> = codes
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| vertical == "all" || k % 2 == 0)
+                .map(|(_, c)| c.clone())
+                .collect();
+            let horizontal = |n: &Nslc| {
+                !n.component().eq_ignore_ascii_case(&'Z')
+                    && drop.contains(&n.station_id().to_string())
+            };
+            traces.retain(|t| !horizontal(&t.nslc));
+            pk.retain(|p| !horizontal(&p.trace.nslc));
+            eprintln!("{}: vertical-only {:?}", w.id, {
+                let mut d: Vec<&String> = drop.iter().collect();
+                d.sort();
+                d
+            });
+        }
         let arr = match w.kind {
             Kind::Event(h, _) => arrivals(&h, &index, &traces, &model),
             Kind::Quiet => Vec::new(),
@@ -1386,6 +1590,33 @@ fn live_and_desk_recall_on_real_data() {
                             &mut live_tally,
                             verbose,
                         );
+                        if explain {
+                            let with_times: Vec<(qn_core::Event, Option<Epoch>)> = run
+                                .events
+                                .iter()
+                                .filter(|e| e.status != EventStatus::Withdrawn)
+                                .map(|e| (e.event.clone(), Some(e.updated_at)))
+                                .collect();
+                            let mut locate =
+                                crate::monitor::monitor_config(&MonitorSettings::default()).locate;
+                            if let Some(p) = v.min_prob {
+                                locate.assoc.min_prob = p;
+                            }
+                            tune_locate(&mut locate);
+                            explain_not_taken(
+                                "live",
+                                w,
+                                &h,
+                                arr,
+                                &run.picks,
+                                &with_times,
+                                Some(&run.first_seen),
+                                traces,
+                                &index,
+                                &model,
+                                &locate,
+                            );
+                        }
                     }
                     Kind::Quiet => {
                         let events: Vec<(qn_core::Event, &'static str)> = run
@@ -1432,19 +1663,43 @@ fn live_and_desk_recall_on_real_data() {
                     eprintln!("  [desk] {}: {:?}", w.id, desk.qc_excluded);
                 }
                 match w.kind {
-                    Kind::Event(h, mag) => score_event(
-                        "desk",
-                        w,
-                        &h,
-                        mag,
-                        arr,
-                        &desk.picks,
-                        None,
-                        &desk.events,
-                        &v.pick,
-                        &mut desk_tally,
-                        verbose,
-                    ),
+                    Kind::Event(h, mag) => {
+                        score_event(
+                            "desk",
+                            w,
+                            &h,
+                            mag,
+                            arr,
+                            &desk.picks,
+                            None,
+                            &desk.events,
+                            &v.pick,
+                            &mut desk_tally,
+                            verbose,
+                        );
+                        if explain {
+                            let with_times: Vec<(qn_core::Event, Option<Epoch>)> =
+                                desk.events.iter().map(|e| (e.clone(), None)).collect();
+                            let mut locate = AutoLocateConfig::default();
+                            if let Some(p) = v.min_prob {
+                                locate.assoc.min_prob = p;
+                            }
+                            tune_locate(&mut locate);
+                            explain_not_taken(
+                                "desk",
+                                w,
+                                &h,
+                                arr,
+                                &desk.picks,
+                                &with_times,
+                                None,
+                                traces,
+                                &index,
+                                &model,
+                                &locate,
+                            );
+                        }
+                    }
                     Kind::Quiet => {
                         let events: Vec<(qn_core::Event, &'static str)> =
                             desk.events.iter().map(|e| (e.clone(), "created")).collect();

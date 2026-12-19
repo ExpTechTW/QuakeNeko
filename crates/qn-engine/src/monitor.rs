@@ -12,7 +12,7 @@
 //! The live monitor's clock is the engine clock (wall time), not the data's.
 //! The source runs behind it: EarthScope's relay of TW BH data ends about
 //! 60 s (records arrive per component, up to about 90 s) before now. So a
-//! station counts as live while its three components have data within the
+//! station counts as live while its components have data within the
 //! store's live grace (`FetchLimits::live_grace_secs`, 180 s), and an event
 //! closes (final or withdrawn) `window_s` after its origin on the wall
 //! clock, which is about `window_s` − 60…90 s of data after it: 210–240 s
@@ -201,12 +201,13 @@ pub struct MonitorView {
     pub state: MonitorState,
     /// True while a cycle or startup backfill is actively running.
     pub busy: bool,
-    /// Monitor stations whose three components each have data within the
+    /// Monitor stations whose components each have data within the
     /// store's live grace (180 s) before the monitor clock: a station is out
     /// only once it has really stopped, not because the source runs about a
     /// minute behind.
     pub stations_live: usize,
-    /// Monitor stations: the source's 3-C instruments, exclusions removed.
+    /// Monitor stations: the source's instruments with a vertical (3-C or
+    /// vertical-only, [`monitor_instruments`]), exclusions removed.
     pub stations_total: usize,
     /// Monitor time when the last cycle finished.
     pub last_cycle_at: Option<Epoch>,
@@ -214,9 +215,8 @@ pub struct MonitorView {
     pub cycle_ms: Option<f64>,
     /// How far behind the monitor clock (when the last cycle finished) the
     /// data that cycle used end, s: the median, over the monitor stations
-    /// with data on all three components, of each station's common end (the
-    /// earliest end of its three components, where its picker cursor
-    /// stops).
+    /// with data on all their components, of each station's common end (the
+    /// earliest end of its components, where its picker cursor stops).
     pub lag_s: Option<f64>,
     /// Pool picks from the last 10 minutes.
     pub picks_10m: usize,
@@ -818,20 +818,24 @@ fn read_auto_events(dir: &Path, since: Epoch) -> (Vec<(AutoEvent, PathBuf)>, Vec
     (out, problems)
 }
 
-/// One 3-C instrument the monitor runs on.
+/// One instrument the monitor runs on: a vertical and the horizontals it
+/// has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorInstrument {
     /// `NET.STA`.
     pub station: String,
-    /// Vertical, then the two horizontals.
-    pub channels: [Nslc; 3],
+    /// The vertical, then its horizontals (`N`/`E`, else `1`/`2`, else the
+    /// one there is); a vertical-only instrument has the vertical alone.
+    pub channels: Vec<Nslc>,
 }
 
-/// The 3-C instruments among `streams`: channels grouped by network,
-/// station, location and band (the first two letters of the channel), kept
-/// when there is a vertical (`Z`) and two horizontals (`N`/`E` or `1`/`2`).
-/// One per station (the first in code order); stations `settings` excludes
-/// are left out.
+/// The instruments among `streams`: channels grouped by network, station,
+/// location and band (the first two letters of the channel), kept when
+/// there is a vertical (`Z`). One per station: the one with the most
+/// horizontals (two, one, none), the first in code order among those;
+/// stations `settings` excludes are left out. A vertical-only station is
+/// picked for its P (as the desk's auto-pick does, `GroupConfig::
+/// vertical_only`).
 pub fn monitor_instruments(streams: &[Nslc], settings: &MonitorSettings) -> Vec<MonitorInstrument> {
     let mut groups: BTreeMap<(&str, &str, &str, &str), Vec<&Nslc>> = BTreeMap::new();
     for n in streams {
@@ -843,11 +847,10 @@ pub fn monitor_instruments(streams: &[Nslc], settings: &MonitorSettings) -> Vec<
             .or_default()
             .push(n);
     }
-    let mut out: Vec<MonitorInstrument> = Vec::new();
-    let mut taken: HashSet<String> = HashSet::new();
+    let mut best: BTreeMap<String, Vec<Nslc>> = BTreeMap::new();
     for ((net, sta, _, _), chans) in groups {
         let station = format!("{net}.{sta}");
-        if settings.excludes(&station) || taken.contains(&station) {
+        if settings.excludes(&station) {
             continue;
         }
         let comp = |c: u8| {
@@ -857,19 +860,21 @@ pub fn monitor_instruments(streams: &[Nslc], settings: &MonitorSettings) -> Vec<
                 .map(|n| (*n).clone())
         };
         let Some(z) = comp(b'Z') else { continue };
-        let horizontals = match (comp(b'N'), comp(b'E')) {
-            (Some(n), Some(e)) => Some((n, e)),
-            _ => comp(b'1').zip(comp(b'2')),
+        let horizontals: Vec<Nslc> = match (comp(b'N'), comp(b'E'), comp(b'1'), comp(b'2')) {
+            (Some(n), Some(e), _, _) => vec![n, e],
+            (_, _, Some(h1), Some(h2)) => vec![h1, h2],
+            (n, e, h1, h2) => n.or(e).or(h1).or(h2).into_iter().collect(),
         };
-        if let Some((h1, h2)) = horizontals {
-            taken.insert(station.clone());
-            out.push(MonitorInstrument {
-                station,
-                channels: [z, h1, h2],
-            });
+        let better = best
+            .get(&station)
+            .is_none_or(|have| have.len() < 1 + horizontals.len());
+        if better {
+            best.insert(station, std::iter::once(z).chain(horizontals).collect());
         }
     }
-    out
+    best.into_iter()
+        .map(|(station, channels)| MonitorInstrument { station, channels })
+        .collect()
 }
 
 /// Whether `buffer` holds samples inside `[t0, t1]`.
@@ -880,7 +885,7 @@ pub(crate) fn has_data(buffer: &TraceBuffer, t0: Epoch, t1: Epoch) -> bool {
         .any(|s| !s.is_empty() && s.start <= t1 && s.end() >= t0)
 }
 
-/// Instruments whose three components all have data in `[now − live_s, now]`.
+/// Instruments whose components all have data in `[now − live_s, now]`.
 pub(crate) fn live_count<'a>(
     instruments: &[MonitorInstrument],
     now: Epoch,
@@ -921,7 +926,7 @@ pub(crate) fn cycle_traces<'a>(
 /// station's data end and how far behind the cycle's clock each channel is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CycleData {
-    /// Each monitor station with data on all three components and its
+    /// Each monitor station with data on all its components and its
     /// common end: the earliest of its components' ends (sample end,
     /// exclusive), where the picker's cursor stops.
     pub ends: Vec<(String, Epoch)>,
@@ -2310,7 +2315,7 @@ mod tests {
     }
 
     #[test]
-    fn instruments_need_three_components_once_per_station() {
+    fn instruments_need_a_vertical_once_per_station_most_horizontals_first() {
         let n = |sta: &str, loc: &str, cha: &str| Nslc::new("TW", sta, loc, cha);
         let streams = vec![
             n("A", "", "BHZ"),
@@ -2327,25 +2332,32 @@ mod tests {
             n("C", "", "BHZ"),
             n("C", "", "BHN"),
             n("C", "", "BHE"),
+            n("V", "", "SHZ"),
+            n("X", "", "BHN"),
+            n("X", "", "BHE"),
         ];
         let all = monitor_instruments(&streams, &MonitorSettings::default());
         let names: Vec<&str> = all.iter().map(|i| i.station.as_str()).collect();
-        assert_eq!(names, ["IU.TATO", "TW.A", "TW.C"]);
+        // B (one horizontal) and V (vertical-only) are picked too; X has no
+        // vertical.
+        assert_eq!(names, ["IU.TATO", "TW.A", "TW.B", "TW.C", "TW.V"]);
         assert_eq!(all[0].channels[0].cha, "BHZ");
         assert_eq!(all[0].channels[1].cha, "BH1");
         assert_eq!(
             all[1].channels[0].loc, "",
             "the first instrument in code order"
         );
+        assert_eq!(all[2].channels, [n("B", "", "BHZ"), n("B", "", "BHN")]);
+        assert_eq!(all[4].channels, [n("V", "", "SHZ")]);
         let settings = MonitorSettings {
             exclude: vec!["TW.A".into()],
             ..MonitorSettings::default()
         };
         let some = monitor_instruments(&streams, &settings);
-        assert_eq!(some.len(), 2);
+        assert_eq!(some.len(), 4);
         assert!(some.iter().all(|i| i.station != "TW.A"));
         // A station's first group without horizontals does not take its
-        // place: the next complete one does.
+        // place: the first complete one does.
         let later = vec![
             n("D", "", "BHZ"),
             n("D", "10", "HHZ"),
@@ -2365,6 +2377,16 @@ mod tests {
                 n("D", "10", "HH2")
             ]
         );
+        // A vertical-only station is live while its vertical has data.
+        let v = monitor_instruments(&[n("V", "", "SHZ")], &MonitorSettings::default());
+        let mut buf = TraceBuffer::new(None);
+        buf.insert_dedup(Trace::new(n("V", "", "SHZ"), 1000.0, 10.0, vec![0.0; 100]));
+        let get = |c: &Nslc| (c == &n("V", "", "SHZ")).then_some(&buf);
+        assert_eq!(live_count(&v, 1050.0, 60.0, get), 1);
+        let traces = cycle_traces(&v, 1050.0, 300.0, get);
+        assert_eq!(traces.len(), 1);
+        let data = CycleData::measure(&v, &traces, 1050.0);
+        assert_eq!(data.ends, vec![("TW.V".to_string(), 1010.0)]);
     }
 
     #[test]

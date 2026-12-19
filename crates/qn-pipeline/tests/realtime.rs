@@ -15,7 +15,8 @@
 //!   that restart on gaps and when time goes backwards; too few stations.
 //! - A weak synthetic quake: its clear but low-probability P onsets are
 //!   picked at the recall-first thresholds (and were missed at the former
-//!   P 0.5 / S 0.4); a clipped vertical is left out by the QC.
+//!   P 0.5 / S 0.4); a clipped vertical is left out by the QC; vertical-only
+//!   stations give their P (no S), and noise at them no event.
 //! - Persistence: JSON round trip and restore.
 //! - A teleseism (synthetic, IASP91 times): its P across the network make a
 //!   ghost unless the sentinel, fed by distant stations, detects it first;
@@ -1220,6 +1221,77 @@ fn weak_onsets_are_picked_at_the_recall_first_thresholds() {
     assert!(strict.is_subset(recall_first));
     assert!(recall_first.len() >= 12, "{recall_first:?}");
     assert!(recall_first.len() >= strict.len() + 3, "{strict:?}");
+}
+
+/// The synthetic M~3 with every other station vertical-only (its
+/// horizontals dropped): the monitor picks their P, as the desk does (Z on
+/// all three channels), and no S from them; one event near the truth.
+/// Noise and glitches at 14 vertical-only stations make no event.
+#[test]
+fn vertical_only_stations_are_picked_live_for_their_p() {
+    let (sts, idx) = network();
+    let m = h14();
+    let t0 = 1_800_000_000.0;
+    let q = Quake {
+        lat: 23.85,
+        lon: 121.45,
+        depth_km: 12.0,
+        time: t0 + 100.0,
+        amp: 3000.0,
+    };
+    let vertical: BTreeSet<&str> = sts.iter().step_by(2).map(|s| s.id.sta.as_str()).collect();
+    let traces: Vec<Trace> = records(&m, &sts, &[q], t0, 420.0, 7)
+        .into_iter()
+        .filter(|t| t.nslc.cha.ends_with('Z') || !vertical.contains(t.nslc.sta.as_str()))
+        .collect();
+    let model = resolve(bundled("taiwan_h14_1d"), false);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    let steps = replay(
+        &mut monitor,
+        &traces,
+        (t0, t0 + 420.0),
+        &idx,
+        &phasenet(),
+        &model,
+    );
+    assert!(steps.iter().all(|(_, r)| r.instruments == sts.len()));
+    let picks = pool_picks(&monitor);
+    let p_at = p_picked(&monitor, &sts, &q);
+    for sta in &vertical {
+        assert!(
+            picks.iter().all(|(s, ph, _)| s != sta || ph == "P"),
+            "an S at vertical-only {sta}: {picks:?}"
+        );
+    }
+    let vertical_p = vertical.iter().filter(|s| p_at.contains(**s)).count();
+    eprintln!(
+        "P at {} stations, {vertical_p} of {} vertical-only",
+        p_at.len(),
+        vertical.len()
+    );
+    assert!(vertical_p >= vertical.len() - 1, "{p_at:?}");
+    assert_eq!(monitor.events().len(), 1, "{:#?}", monitor.events());
+    let o = monitor.events()[0].event.origin.as_ref().unwrap();
+    assert!(km_between(o.hypo.lat, o.hypo.lon, q.lat, q.lon) < 3.0);
+
+    let mut noise: Vec<Trace> = records(&m, &sts, &[], t0, 330.0, 2024)
+        .into_iter()
+        .filter(|t| t.nslc.cha.ends_with('Z'))
+        .collect();
+    add_glitches(&mut noise, 3, 3000.0, 99);
+    let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
+    let steps = replay(
+        &mut monitor,
+        &noise,
+        (t0, t0 + 330.0),
+        &idx,
+        &phasenet(),
+        &model,
+    );
+    let picks: usize = steps.iter().map(|(_, r)| r.picks_added).sum();
+    eprintln!("{picks} noise picks at 14 vertical-only stations");
+    assert!(picks >= 10, "the associator must see noise picks");
+    assert!(monitor.events().is_empty());
 }
 
 /// A vertical pinned at its rails (QC: clipped) is not picked live, as the

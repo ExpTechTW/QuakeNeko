@@ -84,10 +84,11 @@ use crate::workflow::{AutoLocateConfig, Judgement, associate_and_judge};
 
 /// The monitor's settings. The defaults are the design's: a 15 s cycle, a
 /// 240 s association window, a 10 min pick pool, and the default grouping,
-/// picking and location settings — except that a
-/// monitor station needs a horizontal (`group.vertical_only` false) and no
-/// coverage of a fixed window (`group.min_coverage` 0: the live store's
-/// extent is the window).
+/// picking and location settings, as the desk's auto-pick has them — a
+/// vertical-only station is picked too (`group.vertical_only`, its P only:
+/// PhaseNet sees Z on all three channels and gives no S) — except that no
+/// coverage of a fixed window is asked (`group.min_coverage` 0: the live
+/// store's extent is the window).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {
@@ -139,7 +140,6 @@ impl Default for MonitorConfig {
             withdraw_after: 2,
             min_stations: 4,
             group: GroupConfig {
-                vertical_only: false,
                 min_coverage: 0.0,
                 ..GroupConfig::default()
             },
@@ -712,8 +712,17 @@ impl Monitor {
             {
                 station_ends.push((inst.station.clone(), seg_end));
             }
-            let key = format!("{}.{}.{}", inst.station, inst.location, inst.band);
-            if !seen.insert(key.clone()) {
+            // The components it has are part of the key: an instrument that
+            // loses or regains its horizontals is another stream, started
+            // afresh, so that no stacked curve mixes the two inputs.
+            let kind = match (&inst.components.n, &inst.components.e) {
+                (Some(_), Some(_)) => "ZNE",
+                (Some(_), None) => "ZN",
+                (None, Some(_)) => "ZE",
+                (None, None) => "Z",
+            };
+            let key = format!("{}.{}.{}.{kind}", inst.station, inst.location, inst.band);
+            if !seen.insert(format!("{}.{}.{}", inst.station, inst.location, inst.band)) {
                 continue;
             }
             let state = self.streams.remove(&key).unwrap_or_default();
@@ -1144,7 +1153,9 @@ mod tests {
             (0.5, 5.0, 50.0, 2, 4)
         );
         assert_eq!(c.locate, AutoLocateConfig::default());
-        assert!(!c.group.vertical_only);
+        // The desk's grouping: vertical-only stations are picked too.
+        assert!(c.group.vertical_only);
+        assert_eq!(c.group.bands, GroupConfig::default().bands);
         assert!(c.validate().is_ok());
         let m = Monitor::new(c.clone()).unwrap();
         assert_eq!(m.config(), &c);

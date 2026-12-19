@@ -90,7 +90,8 @@ pub struct AutoLocateConfig {
     /// The locator.
     pub locate: LocateConfig,
     /// The rescan windows and rounds (`reselect` is implied: every station's
-    /// picks are chosen afresh from the pool, by [`choose_pick`]).
+    /// picks are chosen afresh from the pool, by [`choose_pick`]). The
+    /// windows grow by [`ASSOC_TOL_FRAC`] of the travel time.
     pub rescan: RescanConfig,
     /// The diverged-solution cap.
     pub gate: QualityGate,
@@ -98,6 +99,16 @@ pub struct AutoLocateConfig {
     /// are the rescan's, [`LikelihoodConfig::with_rescan`]).
     pub likelihood: LikelihoodConfig,
 }
+
+/// How much the association's pick windows (`tolφ = tol + frac·tt`, the
+/// rescan's and the likelihood's) grow per second of travel time: 0.045, not
+/// gdms-eq's 0.03 ([`RescanConfig::frac`], an analyst's rescan). On real
+/// TW data a sparse network's first location can be 10 km off, which puts
+/// a clear P at 180–190 km 2.4–2.6 s from its prediction there: outside
+/// 1.5 + 0.03·28 s = 2.34 s it was never offered to the event, and the
+/// location never came back to it (docs/ASSOCIATION.md, "Clear picks left
+/// out of their event").
+pub const ASSOC_TOL_FRAC: f64 = 0.045;
 
 /// The lowest probability the picker emits with its default settings (the
 /// lower of [`qn_picker::PhaseNetConfig`]'s P and S thresholds): the
@@ -125,6 +136,7 @@ impl Default for AutoLocateConfig {
             rescan: RescanConfig {
                 min_phases: likelihood.min_phases,
                 reselect: true,
+                frac: ASSOC_TOL_FRAC,
                 ..RescanConfig::default()
             },
             gate: QualityGate::default(),
@@ -824,6 +836,12 @@ mod tests {
             (lc.tol_p, lc.tol_s, lc.tol_frac),
             (d.rescan.tol_p, d.rescan.tol_s, d.rescan.frac)
         );
+        // The association's windows: a P 2.6 s from its prediction at 28 s
+        // of travel (about 190 km) is offered to the event; gdms-eq's
+        // analyst rescan keeps 0.03.
+        assert_eq!(d.rescan.frac, ASSOC_TOL_FRAC);
+        assert!(lc.tolerance(Phase::P, 28.0) > 2.7);
+        assert!(RescanConfig::default().tolerance(Phase::P, 28.0) < 2.4);
         // Old settings files (count fields in the gate) still parse.
         let old: AutoLocateConfig =
             serde_json::from_str(r#"{"gate": {"min_p": 4, "min_phases": 6, "max_rms": 1.0}}"#)

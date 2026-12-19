@@ -1000,14 +1000,15 @@ working while it runs, and opens an automatic event (like scolv) to review it.
 
 **Data.** The monitor uses what the active source already streams (EarthScope SeedLink,
 Taiwan discovery: `TW.*.*.BH?` + `IU.TATO`), from the engine's live store. It needs no
-other connection. Every station with three live components is a monitor station.
+other connection. Every station with a live vertical is a monitor station: its instrument
+with the most horizontals, or its vertical alone (picked for P only, as the desk does).
 
 **Cycle** (every `step` = 15 s, one at a time on its own worker thread; a cycle that
 overruns delays the next one and the delay is reported, never hidden):
 
-1. *Pick.* For each 3-C instrument (grouping as auto-pick), PhaseNet runs over the new
+1. *Pick.* For each instrument (grouping as auto-pick), PhaseNet runs over the new
    contiguous data since its cursor, starting 30 s before the cursor so that every
-   arrival is seen whole by one window. The end is the earliest end of the three
+   arrival is seen whole by one window. The end is the earliest end of its
    components. New picks merge into the pick pool: the same station and phase within
    0.5 s count as one pick, and the higher probability is kept. The pool keeps 10 min.
 2. *Associate and locate.* `associate_and_locate` (the gdms-eq chain: grid association,
@@ -1032,7 +1033,7 @@ the last 7 days of `.xml` files are read back. Withdrawn events stay on disk.
 
 **Gaps and failures.**
 - A station whose data stops leaves the pick step; its cursor restarts at the new data.
-- Fewer than 4 live 3-C stations sets the state to `no_data`, with the count.
+- Fewer than 4 live stations sets the state to `no_data`, with the count.
 - A cycle error sets `error` with the message; the next cycle retries.
 - While the monitor runs, the desktop app keeps macOS App Nap from throttling it.
 
