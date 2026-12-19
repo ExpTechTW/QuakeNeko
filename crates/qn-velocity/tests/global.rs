@@ -1,22 +1,27 @@
-//! The bundled IASP91 and AK135 tables (`assets/velocity/iasp91_tt.txt`,
-//! `ak135_tt.txt`) against standard and analytic values (against TauP:
+//! The bundled IASP91 and AK135 tables (`assets/traveltime/global/iasp91.tt.gz`,
+//! `ak135.tt.gz`) against standard and analytic values (against TauP:
 //! `tests/taup_parity.rs`).
 
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{Phase, geo};
-use qn_velocity::{
-    GlobalModel, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, load_global_travel_times,
-};
+use qn_velocity::{BundledModel, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS};
 
-const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/traveltime");
+
+/// The catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
 
 fn table() -> GlobalTravelTimes {
-    load_global_travel_times(std::path::Path::new(DIR), GlobalModel::Iasp91)
+    bundled("iasp91")
+        .load_table(std::path::Path::new(DIR))
         .expect("bundled IASP91 table")
 }
 
 fn ak135() -> GlobalTravelTimes {
-    load_global_travel_times(std::path::Path::new(DIR), GlobalModel::Ak135)
+    bundled("ak135")
+        .load_table(std::path::Path::new(DIR))
         .expect("bundled AK135 table")
 }
 
@@ -30,15 +35,12 @@ fn close(got: Option<f64>, want: f64, tol: f64, what: &str) {
 
 #[test]
 fn covers_100_degrees_and_700_km() {
-    for (t, model) in [
-        (table(), GlobalModel::Iasp91),
-        (ak135(), GlobalModel::Ak135),
-    ] {
+    for (t, model) in [(table(), bundled("iasp91")), (ak135(), bundled("ak135"))] {
         assert_eq!(t.name(), model.name());
         assert_eq!(t.max_delta_deg(), 100.0);
         assert_eq!(t.max_depth_km(), 700.0);
         assert_eq!(t.depths_km()[0], 0.0);
-        let same = GlobalTravelTimes::load(format!("{DIR}/{}", model.file_name())).unwrap();
+        let same = GlobalTravelTimes::load(format!("{DIR}/{}", model.entry().file)).unwrap();
         assert_eq!(same, t);
     }
     // The same grid; AK135's upper crust has its own S velocity.

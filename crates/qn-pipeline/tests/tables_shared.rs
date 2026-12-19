@@ -19,6 +19,11 @@ use qn_pipeline::models::{ModelChoice, ModelRegistry, TableService};
 use qn_velocity::tt3d::{build_station, save_station_tables};
 use qn_velocity::{BuildParams, BundledModel, Domain, Station3D, TableCache, VelocityGrid};
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 const WAIT: Duration = Duration::from_secs(120);
 
 /// A scratch directory under the system temp dir, removed on drop.
@@ -89,7 +94,7 @@ fn service(grid: Arc<VelocityGrid>, dir: &TempDir) -> TableService {
 }
 
 fn registry(service: &TableService) -> ModelRegistry {
-    ModelRegistry::with_tables(assets().join("velocity"), service.clone())
+    ModelRegistry::with_tables(assets().join("traveltime"), service.clone())
 }
 
 fn station(sta: &str, lat: f64, lon: f64) -> Station {
@@ -148,7 +153,7 @@ fn registries_sharing_a_service_build_a_station_once() {
         service.snapshot().get(&code).unwrap(),
         ta.get(&code).unwrap()
     ));
-    let choice = ModelChoice::new(BundledModel::TwPsH14_3D);
+    let choice = ModelChoice::new(bundled("tw_ps_h14"));
     let src = Source {
         lat: 23.8,
         lon: 121.05,

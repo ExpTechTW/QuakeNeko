@@ -16,11 +16,11 @@ use qn_velocity::{LayeredModel, Model3D, Receiver, Source, TravelTime, TravelTim
 
 const H14: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/tw_ps_h14.bin"
+    "/../../assets/traveltime/regional/taiwan/tw_ps_h14.bin.gz"
 );
 const H14_1D: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/taiwan_h14_1d.vel"
+    "/../../assets/traveltime/regional/taiwan/taiwan_h14_1d.vel.gz"
 );
 
 fn params(march_h: f64) -> BuildParams {

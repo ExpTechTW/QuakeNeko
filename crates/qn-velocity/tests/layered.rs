@@ -11,15 +11,15 @@ use qn_velocity::{
 
 const TAIWAN_1D: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/taiwan_1d.vel"
+    "/../../assets/traveltime/regional/taiwan/taiwan_1d.vel.gz"
 );
 const TAIWAN_H14: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/taiwan_h14_1d.vel"
+    "/../../assets/traveltime/regional/taiwan/taiwan_h14_1d.vel.gz"
 );
 const SWARM: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/swarm_default.txt"
+    "/../../assets/traveltime/generic/swarm_default.txt.gz"
 );
 
 fn model(layers: &[(f64, f64, f64)]) -> LayeredModel {

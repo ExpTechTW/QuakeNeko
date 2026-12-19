@@ -47,6 +47,10 @@ pub enum VelocityError {
     /// A grid or build parameter set is unusable.
     #[error("invalid grid: {0}")]
     InvalidGrid(String),
+    /// A travel-time catalogue's manifest is malformed or inconsistent
+    /// ([`crate::catalog`]).
+    #[error("travel-time catalogue: {0}")]
+    Catalog(String),
 }
 
 impl VelocityError {

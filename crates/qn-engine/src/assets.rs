@@ -1,25 +1,35 @@
-//! Bundled assets the pipeline needs: velocity models (read from a directory by
-//! `qn_pipeline::models::ModelRegistry`), the global travel-time tables
-//! (IASP91 for the monitor's teleseismic sentinel, AK135 for the desk's
-//! global location), and the PhaseNet model.
+//! Bundled assets the pipeline needs: the travel-time catalogue
+//! (`assets/traveltime`: its manifest and gzip data files, read from a
+//! directory by `qn_pipeline::models::ModelRegistry`; its global tables also
+//! straight from the binary, [`global_travel_times`]), the station list and
+//! the PhaseNet model.
 //!
-//! They are embedded in the binary. [`assets_dir`] writes the embedded copies
+//! They are embedded in the binary (the catalogue's files as `build.rs`
+//! finds them in its manifest). [`assets_dir`] writes the embedded copies
 //! under the given directory, or under the temporary directory when none is
-//! given. Files already there with the right size are kept.
+//! given, the catalogue under [`TRAVELTIME_DIR`] in its own layout, still
+//! compressed. Files already there with the right size are kept.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use qn_magnitude::GfStore;
-use qn_velocity::{GlobalModel, GlobalTravelTimes};
+use qn_velocity::{BundledModel, GlobalTravelTimes, Kind};
+
+include!(concat!(env!("OUT_DIR"), "/traveltime_assets.rs"));
+
+/// Where the travel-time catalogue goes in the assets directory.
+pub const TRAVELTIME_DIR: &str = "traveltime";
 
 const GF_STORE_FILENAME: &str = "gf_taiwan_reg.bin.zst";
 const REPORT_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"];
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
 static REPORT_FONTS_CACHE: OnceLock<Result<Arc<qn_report::Fonts>, String>> = OnceLock::new();
-static IASP91_CACHE: OnceLock<Option<Arc<GlobalTravelTimes>>> = OnceLock::new();
-static AK135_CACHE: OnceLock<Option<Arc<GlobalTravelTimes>>> = OnceLock::new();
+/// Parsed global tables, by catalogue id (`None`: did not parse).
+type TableCache = Mutex<HashMap<&'static str, Option<Arc<GlobalTravelTimes>>>>;
+static TABLE_CACHE: OnceLock<TableCache> = OnceLock::new();
 
 /// Registers the packaged application resource directory (called by the Tauri shell).
 pub fn register_resource_dir(dir: PathBuf) {
@@ -137,21 +147,18 @@ pub const PHASENET_ONNX: &[u8] = include_bytes!("../../../assets/models/phasenet
 /// The GDMS (Taiwan) station list, `network,station,lat,lon,elevation_m`.
 pub const GDMS_STATIONS_CSV: &str = include_str!("../../../assets/stations/GDMSstations.csv");
 
-/// IASP91 first-arrival P and S times to 100° (`qn_velocity::GlobalTravelTimes`).
-pub const IASP91_TT: &str = include_str!("../../../assets/velocity/iasp91_tt.txt");
-
-/// AK135 first-arrival P and S times to 100° (`qn_velocity::GlobalTravelTimes`).
-pub const AK135_TT: &str = include_str!("../../../assets/velocity/ak135_tt.txt");
-
-/// The bundled global table of `model` ([`IASP91_TT`], [`AK135_TT`]),
-/// parsed once; `None` (logged) if it does not parse.
-pub fn global_travel_times(model: GlobalModel) -> Option<Arc<GlobalTravelTimes>> {
-    let (cache, text) = match model {
-        GlobalModel::Iasp91 => (&IASP91_CACHE, IASP91_TT),
-        GlobalModel::Ak135 => (&AK135_CACHE, AK135_TT),
-    };
+/// The first-arrival table of the catalogue model `model` (a
+/// [`Kind::Table`] model: the monitor's teleseismic sentinel reads IASP91,
+/// [`qn_velocity::Role::Teleseism`]), decompressed and parsed from the
+/// embedded copy once; `None` (logged) if it does not parse.
+pub fn global_travel_times(model: BundledModel) -> Option<Arc<GlobalTravelTimes>> {
+    let mut cache = TABLE_CACHE
+        .get_or_init(TableCache::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     cache
-        .get_or_init(|| match GlobalTravelTimes::parse(text, model.file_name()) {
+        .entry(model.id())
+        .or_insert_with(|| match embedded_table(model) {
             Ok(t) => Some(Arc::new(t)),
             Err(err) => {
                 log::warn!("{} unavailable: {err}", model.name());
@@ -161,51 +168,51 @@ pub fn global_travel_times(model: GlobalModel) -> Option<Arc<GlobalTravelTimes>>
         .clone()
 }
 
-/// Files under `assets/` the registry reads, embedded.
-const EMBEDDED: &[(&str, &[u8])] = &[
-    (
-        "velocity/taiwan_1d.vel",
-        include_bytes!("../../../assets/velocity/taiwan_1d.vel"),
-    ),
-    (
-        "velocity/taiwan_h14_1d.vel",
-        include_bytes!("../../../assets/velocity/taiwan_h14_1d.vel"),
-    ),
-    (
-        "velocity/swarm_default.txt",
-        include_bytes!("../../../assets/velocity/swarm_default.txt"),
-    ),
-    (
-        "velocity/station_terms.csv",
-        include_bytes!("../../../assets/velocity/station_terms.csv"),
-    ),
-    (
-        "velocity/tw_ps_h14.bin",
-        include_bytes!("../../../assets/velocity/tw_ps_h14.bin"),
-    ),
-    (
-        "velocity/iasp91_tt.txt",
-        include_bytes!("../../../assets/velocity/iasp91_tt.txt"),
-    ),
-    (
-        "velocity/ak135_tt.txt",
-        include_bytes!("../../../assets/velocity/ak135_tt.txt"),
-    ),
-    (
-        "stations/GDMSstations.csv",
-        include_bytes!("../../../assets/stations/GDMSstations.csv"),
-    ),
-];
+fn embedded_table(model: BundledModel) -> Result<GlobalTravelTimes, String> {
+    if model.kind() != Kind::Table {
+        return Err(format!(
+            "{} is a {} model, not a table",
+            model.name(),
+            model.kind()
+        ));
+    }
+    let file = model.entry().file.as_str();
+    let (_, gz) = TRAVELTIME
+        .iter()
+        .find(|(rel, _)| *rel == file)
+        .ok_or_else(|| format!("{file} is not embedded"))?;
+    let bytes = qn_velocity::gz::decompress(gz).map_err(|e| format!("{file}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|e| format!("{file}: {e}"))?;
+    GlobalTravelTimes::parse(&text, file).map_err(|e| e.to_string())
+}
+
+/// The other embedded files, by path under the assets directory.
+const EMBEDDED: &[(&str, &[u8])] = &[(
+    "stations/GDMSstations.csv",
+    include_bytes!("../../../assets/stations/GDMSstations.csv"),
+)];
+
+/// Every embedded file, by path under the assets directory: the travel-time
+/// catalogue's under [`TRAVELTIME_DIR`], then the rest.
+fn embedded() -> impl Iterator<Item = (PathBuf, &'static [u8])> {
+    let catalogue = TRAVELTIME
+        .iter()
+        .map(|&(rel, bytes)| (Path::new(TRAVELTIME_DIR).join(rel), bytes));
+    let rest = EMBEDDED
+        .iter()
+        .map(|&(rel, bytes)| (PathBuf::from(rel), bytes));
+    catalogue.chain(rest)
+}
 
 /// Whether `dir` holds every file the pipeline reads.
 pub fn is_assets_dir(dir: &Path) -> bool {
-    EMBEDDED.iter().all(|(rel, _)| dir.join(rel).is_file())
+    embedded().all(|(rel, _)| dir.join(rel).is_file())
 }
 
 /// Writes the embedded assets under `dir` (files already there with the right size are
 /// kept).
 pub fn extract_to(dir: &Path) -> std::io::Result<()> {
-    for (rel, bytes) in EMBEDDED {
+    for (rel, bytes) in embedded() {
         let p = dir.join(rel);
         if std::fs::metadata(&p).is_ok_and(|m| m.len() == bytes.len() as u64) {
             continue;
@@ -236,18 +243,25 @@ pub fn assets_dir(base: Option<&Path>) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use qn_pipeline::models::{ModelChoice, ModelRegistry};
+    use qn_velocity::{Catalog, Role, Scope};
+
     use super::*;
 
     #[test]
     fn source_tree_assets_are_found_and_extraction_works() {
         assert!(PHASENET_ONNX.len() > 100_000);
         assert!(GDMS_STATIONS_CSV.lines().count() > 100);
-        for model in GlobalModel::ALL {
+        for model in BundledModel::all().filter(|m| m.scope() == Scope::Global) {
             let tt = global_travel_times(model).expect("the global table parses");
             assert_eq!(tt.name(), model.name());
             assert_eq!((tt.max_delta_deg(), tt.max_depth_km()), (100.0, 700.0));
             assert!(Arc::ptr_eq(&tt, &global_travel_times(model).unwrap()));
         }
+        let teleseism = BundledModel::with_role(Role::Teleseism);
+        assert_eq!(global_travel_times(teleseism).unwrap().name(), "IASP91");
+        let not_a_table = BundledModel::with_role(Role::Default);
+        assert!(global_travel_times(not_a_table).is_none());
         assert!(is_assets_dir(&assets_dir(None)));
         let dir = std::env::temp_dir().join(format!("qn-assets-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -255,6 +269,47 @@ mod tests {
         extract_to(&dir).unwrap();
         assert!(is_assets_dir(&dir));
         extract_to(&dir).unwrap(); // idempotent
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every file the catalogue names is embedded and extracted in the
+    /// catalogue's layout, still compressed, and every model loads from the
+    /// extracted copy as from the source tree.
+    #[test]
+    fn the_catalogue_is_embedded_and_extracted_whole() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime");
+        let catalog = Catalog::bundled();
+        let embedded: Vec<&str> = TRAVELTIME.iter().map(|(rel, _)| *rel).collect();
+        let mut want = vec!["catalog.toml"];
+        want.extend(catalog.files());
+        assert_eq!(embedded, want);
+        for (rel, bytes) in TRAVELTIME {
+            assert_eq!(*bytes, std::fs::read(source.join(rel)).unwrap(), "{rel}");
+        }
+        let dir = std::env::temp_dir().join(format!("qn-assets-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        extract_to(&dir).unwrap();
+        let extracted = dir.join(TRAVELTIME_DIR);
+        assert_eq!(Catalog::load(&extracted).unwrap(), *catalog);
+        let gz = std::fs::read(extracted.join("regional/taiwan/tw_ps_h14.bin.gz")).unwrap();
+        assert!(qn_velocity::gz::is_gzip(&gz));
+        let (here, there) = (ModelRegistry::new(&source), ModelRegistry::new(&extracted));
+        for model in BundledModel::locatable() {
+            let choice = ModelChoice::new(model).with_terms(true);
+            let (a, b) = (
+                here.resolve(&choice).unwrap(),
+                there.resolve(&choice).unwrap(),
+            );
+            assert_eq!(a.name(), b.name());
+            assert_eq!(a.layered, b.layered);
+            assert_eq!(a.validity, b.validity);
+        }
+        for model in BundledModel::all().filter(|m| m.kind() == Kind::Table) {
+            assert_eq!(
+                *there.table(model).unwrap(),
+                *global_travel_times(model).unwrap()
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

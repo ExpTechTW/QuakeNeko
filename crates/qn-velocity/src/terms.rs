@@ -142,12 +142,13 @@ impl StationTerms {
         Ok(())
     }
 
-    /// Reads the static terms and, when given, the source-specific ones.
+    /// Reads the static terms and, when given, the source-specific ones
+    /// (each file plain or gzip).
     pub fn load(
         static_path: impl AsRef<Path>,
         ssst_path: Option<&Path>,
     ) -> Result<Self, VelocityError> {
-        let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| VelocityError::io(p, e));
+        let read = |p: &Path| crate::gz::read_to_string(p);
         let sp = static_path.as_ref();
         let mut t = Self::from_static_csv(&read(sp)?, &sp.display().to_string())?;
         if let Some(p) = ssst_path {

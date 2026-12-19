@@ -3770,12 +3770,14 @@ name = "qn-velocity"
 version = "26.1.0-26w50a"
 dependencies = [
  "approx",
+ "flate2",
  "log",
  "qn-core",
  "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "toml 1.2.1+spec-1.1.0",
 ]
 
 [[package]]

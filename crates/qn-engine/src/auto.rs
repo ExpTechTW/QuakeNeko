@@ -828,7 +828,11 @@ mod tests {
         fn new() -> Self {
             let layered = LayeredModel::from_vel_str(
                 "TW-H14",
-                include_str!("../../../assets/velocity/taiwan_h14_1d.vel"),
+                &qn_velocity::gz::read_to_string(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../assets/traveltime/regional/taiwan/taiwan_h14_1d.vel.gz"
+                ))
+                .expect("the bundled H14 model"),
             )
             .expect("H14 model");
             Setup {

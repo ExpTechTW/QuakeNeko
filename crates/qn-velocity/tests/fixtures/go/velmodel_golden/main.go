@@ -1,7 +1,7 @@
 // Golden travel times from gdms-eq's velmodel (copied verbatim into ./velmodel)
 // for qn-velocity's parity tests. Build for amd64 (no FMA fusion) and run:
 //
-//	GOARCH=amd64 go build -o gen . && ./gen <assets/velocity dir> <out dir>
+//	GOARCH=amd64 go build -o gen . && ./gen <dir of the decompressed .vel files> <out dir>
 package main
 
 import (

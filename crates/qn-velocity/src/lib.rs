@@ -12,12 +12,15 @@
 //!   ([`tt3d`]), with derivatives by central differences and a 1-D fallback.
 //! - [`WithStationTerms`] — adds static and source-specific station terms
 //!   ([`StationTerms`]) to any model.
-//! - [`BundledModel`] — the bundled models by name, loaded from a directory
-//!   the caller gives.
 //! - [`GlobalTravelTimes`] — IASP91 and AK135 first-arrival P and S times to
-//!   100° for regional and distant sources ([`GlobalModel`]: the monitor's
-//!   teleseismic check in IASP91, the review desk's global location in
-//!   AK135), with partials from their interpolation.
+//!   100° for regional and distant sources (the monitor's teleseismic check
+//!   in IASP91, the review desk's global location in AK135), with partials
+//!   from their interpolation.
+//! - [`catalog`] — the travel-time catalogue: one manifest
+//!   (`assets/traveltime/catalog.toml`) describing every bundled model, and
+//!   the loading path it drives; [`BundledModel`] is a handle to one of its
+//!   models, read from a directory the caller gives. Data files are gzip
+//!   ([`gz`]).
 //!
 //! Units: km, s, km/s; depth positive down below sea level, receiver
 //! elevation in km above sea level. Per-station data are looked up by
@@ -30,23 +33,24 @@
 //! for a non-default spacing (Go ignores it), and the 1-D arrival adds a
 //! take-off angle.
 
+pub mod catalog;
 pub mod error;
 pub mod global;
 mod gomath;
+pub mod gz;
 pub mod layered;
 pub mod model3d;
 pub mod registry;
 pub mod terms;
 pub mod tt3d;
 
+pub use catalog::{Catalog, Kind, ModelEntry, Role, Scope};
 pub use error::VelocityError;
-pub use global::{
-    GlobalModel, GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated,
-};
+pub use global::{GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated};
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
 pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};
 pub use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTime, TravelTimeModel};
-pub use registry::{BundledModel, load_global_travel_times, load_station_terms, table_cache};
+pub use registry::{BundledModel, table_cache};
 pub use terms::{StationTerms, WithStationTerms};
 pub use tt3d::{BuildParams, Domain, Station3D, StationTables, TableCache, TableSet, VelocityGrid};
 

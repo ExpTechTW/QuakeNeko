@@ -62,6 +62,12 @@ exists. Tests must run offline; anything that needs the network is
 ## Assets (`assets/`)
 
 `models/phasenet_ethz_100hz.onnx` (SeisBench PhaseNet "ethz", demean + peak
-norm baked in, 3001×3 ZNE in, P/S/N out), `velocity/*.vel` (1-D layers:
-top depth, Vp, Vs), `velocity/tw_ps_h14.bin` (3-D model, `TWH14` format),
-`velocity/station_terms.csv`, `stations/GDMSstations.csv`.
+norm baked in, 3001×3 ZNE in, P/S/N out), `stations/GDMSstations.csv`, and
+`traveltime/`, the travel-time catalogue: `catalog.toml` describes every
+velocity model and table (id, name, scope/region, `kind` = data format,
+file, station terms, fallback, validity box, roles, source/licence/citation)
+and drives the one loading path (`qn_velocity::catalog`); data files are
+gzip (`qn_velocity::gz`), under `global/` (IASP91, AK135 first-arrival
+tables), `regional/<region>/` (Taiwan: 1-D `.vel` layers, TW-PS-H14 3-D in
+`TWH14` format, station terms) and `generic/` (Swarm default). Adding a
+model = its gzip file + a manifest entry (see `traveltime/README.md`).

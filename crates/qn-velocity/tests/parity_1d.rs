@@ -5,7 +5,7 @@ use qn_core::Phase;
 use qn_velocity::{Layer, LayeredModel, SWARM_DEFAULT_VPVS};
 
 const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
+const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/traveltime");
 
 fn phase(s: &str) -> Phase {
     match s {
@@ -33,16 +33,20 @@ fn models() -> Vec<(&'static str, LayeredModel)> {
     vec![
         (
             "taiwan_1d",
-            LayeredModel::load_vel(format!("{ASSETS}/taiwan_1d.vel")).unwrap(),
+            LayeredModel::load_vel(format!("{ASSETS}/regional/taiwan/taiwan_1d.vel.gz")).unwrap(),
         ),
         (
             "taiwan_h14_1d",
-            LayeredModel::load_vel(format!("{ASSETS}/taiwan_h14_1d.vel")).unwrap(),
+            LayeredModel::load_vel(format!("{ASSETS}/regional/taiwan/taiwan_h14_1d.vel.gz"))
+                .unwrap(),
         ),
         (
             "swarm_default",
-            LayeredModel::load_swarm(format!("{ASSETS}/swarm_default.txt"), SWARM_DEFAULT_VPVS)
-                .unwrap(),
+            LayeredModel::load_swarm(
+                format!("{ASSETS}/generic/swarm_default.txt.gz"),
+                SWARM_DEFAULT_VPVS,
+            )
+            .unwrap(),
         ),
         ("lvz", lvz),
     ]
@@ -82,7 +86,7 @@ fn travel_matches_go_to_1e_9() {
 #[test]
 fn table_lookup_matches_go() {
     let text = std::fs::read_to_string(format!("{FIX}/velmodel_table_golden.csv")).unwrap();
-    let m = LayeredModel::load_vel(format!("{ASSETS}/taiwan_1d.vel")).unwrap();
+    let m = LayeredModel::load_vel(format!("{ASSETS}/regional/taiwan/taiwan_1d.vel.gz")).unwrap();
     let t = m.table(100.0, 5.0, 50.0, 5.0).unwrap();
     let mut n = 0;
     for line in text.lines().skip(1) {

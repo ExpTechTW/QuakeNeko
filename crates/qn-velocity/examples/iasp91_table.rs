@@ -1,16 +1,21 @@
 //! Writes the global first-arrival tables [`qn_velocity::GlobalTravelTimes`]
 //! reads: P and S travel times for a surface receiver through a 1-D Earth
-//! model, IASP91 (`assets/velocity/iasp91_tt.txt`, the default) or AK135
-//! (`assets/velocity/ak135_tt.txt`).
+//! model, IASP91 (the default) or AK135, gzip-compressed
+//! ([`qn_velocity::gz::compress`]: no time stamp or file name, so the same
+//! table compresses to the same bytes) into the travel-time catalogue's
+//! file for that model (`assets/traveltime/global/iasp91.tt.gz`,
+//! `ak135.tt.gz`), or into `--out <path>`.
 //!
 //! ```text
-//! cargo run --release -p qn-velocity --example iasp91_table > assets/velocity/iasp91_tt.txt
-//! cargo run --release -p qn-velocity --example iasp91_table -- ak135 > assets/velocity/ak135_tt.txt
+//! cargo run --release -p qn-velocity --example iasp91_table
+//! cargo run --release -p qn-velocity --example iasp91_table -- ak135
 //! cargo run --release -p qn-velocity --example iasp91_table -- [ak135] --check
 //! ```
 //!
 //! (The example keeps the name of the first table it wrote, which its
-//! header names.)
+//! header names.) Its test (`cargo test -p qn-velocity --example
+//! iasp91_table`, part of `cargo test --workspace`) regenerates both tables
+//! and compares them with the committed files, byte for byte.
 //!
 //! A model is its velocities above the core as a function of depth:
 //! IASP91 (Kennett & Engdahl 1991) from its published polynomials, AK135
@@ -31,6 +36,10 @@
 //! homogeneous sphere (straight chords) and the table's linear
 //! interpolation error at the midpoints between its nodes.
 
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use qn_velocity::{Catalog, gz};
 use rayon::prelude::*;
 
 /// Earth radius, km (both models').
@@ -50,6 +59,8 @@ const DEPTHS: &[f64] = &[
 
 /// A 1-D Earth model above the core.
 struct Model {
+    /// The model's id in the travel-time catalogue.
+    id: &'static str,
     /// The table's `name`.
     name: &'static str,
     /// The depth of the core–mantle boundary, km.
@@ -60,6 +71,7 @@ struct Model {
 
 /// IASP91 (Kennett & Engdahl 1991).
 const IASP91: Model = Model {
+    id: "iasp91",
     name: "IASP91",
     cmb_km: 2889.0,
     velocity: iasp91,
@@ -67,6 +79,7 @@ const IASP91: Model = Model {
 
 /// AK135 (Kennett, Engdahl & Buland 1995).
 const AK135: Model = Model {
+    id: "ak135",
     name: "AK135",
     cmb_km: 2891.5,
     velocity: ak135,
@@ -413,46 +426,113 @@ fn check(model: &Model) {
     }
 }
 
+/// The table file's text for `model`.
+fn table_text(model: &Model) -> String {
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    let name = model.name;
+    let n = (DELTA_MAX / DELTA_STEP).round() as usize + 1;
+    line(format!(
+        "# {name} first-arrival travel times (s) for a surface receiver."
+    ));
+    line("# Written by crates/qn-velocity/examples/iasp91_table.rs (see".into());
+    line("# assets/traveltime/README.md): exact rays through 0.5 km shells, no core".into());
+    line("# phases, Pdiff/Sdiff beyond the core-grazing ray. One row per phase and".into());
+    line("# depth: `P|S <depth km>` then the times at 0, 0.5, ... 100 degrees.".into());
+    line(format!("name {name}"));
+    let surface = (model.velocity)(0.0);
+    if surface != DEFAULT_SURFACE {
+        line(format!("surface_velocity_kms {} {}", surface.0, surface.1));
+    }
+    line(format!("delta_step_deg {DELTA_STEP}"));
+    line(format!("delta_count {n}"));
+    let depths: Vec<String> = DEPTHS.iter().map(|d| format!("{d}")).collect();
+    line(format!("depths_km {}", depths.join(" ")));
+    for (phase, s_wave) in [("P", false), ("S", true)] {
+        let rows: Vec<Vec<f64>> = DEPTHS.par_iter().map(|&z| row(model, z, s_wave)).collect();
+        for (&z, row) in DEPTHS.iter().zip(rows) {
+            let mut text = format!("{phase} {z}");
+            for t in row {
+                let _ = write!(text, " {t:.1}");
+            }
+            line(text);
+        }
+    }
+    out
+}
+
+/// The catalogue's file for `model` in the source tree.
+fn catalogue_path(model: &Model) -> PathBuf {
+    let entry = Catalog::bundled()
+        .get(model.id)
+        .expect("the model is in the travel-time catalogue");
+    entry.path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut model = &IASP91;
-    for a in &args {
+    let mut check_only = false;
+    let mut out = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "iasp91" => model = &IASP91,
             "ak135" => model = &AK135,
-            "--check" => {}
+            "--check" => check_only = true,
+            "--out" => match it.next() {
+                Some(p) => out = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("--out needs a path");
+                    std::process::exit(2);
+                }
+            },
             other => {
-                eprintln!("unknown argument {other:?}: expected iasp91, ak135 or --check");
+                eprintln!(
+                    "unknown argument {other:?}: expected iasp91, ak135, --check or --out <path>"
+                );
                 std::process::exit(2);
             }
         }
     }
-    if args.iter().any(|a| a == "--check") {
+    if check_only {
         eprintln!("{}", model.name);
         check(model);
         return;
     }
-    let name = model.name;
-    let n = (DELTA_MAX / DELTA_STEP).round() as usize + 1;
-    println!("# {name} first-arrival travel times (s) for a surface receiver.");
-    println!("# Written by crates/qn-velocity/examples/iasp91_table.rs (see");
-    println!("# assets/velocity/README.md): exact rays through 0.5 km shells, no core");
-    println!("# phases, Pdiff/Sdiff beyond the core-grazing ray. One row per phase and");
-    println!("# depth: `P|S <depth km>` then the times at 0, 0.5, ... 100 degrees.");
-    println!("name {name}");
-    let surface = (model.velocity)(0.0);
-    if surface != DEFAULT_SURFACE {
-        println!("surface_velocity_kms {} {}", surface.0, surface.1);
+    let path = out.unwrap_or_else(|| catalogue_path(model));
+    let bytes = gz::compress(table_text(model).as_bytes());
+    if let Err(e) = std::fs::write(&path, bytes) {
+        eprintln!("{}: {e}", path.display());
+        std::process::exit(1);
     }
-    println!("delta_step_deg {DELTA_STEP}");
-    println!("delta_count {n}");
-    let depths: Vec<String> = DEPTHS.iter().map(|d| format!("{d}")).collect();
-    println!("depths_km {}", depths.join(" "));
-    for (phase, s_wave) in [("P", false), ("S", true)] {
-        let rows: Vec<Vec<f64>> = DEPTHS.par_iter().map(|&z| row(model, z, s_wave)).collect();
-        for (&z, row) in DEPTHS.iter().zip(rows) {
-            let times: Vec<String> = row.iter().map(|t| format!("{t:.1}")).collect();
-            println!("{phase} {z} {}", times.join(" "));
+    eprintln!("wrote {}", path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regenerating_gives_the_committed_tables() {
+        for model in [&IASP91, &AK135] {
+            let path = catalogue_path(model);
+            let committed = std::fs::read(&path).expect("the committed table");
+            let text = table_text(model);
+            assert_eq!(
+                gz::decompress(&committed).expect("gzip"),
+                text.as_bytes(),
+                "{}: the committed table is not what the generator writes",
+                path.display()
+            );
+            assert!(
+                gz::compress(text.as_bytes()) == committed,
+                "{}: the same table, compressed differently",
+                path.display()
+            );
         }
     }
 }

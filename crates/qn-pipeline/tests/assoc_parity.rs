@@ -77,8 +77,10 @@ fn load() -> (Golden, Vec<AssocStation>, Vec<AssocPick>, AssocGrid) {
             prob: p.Prob,
         })
         .collect();
-    let model =
-        LayeredModel::load_vel(dir.join("../../assets/velocity/taiwan_h14_1d.vel")).unwrap();
+    let model = LayeredModel::load_vel(
+        dir.join("../../assets/traveltime/regional/taiwan/taiwan_h14_1d.vel.gz"),
+    )
+    .unwrap();
     let grid = AssocGrid::new(&model, &stations, &AssocConfig::default(), None).unwrap();
     (g, stations, picks, grid)
 }

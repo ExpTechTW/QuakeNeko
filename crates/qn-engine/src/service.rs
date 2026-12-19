@@ -1046,8 +1046,9 @@ impl Actor {
     }
 }
 
+/// The travel-time catalogue extracted under the assets directory.
 fn velocity_dir(base: Option<&Path>) -> PathBuf {
-    crate::assets::assets_dir(base).join("velocity")
+    crate::assets::assets_dir(base).join(crate::assets::TRAVELTIME_DIR)
 }
 
 fn error_text(err: impl ToString) -> MessageView {

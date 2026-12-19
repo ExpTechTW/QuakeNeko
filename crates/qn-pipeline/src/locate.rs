@@ -1058,18 +1058,22 @@ mod tests {
         assert!(circle_radius(&model, Phase::P, f64::NAN, depth, elev, 0.0).is_nan());
     }
 
-    /// The IASP91 table bundled under `assets/velocity`.
+    /// The bundled IASP91 table (`assets/traveltime/global`).
     fn iasp91() -> qn_velocity::GlobalTravelTimes {
-        global_table(qn_velocity::GlobalModel::Iasp91)
+        global_table("iasp91")
     }
 
-    /// A global table bundled under `assets/velocity`.
-    fn global_table(model: qn_velocity::GlobalModel) -> qn_velocity::GlobalTravelTimes {
-        qn_velocity::load_global_travel_times(&velocity_dir(), model).unwrap()
+    /// The bundled global table `id` (`assets/traveltime/global`).
+    fn global_table(id: &str) -> qn_velocity::GlobalTravelTimes {
+        bundled(id).load_table(&velocity_dir()).unwrap()
+    }
+
+    fn bundled(id: &str) -> qn_velocity::BundledModel {
+        qn_velocity::BundledModel::get(id).expect("in the travel-time catalogue")
     }
 
     fn velocity_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
     }
 
     /// A source east of Hokkaido at `depth_km` and 24 stations
@@ -1358,7 +1362,7 @@ mod tests {
 
     /// TW-PS-H14's 1-D average, the desk's default model.
     fn taiwan_h14() -> LayeredModel {
-        qn_velocity::BundledModel::TaiwanH14_1D
+        bundled("taiwan_h14_1d")
             .load_layered(&velocity_dir())
             .unwrap()
     }
@@ -1366,8 +1370,7 @@ mod tests {
     /// Where the Taiwan models hold (TW-PS-H14's grid).
     fn taiwan_validity() -> Validity {
         ModelRegistry::new(velocity_dir())
-            .validity(&qn_velocity::BundledModel::TaiwanH14_1D.into())
-            .unwrap()
+            .validity(&bundled("taiwan_h14_1d").into())
             .expect("the Taiwan models have a box")
     }
 
@@ -1448,7 +1451,7 @@ mod tests {
     #[test]
     fn a_taiwan_network_keeps_the_chosen_model() {
         let chosen = taiwan_h14();
-        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let ak135 = global_table("ak135");
         let (truth, idx, event) = taiwan_net(&chosen, &chosen, &[]);
         let cfg = LocateConfig::default();
         let tw = taiwan_validity();
@@ -1474,7 +1477,7 @@ mod tests {
     #[test]
     fn without_a_validity_box_the_misfit_decides_far_away_too() {
         let chosen = taiwan_h14();
-        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let ak135 = global_table("ak135");
         let (truth, idx, event) = regional_net(&ak135, 40.0, (150.0, 700.0), |_| 0.0);
         let cfg = LocateConfig::default();
         let d = locate_chosen_or_global(&event, &idx, &chosen, None, &ak135, &cfg, None).unwrap();
@@ -1500,7 +1503,7 @@ mod tests {
     #[test]
     fn outside_the_chosen_models_validity_only_the_global_model_is_tried() {
         let chosen = taiwan_h14();
-        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let ak135 = global_table("ak135");
         let tw = taiwan_validity();
         let cfg = LocateConfig::default();
         // Hokkaido's stations: every one outside the box.
@@ -1563,7 +1566,7 @@ mod tests {
     #[test]
     fn a_taiwan_event_with_distant_stations() {
         let chosen = taiwan_h14();
-        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let ak135 = global_table("ak135");
         let far = [
             (26.08, 119.30),
             (24.48, 118.10),
@@ -1608,7 +1611,7 @@ mod tests {
     #[test]
     fn a_failed_locate_leaves_the_other() {
         let chosen = taiwan_h14();
-        let ak135 = global_table(qn_velocity::GlobalModel::Ak135);
+        let ak135 = global_table("ak135");
         let (_, idx, event) = taiwan_net(&chosen, &chosen, &[]);
         let cfg = LocateConfig::default();
         let tw = Some(taiwan_validity());

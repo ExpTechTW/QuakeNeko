@@ -21,6 +21,11 @@ use qn_pipeline::models::{ModelChoice, ModelRegistry};
 use qn_pipeline::quakeml::quakeml;
 use qn_velocity::BundledModel;
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 const T0: f64 = 1_800_000_000.0;
 
 fn quakes() -> [Quake; 2] {
@@ -43,7 +48,7 @@ fn quakes() -> [Quake; 2] {
 }
 
 fn registry() -> ModelRegistry {
-    ModelRegistry::new(assets().join("velocity"))
+    ModelRegistry::new(assets().join("traveltime"))
 }
 
 fn phasenet() -> PhaseNet {
@@ -61,7 +66,7 @@ fn autopick_associate_locate_two_quakes() {
     let qs = quakes();
     let traces = records(&m, &sts, &qs, T0, 120.0, 42);
     let model = registry()
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+        .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")))
         .unwrap();
     let out = process_window(
         &traces,
@@ -145,7 +150,7 @@ fn manual_picks_locate_exactly() {
         }
     }
     let reg = registry();
-    let choice = ModelChoice::new(BundledModel::TaiwanH14_1D);
+    let choice = ModelChoice::new(bundled("taiwan_h14_1d"));
     let o = reg
         .locate_event(&e, &idx, &choice, &LocateConfig::default())
         .unwrap();
@@ -160,7 +165,7 @@ fn manual_picks_locate_exactly() {
         .locate_event(
             &e,
             &idx,
-            &ModelChoice::new(BundledModel::Taiwan1D),
+            &ModelChoice::new(bundled("taiwan_1d")),
             &LocateConfig::default(),
         )
         .unwrap();
@@ -205,7 +210,7 @@ fn rescan_fills_missing_stations() {
         }
     }
     let model = registry()
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+        .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")))
         .unwrap();
     let cfg = RescanConfig::default();
     let r = locate_with_rescan(
@@ -270,7 +275,7 @@ fn exports_round_trip() {
     let q = quakes()[0];
     let traces = records(&m, &sts, &[q], T0, 120.0, 11);
     let model = registry()
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true))
+        .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")).with_terms(true))
         .unwrap();
     let out = process_window(
         &traces,

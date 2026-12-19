@@ -21,6 +21,11 @@ use qn_pipeline::stations::StationIndex;
 use qn_velocity::{BuildParams, BundledModel};
 use serde::Deserialize;
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 #[derive(Deserialize)]
 #[allow(non_snake_case)]
 struct GoPick {
@@ -125,8 +130,8 @@ fn config() -> WindowConfig {
 }
 
 fn h14_terms() -> ResolvedModel {
-    ModelRegistry::new(assets().join("velocity"))
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true))
+    ModelRegistry::new(assets().join("traveltime"))
+        .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")).with_terms(true))
         .unwrap()
 }
 
@@ -460,8 +465,8 @@ fn pipeline_off_grid_and_other_models() {
     );
     assert!(dh < 1.5 && dz < 1.5);
     assert!((ml(e).value - d.catalogue.ml.unwrap()).abs() < 0.2);
-    let model = ModelRegistry::new(assets().join("velocity"))
-        .resolve(&ModelChoice::new(BundledModel::Taiwan1D).with_terms(true))
+    let model = ModelRegistry::new(assets().join("traveltime"))
+        .resolve(&ModelChoice::new(bundled("taiwan_1d")).with_terms(true))
         .unwrap();
     let (d, out) = run(&model, ALIGN_S);
     let (ch, cz) = offsets(the_event(&out), &d.catalogue);
@@ -477,7 +482,7 @@ fn pipeline_off_grid_and_other_models() {
 fn pipeline_matches_gdms_eq_3d_with_terms() {
     let cache = std::env::temp_dir().join("qn-pipeline-tt3d-test");
     let reg = ModelRegistry::with_table_cache(
-        assets().join("velocity"),
+        assets().join("traveltime"),
         &cache,
         BuildParams::default(),
         8,
@@ -492,7 +497,7 @@ fn pipeline_matches_gdms_eq_3d_with_terms() {
     assert_eq!(reg.request_tables(&want), 23);
     // Immediately: nothing ready, the 1-D fallback answers.
     let early = reg
-        .resolve(&ModelChoice::new(BundledModel::TwPsH14_3D).with_terms(true))
+        .resolve(&ModelChoice::new(bundled("tw_ps_h14")).with_terms(true))
         .unwrap();
     let p = reg.table_progress();
     eprintln!(
@@ -504,7 +509,7 @@ fn pipeline_matches_gdms_eq_3d_with_terms() {
     let p = reg.table_progress();
     assert_eq!((p.ready, p.failed, p.pending), (23, 0, 0), "{p:?}");
     let model = reg
-        .resolve(&ModelChoice::new(BundledModel::TwPsH14_3D).with_terms(true))
+        .resolve(&ModelChoice::new(bundled("tw_ps_h14")).with_terms(true))
         .unwrap();
     assert_eq!(model.tables_ready(), 23);
     let (d, out) = run(&model, ALIGN_S);
@@ -587,7 +592,6 @@ fn phasenet_on_the_whole_hour_matches_gdms_eq() {
 fn the_desk_keeps_the_taiwan_model_for_the_m5() {
     use qn_locate::LocateConfig;
     use qn_pipeline::locate::{locate_chosen_or_global, locate_regional, locate_with_model};
-    use qn_velocity::GlobalModel;
 
     let d = doc();
     let (_, idx) = stations();
@@ -611,12 +615,10 @@ fn the_desk_keeps_the_taiwan_model_for_the_m5() {
         picks,
         ..Default::default()
     };
-    let registry = ModelRegistry::new(assets().join("velocity"));
-    let choice = ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true);
+    let registry = ModelRegistry::new(assets().join("traveltime"));
+    let choice = ModelChoice::new(bundled("taiwan_h14_1d")).with_terms(true);
     let chosen = registry.resolve(&choice).unwrap();
-    let global = registry
-        .resolve_global(&choice, GlobalModel::Ak135)
-        .unwrap();
+    let global = registry.resolve_global(&choice, bundled("ak135")).unwrap();
     let cfg = LocateConfig::default();
     let time = |f: &dyn Fn()| {
         let t = std::time::Instant::now();

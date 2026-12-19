@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use qn_core::{Epoch, Trace};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
-use qn_velocity::BundledModel;
+use qn_velocity::{BundledModel, Role};
 
 use crate::monitor::{
     CycleData, CycleJob, CycleKind, InFlight, MonitorJob, MonitorOutcome, ReplayPhase,
@@ -143,22 +143,26 @@ impl Actor {
         }
     }
 
-    /// The bundled TW-H14 1-D model: magnitudes, the location circles, and
-    /// association before any 3-D table is built.
+    /// The catalogue's default model ([`Role::Default`], TW-H14 1-D):
+    /// magnitudes, the location circles, and association before any 3-D
+    /// table is built.
     pub(super) fn resolve_1d(&self) -> qn_pipeline::Result<ResolvedModel> {
         self.registry
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+            .resolve(&ModelChoice::new(BundledModel::with_role(Role::Default)))
     }
 
-    /// The event panel's association model: TW-H14 1-D, or the 3-D tables
-    /// once some have been built (stations without one use the 1-D model).
+    /// The event panel's association model: TW-H14 1-D, or the 3-D model's
+    /// tables ([`Role::Tables`]) once some have been built (stations without
+    /// one use its 1-D fallback).
     pub(super) fn monitor_model(&self) -> Result<ResolvedModel, String> {
         let three_d = self
             .tables
             .as_ref()
             .filter(|registry| registry.table_progress().ready > 0);
         match three_d {
-            Some(registry) => registry.resolve(&ModelChoice::new(BundledModel::TwPsH14_3D)),
+            Some(registry) => {
+                registry.resolve(&ModelChoice::new(BundledModel::with_role(Role::Tables)))
+            }
             None => self.resolve_1d(),
         }
         .map_err(|err| err.to_string())

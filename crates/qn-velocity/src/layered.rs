@@ -218,11 +218,12 @@ impl LayeredModel {
         Self::from_parts(name, top, vp, vs)
     }
 
-    /// Reads a `.vel` file (see [`from_vel_str`](Self::from_vel_str)); the
-    /// model is named after the path, as gdms-eq does.
+    /// Reads a `.vel` file, plain or gzip (see
+    /// [`from_vel_str`](Self::from_vel_str)); the model is named after the
+    /// path, as gdms-eq does.
     pub fn load_vel(path: impl AsRef<Path>) -> Result<Self, VelocityError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| VelocityError::io(path, e))?;
+        let text = crate::gz::read_to_string(path)?;
         Self::from_vel_str(path.display().to_string(), &text)
     }
 
@@ -262,10 +263,11 @@ impl LayeredModel {
         Self::from_parts(name, top, vp, vs)
     }
 
-    /// Reads a Swarm crustal model file (see [`from_swarm_str`](Self::from_swarm_str)).
+    /// Reads a Swarm crustal model file, plain or gzip (see
+    /// [`from_swarm_str`](Self::from_swarm_str)).
     pub fn load_swarm(path: impl AsRef<Path>, vpvs: f64) -> Result<Self, VelocityError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| VelocityError::io(path, e))?;
+        let text = crate::gz::read_to_string(path)?;
         Self::from_swarm_str(path.display().to_string(), &text, vpvs)
     }
 

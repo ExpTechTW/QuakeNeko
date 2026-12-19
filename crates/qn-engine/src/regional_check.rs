@@ -27,7 +27,7 @@ use qn_pipeline::locate::{locate_chosen_or_global, locate_with_model};
 use qn_pipeline::models::{ModelChoice, ModelRegistry, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
-use qn_velocity::{BundledModel, GlobalModel};
+use qn_velocity::{BundledModel, Role, Scope};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::workspace::Workspace;
@@ -42,7 +42,7 @@ const USGS: Hypocenter = Hypocenter {
 };
 
 fn velocity_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
 }
 
 /// Every `*_acc.csv` in `dir` (sorted), read as the desk imports it.
@@ -123,7 +123,8 @@ fn report(
         event.picks.len(),
         h.time - USGS.time,
     );
-    let ak135 = crate::assets::global_travel_times(GlobalModel::Ak135).expect("AK135");
+    let ak135 = crate::assets::global_travel_times(BundledModel::with_role(Role::DeskGlobal))
+        .expect("AK135");
     let usgs_src = Source {
         lat: USGS.lat,
         lon: USGS.lon,
@@ -142,8 +143,8 @@ fn report(
     let xnear = cfg.x_near.max(dists.get(k).copied().unwrap_or(0.0));
     let mut xfar = cfg.x_far.max(xnear + 50.0);
     // The regional window: the desk's global locate (`locate_regional`).
-    let regional = GlobalModel::ALL
-        .iter()
+    let regional = BundledModel::all()
+        .filter(|m| m.scope() == Scope::Global)
         .any(|m| m.name() == origin.velocity_model);
     if regional && dists.first().is_some_and(|&d| d > cfg.x_far) {
         xfar = xfar.max(xnear * cfg.x_far / cfg.x_near);
@@ -280,7 +281,8 @@ fn hokkaido_20261218_raw_picks() {
     );
     let curves = raw.curves();
     let raw = raw.picks;
-    let iasp = crate::assets::global_travel_times(GlobalModel::Iasp91).expect("IASP91");
+    let iasp = crate::assets::global_travel_times(BundledModel::with_role(Role::Teleseism))
+        .expect("IASP91");
     let mut rows: Vec<(f64, &Station)> = index
         .stations()
         .iter()
@@ -384,7 +386,7 @@ fn hokkaido_20261218_through_the_desk() {
     // The workbench associates in the monitor's model (TW-H14 1-D before
     // any 3-D table is built).
     let monitor: ResolvedModel = registry
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+        .resolve(&ModelChoice::new(BundledModel::with_role(Role::Default)))
         .unwrap();
     let locate = AutoLocateConfig::default();
     let ctx = AutoContext {
@@ -429,10 +431,10 @@ fn hokkaido_20261218_through_the_desk() {
     // event's start; the solution the picks fit better is kept — or AK135
     // alone, the stations lying outside the Taiwan models' area.
     let start = ws.event(id).and_then(|e| e.start);
-    let choice = ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true);
+    let choice = ModelChoice::new(BundledModel::with_role(Role::Default)).with_terms(true);
     let chosen = registry.resolve(&choice).unwrap();
     let global = registry
-        .resolve_global(&choice, GlobalModel::Ak135)
+        .resolve_global(&choice, BundledModel::with_role(Role::DeskGlobal))
         .unwrap();
     // Before: the chosen model alone, HypoGo's window, the locator's own
     // starts (as the desk located without a global model).

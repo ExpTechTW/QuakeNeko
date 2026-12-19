@@ -1,0 +1,127 @@
+# The travel-time catalogue: every velocity model and travel-time table
+# QuakeNeko bundles (`qn_velocity::catalog`; README.md lists them with their
+# sources). One `[[model]]` per model:
+#
+#   id             stable key: settings, the page and saved choices use it
+#   name           display name; the locator reports it as an origin's
+#                  velocity model
+#   scope          global | regional | generic
+#   region         where it belongs: "global", "taiwan", ... ("generic"
+#                  for a model of no particular place)
+#   kind           the data format, which picks the loader:
+#                    layers  1-D flat layers (`format`: "vel" HYPO71-style
+#                            `top vp [vs]` lines, the default, or "swarm",
+#                            Swarm's `vp top` lines with Vs = Vp / `vpvs`)
+#                    table   first-arrival P and S times on a distance-depth
+#                            grid (`qn_velocity::GlobalTravelTimes`)
+#                    grid3d  a 3-D Vp/Vs grid (`TWH14`), located in through
+#                            per-station tables, with a 1-D `fallback`
+#   file           the data file, a path under this directory, gzip
+#   station_terms  optional: static station terms (`station,p,s[,loc]`),
+#                  gzip; a `station_terms_ssst.csv` beside it, when present,
+#                  adds source-specific terms
+#   fallback       the 1-D (layers) model a grid3d or table model uses where
+#                  it has no tables, and for association and magnitudes
+#   validity       required for regional models: the box the model holds
+#                  in (`lat`, `lon`: [min, max] degrees), how far beyond it
+#                  a station still belongs to its network (degrees) and how
+#                  far beyond it a source is within reach (km)
+#   roles          what the app uses it for, each role on one model:
+#                    default      the model a locate uses unless another is
+#                                 chosen; the monitor's 1-D model
+#                    tables       the 3-D model whose station tables are
+#                                 built in the background
+#                    desk_global  the global table the review desk locates
+#                                 in beside the chosen model
+#                    teleseism    the global table of the monitor's
+#                                 teleseismic sentinel
+#   source, licence, citation
+#
+# Adding a model: put its gzip file under this directory and add an entry;
+# a data format the catalogue does not read yet also needs a `kind` and its
+# loader in `qn_velocity::catalog`.
+
+# Global
+
+[[model]]
+id = "iasp91"
+name = "IASP91"
+scope = "global"
+region = "global"
+kind = "table"
+file = "global/iasp91.tt.gz"
+roles = ["teleseism"]
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from IASP91's published polynomials: exact rays through 0.5 km shells, first P and S to 100 degrees, sources 0-700 km"
+licence = "AGPL-3.0-only (the table, computed by QuakeNeko); the model is published in the citation"
+citation = "Kennett, B. L. N. & Engdahl, E. R. (1991). Traveltimes for global earthquake location and phase identification. Geophys. J. Int. 105, 429-465. doi:10.1111/j.1365-246X.1991.tb06724.x"
+
+[[model]]
+id = "ak135"
+name = "AK135"
+scope = "global"
+region = "global"
+kind = "table"
+file = "global/ak135.tt.gz"
+roles = ["desk_global"]
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from AK135's velocity-depth nodes (ObsPy 1.5.2 obspy/taup/data/ak135.tvel): exact rays through 0.5 km shells, first P and S to 100 degrees, sources 0-700 km"
+licence = "AGPL-3.0-only (the table, computed by QuakeNeko); node values as distributed with ObsPy (LGPL-3.0); the model is published in the citation"
+citation = "Kennett, B. L. N., Engdahl, E. R. & Buland, R. (1995). Constraints on seismic velocities in the Earth from traveltimes. Geophys. J. Int. 122, 108-124. doi:10.1111/j.1365-246X.1995.tb03540.x"
+
+# Regional: Taiwan (regional/taiwan/README.md). The box is TW-PS-H14's grid.
+
+[[model]]
+id = "taiwan_1d"
+name = "Taiwan 1-D"
+scope = "regional"
+region = "taiwan"
+kind = "layers"
+file = "regional/taiwan/taiwan_1d.vel.gz"
+station_terms = "regional/taiwan/station_terms.csv.gz"
+validity = { lat = [21.3, 26.1], lon = [119.0, 125.0], station_margin_deg = 1.0, source_reach_km = 900.0 }
+source = "gdms-eq resource/taiwan_1d.vel: the Taiwan crust (Moho 33 km) gdms-server builds its regional Green's-function store from"
+licence = "AGPL-3.0-only, as the rest of QuakeNeko"
+citation = "gdms-eq (ExpTech), resource/taiwan_1d.vel"
+
+[[model]]
+id = "taiwan_h14_1d"
+name = "Taiwan H14 1-D"
+scope = "regional"
+region = "taiwan"
+kind = "layers"
+file = "regional/taiwan/taiwan_h14_1d.vel.gz"
+station_terms = "regional/taiwan/station_terms.csv.gz"
+validity = { lat = [21.3, 26.1], lon = [119.0, 125.0], station_margin_deg = 1.0, source_reach_km = 900.0 }
+roles = ["default"]
+source = "gdms-eq resource/taiwan_h14_1d.vel: TW-PS-H14 averaged horizontally over 22.0-25.3 N, 120.1-121.9 E, layered by the harmonic mean of velocity"
+licence = "AGPL-3.0-only, as the rest of QuakeNeko; derived from TW-PS-H14 (IRIS EMC), cite the publication"
+citation = "Huang, H.-H., Wu, Y.-M., Song, X., Chang, C.-H., Lee, S.-J., Chang, T.-M. & Hsieh, H.-H. (2014). Joint Vp and Vs tomography of Taiwan: implications for subduction-collision orogeny. Earth Planet. Sci. Lett. 392, 177-191. doi:10.1016/j.epsl.2014.02.026"
+
+[[model]]
+id = "tw_ps_h14"
+name = "TW-PS-H14 3-D"
+scope = "regional"
+region = "taiwan"
+kind = "grid3d"
+file = "regional/taiwan/tw_ps_h14.bin.gz"
+station_terms = "regional/taiwan/station_terms.csv.gz"
+fallback = "taiwan_h14_1d"
+validity = { lat = [21.3, 26.1], lon = [119.0, 125.0], station_margin_deg = 1.0, source_reach_km = 900.0 }
+roles = ["tables"]
+source = "IRIS EMC TW-PS-H14.nc, converted to the TWH14 format by gdms-eq tools/export_h14.py (resource/tw_ps_h14.bin)"
+licence = "As distributed by IRIS EMC (Earth Model Collaboration); cite the publication"
+citation = "Huang, H.-H., Wu, Y.-M., Song, X., Chang, C.-H., Lee, S.-J., Chang, T.-M. & Hsieh, H.-H. (2014). Joint Vp and Vs tomography of Taiwan: implications for subduction-collision orogeny. Earth Planet. Sci. Lett. 392, 177-191. doi:10.1016/j.epsl.2014.02.026"
+
+# Generic
+
+[[model]]
+id = "swarm_default"
+name = "Swarm default"
+scope = "generic"
+region = "generic"
+kind = "layers"
+format = "swarm"
+vpvs = 1.73
+file = "generic/swarm_default.txt.gz"
+source = "USGS Swarm's HYPO71 crustal model (DefaultVelocityModel.txt), Vp/Vs 1.73 as Swarm's default ratio"
+licence = "Public domain (U.S. Geological Survey software)"
+citation = "USGS Swarm, DefaultVelocityModel.txt"

@@ -1,9 +1,11 @@
 //! Global 1-D first-arrival travel times for regional and distant sources,
-//! with bilinear interpolation in distance and source depth: the IASP91
-//! table (`assets/velocity/iasp91_tt.txt`) that the automatic monitor's
-//! teleseismic check uses, and the AK135 table
-//! (`assets/velocity/ak135_tt.txt`) the review desk locates in when its
-//! picks fit it better than the chosen model ([`GlobalModel`]).
+//! with bilinear interpolation in distance and source depth: the catalogue's
+//! [`Kind::Table`](crate::catalog::Kind::Table) models — the IASP91 table
+//! (`assets/traveltime/global/iasp91.tt.gz`) the automatic monitor's
+//! teleseismic check uses ([`Role::Teleseism`](crate::catalog::Role)), and
+//! the AK135 table (`assets/traveltime/global/ak135.tt.gz`) the review desk
+//! locates in when its picks fit it better than the chosen model
+//! ([`Role::DeskGlobal`](crate::catalog::Role)).
 //!
 //! The text format (written by `examples/iasp91_table.rs`): `#` comment
 //! lines, then `name <text>`, optionally `surface_velocity_kms <vp> <vs>`
@@ -29,39 +31,6 @@ use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use qn_core::{Phase, geo};
 
 use crate::error::VelocityError;
-
-/// The bundled global tables, in the velocity directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GlobalModel {
-    /// IASP91 (Kennett & Engdahl 1991): the automatic monitor's
-    /// teleseismic check.
-    Iasp91,
-    /// AK135 (Kennett, Engdahl & Buland 1995): the review desk's global
-    /// location.
-    Ak135,
-}
-
-impl GlobalModel {
-    /// Every bundled global table.
-    pub const ALL: [Self; 2] = [Self::Iasp91, Self::Ak135];
-
-    /// The table's `name`, which the locator reports as the origin's
-    /// velocity model.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Iasp91 => "IASP91",
-            Self::Ak135 => "AK135",
-        }
-    }
-
-    /// The table's file name in the velocity directory.
-    pub fn file_name(self) -> &'static str {
-        match self {
-            Self::Iasp91 => "iasp91_tt.txt",
-            Self::Ak135 => "ak135_tt.txt",
-        }
-    }
-}
 
 /// IASP91's upper-crust P velocity (0–20 km), km/s: a station's height
 /// above sea level adds its path through this layer
@@ -221,10 +190,10 @@ impl GlobalTravelTimes {
         })
     }
 
-    /// Reads the table file at `path`.
+    /// Reads the table file at `path`, plain or gzip.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, VelocityError> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| VelocityError::io(path, e))?;
+        let text = crate::gz::read_to_string(path)?;
         Self::parse(&text, &path.display().to_string())
     }
 
@@ -487,17 +456,8 @@ mod tests {
     }
 
     #[test]
-    fn global_models_name_their_files() {
-        assert_eq!(GlobalModel::Iasp91.name(), "IASP91");
-        assert_eq!(GlobalModel::Ak135.name(), "AK135");
-        assert_eq!(GlobalModel::Iasp91.file_name(), "iasp91_tt.txt");
-        assert_eq!(GlobalModel::Ak135.file_name(), "ak135_tt.txt");
-        assert_eq!(GlobalModel::ALL, [GlobalModel::Iasp91, GlobalModel::Ak135]);
-    }
-
-    #[test]
     fn load_reports_a_missing_file() {
-        let e = GlobalTravelTimes::load("/nonexistent/iasp91_tt.txt").unwrap_err();
+        let e = GlobalTravelTimes::load("/nonexistent/iasp91.tt.gz").unwrap_err();
         assert!(matches!(e, VelocityError::Io { .. }));
     }
 }

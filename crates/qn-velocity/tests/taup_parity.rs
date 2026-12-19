@@ -1,14 +1,19 @@
-//! The bundled global tables (`assets/velocity/iasp91_tt.txt`,
-//! `ak135_tt.txt`) against ObsPy TauP: the first P and S of TauP's IASP91
+//! The bundled global tables (`assets/traveltime/global/iasp91.tt.gz`,
+//! `ak135.tt.gz`) against ObsPy TauP: the first P and S of TauP's IASP91
 //! and AK135 at 2030 points, 0.5–95° and 0–600 km deep
 //! (`tests/fixtures/taup/`, see its README).
 
 use std::path::Path;
 
 use qn_core::Phase;
-use qn_velocity::{GlobalModel, GlobalTravelTimes, load_global_travel_times};
+use qn_velocity::{BundledModel, GlobalTravelTimes};
 
-const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/traveltime");
+
+/// The catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
 const CSV: &str = include_str!("fixtures/taup/taup_first_arrivals.csv");
 
 /// One fixture row: model name, depth km, distance degrees, TauP's P and
@@ -83,10 +88,10 @@ fn global_tables_match_taup() {
     let rows = rows();
     assert_eq!(rows.len(), 2030);
     for (model, bounds) in [
-        (GlobalModel::Iasp91, [(0.03, 0.5), (0.03, 0.7)]),
-        (GlobalModel::Ak135, [(0.03, 0.5), (0.03, 0.45)]),
+        (bundled("iasp91"), [(0.03, 0.5), (0.03, 0.7)]),
+        (bundled("ak135"), [(0.03, 0.5), (0.03, 0.45)]),
     ] {
-        let table = load_global_travel_times(Path::new(DIR), model).unwrap();
+        let table = model.load_table(Path::new(DIR)).unwrap();
         assert_eq!(table.name(), model.name());
         for (phase, (mean_max, max_max)) in [Phase::P, Phase::S].into_iter().zip(bounds) {
             let (mean, max, at, n) = errors(&table, &rows, phase);
@@ -113,8 +118,8 @@ fn global_tables_match_taup() {
 #[test]
 fn the_models_differ_as_taup_says() {
     let rows = rows();
-    let iasp = load_global_travel_times(Path::new(DIR), GlobalModel::Iasp91).unwrap();
-    let ak = load_global_travel_times(Path::new(DIR), GlobalModel::Ak135).unwrap();
+    let iasp = bundled("iasp91").load_table(Path::new(DIR)).unwrap();
+    let ak = bundled("ak135").load_table(Path::new(DIR)).unwrap();
     let mut checked = 0;
     for a in rows.iter().filter(|r| r.model == "AK135") {
         let Some(i) = rows

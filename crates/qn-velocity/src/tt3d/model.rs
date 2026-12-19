@@ -44,10 +44,11 @@ impl VelocityGrid {
         Ok(g)
     }
 
-    /// Reads a `TWH14` file (written by gdms-eq's `tools/export_h14.py`).
+    /// Reads a `TWH14` file (written by gdms-eq's `tools/export_h14.py`),
+    /// plain or gzip.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, VelocityError> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path).map_err(|e| VelocityError::io(path, e))?;
+        let bytes = crate::gz::read(path)?;
         Self::from_bytes(path, &bytes)
     }
 

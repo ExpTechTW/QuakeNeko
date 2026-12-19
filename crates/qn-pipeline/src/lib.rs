@@ -27,11 +27,12 @@
 //! use qn_pipeline::stations::{StationIndex, load_station_csv};
 //! use qn_pipeline::workflow::{AutoLocateConfig, associate_and_locate};
 //! use qn_picker::{PhaseNet, PhaseNetConfig};
-//! use qn_velocity::BundledModel;
+//! use qn_velocity::{BundledModel, Role};
 //! # fn traces() -> Vec<qn_core::Trace> { Vec::new() }
 //! let stations = StationIndex::new(load_station_csv("assets/stations/GDMSstations.csv", Some("TW"))?);
-//! let models = ModelRegistry::new("assets/velocity");
-//! let model = models.resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true))?;
+//! let models = ModelRegistry::new("assets/traveltime");
+//! let default = BundledModel::with_role(Role::Default);
+//! let model = models.resolve(&ModelChoice::new(default).with_terms(true))?;
 //! let picker = PhaseNet::from_path("assets/models/phasenet_ethz_100hz.onnx", PhaseNetConfig::default())?;
 //! let (t0, t1) = (1.79e9, 1.79e9 + 120.0);
 //! let instruments = group_traces(&traces(), Some((t0, t1)), &GroupConfig::default())?;

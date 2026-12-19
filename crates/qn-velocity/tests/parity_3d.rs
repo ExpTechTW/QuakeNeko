@@ -12,7 +12,7 @@ use qn_velocity::tt3d::{
 const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const H14: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/tw_ps_h14.bin"
+    "/../../assets/traveltime/regional/taiwan/tw_ps_h14.bin.gz"
 );
 
 fn csv(name: &str) -> Vec<Vec<String>> {

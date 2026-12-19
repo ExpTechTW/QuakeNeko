@@ -33,7 +33,7 @@ use qn_store::{
     WriteTx, diff_by_key, diff_maps, json_size, merge_by_key, merge_maps, read_meta, read_revision,
     read_section, redact_userinfo,
 };
-use qn_velocity::registry::BundledModel;
+use qn_velocity::{BundledModel, Role};
 use rusqlite::Connection;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1378,18 +1378,16 @@ pub struct LocateSettings {
 impl Default for LocateSettings {
     fn default() -> Self {
         LocateSettings {
-            model: "taiwan_h14_1d".into(),
+            model: BundledModel::with_role(Role::Default).id().into(),
             station_terms: true,
         }
     }
 }
 
-/// The bundled velocity model ids: the model file stems.
+/// The bundled velocity model ids a locate can use: the travel-time
+/// catalogue's, but the global tables ([`BundledModel::locatable`]).
 pub fn model_ids() -> Vec<&'static str> {
-    BundledModel::ALL
-        .iter()
-        .map(|m| m.file_name().split('.').next().unwrap_or_default())
-        .collect()
+    BundledModel::locatable().map(BundledModel::id).collect()
 }
 
 impl JsonDocument for LocateSettings {

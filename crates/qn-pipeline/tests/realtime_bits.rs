@@ -31,6 +31,11 @@ use qn_pipeline::stations::StationIndex;
 use qn_velocity::BundledModel;
 use serde::Deserialize;
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in s.bytes() {
@@ -46,7 +51,7 @@ struct Doc {
 }
 
 fn resolve(model: BundledModel, terms: bool) -> ResolvedModel {
-    ModelRegistry::new(assets().join("velocity"))
+    ModelRegistry::new(assets().join("traveltime"))
         .resolve(&ModelChoice::new(model).with_terms(terms))
         .unwrap()
 }
@@ -139,7 +144,7 @@ fn scene_gdms() -> String {
         PhaseNetConfig::default(),
     )
     .unwrap();
-    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let model = resolve(bundled("taiwan_h14_1d"), true);
     let cfg = MonitorConfig {
         magnitude: Some(magnitudes()),
         ..MonitorConfig::default()

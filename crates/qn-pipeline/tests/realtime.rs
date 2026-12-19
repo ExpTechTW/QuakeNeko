@@ -36,6 +36,11 @@ use qn_pipeline::stations::StationIndex;
 use qn_velocity::{BundledModel, GlobalTravelTimes};
 use serde::Deserialize;
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 #[derive(Deserialize)]
 struct Doc {
     window: [f64; 2],
@@ -69,7 +74,7 @@ fn phasenet() -> PhaseNet {
 }
 
 fn resolve(model: BundledModel, terms: bool) -> ResolvedModel {
-    ModelRegistry::new(assets().join("velocity"))
+    ModelRegistry::new(assets().join("traveltime"))
         .resolve(&ModelChoice::new(model).with_terms(terms))
         .unwrap()
 }
@@ -194,7 +199,7 @@ fn gdms_m5_replay_matches_the_batch_pipeline() {
     let tr = fixture_traces();
     let idx = gdms_index();
     let pn = phasenet();
-    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let model = resolve(bundled("taiwan_h14_1d"), true);
     let cfg = MonitorConfig {
         magnitude: Some(magnitudes()),
         ..MonitorConfig::default()
@@ -397,7 +402,7 @@ fn noise_makes_no_event() {
     let t0 = 1_800_000_000.0;
     let mut traces = records(&h14(), &sts, &[], t0, 330.0, 2024);
     add_glitches(&mut traces, 3, 3000.0, 99);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
     eprintln!("noise and glitches (14 stations, PhaseNet):");
     let steps = replay(
@@ -436,7 +441,7 @@ fn dense_glitches_finalize_no_more_than_the_batch_accepts() {
     let t0 = 1_800_000_000.0;
     let mut traces = records(&h14(), &sts, &[], t0, 330.0, 2024);
     add_glitches(&mut traces, 6, 3000.0, 99);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let pn = phasenet();
     let batch = process_window(
         &traces,
@@ -486,7 +491,7 @@ fn synthetic_quake_through_phasenet() {
         amp: 3000.0,
     };
     let traces = records(&m, &sts, &[q], t0, 420.0, 7);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
     eprintln!("synthetic quake (14 stations, PhaseNet):");
     let steps = replay(
@@ -534,7 +539,7 @@ fn geocentric_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 fn iasp91() -> GlobalTravelTimes {
-    GlobalTravelTimes::load(assets().join("velocity/iasp91_tt.txt")).unwrap()
+    GlobalTravelTimes::load(assets().join("traveltime/global/iasp91.tt.gz")).unwrap()
 }
 
 /// Seven distant stations (Japan, Korea, China, Russia: beyond the
@@ -591,7 +596,7 @@ fn teleseism_run(with_table: bool, local: bool) -> (Monitor, Vec<(f64, StepRepor
         .collect();
     let len = 780.0;
     let traces = records_at(&all, &arrivals, t0, len, 23);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
     if with_table {
         monitor.set_global_travel_times(Some(std::sync::Arc::new(table)));
@@ -724,7 +729,7 @@ fn streams_gaps_time_going_back_and_too_few_stations() {
     let (sts, idx) = network();
     let t0 = 1_800_000_000.0;
     let traces = records(&h14(), &sts, &[], t0, 240.0, 11);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let picker = phasenet();
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
     let cut = |a: f64, b: f64| -> Vec<Trace> {
@@ -803,7 +808,7 @@ fn phasenet_picks_do_not_depend_on_the_cycle() {
     let tr = fixture_traces();
     let idx = gdms_index();
     let pn = phasenet();
-    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let model = resolve(bundled("taiwan_h14_1d"), true);
     let run = |step_s: f64| {
         let mut monitor = Monitor::new(MonitorConfig {
             step_s,
@@ -853,7 +858,7 @@ fn phasenet_picks_nothing_near_a_cut_start_or_after_a_gap() {
     };
     let quakes = [quake(t0 + 100.0), quake(t0 + 200.0)];
     let traces = records(&m, &sts, &quakes, t0, 330.0, 31);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let pn = phasenet();
     let (hole0, hole1) = (t0 + 80.0, t0 + 106.0);
     let cut: Vec<Trace> = traces
@@ -895,7 +900,7 @@ fn phasenet_time_going_backwards_restarts_on_the_same_grid() {
     let tr = fixture_traces();
     let idx = gdms_index();
     let pn = phasenet();
-    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let model = resolve(bundled("taiwan_h14_1d"), true);
     let mut monitor = Monitor::new(MonitorConfig::default()).unwrap();
     let r = monitor
         .step(w0 + 120.0, &live(&tr, w0 + 120.0, 270.0), &idx, &pn, &model)
@@ -963,7 +968,7 @@ fn sparse_network_staggered_arrivals_and_quiet_cycles_keep_event_alive() {
         .iter()
         .map(|t| t.end_exclusive())
         .fold(f64::NEG_INFINITY, f64::max);
-    let model = resolve(BundledModel::TaiwanH14_1D, false);
+    let model = resolve(bundled("taiwan_h14_1d"), false);
     let pn = phasenet();
     let cfg = MonitorConfig {
         step_s: 30.0,
@@ -1050,7 +1055,7 @@ fn sparse_network_staggered_arrivals_and_quiet_cycles_keep_event_alive() {
 fn wave_passage_waits_for_online_stations_and_ignores_offline_ones() {
     let tr = fixture_traces();
     let idx = gdms_index();
-    let model = resolve(BundledModel::TaiwanH14_1D, true);
+    let model = resolve(bundled("taiwan_h14_1d"), true);
     let pn = phasenet();
     let (w0, w1) = window();
     let cfg = MonitorConfig {

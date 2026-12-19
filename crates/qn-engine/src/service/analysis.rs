@@ -19,7 +19,7 @@ use qn_pipeline::magnitude::{MagnitudeOutcome, compute_magnitudes_full};
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
-use qn_velocity::{BundledModel, GlobalModel};
+use qn_velocity::{BundledModel, Role};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
 use crate::event::{
@@ -607,11 +607,11 @@ impl Actor {
                 return;
             }
         };
-        // The global attempt (`DESK_GLOBAL_MODEL`): without its table the
-        // desk locates in the chosen model alone.
+        // The global attempt (the catalogue's desk global table, AK135):
+        // without its table the desk locates in the chosen model alone.
         let global = self
             .registry
-            .resolve_global(&choice, DESK_GLOBAL_MODEL)
+            .resolve_global(&choice, BundledModel::with_role(Role::DeskGlobal))
             .inspect_err(|err| log::warn!("global location off: {err}"))
             .ok()
             .map(Box::new);
@@ -1014,9 +1014,6 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
     }
 }
 
-/// The global table the desk tries beside the chosen model.
-const DESK_GLOBAL_MODEL: GlobalModel = GlobalModel::Ak135;
-
 /// What the desk says when it kept the global model's solution: that the
 /// event lies outside the chosen model's area, so the global model alone
 /// was tried (`event.global_model_outside`, with its misfit); the model and
@@ -1073,7 +1070,7 @@ fn as_u32(n: usize) -> u32 {
 
 fn model_choice(name: &str, station_terms: bool) -> Result<ModelChoice, MessageView> {
     let name = if name.trim().is_empty() {
-        "taiwan_h14_1d"
+        BundledModel::with_role(Role::Default).id()
     } else {
         name.trim()
     };
@@ -1111,7 +1108,11 @@ mod tests {
     fn model() -> ResolvedModel {
         let layered = LayeredModel::from_vel_str(
             "TW-H14",
-            include_str!("../../../../assets/velocity/taiwan_h14_1d.vel"),
+            &qn_velocity::gz::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../assets/traveltime/regional/taiwan/taiwan_h14_1d.vel.gz"
+            ))
+            .expect("the bundled H14 model"),
         )
         .expect("H14 model");
         ResolvedModel::layered_only(layered)

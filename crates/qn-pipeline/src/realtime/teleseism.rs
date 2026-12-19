@@ -1156,7 +1156,7 @@ mod tests {
     fn table() -> Arc<GlobalTravelTimes> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/velocity/iasp91_tt.txt"
+            "/../../assets/traveltime/global/iasp91.tt.gz"
         );
         Arc::new(GlobalTravelTimes::load(path).expect("bundled IASP91 table"))
     }
@@ -1690,8 +1690,9 @@ mod tests {
                 (p, time(&r[6]))
             })
             .collect();
-        let model = ModelRegistry::new(root.join("../../assets/velocity"))
-            .resolve(&ModelChoice::new(qn_velocity::BundledModel::TaiwanH14_1D))
+        let h14 = qn_velocity::BundledModel::get("taiwan_h14_1d").expect("bundled");
+        let model = ModelRegistry::new(root.join("../../assets/traveltime"))
+            .resolve(&ModelChoice::new(h14))
             .unwrap();
         let cfg = crate::realtime::MonitorConfig::default();
         let tcfg = TeleConfig::default();

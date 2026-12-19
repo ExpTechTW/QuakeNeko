@@ -55,7 +55,7 @@ pub fn stations_named(codes: &[&str]) -> Vec<Station> {
 }
 
 pub fn h14() -> LayeredModel {
-    LayeredModel::load_vel(assets().join("velocity/taiwan_h14_1d.vel"))
+    LayeredModel::load_vel(assets().join("traveltime/regional/taiwan/taiwan_h14_1d.vel.gz"))
         .unwrap()
         .with_name("Taiwan H14 1-D")
 }

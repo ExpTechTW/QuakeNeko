@@ -13,6 +13,11 @@ use qn_core::{Phase, Station};
 use qn_pipeline::models::{ModelChoice, ModelRegistry};
 use qn_velocity::{BuildParams, BundledModel, Domain};
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 fn params() -> BuildParams {
     BuildParams {
         domain: Domain {
@@ -48,12 +53,12 @@ fn builds_in_background_and_reuses_the_cache() {
         lon: 121.5,
         depth_km: 10.0,
     };
-    let choice = ModelChoice::new(BundledModel::TwPsH14_3D);
+    let choice = ModelChoice::new(bundled("tw_ps_h14"));
     {
-        let reg =
-            ModelRegistry::with_table_cache(assets().join("velocity"), &dir, params(), 2).unwrap();
+        let reg = ModelRegistry::with_table_cache(assets().join("traveltime"), &dir, params(), 2)
+            .unwrap();
         let fallback = reg
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+            .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")))
             .unwrap();
         assert_eq!(reg.request_tables(&[a.clone(), b.clone(), far.clone()]), 2);
         assert_eq!(
@@ -104,7 +109,7 @@ fn builds_in_background_and_reuses_the_cache() {
     }
     // A new registry loads the kept tables instead of building them.
     let reg =
-        ModelRegistry::with_table_cache(assets().join("velocity"), &dir, params(), 2).unwrap();
+        ModelRegistry::with_table_cache(assets().join("traveltime"), &dir, params(), 2).unwrap();
     let t0 = std::time::Instant::now();
     assert_eq!(reg.request_tables(std::slice::from_ref(&b)), 1);
     assert!(reg.wait_for_tables(Duration::from_secs(300)));

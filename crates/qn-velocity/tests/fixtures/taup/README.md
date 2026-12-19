@@ -15,6 +15,6 @@ repository root:
 <venv>/bin/python -I crates/qn-velocity/tests/fixtures/taup/make_taup.py
 ```
 
-The test compares `assets/velocity/iasp91_tt.txt` and `ak135_tt.txt`
+The test compares `assets/traveltime/global/iasp91.tt.gz` and `ak135.tt.gz`
 (written by `crates/qn-velocity/examples/iasp91_table.rs`) with it and pins
 the mean and largest errors per model and phase.

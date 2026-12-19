@@ -20,8 +20,12 @@ gdms-eq).
 mkdir -p /tmp/g/velmodel && cp go/velmodel_golden/main.go /tmp/g/ \
   && cp ../gdms-eq/internal/velmodel/velmodel.go /tmp/g/velmodel/ \
   && printf 'module golden\n\ngo 1.26\n' > /tmp/g/go.mod
+# The catalogue's files are gzip: decompress the models into one directory.
+mkdir -p /tmp/g/vel && T=<QuakeNeko>/assets/traveltime \
+  && gunzip -c $T/regional/taiwan/taiwan_1d.vel.gz > /tmp/g/vel/taiwan_1d.vel \
+  && gunzip -c $T/regional/taiwan/taiwan_h14_1d.vel.gz > /tmp/g/vel/taiwan_h14_1d.vel
 cd /tmp/g && GOARCH=amd64 go build -o gen . \
-  && ./gen <QuakeNeko>/assets/velocity <QuakeNeko>/crates/qn-velocity/tests/fixtures
+  && ./gen /tmp/g/vel <QuakeNeko>/crates/qn-velocity/tests/fixtures
 ```
 
 - `velmodel_golden.csv` — `Model.Travel(phase, dist, depth, elev)` for four
@@ -54,15 +58,17 @@ mkdir -p /tmp/t/tt3d && cp go/tt3d_golden/main.go /tmp/t/ \
   && cp go/tt3d_golden/export.go /tmp/t/tt3d/ \
   && for f in model frame march table io; do cp ../gdms-eq/internal/tt3d/$f.go /tmp/t/tt3d/; done \
   && printf 'module golden\n\ngo 1.26\n' > /tmp/t/go.mod
+gunzip -c <QuakeNeko>/assets/traveltime/regional/taiwan/tw_ps_h14.bin.gz > /tmp/t/tw_ps_h14.bin
 cd /tmp/t && GOARCH=amd64 go build -o gen . \
-  && ./gen <QuakeNeko>/assets/velocity/tw_ps_h14.bin <QuakeNeko>/crates/qn-velocity/tests/fixtures
+  && ./gen /tmp/t/tw_ps_h14.bin <QuakeNeko>/crates/qn-velocity/tests/fixtures
 ```
 
 - `march_golden.csv` — the raw `march` T field (f32) on a 13 × 11 × 9 grid
   with irregular levels and a layered slowness with a lateral gradient, from a
   source on a node and one off it (moved to its nearest node). Tolerance
   ≤ 1e-6 relative; bit-identical, and asserted so.
-- `h14_at_golden.csv` — `Model.At` of the bundled `tw_ps_h14.bin` at 109
+- `h14_at_golden.csv` — `Model.At` of the bundled `tw_ps_h14.bin` (now
+  `assets/traveltime/regional/taiwan/tw_ps_h14.bin.gz`) at 109
   points, inside and outside the box and above sea level. Tolerance ≤ 1e-12;
   bit-identical, and asserted so.
 - `sslb_small.tt3d` — station SSLB (23.7876, 120.9540, 0.45 km) built by Go's
@@ -82,5 +88,5 @@ cd /tmp/t && GOARCH=amd64 go build -o gen . \
 
 ObsPy 1.5.2 TauP's first P and S in IASP91 and AK135, against which
 `tests/taup_parity.rs` checks the global tables
-(`assets/velocity/iasp91_tt.txt`, `ak135_tt.txt`). Generator, command and
+(`assets/traveltime/global/iasp91.tt.gz`, `ak135.tt.gz`). Generator, command and
 grid: `taup/README.md`.

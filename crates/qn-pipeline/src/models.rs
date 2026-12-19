@@ -1,15 +1,19 @@
-//! The velocity-model registry: 1-D models by name, TW-PS-H14 3-D tables
-//! built in the background, and station terms, resolved into one
-//! [`TravelTimeModel`] for the locator.
+//! The velocity-model registry: the travel-time catalogue's models
+//! ([`qn_velocity::catalog`], `assets/traveltime`) by id, the 3-D model's
+//! tables built in the background, and station terms, resolved into one
+//! [`TravelTimeModel`] for the locator. How a model resolves follows its
+//! catalogue [`Kind`]: flat layers, a first-arrival table, or a 3-D grid's
+//! station tables over its 1-D fallback.
 //!
 //! 3-D tables take ~10 s per station to build (release build, default
 //! domain). [`ModelRegistry::request_tables`] queues stations and returns at
 //! once; a background thread loads each station's tables from the cache
 //! directory or builds them, a few stations at a time, and publishes them
 //! as they complete. [`ModelRegistry::resolve`] always answers immediately
-//! with what is ready: stations without tables use the 1-D fallback
-//! (TW-PS-H14's horizontal average) until theirs arrive, so a location made
-//! while tables build is a mixed 1-D/3-D one, and the next is better.
+//! with what is ready: stations without tables use the 1-D fallback (for
+//! TW-PS-H14, its horizontal average) until theirs arrive, so a location
+//! made while tables build is a mixed 1-D/3-D one, and the next is better.
+//! The tables are those of the catalogue's [`Role::Tables`] model.
 //! [`ModelRegistry::table_progress`] reports how far the builds are.
 //!
 //! The cache and its builder are a [`TableService`], which several
@@ -18,13 +22,15 @@
 //! it asked for.
 //!
 //! A regional model holds only where it describes the Earth: its
-//! [`Validity`] ([`ModelRegistry::validity`], carried by the resolved model
-//! as [`ResolvedModel::validity`]; the Taiwan models' is TW-PS-H14's grid).
-//! The global tables ([`qn_velocity::GlobalModel`]) hold everywhere and
-//! resolve on their own ([`ModelRegistry::resolve_global`]): the review
-//! desk locates in AK135 alone when an event's picks lie outside the chosen
-//! model's validity, and otherwise in both, keeping the one its picks fit
-//! better ([`crate::locate::locate_chosen_or_global`]).
+//! [`Validity`], the box its catalogue entry states
+//! ([`ModelRegistry::validity`], carried by the resolved model as
+//! [`ResolvedModel::validity`]; the Taiwan models' is TW-PS-H14's grid).
+//! The global tables hold everywhere and resolve on their own
+//! ([`ModelRegistry::resolve_global`]): the review desk locates in its
+//! global table ([`Role::DeskGlobal`], AK135) alone when an event's picks
+//! lie outside the chosen model's validity, and otherwise in both, keeping
+//! the one its picks fit better
+//! ([`crate::locate::locate_chosen_or_global`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -35,8 +41,9 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex, RwLock};
 use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use qn_core::{Phase, Station};
+use qn_velocity::catalog::ValidityBox;
 use qn_velocity::{
-    BuildParams, BundledModel, GlobalModel, GlobalTravelTimes, LayeredModel, Model3D, Station3D,
+    BuildParams, BundledModel, GlobalTravelTimes, Kind, LayeredModel, Model3D, Role, Station3D,
     StationTerms, TableCache, TableSet, WithStationTerms,
 };
 use serde::{Deserialize, Serialize};
@@ -45,11 +52,11 @@ use crate::error::{PipelineError, Result};
 use crate::stations::receiver_id;
 
 /// Which velocity model. Serialised as `{"Bundled": "<display name>"}` or
-/// `{"Custom": "<name>"}`.
+/// `{"Custom": "<name>"}` (a bundled model also reads back from its id).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "ModelIdRepr", into = "ModelIdRepr")]
 pub enum ModelId {
-    /// One of the models shipped in `assets/velocity`.
+    /// A model of the bundled travel-time catalogue (`assets/traveltime`).
     Bundled(BundledModel),
     /// A 1-D model registered under this name
     /// ([`ModelRegistry::register_layered`]).
@@ -103,8 +110,9 @@ impl From<BundledModel> for ModelId {
 pub struct ModelChoice {
     /// The model.
     pub model: ModelId,
-    /// Add the bundled static (and, when present, source-specific) station
-    /// terms to every travel time.
+    /// Add the model's static (and, when present, source-specific) station
+    /// terms to every travel time ([`ModelRegistry::station_terms`]; a
+    /// model without any resolves without).
     pub station_terms: bool,
 }
 
@@ -123,7 +131,7 @@ impl ModelChoice {
         self
     }
 
-    /// Whether this is the 3-D model.
+    /// Whether this is a 3-D model.
     pub fn is_3d(&self) -> bool {
         matches!(&self.model, ModelId::Bundled(b) if b.is_3d())
     }
@@ -146,8 +154,9 @@ pub const VALIDITY_SOURCE_REACH_KM: f64 = crate::assoc::TABLE_MAX_KM;
 /// far beyond it a source may lie. A model without one (a global table,
 /// Swarm's default model, a custom model) holds everywhere.
 ///
-/// Each regional model brings its own: the Taiwan models' is TW-PS-H14's
-/// grid ([`ModelRegistry::validity`]).
+/// Each regional model brings its own, in its catalogue entry
+/// ([`ModelRegistry::validity`]): the Taiwan models' is TW-PS-H14's grid
+/// ([`Validity::of_grid`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Validity {
     /// Southern edge, degrees.
@@ -165,6 +174,18 @@ pub struct Validity {
 }
 
 impl Validity {
+    /// A catalogue entry's box ([`qn_velocity::ModelEntry::validity`]).
+    pub fn of_box(v: &ValidityBox) -> Self {
+        Self {
+            lat_min: v.lat[0],
+            lat_max: v.lat[1],
+            lon_min: v.lon[0],
+            lon_max: v.lon[1],
+            station_margin_deg: v.station_margin_deg,
+            source_reach_km: v.source_reach_km,
+        }
+    }
+
     /// The box of `grid`'s latitude and longitude axes, with
     /// [`VALIDITY_STATION_MARGIN_DEG`] and [`VALIDITY_SOURCE_REACH_KM`].
     pub fn of_grid(grid: &qn_velocity::VelocityGrid) -> Self {
@@ -222,9 +243,10 @@ impl Validity {
 }
 
 impl Default for ModelChoice {
-    /// TW-PS-H14's 1-D average without terms.
+    /// The catalogue's default model ([`Role::Default`], TW-PS-H14's 1-D
+    /// average) without terms.
     fn default() -> Self {
-        Self::new(BundledModel::TaiwanH14_1D)
+        Self::new(BundledModel::with_role(Role::Default))
     }
 }
 
@@ -311,10 +333,10 @@ impl TravelTimeModel for ArcModel {
     }
 }
 
-/// A shared global table as a travel-time model.
-struct ArcGlobal(Arc<GlobalTravelTimes>);
+/// A shared first-arrival table as a travel-time model.
+struct ArcTable(Arc<GlobalTravelTimes>);
 
-impl TravelTimeModel for ArcGlobal {
+impl TravelTimeModel for ArcTable {
     fn name(&self) -> &str {
         TravelTimeModel::name(self.0.as_ref())
     }
@@ -323,9 +345,10 @@ impl TravelTimeModel for ArcGlobal {
     }
 }
 
-/// The model under the station terms.
+/// The model under the station terms, by the model's catalogue [`Kind`].
 enum Base {
     Layered(ArcModel),
+    Table(ArcTable),
     ThreeD(Model3D<ArcModel>),
 }
 
@@ -333,12 +356,14 @@ impl TravelTimeModel for Base {
     fn name(&self) -> &str {
         match self {
             Base::Layered(m) => m.name(),
+            Base::Table(m) => m.name(),
             Base::ThreeD(m) => m.name(),
         }
     }
     fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
         match self {
             Base::Layered(m) => m.travel_time(phase, src, rcv),
+            Base::Table(m) => m.travel_time(phase, src, rcv),
             Base::ThreeD(m) => m.travel_time(phase, src, rcv),
         }
     }
@@ -394,6 +419,8 @@ struct BuilderState {
 }
 
 struct TableBuilder {
+    /// The model the tables are of ([`Role::Tables`]).
+    model: BundledModel,
     cache: TableCache,
     params: BuildParams,
     batch: usize,
@@ -570,7 +597,8 @@ impl TableBuilder {
     }
 }
 
-/// A TW-PS-H14 table cache and its background builder, which any number of
+/// A table cache for the catalogue's 3-D model ([`Role::Tables`],
+/// TW-PS-H14) and its background builder, which any number of
 /// [`ModelRegistry`]s can share ([`ModelRegistry::with_tables`]). A
 /// station's tables are loaded or built once for all of them: a registry
 /// asking for a station that is already queued, building or built waits on
@@ -612,10 +640,11 @@ impl PartialEq for TableService {
 }
 
 impl TableService {
-    /// Keeps TW-PS-H14 tables (read from `velocity_dir`) in `cache_dir`,
-    /// building at most `batch` stations at a time in the background (each
-    /// holds ~0.3–0.5 GB while it builds). Errors when the 3-D model cannot
-    /// be read or `params` are unusable.
+    /// Keeps the 3-D model's tables (its grid read from the catalogue
+    /// directory `velocity_dir`) in `cache_dir`, building at most `batch`
+    /// stations at a time in the background (each holds ~0.3–0.5 GB while
+    /// it builds). Errors when the 3-D model cannot be read or `params` are
+    /// unusable.
     pub fn new(
         velocity_dir: &Path,
         cache_dir: impl Into<PathBuf>,
@@ -623,12 +652,14 @@ impl TableService {
         batch: usize,
     ) -> Result<Self> {
         params.validate()?;
-        let cache = qn_velocity::table_cache(velocity_dir, &cache_dir.into(), params)?;
+        let model = BundledModel::with_role(Role::Tables);
+        let cache = qn_velocity::table_cache(model, velocity_dir, &cache_dir.into(), params)?;
         Ok(Self::start(cache, batch))
     }
 
-    /// Builds through `cache` (any velocity grid), at most `batch` stations
-    /// at a time. Errors when the cache's parameters are unusable.
+    /// Builds the 3-D model's tables through `cache` (any velocity grid), at
+    /// most `batch` stations at a time. Errors when the cache's parameters
+    /// are unusable.
     pub fn with_cache(cache: TableCache, batch: usize) -> Result<Self> {
         cache.params().validate()?;
         Ok(Self::start(cache, batch))
@@ -637,13 +668,15 @@ impl TableService {
     fn start(cache: TableCache, batch: usize) -> Self {
         let batch = batch.max(1);
         let params = *cache.params();
+        let model = BundledModel::with_role(Role::Tables);
         let builder = TableBuilder {
+            model,
             cache: cache.with_workers(batch),
             params,
             batch,
             state: Mutex::default(),
             cv: Condvar::new(),
-            tables: RwLock::new(TableSet::new(BundledModel::TwPsH14_3D.name())),
+            tables: RwLock::new(TableSet::new(model.name())),
         };
         Self {
             owner: Arc::new(ServiceOwner {
@@ -654,6 +687,11 @@ impl TableService {
 
     fn builder(&self) -> &Arc<TableBuilder> {
         &self.owner.builder
+    }
+
+    /// The model the tables are of.
+    pub fn model(&self) -> BundledModel {
+        self.builder().model
     }
 
     /// The cache directory.
@@ -703,9 +741,11 @@ impl Drop for RegistryTables {
 pub struct ModelRegistry {
     velocity_dir: PathBuf,
     layered: Mutex<HashMap<ModelId, Arc<LayeredModel>>>,
-    terms: Mutex<Option<Arc<StationTerms>>>,
-    global: Mutex<HashMap<GlobalModel, Arc<GlobalTravelTimes>>>,
-    taiwan_validity: Mutex<Option<Validity>>,
+    /// Station terms by catalogue file.
+    terms: Mutex<HashMap<String, Arc<StationTerms>>>,
+    /// [`Self::set_station_terms`]'s, for every model.
+    terms_override: Mutex<Option<Arc<StationTerms>>>,
+    first_arrival: Mutex<HashMap<BundledModel, Arc<GlobalTravelTimes>>>,
     tables: Option<RegistryTables>,
 }
 
@@ -722,24 +762,26 @@ impl fmt::Debug for ModelRegistry {
 }
 
 impl ModelRegistry {
-    /// A registry reading the bundled models from `velocity_dir`
-    /// (`assets/velocity`), without 3-D tables (the 3-D model then resolves
-    /// to its 1-D fallback everywhere).
+    /// A registry reading the bundled models' files from the catalogue
+    /// directory `velocity_dir` (`assets/traveltime`, or the app's extracted
+    /// copy), without 3-D tables (a 3-D model then resolves to its 1-D
+    /// fallback everywhere).
     pub fn new(velocity_dir: impl Into<PathBuf>) -> Self {
         Self {
             velocity_dir: velocity_dir.into(),
             layered: Mutex::default(),
             terms: Mutex::default(),
-            global: Mutex::default(),
-            taiwan_validity: Mutex::default(),
+            terms_override: Mutex::default(),
+            first_arrival: Mutex::default(),
             tables: None,
         }
     }
 
-    /// A registry that also keeps TW-PS-H14 tables in `cache_dir`, building
-    /// at most `batch` stations at a time in the background (each holds
-    /// ~0.3–0.5 GB while it builds), through a [`TableService`] of its own.
-    /// Errors when the 3-D model cannot be read or `params` are unusable.
+    /// A registry that also keeps the 3-D model's tables in `cache_dir`,
+    /// building at most `batch` stations at a time in the background (each
+    /// holds ~0.3–0.5 GB while it builds), through a [`TableService`] of its
+    /// own. Errors when the 3-D model cannot be read or `params` are
+    /// unusable.
     pub fn with_table_cache(
         velocity_dir: impl Into<PathBuf>,
         cache_dir: impl Into<PathBuf>,
@@ -764,7 +806,7 @@ impl ModelRegistry {
         }
     }
 
-    /// The velocity directory.
+    /// The catalogue directory.
     pub fn velocity_dir(&self) -> &Path {
         &self.velocity_dir
     }
@@ -778,12 +820,10 @@ impl ModelRegistry {
         id
     }
 
-    /// Every model available: the bundled ones and those registered.
+    /// Every model a locate can use: the bundled ones (but the global
+    /// tables, [`BundledModel::locatable`]) and those registered.
     pub fn available(&self) -> Vec<ModelId> {
-        let mut v: Vec<ModelId> = BundledModel::ALL
-            .into_iter()
-            .map(ModelId::Bundled)
-            .collect();
+        let mut v: Vec<ModelId> = BundledModel::locatable().map(ModelId::Bundled).collect();
         let mut custom: Vec<ModelId> = self
             .layered
             .lock()
@@ -796,7 +836,7 @@ impl ModelRegistry {
         v
     }
 
-    /// The 1-D model of `id` (the 3-D model's fallback for TW-PS-H14),
+    /// The 1-D model of `id` (for a 3-D or table model, its fallback),
     /// loaded once and shared.
     pub fn layered(&self, id: &ModelId) -> Result<Arc<LayeredModel>> {
         let mut m = self.layered.lock();
@@ -815,57 +855,57 @@ impl ModelRegistry {
         }
     }
 
-    /// The bundled station terms, loaded once and shared.
-    pub fn station_terms(&self) -> Result<Arc<StationTerms>> {
-        let mut t = self.terms.lock();
-        if let Some(x) = t.as_ref() {
-            return Ok(x.clone());
+    /// The station terms `model` adds when they are on: those
+    /// [`Self::set_station_terms`] gave, else the model's own (its catalogue
+    /// entry's `station_terms`, loaded once per file and shared); `None` for
+    /// a model without any (Swarm's default, a global table, a custom
+    /// model).
+    pub fn station_terms(&self, model: &ModelId) -> Result<Option<Arc<StationTerms>>> {
+        if let Some(t) = self.terms_override.lock().as_ref() {
+            return Ok(Some(t.clone()));
         }
-        let x = Arc::new(qn_velocity::load_station_terms(&self.velocity_dir)?);
-        *t = Some(x.clone());
-        Ok(x)
+        let ModelId::Bundled(b) = model else {
+            return Ok(None);
+        };
+        let Some(file) = b.entry().station_terms.as_deref() else {
+            return Ok(None);
+        };
+        let mut cache = self.terms.lock();
+        if let Some(t) = cache.get(file) {
+            return Ok(Some(t.clone()));
+        }
+        let Some(t) = b.load_station_terms(&self.velocity_dir)? else {
+            return Ok(None);
+        };
+        let t = Arc::new(t);
+        cache.insert(file.to_owned(), t.clone());
+        Ok(Some(t))
     }
 
-    /// Uses `terms` instead of the bundled station terms.
+    /// Uses `terms` instead of the bundled station terms, for every model.
     pub fn set_station_terms(&self, terms: StationTerms) {
-        *self.terms.lock() = Some(Arc::new(terms));
+        *self.terms_override.lock() = Some(Arc::new(terms));
     }
 
-    /// The bundled global table of `model`
-    /// ([`qn_velocity::GlobalModel::file_name`]), loaded once and shared.
-    pub fn global(&self, model: GlobalModel) -> Result<Arc<GlobalTravelTimes>> {
-        let mut g = self.global.lock();
+    /// The first-arrival table of `model` (a catalogue [`Kind::Table`]
+    /// model, such as a global one), loaded once and shared.
+    pub fn table(&self, model: BundledModel) -> Result<Arc<GlobalTravelTimes>> {
+        let mut g = self.first_arrival.lock();
         if let Some(t) = g.get(&model) {
             return Ok(t.clone());
         }
-        let t = Arc::new(qn_velocity::load_global_travel_times(
-            &self.velocity_dir,
-            model,
-        )?);
+        let t = Arc::new(model.load_table(&self.velocity_dir)?);
         g.insert(model, t.clone());
         Ok(t)
     }
 
-    /// Where `model` holds, `None` for everywhere: the Taiwan models (Taiwan
-    /// 1-D, TW-PS-H14's 1-D average, TW-PS-H14 3-D) describe the crust of
-    /// TW-PS-H14's grid ([`Validity::of_grid`], read once); Swarm's default
-    /// model and custom models carry no box. Errors when the grid cannot be
-    /// read.
-    pub fn validity(&self, model: &ModelId) -> Result<Option<Validity>> {
+    /// Where `model` holds, `None` for everywhere: a bundled regional
+    /// model's catalogue box (the Taiwan models': TW-PS-H14's grid); global
+    /// tables, Swarm's default model and custom models carry none.
+    pub fn validity(&self, model: &ModelId) -> Option<Validity> {
         match model {
-            ModelId::Bundled(
-                BundledModel::Taiwan1D | BundledModel::TaiwanH14_1D | BundledModel::TwPsH14_3D,
-            ) => {
-                let mut v = self.taiwan_validity.lock();
-                if let Some(x) = *v {
-                    return Ok(Some(x));
-                }
-                let grid = BundledModel::TwPsH14_3D.load_grid(&self.velocity_dir)?;
-                let x = Validity::of_grid(&grid);
-                *v = Some(x);
-                Ok(Some(x))
-            }
-            ModelId::Bundled(BundledModel::SwarmDefault) | ModelId::Custom(_) => Ok(None),
+            ModelId::Bundled(b) => b.validity().map(Validity::of_box),
+            ModelId::Custom(_) => None,
         }
     }
 
@@ -875,53 +915,51 @@ impl ModelRegistry {
     pub fn resolve_global(
         &self,
         choice: &ModelChoice,
-        model: GlobalModel,
+        model: BundledModel,
     ) -> Result<ResolvedModel> {
         let layered = self.layered(&choice.model)?;
-        let global = self.global(model)?;
+        let global = self.table(model)?;
         Ok(ResolvedModel {
             choice: choice.clone(),
             layered,
             tables: None,
             terms: None,
-            model: Arc::new(ArcGlobal(global)),
+            model: Arc::new(ArcTable(global)),
             global: true,
             validity: None,
         })
     }
 
-    /// The model for `choice`, now. For the 3-D model, stations whose tables
-    /// are not ready (or were never requested) use the 1-D fallback. Its
-    /// [`ResolvedModel::validity`] is [`Self::validity`]'s; one that cannot
-    /// be read is logged and left out (the model then holds everywhere).
+    /// The model for `choice`, now, by its catalogue [`Kind`]: flat layers;
+    /// a first-arrival table; or a 3-D model's tables, where stations whose
+    /// tables are not ready (or were never requested) use the 1-D fallback.
+    /// Station terms are the model's own ([`Self::station_terms`]). Its
+    /// [`ResolvedModel::validity`] is [`Self::validity`]'s.
     pub fn resolve(&self, choice: &ModelChoice) -> Result<ResolvedModel> {
         let layered = self.layered(&choice.model)?;
         let terms = if choice.station_terms {
-            Some(self.station_terms()?)
+            self.station_terms(&choice.model)?
         } else {
             None
         };
-        let tables = if choice.is_3d() {
-            Some(self.tables_snapshot())
-        } else {
-            None
+        let kind = match &choice.model {
+            ModelId::Bundled(b) => b.kind(),
+            ModelId::Custom(_) => Kind::Layers,
         };
-        let base = match &tables {
-            Some(t) => Base::ThreeD(Model3D::new(
-                BundledModel::TwPsH14_3D.name(),
-                t.clone(),
-                ArcModel(layered.clone()),
-            )),
-            None => Base::Layered(ArcModel(layered.clone())),
+        let (base, tables) = match (kind, &choice.model) {
+            (Kind::Grid3d, ModelId::Bundled(b)) => {
+                let t = self.tables_of(*b);
+                let m = Model3D::new(b.name(), t.clone(), ArcModel(layered.clone()));
+                (Base::ThreeD(m), Some(t))
+            }
+            (Kind::Table, ModelId::Bundled(b)) => (Base::Table(ArcTable(self.table(*b)?)), None),
+            _ => (Base::Layered(ArcModel(layered.clone())), None),
         };
         let model: Arc<dyn TravelTimeModel> = match &terms {
             Some(t) => Arc::new(WithStationTerms::new(base, t.clone())),
             None => Arc::new(base),
         };
-        let validity = self.validity(&choice.model).unwrap_or_else(|err| {
-            log::warn!("{}: no validity box: {err}", choice.model);
-            None
-        });
+        let validity = self.validity(&choice.model);
         Ok(ResolvedModel {
             choice: choice.clone(),
             layered,
@@ -936,9 +974,15 @@ impl ModelRegistry {
     /// The 3-D tables ready now (empty without a table cache). With a
     /// shared [`TableService`], those built for any registry sharing it.
     pub fn tables_snapshot(&self) -> TableSet {
+        self.tables_of(BundledModel::with_role(Role::Tables))
+    }
+
+    /// The tables of the 3-D model `model` ready now: the table service's
+    /// when they are of `model`, else none.
+    fn tables_of(&self, model: BundledModel) -> TableSet {
         match &self.tables {
-            Some(t) => t.service.snapshot(),
-            None => TableSet::new(BundledModel::TwPsH14_3D.name()),
+            Some(t) if t.service.model() == model => t.service.snapshot(),
+            _ => TableSet::new(model.name()),
         }
     }
 
@@ -1034,14 +1078,16 @@ mod tests {
     use super::*;
 
     fn assets() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
+    }
+
+    fn bundled(id: &str) -> BundledModel {
+        BundledModel::get(id).expect("in the travel-time catalogue")
     }
 
     /// The Taiwan models' validity ([`ModelRegistry::validity`]).
     fn taiwan(r: &ModelRegistry) -> Validity {
-        r.validity(&BundledModel::TaiwanH14_1D.into())
-            .unwrap()
-            .expect("a box")
+        r.validity(&bundled("taiwan_h14_1d").into()).expect("a box")
     }
 
     #[test]
@@ -1059,6 +1105,9 @@ mod tests {
             assert!((got - want).abs() < 1e-6, "{v:?}");
         }
         assert_eq!(taiwan(&r), v, "read once, the same");
+        // The catalogue's box is the grid's, bit for bit.
+        let grid = bundled("tw_ps_h14").load_grid(&assets()).unwrap();
+        assert_eq!(Validity::of_grid(&grid), v);
         // A station counts within 1° of the box.
         assert!(v.holds_station(23.5, 121.0));
         assert!(v.holds_station(27.0, 126.0));
@@ -1111,34 +1160,34 @@ mod tests {
     fn only_the_taiwan_models_carry_a_validity() {
         let r = ModelRegistry::new(assets());
         let v = taiwan(&r);
-        for b in BundledModel::ALL {
-            let want = (b != BundledModel::SwarmDefault).then_some(v);
-            assert_eq!(r.validity(&b.into()).unwrap(), want, "{b:?}");
+        for b in BundledModel::locatable() {
+            let want = (b != bundled("swarm_default")).then_some(v);
+            assert_eq!(r.validity(&b.into()), want, "{b:?}");
             // Carried by the resolved model.
             assert_eq!(r.resolve(&ModelChoice::new(b)).unwrap().validity, want);
         }
-        assert_eq!(r.validity(&ModelId::Custom("mine".into())).unwrap(), None);
-        let choice = ModelChoice::new(BundledModel::TwPsH14_3D);
-        for model in GlobalModel::ALL {
-            assert_eq!(r.resolve_global(&choice, model).unwrap().validity, None);
+        for id in ["iasp91", "ak135"] {
+            assert_eq!(r.validity(&bundled(id).into()), None);
+        }
+        assert_eq!(r.validity(&ModelId::Custom("mine".into())), None);
+        let choice = ModelChoice::new(bundled("tw_ps_h14"));
+        for id in ["iasp91", "ak135"] {
+            let global = r.resolve_global(&choice, bundled(id)).unwrap();
+            assert_eq!(global.validity, None);
         }
         let flat = LayeredModel::new("flat", vec![qn_velocity::Layer::new(0.0, 6.0, 3.5)]);
         assert_eq!(ResolvedModel::layered_only(flat.unwrap()).validity, None);
-        // A registry without the 3-D grid cannot tell, and says so; its
-        // models then resolve without a box.
+        // The box is the catalogue's: known without reading a file.
         let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
-        assert!(empty.validity(&BundledModel::TaiwanH14_1D.into()).is_err());
-        assert_eq!(
-            empty.validity(&BundledModel::SwarmDefault.into()).unwrap(),
-            None
-        );
+        assert_eq!(empty.validity(&bundled("taiwan_h14_1d").into()), Some(v));
+        assert_eq!(empty.validity(&bundled("swarm_default").into()), None);
     }
 
     #[test]
     fn resolve_global_is_the_table_without_terms_or_tables() {
         let r = ModelRegistry::new(assets());
-        let choice = ModelChoice::new(BundledModel::TwPsH14_3D).with_terms(true);
-        for model in GlobalModel::ALL {
+        let choice = ModelChoice::new(bundled("tw_ps_h14")).with_terms(true);
+        for model in [bundled("iasp91"), bundled("ak135")] {
             let m = r.resolve_global(&choice, model).unwrap();
             assert!(m.global);
             assert_eq!(m.name(), model.name());
@@ -1147,18 +1196,20 @@ mod tests {
             assert_eq!(m.layered.name(), "Taiwan H14 1-D");
             assert_eq!(m.choice, choice);
             assert!(Arc::ptr_eq(
-                &r.global(model).unwrap(),
-                &r.global(model).unwrap()
+                &r.table(model).unwrap(),
+                &r.table(model).unwrap()
             ));
             assert!(format!("{m:?}").contains("global: true"));
         }
         assert!(!r.resolve(&choice).unwrap().global);
         // A registry without the tables says so.
         let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
-        assert!(empty.global(GlobalModel::Ak135).is_err());
+        assert!(empty.table(bundled("ak135")).is_err());
+        // Only a table model is a table.
+        assert!(r.table(bundled("taiwan_1d")).is_err());
         // The table's time, through the shared model.
-        let m = r.resolve_global(&choice, GlobalModel::Ak135).unwrap();
-        let table = r.global(GlobalModel::Ak135).unwrap();
+        let m = r.resolve_global(&choice, bundled("ak135")).unwrap();
+        let table = r.table(bundled("ak135")).unwrap();
         let src = Source {
             lat: 44.0,
             lon: 147.6,
@@ -1178,16 +1229,39 @@ mod tests {
     fn layered_models_terms_and_resolve() {
         let r = ModelRegistry::new(assets());
         assert_eq!(r.velocity_dir(), assets().as_path());
-        let a = r.layered(&BundledModel::Taiwan1D.into()).unwrap();
-        let b = r.layered(&BundledModel::Taiwan1D.into()).unwrap();
+        let a = r.layered(&bundled("taiwan_1d").into()).unwrap();
+        let b = r.layered(&bundled("taiwan_1d").into()).unwrap();
         assert!(Arc::ptr_eq(&a, &b), "loaded once");
         assert_eq!(a.name(), "Taiwan 1-D");
-        let fb = r.layered(&BundledModel::TwPsH14_3D.into()).unwrap();
+        let fb = r.layered(&bundled("tw_ps_h14").into()).unwrap();
         assert_eq!(fb.name(), "Taiwan H14 1-D");
         assert!(r.layered(&ModelId::Custom("nope".into())).is_err());
-        let terms = r.station_terms().unwrap();
+        assert!(r.layered(&bundled("ak135").into()).is_err(), "no 1-D model");
+        let terms = r
+            .station_terms(&bundled("taiwan_1d").into())
+            .unwrap()
+            .expect("the Taiwan models' terms");
         assert!(terms.len() > 50, "{}", terms.len());
-        assert!(Arc::ptr_eq(&terms, &r.station_terms().unwrap()));
+        // One file, loaded once, for every Taiwan model.
+        for id in ["taiwan_1d", "taiwan_h14_1d", "tw_ps_h14"] {
+            let again = r.station_terms(&bundled(id).into()).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&terms, &again), "{id}");
+        }
+        // Swarm's model and custom models have none.
+        assert!(
+            r.station_terms(&bundled("swarm_default").into())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            r.station_terms(&ModelId::Custom("x".into()))
+                .unwrap()
+                .is_none()
+        );
+        let swarm = ModelChoice::new(bundled("swarm_default")).with_terms(true);
+        let swarm = r.resolve(&swarm).unwrap();
+        assert_eq!(swarm.name(), "Swarm default");
+        assert!(swarm.terms.is_none());
 
         let src = Source {
             lat: 23.8,
@@ -1200,13 +1274,11 @@ mod tests {
             lon: 120.8134,
             elev_km: 2.417,
         };
-        let plain = r
-            .resolve(&ModelChoice::new(BundledModel::Taiwan1D))
-            .unwrap();
+        let plain = r.resolve(&ModelChoice::new(bundled("taiwan_1d"))).unwrap();
         assert_eq!(plain.name(), "Taiwan 1-D");
         assert!(plain.tables.is_none() && plain.terms.is_none());
         let with = r
-            .resolve(&ModelChoice::new(BundledModel::Taiwan1D).with_terms(true))
+            .resolve(&ModelChoice::new(bundled("taiwan_1d")).with_terms(true))
             .unwrap();
         assert_eq!(with.name(), "Taiwan 1-D + station terms");
         let t0 = plain.travel_time(Phase::P, &src, &rcv).unwrap().time;
@@ -1214,13 +1286,11 @@ mod tests {
         let term = terms.term("TW.ALS", Phase::P, src.lat, src.lon, src.depth_km);
         assert!((t1 - t0 - term).abs() < 1e-12 && term != 0.0);
         // 3-D without a cache: the 1-D fallback everywhere
-        let d3 = r
-            .resolve(&ModelChoice::new(BundledModel::TwPsH14_3D))
-            .unwrap();
+        let d3 = r.resolve(&ModelChoice::new(bundled("tw_ps_h14"))).unwrap();
         assert_eq!(d3.name(), "TW-PS-H14 3-D");
         assert_eq!(d3.tables_ready(), 0);
         let h14 = r
-            .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D))
+            .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")))
             .unwrap();
         assert_eq!(
             d3.travel_time(Phase::S, &src, &rcv),
@@ -1243,22 +1313,30 @@ mod tests {
         let id = r.register_layered("My model", m);
         assert_eq!(id.to_string(), "My model");
         assert!(r.available().contains(&id));
-        assert_eq!(r.available().len(), BundledModel::ALL.len() + 1);
+        assert_eq!(r.available().len(), BundledModel::locatable().count() + 1);
         let res = r.resolve(&ModelChoice::new(id.clone())).unwrap();
         assert_eq!(res.name(), "My model");
         assert!(!ModelChoice::new(id).is_3d());
-        assert!(ModelChoice::new(BundledModel::TwPsH14_3D).is_3d());
+        assert!(ModelChoice::new(bundled("tw_ps_h14")).is_3d());
         assert_eq!(
             ModelChoice::default().model,
-            ModelId::Bundled(BundledModel::TaiwanH14_1D)
+            ModelId::Bundled(bundled("taiwan_h14_1d"))
         );
         let lo =
             ResolvedModel::layered_only(LayeredModel::from_vel_str("lo", "0 6.0 3.5\n").unwrap());
         assert_eq!(lo.name(), "lo");
         let t = StationTerms::from_static_csv("station,p,s\nALS,1.0,2.0\n", "test").unwrap();
         r.set_station_terms(t);
-        assert_eq!(r.station_terms().unwrap().len(), 1);
-        let s = serde_json::to_string(&ModelChoice::new(BundledModel::Taiwan1D)).unwrap();
+        let mine = ModelId::Custom("My model".into());
+        for model in [
+            mine,
+            bundled("taiwan_1d").into(),
+            bundled("swarm_default").into(),
+        ] {
+            let terms = r.station_terms(&model).unwrap().expect("the given terms");
+            assert_eq!(terms.len(), 1);
+        }
+        let s = serde_json::to_string(&ModelChoice::new(bundled("taiwan_1d"))).unwrap();
         assert!(s.contains(r#"{"Bundled":"Taiwan 1-D"}"#), "{s}");
         assert!(serde_json::from_str::<ModelId>(r#"{"Bundled":"nope"}"#).is_err());
         assert_eq!(
@@ -1267,7 +1345,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<ModelChoice>(&s).unwrap(),
-            ModelChoice::new(BundledModel::Taiwan1D)
+            ModelChoice::new(bundled("taiwan_1d"))
         );
     }
 

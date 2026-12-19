@@ -52,6 +52,11 @@ use qn_pipeline::workflow::{
 use qn_velocity::BundledModel;
 use serde::Deserialize;
 
+/// The travel-time catalogue's model `id`.
+fn bundled(id: &str) -> BundledModel {
+    BundledModel::get(id).expect("in the travel-time catalogue")
+}
+
 // ------------------------------------------------------------------ bits
 
 fn b(v: f64) -> String {
@@ -679,8 +684,8 @@ fn scene_gdms(snap: &mut Snap) {
         })
         .collect();
     picks.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let model = ModelRegistry::new(assets().join("velocity"))
-        .resolve(&ModelChoice::new(BundledModel::TaiwanH14_1D).with_terms(true))
+    let model = ModelRegistry::new(assets().join("traveltime"))
+        .resolve(&ModelChoice::new(bundled("taiwan_h14_1d")).with_terms(true))
         .unwrap();
     let cfg = AutoLocateConfig::default();
     let lcfg = cfg.likelihood_config();

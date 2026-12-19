@@ -11,7 +11,7 @@ use qn_core::Phase;
 use qn_velocity::{Arrival, Layer, LayeredModel, SWARM_DEFAULT_VPVS};
 
 const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/velocity");
+const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/traveltime");
 
 fn models() -> Vec<(&'static str, LayeredModel)> {
     let lvz = LayeredModel::new(
@@ -42,16 +42,20 @@ fn models() -> Vec<(&'static str, LayeredModel)> {
     vec![
         (
             "taiwan_1d",
-            LayeredModel::load_vel(format!("{ASSETS}/taiwan_1d.vel")).unwrap(),
+            LayeredModel::load_vel(format!("{ASSETS}/regional/taiwan/taiwan_1d.vel.gz")).unwrap(),
         ),
         (
             "taiwan_h14_1d",
-            LayeredModel::load_vel(format!("{ASSETS}/taiwan_h14_1d.vel")).unwrap(),
+            LayeredModel::load_vel(format!("{ASSETS}/regional/taiwan/taiwan_h14_1d.vel.gz"))
+                .unwrap(),
         ),
         (
             "swarm_default",
-            LayeredModel::load_swarm(format!("{ASSETS}/swarm_default.txt"), SWARM_DEFAULT_VPVS)
-                .unwrap(),
+            LayeredModel::load_swarm(
+                format!("{ASSETS}/generic/swarm_default.txt.gz"),
+                SWARM_DEFAULT_VPVS,
+            )
+            .unwrap(),
         ),
         ("lvz", lvz),
         ("deep", deep),

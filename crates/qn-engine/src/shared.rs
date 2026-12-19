@@ -535,7 +535,7 @@ mod tests {
     }
 
     fn velocity() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
     }
 
     #[test]

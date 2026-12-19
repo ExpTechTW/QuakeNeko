@@ -11,8 +11,16 @@ qn-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+flate2.workspace = true
 rayon.workspace = true
 log.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+
+# The table generator's test regenerates the bundled IASP91 and AK135
+# tables and compares them with the committed files.
+[[example]]
+name = "iasp91_table"
+test = true

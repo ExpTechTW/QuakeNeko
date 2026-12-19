@@ -985,8 +985,10 @@ fn autopick_waits_for_stations_while_discovery_runs() {
 /// (`qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM`) and marked fixed.
 #[test]
 fn locate_outside_taiwan_uses_ak135() {
-    let table =
-        qn_engine::assets::global_travel_times(qn_velocity::GlobalModel::Ak135).expect("AK135");
+    let table = qn_engine::assets::global_travel_times(qn_velocity::BundledModel::with_role(
+        qn_velocity::Role::DeskGlobal,
+    ))
+    .expect("AK135");
     let (lat0, lon0, depth0, time0) = (44.0, 147.6, 40.0, 1_000.0);
     let mut text = String::new();
     let mut channels = Vec::new();

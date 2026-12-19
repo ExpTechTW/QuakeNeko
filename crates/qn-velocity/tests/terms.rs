@@ -11,7 +11,7 @@ use qn_velocity::{
 
 const TERMS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../assets/velocity/station_terms.csv"
+    "/../../assets/traveltime/regional/taiwan/station_terms.csv.gz"
 );
 
 fn bundled() -> StationTerms {

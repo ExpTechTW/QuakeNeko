@@ -1,129 +1,150 @@
-//! The models bundled with QuakeNeko (`assets/velocity/`), by name. Files
-//! are read from a directory the caller gives; nothing is hard-coded.
+//! The models of the bundled travel-time catalogue ([`Catalog::bundled`],
+//! `assets/traveltime`), as handles. What a model is — its name, file,
+//! format, fallback, station terms, validity and roles — comes from the
+//! manifest; the files are read from a directory the caller gives.
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::catalog::{Catalog, Kind, ModelEntry, Role, Scope, ValidityBox};
 use crate::error::VelocityError;
-use crate::layered::{LayeredModel, SWARM_DEFAULT_VPVS};
+use crate::global::GlobalTravelTimes;
+use crate::layered::LayeredModel;
 use crate::terms::StationTerms;
 use crate::tt3d::{BuildParams, TableCache, VelocityGrid};
 
-/// The static station terms file in the velocity directory.
-pub const STATION_TERMS_FILE: &str = "station_terms.csv";
-/// The optional source-specific station terms file.
-pub const SSST_FILE: &str = "station_terms_ssst.csv";
+/// A model of the bundled catalogue. Two handles are equal when they name
+/// the same model (its id).
+#[derive(Clone, Copy)]
+pub struct BundledModel(&'static ModelEntry);
 
-/// A bundled velocity model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BundledModel {
-    /// gdms-server's regional Taiwan crust (Moho 33 km).
-    Taiwan1D,
-    /// The horizontal average of TW-PS-H14 as layers.
-    TaiwanH14_1D,
-    /// Swarm's HYPO71 default crustal model, Vp/Vs 1.73.
-    SwarmDefault,
-    /// TW-PS-H14 per-station 3-D tables, with the H14 1-D model outside them.
-    TwPsH14_3D,
+impl PartialEq for BundledModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+
+impl Eq for BundledModel {}
+
+impl Hash for BundledModel {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.id.hash(state);
+    }
+}
+
+impl fmt::Debug for BundledModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BundledModel({:?})", self.0.id)
+    }
 }
 
 impl BundledModel {
-    /// Every bundled model.
-    pub const ALL: [BundledModel; 4] = [
-        Self::Taiwan1D,
-        Self::TaiwanH14_1D,
-        Self::SwarmDefault,
-        Self::TwPsH14_3D,
-    ];
+    /// Every bundled model, in manifest order.
+    pub fn all() -> impl Iterator<Item = Self> {
+        Catalog::bundled().models().iter().map(Self)
+    }
+
+    /// The models a locate can be asked for ([`Catalog::locatable`]): every
+    /// bundled model but the global tables.
+    pub fn locatable() -> impl Iterator<Item = Self> {
+        Catalog::bundled().locatable().map(Self)
+    }
+
+    /// The model with id `id`.
+    pub fn get(id: &str) -> Option<Self> {
+        Catalog::bundled().get(id).map(Self)
+    }
+
+    /// The model `s` names: its id or display name, in any case, trimmed.
+    pub fn from_name(s: &str) -> Option<Self> {
+        Catalog::bundled().find(s).map(Self)
+    }
+
+    /// The model with `role` (the bundled catalogue has every role).
+    pub fn with_role(role: Role) -> Self {
+        Self(
+            Catalog::bundled()
+                .with_role(role)
+                .expect("the bundled catalogue has every role"),
+        )
+    }
+
+    /// The stable id (settings, the page).
+    pub fn id(self) -> &'static str {
+        &self.0.id
+    }
 
     /// The display name.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Taiwan1D => "Taiwan 1-D",
-            Self::TaiwanH14_1D => "Taiwan H14 1-D",
-            Self::SwarmDefault => "Swarm default",
-            Self::TwPsH14_3D => "TW-PS-H14 3-D",
-        }
+        &self.0.name
     }
 
-    /// The model file in the velocity directory.
-    pub fn file_name(self) -> &'static str {
-        match self {
-            Self::Taiwan1D => "taiwan_1d.vel",
-            Self::TaiwanH14_1D => "taiwan_h14_1d.vel",
-            Self::SwarmDefault => "swarm_default.txt",
-            Self::TwPsH14_3D => "tw_ps_h14.bin",
-        }
+    /// The model's manifest entry.
+    pub fn entry(self) -> &'static ModelEntry {
+        self.0
     }
 
-    /// The model named `s` (its display name or file stem, any case).
-    pub fn from_name(s: &str) -> Option<Self> {
-        let s = s.trim();
-        Self::ALL.into_iter().find(|m| {
-            let stem = m.file_name().split('.').next().unwrap_or_default();
-            m.name().eq_ignore_ascii_case(s) || stem.eq_ignore_ascii_case(s)
-        })
+    /// The data format.
+    pub fn kind(self) -> Kind {
+        self.0.kind
     }
 
-    /// Whether this is the 3-D model.
+    /// Where it holds.
+    pub fn scope(self) -> Scope {
+        self.0.scope
+    }
+
+    /// Whether this is a 3-D model.
     pub fn is_3d(self) -> bool {
-        self == Self::TwPsH14_3D
+        self.0.is_3d()
     }
 
-    /// The 1-D model, named [`name`](Self::name). For the 3-D model, its 1-D
-    /// fallback, "Taiwan H14 1-D".
+    /// Where a regional model holds; `None` for the others.
+    pub fn validity(self) -> Option<&'static ValidityBox> {
+        self.0.validity.as_ref()
+    }
+
+    /// The 1-D model a 3-D (or table) model falls back on.
+    pub fn fallback(self) -> Option<Self> {
+        self.0.fallback.as_deref().and_then(Self::get)
+    }
+
+    /// The 1-D model, named [`name`](Self::name); for a model of another kind
+    /// its fallback's, named after the fallback ([`Catalog::layered`]).
     pub fn load_layered(self, velocity_dir: &Path) -> Result<LayeredModel, VelocityError> {
-        match self {
-            Self::SwarmDefault => Ok(LayeredModel::load_swarm(
-                velocity_dir.join(self.file_name()),
-                SWARM_DEFAULT_VPVS,
-            )?
-            .with_name(self.name())),
-            Self::TwPsH14_3D => Self::TaiwanH14_1D.load_layered(velocity_dir),
-            _ => {
-                Ok(LayeredModel::load_vel(velocity_dir.join(self.file_name()))?
-                    .with_name(self.name()))
-            }
-        }
+        Catalog::bundled().layered(self.0, velocity_dir)
     }
 
-    /// The 3-D velocity grid (only for [`TwPsH14_3D`](Self::TwPsH14_3D)).
+    /// The 3-D velocity grid (a [`Kind::Grid3d`] model only).
     pub fn load_grid(self, velocity_dir: &Path) -> Result<VelocityGrid, VelocityError> {
-        if !self.is_3d() {
-            return Err(VelocityError::InvalidModel(format!(
-                "{} is not a 3-D model",
-                self.name()
-            )));
-        }
-        VelocityGrid::load(velocity_dir.join(self.file_name()))
+        self.0.load_grid(velocity_dir)
+    }
+
+    /// The first-arrival table (a [`Kind::Table`] model only).
+    pub fn load_table(self, velocity_dir: &Path) -> Result<GlobalTravelTimes, VelocityError> {
+        self.0.load_table(velocity_dir)
+    }
+
+    /// The model's station terms; `None` when it has none
+    /// ([`ModelEntry::load_station_terms`]).
+    pub fn load_station_terms(
+        self,
+        velocity_dir: &Path,
+    ) -> Result<Option<StationTerms>, VelocityError> {
+        self.0.load_station_terms(velocity_dir)
     }
 }
 
-/// A table cache for TW-PS-H14 in `cache_dir`.
+/// A table cache in `cache_dir` for `model`'s 3-D grid, read from
+/// `velocity_dir`.
 pub fn table_cache(
+    model: BundledModel,
     velocity_dir: &Path,
     cache_dir: &Path,
     params: BuildParams,
 ) -> Result<TableCache, VelocityError> {
-    let grid = BundledModel::TwPsH14_3D.load_grid(velocity_dir)?;
+    let grid = model.load_grid(velocity_dir)?;
     Ok(TableCache::new(cache_dir, Arc::new(grid), params))
-}
-
-/// The bundled station terms: [`STATION_TERMS_FILE`], plus [`SSST_FILE`]
-/// when present.
-pub fn load_station_terms(velocity_dir: &Path) -> Result<StationTerms, VelocityError> {
-    let ssst = velocity_dir.join(SSST_FILE);
-    StationTerms::load(
-        velocity_dir.join(STATION_TERMS_FILE),
-        ssst.is_file().then_some(ssst.as_path()),
-    )
-}
-
-/// The bundled global travel-time table of `model`
-/// ([`crate::GlobalModel::file_name`]).
-pub fn load_global_travel_times(
-    velocity_dir: &Path,
-    model: crate::GlobalModel,
-) -> Result<crate::GlobalTravelTimes, VelocityError> {
-    crate::GlobalTravelTimes::load(velocity_dir.join(model.file_name()))
 }

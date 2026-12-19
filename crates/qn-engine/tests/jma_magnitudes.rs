@@ -76,7 +76,8 @@ fn hokkaido_m7_mj_from_jma_records() {
     };
     let (stations, traces) = read_folder(Path::new(&dir));
     println!("{} stations, {} traces", stations.len(), traces.len());
-    let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/velocity/iasp91_tt.txt");
+    let table =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime/global/iasp91.tt.gz");
     let model = Iasp91(GlobalTravelTimes::load(&table).expect("IASP91 table"));
     let hypo = Hypocenter {
         time: ORIGIN,
