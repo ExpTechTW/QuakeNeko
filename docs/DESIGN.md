@@ -774,10 +774,17 @@ unfolds it, and only the user folds it.
     time first, shift them all alike). The picks join the event directly as automatic picks pending review (not
     through the associator, whose tables reach 900 km; a manual pick of the phase at the
     station stays), the event is relocated (*4 定位*'s model last used, else the bundled
-    regional model of its origin, else the default; from its start, else its origin), then
-    the magnitudes are computed, with the note
-    `已加入 n 個全球測站（a°–b°），方位涵蓋 k/12；m 站讀到 P 波，已重新定位（model）`. Without any
-    onset nothing is relocated: the magnitudes alone, with `已加入 n 個全球測站…`. It is
+    regional model of its origin, else the default; from its start, else its origin). Once
+    located, the distant stations still without a P are picked once more round the new
+    origin's AK135 P (`far_repicking`, counted in stations), each first moved by the median
+    offset of the distant P picks in hand (by the stations' own common shift without three),
+    with the same picker and gates; a pick is added only where the station has no P, so none
+    is replaced or moved, and when one is read the event is located once more. There is
+    never a third pass. Then the magnitudes are computed, with the note
+    `已加入 n 個全球測站（a°–b°），方位涵蓋 k/12；m 站讀到 P 波，已重新定位（model）` (after a second
+    pass that read some: `m 站讀到 P 波，其中 j 站是依新震源再挑一次讀到的，已重新定位（model）`).
+    Without any onset nothing is relocated: the magnitudes alone, with
+    `已加入 n 個全球測站…`. It is
     refused, with the reason as its tooltip, without an origin, while a job runs, without
     an FDSN station service (a desk of imported files and no FDSN source) and once every
     station listed is in the scope; after a location in a global table *4 定位* offers it
@@ -916,8 +923,11 @@ every component of each instrument). Stages: `loading`, `model`, `picking` (read
    least 1000 km from the epicentre are picked round their AK135 P by the guided onset
    picker (`far_picking`, as 加入全球測站 picks them; their P may lie beyond the window, so
    those records load first), the picks join the event as automatic picks, it is
-   relocated and its magnitudes computed: `n 個遠方測站讀到 P 波，已重新定位（model）`. Without
-   any onset the message stays the auto-pick's.
+   relocated, the stations still without a P are picked once more round the new origin
+   (`far_repicking`, relocated once more when one reads a P, as 加入全球測站 does), and its
+   magnitudes computed: `n 個遠方測站讀到 P 波，已重新定位（model）` (after such a second pass
+   `…，其中 j 站是依新震源再挑一次讀到的，…`). Without any onset the message stays the
+   auto-pick's.
 
 Message: `3 個事件 · 41 筆已關聯 · 18 筆未關聯`.
 

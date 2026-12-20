@@ -34,7 +34,7 @@ use crate::sources::fdsn_endpoints_in_priority;
 
 use super::Actor;
 use super::analysis::ModelNames;
-use super::far_picks::FarCause;
+use super::far_picks::{FarCause, Pass};
 use super::history_fetch::{fetch_and_cache_fdsn_responses, merge_station_responses};
 use super::jobs::Job;
 use super::source_test::validate_http_base_url;
@@ -643,7 +643,7 @@ impl Actor {
             return;
         }
         self.session.note(note);
-        self.start_far_picks(targets, FarCause::Global { stations, missing });
+        self.start_far_picks(targets, FarCause::Global { stations, missing }, Pass::First);
     }
 
     /// Notes `candidates` as tried for the current origin: they gave
@@ -689,19 +689,29 @@ pub(super) fn added_note(stations: &[Candidate], missing: usize) -> MessageView 
 /// [`added_note`] once the added stations were picked and the event
 /// relocated (`far_picks`): `event.global_stations_relocated` (or
 /// `_missing`) with, besides, `picked`, the stations that read a P, and
-/// the models the location used (`model`, `far_model`; [`ModelNames`]).
+/// the models the last location used (`model`, `far_model`;
+/// [`ModelNames`]). When the second pass read `again` of those P (and the
+/// event was located once more), the key ends in `_again` and has
+/// `again`.
 pub(super) fn relocated_note(
     stations: &[Candidate],
     missing: usize,
     picked: usize,
+    again: usize,
     models: &ModelNames,
 ) -> MessageView {
-    let key = if missing > 0 {
-        "event.global_stations_relocated_missing"
-    } else {
-        "event.global_stations_relocated"
+    let key = match (missing > 0, again > 0) {
+        (true, false) => "event.global_stations_relocated_missing",
+        (false, false) => "event.global_stations_relocated",
+        (true, true) => "event.global_stations_relocated_missing_again",
+        (false, true) => "event.global_stations_relocated_again",
     };
-    models.onto(coverage_note(key, stations, missing).arg("picked", picked))
+    let note = coverage_note(key, stations, missing).arg("picked", picked);
+    models.onto(if again > 0 {
+        note.arg("again", again)
+    } else {
+        note
+    })
 }
 
 /// `key` with the count of `stations`, their distance range in whole

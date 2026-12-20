@@ -67,7 +67,8 @@ export function jobText(
   const countKey =
     progress.stage === "picking" ||
     progress.stage === "global_adding" ||
-    progress.stage === "far_picking"
+    progress.stage === "far_picking" ||
+    progress.stage === "far_repicking"
       ? "job.stations"
       : progress.stage === "loading"
         ? "job.channels"

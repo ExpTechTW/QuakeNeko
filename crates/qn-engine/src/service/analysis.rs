@@ -399,8 +399,12 @@ impl Actor {
         let spans = std::mem::take(&mut self.magnitude_spans);
         self.refresh_viewports(now);
         match self.far.take() {
-            Some(FarState::Waiting { targets, cause }) => {
-                self.start_far_pick_job(targets, cause, missing);
+            Some(FarState::Waiting {
+                targets,
+                cause,
+                pass,
+            }) => {
+                self.start_far_pick_job(targets, cause, pass, missing);
             }
             far => {
                 self.far = far;
@@ -731,7 +735,7 @@ impl Actor {
     }
 
     /// Whether some samples of `nslc` in `[t0, t1]` are held.
-    fn holds(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> bool {
+    pub(super) fn holds(&self, nslc: &Nslc, t0: Epoch, t1: Epoch, now: Epoch) -> bool {
         self.store
             .coverage(nslc, t0, t1, now)
             .iter()

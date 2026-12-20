@@ -143,6 +143,7 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
       global_query: true,
       global_adding: true,
       far_picking: true,
+      far_repicking: true,
     }),
   },
   {

@@ -36,6 +36,9 @@
 //! origin 165 km off and 19 s early (a network to its west alone), the
 //! onsets lay 5–27 s after their predicted times: 6 of 25 within the
 //! search and accept windows, 21 once shifted by their median, 13.5 s.
+//! Onsets already in hand give the shift directly ([`median_shift`]): the
+//! desk's second pass, round the origin those 21 located, takes it from
+//! them, and read 3 of the 4 left.
 //!
 //! No polarity is read: [`crate::first_motion`] reads the first lobe after
 //! a pick placed to a few hundredths of a second, and an AIC onset on a
@@ -212,10 +215,19 @@ pub enum GuidedMiss {
 /// [`GuidedConfig::min_shift_picks`] such onsets.
 pub fn common_shift(records: &[(&Trace, Epoch)], cfg: &GuidedConfig) -> Option<f64> {
     let wide = cfg.wide();
-    let mut offsets: Vec<f64> = records
+    let offsets: Vec<f64> = records
         .iter()
         .filter_map(|&(z, tp)| pick_guided(z, tp, &wide).ok().map(|p| p.time - tp))
         .collect();
+    median_shift(&offsets, cfg)
+}
+
+/// The common shift of onsets already in hand: the median of `offsets`
+/// (each onset less its predicted time), s, the non-finite ones left out.
+/// `None` with fewer than [`GuidedConfig::min_shift_picks`].
+/// [`common_shift`] is this over the onsets it reads.
+pub fn median_shift(offsets: &[f64], cfg: &GuidedConfig) -> Option<f64> {
+    let mut offsets: Vec<f64> = offsets.iter().copied().filter(|o| o.is_finite()).collect();
     if offsets.len() < cfg.min_shift_picks.max(1) {
         return None;
     }
@@ -540,5 +552,23 @@ mod tests {
             let pick = pick.as_ref().expect("a pick");
             assert!((pick.time - ONSET).abs() <= 0.3);
         }
+    }
+
+    /// Onsets in hand: the median of their offsets (the middle one, or the
+    /// mean of the middle two), non-finite offsets left out; fewer than
+    /// three give none.
+    #[test]
+    fn the_shift_of_onsets_in_hand_is_their_median_offset() {
+        let cfg = GuidedConfig::default();
+        assert_eq!(median_shift(&[4.0, -1.0, 2.5], &cfg), Some(2.5));
+        assert_eq!(median_shift(&[4.0, -1.0, 2.0, 30.0], &cfg), Some(3.0));
+        assert_eq!(median_shift(&[4.0, f64::NAN, 2.0, 1.0], &cfg), Some(2.0));
+        assert_eq!(median_shift(&[4.0, f64::INFINITY, 2.0], &cfg), None);
+        assert_eq!(median_shift(&[], &cfg), None);
+        let one = GuidedConfig {
+            min_shift_picks: 1,
+            ..cfg
+        };
+        assert_eq!(median_shift(&[-7.5], &one), Some(-7.5));
     }
 }

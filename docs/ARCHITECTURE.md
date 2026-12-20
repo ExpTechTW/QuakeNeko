@@ -134,7 +134,9 @@ These come from the user's review of the egui app. Each one needs a test.
 - **Auto-pick** runs PhaseNet (ETHZ), then associates. Nothing associated means no
   picks and 「此時段未偵測到地震」. Unreliable locations are flagged. On an event with an
   origin, stations at least 1000 km away get the guided AIC onset picker round their AK135
-  P (`qn_picker::guided`), as 加入全球測站's stations do, and the event is relocated.
+  P (`qn_picker::guided`), as 加入全球測站's stations do, and the event is relocated;
+  the stations still without a P are then picked once more round the new origin, and the
+  event relocated once more when one reads a P.
 - **Location:** 1-D and TW-PS-H14 3-D with background table builds and 1-D fallback.
 - **Helicorder** in the top pane with channel picker, time scroll, filter and whole-span
   archive fetch. A click moves the wave pane there and the wave window is drawn on it.

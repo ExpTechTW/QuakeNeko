@@ -33,7 +33,7 @@ pub mod trigger;
 
 pub use error::{PickerError, Result};
 pub use guided::{
-    GuidedConfig, GuidedMiss, GuidedPick, common_shift, pick_guided, pick_guided_set,
+    GuidedConfig, GuidedMiss, GuidedPick, common_shift, median_shift, pick_guided, pick_guided_set,
 };
 pub use input::ThreeComponent;
 pub use phasenet::{Curves, PhaseNet, PhaseNetConfig, PhaseNetOutput, RunStats, Stacking};

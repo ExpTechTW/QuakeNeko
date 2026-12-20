@@ -551,6 +551,7 @@ export type JobStage =
   | "global_query"
   | "global_adding"
   | "far_picking"
+  | "far_repicking"
 
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {

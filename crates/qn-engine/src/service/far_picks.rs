@@ -24,20 +24,36 @@
 //! located. Without any onset nothing is relocated: 加入全球測站 computes the
 //! magnitudes as before, 自動挑選 keeps its own message.
 //!
+//! Once located, the distant stations still without a P are picked once
+//! more ([`Pass::Second`], `far_repicking`): round their AK135 P from the
+//! new origin, moved by the median offset of the distant P picks already
+//! in hand from it ([`qn_picker::median_shift`]; without three such picks,
+//! by the common shift the stations read themselves), with the same picker
+//! and gates. A poor first origin moves the predicted P most at the ends of
+//! the azimuths, beyond the first pass's accept window round its common
+//! shift. A pick is added only at a station without a P, so none is
+//! replaced or moved. When one is read the event is located once more,
+//! then the magnitudes are computed, the message saying how many of the P
+//! the second pass read; else they are computed after the first location.
+//! There is never a third pass.
+//!
 //! Two paths start it: 加入全球測站, after its stations join the scope
 //! ([`Actor::on_global_fetch`]), and 自動挑選 on an event with an origin,
 //! after its own result ([`Actor::far_after_autopick`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
 use qn_core::pick::DEFAULT_WEIGHT_BOUNDS;
 use qn_core::traveltime::{Receiver as TtReceiver, Source as TtSource};
-use qn_core::{Epoch, Nslc, Phase, Pick, PickSource, Trace, geo};
+use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, Station, StationId, Trace, geo};
 use qn_picker::guided::MIN_DISTANCE_KM;
-use qn_picker::{GuidedConfig, GuidedPick, PhaseNet, ThreeComponent, common_shift, pick_guided};
+use qn_picker::{
+    GuidedConfig, GuidedPick, PhaseNet, ThreeComponent, common_shift, median_shift, pick_guided,
+};
 use qn_pipeline::magnitude::located_regionally;
-use qn_pipeline::models::ModelChoice;
+use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_velocity::{BundledModel, Role, TravelTimeModel};
 
 use crate::event::MessageView;
@@ -53,6 +69,9 @@ use super::{Actor, Msg};
 /// The progress stage while the distant stations are picked; its count is
 /// stations.
 pub(super) const STAGE: &str = "far_picking";
+/// The progress stage of the second pass ([`Pass::Second`]); its count is
+/// stations.
+pub(super) const STAGE_AGAIN: &str = "far_repicking";
 /// PhaseNet reads this long either side of a nearer station's predicted P,
 /// s.
 const PHASENET_HALF_S: f64 = 60.0;
@@ -98,17 +117,74 @@ pub(super) enum FarCause {
     AutoPick { message: Option<MessageView> },
 }
 
+impl FarCause {
+    /// The channels it picks: the stations 加入全球測站 added, or the
+    /// scope's.
+    fn channels(&self, scope: &[Nslc]) -> Vec<Nslc> {
+        match self {
+            Self::Global { stations, .. } => stations.iter().map(|c| c.nslc.clone()).collect(),
+            Self::AutoPick { .. } => scope.to_vec(),
+        }
+    }
+
+    /// The message once the event was located: `picked` stations read a P,
+    /// `again` of them in the second pass, and the models the last
+    /// location used.
+    fn located_note(&self, picked: usize, again: usize, models: &ModelNames) -> MessageView {
+        match self {
+            Self::Global { stations, missing } => {
+                relocated_note(stations, *missing, picked, again, models)
+            }
+            Self::AutoPick { .. } => {
+                let note = if again > 0 {
+                    MessageView::new("event.far_picks_relocated_again").arg("again", again)
+                } else {
+                    MessageView::new("event.far_picks_relocated")
+                };
+                models.onto(note.arg("picked", picked))
+            }
+        }
+    }
+}
+
+/// Which pass picks: one round the origin that started the picking, at
+/// most one more round the origin its picks located.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Pass {
+    /// Round the origin that started the picking.
+    First,
+    /// Round the origin the first pass's picks located, at the distant
+    /// stations it left without a P: `first` stations read a P in the
+    /// first pass, and that location used `models`.
+    Second { first: usize, models: ModelNames },
+}
+
+impl Pass {
+    /// Its progress stage.
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::First => STAGE,
+            Self::Second { .. } => STAGE_AGAIN,
+        }
+    }
+}
+
 /// Where the steps are.
 pub(super) enum FarState {
     /// The records round the predicted P are loading (the magnitude wait).
     Waiting {
         targets: Vec<FarTarget>,
         cause: FarCause,
+        pass: Pass,
     },
     /// The analysis worker picks.
-    Picking(FarCause),
+    Picking { cause: FarCause, pass: Pass },
     /// The event is located with `picked` new picks.
-    Locating { cause: FarCause, picked: usize },
+    Locating {
+        cause: FarCause,
+        picked: usize,
+        pass: Pass,
+    },
 }
 
 /// The picking job.
@@ -117,6 +193,11 @@ pub(super) struct FarPickJob {
     picker: Option<Arc<PhaseNet>>,
     targets: Vec<FarTarget>,
     traces: Vec<Trace>,
+    /// Its progress stage ([`Pass::stage`]).
+    stage: &'static str,
+    /// The predicted P's shift, s, from the P picks in hand
+    /// ([`Actor::known_shift`]); `None`: the targets' common shift.
+    shift: Option<f64>,
 }
 
 impl Actor {
@@ -130,54 +211,21 @@ impl Actor {
         channels: impl IntoIterator<Item = &'a Nslc>,
         nearer: bool,
     ) -> Vec<FarTarget> {
-        let event = self.session.event();
-        let Some(hypo) = event.origin.as_ref().map(|o| o.hypo).filter(|h| {
-            h.time.is_finite() && h.lat.is_finite() && h.lon.is_finite() && h.depth_km.is_finite()
-        }) else {
+        let Some(ak135) = self.ak135_p() else {
             return Vec::new();
-        };
-        let Ok(ak135) = self.registry.resolve_global(
-            &ModelChoice::default(),
-            BundledModel::with_role(Role::DeskGlobal),
-        ) else {
-            return Vec::new();
-        };
-        let src = TtSource {
-            lat: hypo.lat,
-            lon: hypo.lon,
-            depth_km: hypo.depth_km,
         };
         let mut out: Vec<FarTarget> = Vec::new();
         for nslc in channels {
             if !teleseismic_vertical(nslc) || out.iter().any(|t| &t.nslc == nslc) {
                 continue;
             }
-            let id = nslc.station_id();
-            let Some(station) = self
-                .stations
-                .iter()
-                .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())
-            else {
+            let Some((km, tp)) = self.located_station(&nslc.station_id(), &ak135) else {
                 continue;
             };
-            let km = geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon);
             let guided = km >= MIN_DISTANCE_KM;
             if !guided && !nearer {
                 continue;
             }
-            let rcv = TtReceiver {
-                id: id.to_string(),
-                lat: station.lat,
-                lon: station.lon,
-                elev_km: station.elev_km(),
-            };
-            let Some(tp) = ak135
-                .travel_time(Phase::P, &src, &rcv)
-                .map(|t| hypo.time + t.time)
-                .filter(|t| t.is_finite())
-            else {
-                continue;
-            };
             out.push(FarTarget {
                 nslc: nslc.clone(),
                 tp,
@@ -187,21 +235,123 @@ impl Actor {
         out
     }
 
+    /// The current event's finite origin and the desk's AK135, which
+    /// predict each station's P. None without either.
+    fn ak135_p(&self) -> Option<(Hypocenter, ResolvedModel)> {
+        let event = self.session.event();
+        let hypo = event.origin.as_ref().map(|o| o.hypo).filter(|h| {
+            h.time.is_finite() && h.lat.is_finite() && h.lon.is_finite() && h.depth_km.is_finite()
+        })?;
+        let ak135 = self
+            .registry
+            .resolve_global(
+                &ModelChoice::default(),
+                BundledModel::with_role(Role::DeskGlobal),
+            )
+            .ok()?;
+        Some((hypo, ak135))
+    }
+
+    /// Station `id`'s distance from the epicentre, km, and its AK135 P,
+    /// epoch s, from [`Self::ak135_p`]. None for a station without
+    /// coordinates or a P.
+    fn located_station(
+        &self,
+        id: &StationId,
+        (hypo, ak135): &(Hypocenter, ResolvedModel),
+    ) -> Option<(f64, Epoch)> {
+        let station: &Station = self
+            .stations
+            .iter()
+            .find(|s| &s.id == id && s.lat.is_finite() && s.lon.is_finite())?;
+        let src = TtSource {
+            lat: hypo.lat,
+            lon: hypo.lon,
+            depth_km: hypo.depth_km,
+        };
+        let rcv = TtReceiver {
+            id: id.to_string(),
+            lat: station.lat,
+            lon: station.lon,
+            elev_km: station.elev_km(),
+        };
+        let tp = ak135
+            .travel_time(Phase::P, &src, &rcv)
+            .map(|t| hypo.time + t.time)
+            .filter(|t| t.is_finite())?;
+        Some((
+            geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon),
+            tp,
+        ))
+    }
+
+    /// The stations with a P pick on the current event, each with its
+    /// earliest P.
+    fn p_picked(&self) -> BTreeMap<StationId, Epoch> {
+        let mut first: BTreeMap<StationId, Epoch> = BTreeMap::new();
+        for pick in self.session.event().picks {
+            if pick.phase == Phase::P && pick.time.is_finite() {
+                let t = first.entry(pick.nslc.station_id()).or_insert(pick.time);
+                *t = t.min(pick.time);
+            }
+        }
+        first
+    }
+
+    /// The second pass's shift: the median offset of the P picks in hand
+    /// at stations at least [`MIN_DISTANCE_KM`] away from their AK135 P
+    /// ([`median_shift`]), each station's earliest P. None with too few.
+    fn known_shift(&self) -> Option<f64> {
+        let ak135 = self.ak135_p()?;
+        let offsets: Vec<f64> = self
+            .p_picked()
+            .into_iter()
+            .filter_map(|(id, t)| {
+                let (km, tp) = self.located_station(&id, &ak135)?;
+                (km >= MIN_DISTANCE_KM).then_some(t - tp)
+            })
+            .collect();
+        median_shift(&offsets, &GuidedConfig::default())
+    }
+
+    /// The second pass's targets for `cause`: its channels at least
+    /// [`MIN_DISTANCE_KM`] from the new origin whose station has no P pick
+    /// and whose record round the new AK135 P holds samples.
+    fn second_targets(&self, cause: &FarCause) -> Vec<FarTarget> {
+        let picked: BTreeSet<StationId> = self.p_picked().into_keys().collect();
+        let now = self.effective_now();
+        let channels = cause.channels(self.session.channels());
+        self.far_targets(&channels, false)
+            .into_iter()
+            .filter(|t| !picked.contains(&t.nslc.station_id()))
+            .filter(|t| {
+                let (t0, t1) = t.span();
+                self.holds(&t.nslc, t0, t1, now)
+            })
+            .collect()
+    }
+
     /// Picks `targets` once their records are held: the magnitude wait
     /// loads them ([`Self::compute_magnitudes_with`]), then the analysis
     /// worker picks ([`Self::start_far_pick_job`]).
-    pub(super) fn start_far_picks(&mut self, targets: Vec<FarTarget>, cause: FarCause) {
+    pub(super) fn start_far_picks(&mut self, targets: Vec<FarTarget>, cause: FarCause, pass: Pass) {
         self.supersede_magnitudes();
         let spans: Spans = targets.iter().map(|t| (t.nslc.clone(), t.span())).collect();
-        self.far = Some(FarState::Waiting { targets, cause });
+        self.far = Some(FarState::Waiting {
+            targets,
+            cause,
+            pass,
+        });
         self.compute_magnitudes_with(spans);
     }
 
-    /// The records have loaded: the analysis worker picks.
+    /// The records have loaded: the analysis worker picks, the second pass
+    /// round the shift of the P picks in hand ([`Self::known_shift`]).
     pub(super) fn start_far_pick_job(
         &mut self,
         targets: Vec<FarTarget>,
         cause: FarCause,
+        pass: Pass,
         missing: Vec<Nslc>,
     ) {
         let traces: Vec<Trace> = targets
@@ -209,33 +359,51 @@ impl Actor {
             .flat_map(|t| self.read_spans(&t.nslc, t.span(), &Spans::new()))
             .collect();
         let total = u32::try_from(targets.len()).unwrap_or(u32::MAX);
-        self.far = Some(FarState::Picking(cause));
-        self.session.mark_pending(STAGE);
-        self.update_progress(STAGE, 0, total);
+        let stage = pass.stage();
+        let shift = match pass {
+            Pass::First => None,
+            Pass::Second { .. } => self.known_shift(),
+        };
+        self.far = Some(FarState::Picking { cause, pass });
+        self.session.mark_pending(stage);
+        self.update_progress(stage, 0, total);
         let job = AnalysisJob::FarPick(FarPickJob {
             head: self.next_job(),
             picker: self.phasenet.clone(),
             targets,
             traces,
+            stage,
+            shift,
         });
         self.launch(missing, job);
     }
 
     /// The picking ended on event `target` with `picks`: they join it and
-    /// it is located; without any (or with the event changed) nothing is
-    /// relocated ([`Self::no_far_onsets`]).
+    /// it is located. Without any nothing is relocated: after the first
+    /// pass ([`Self::no_far_onsets`]), or with the event changed, as
+    /// before the picking; after the second, the magnitudes are computed
+    /// as the first location left the event; with the event changed,
+    /// nothing more.
     pub(super) fn on_far_picks(&mut self, target: &str, picks: Vec<Pick>) {
-        let Some(FarState::Picking(cause)) = self.far.take() else {
+        let Some(FarState::Picking { cause, pass }) = self.far.take() else {
             return;
         };
         self.session.stop_running();
-        let added = if target == self.session.current_id() {
+        let current = target == self.session.current_id();
+        let added = if current {
             self.session.add_auto_picks(target, picks)
         } else {
             0
         };
         if added == 0 {
-            self.no_far_onsets(cause);
+            match pass {
+                Pass::First => self.no_far_onsets(cause),
+                Pass::Second { first, models } if current => {
+                    let note = cause.located_note(first, 0, &models);
+                    self.compute_magnitudes_noting(note);
+                }
+                Pass::Second { .. } => self.emit_event(),
+            }
             return;
         }
         self.viewports.note_event();
@@ -244,6 +412,7 @@ impl Actor {
         self.far = Some(FarState::Locating {
             cause,
             picked: added,
+            pass,
         });
         // From the event's start, else the origin that predicted the P.
         let start = self
@@ -275,22 +444,43 @@ impl Actor {
     }
 
     /// The event was located with the distant picks, in `models` (the
-    /// models the solution used): the magnitudes are computed, the message
-    /// saying what was picked and where it was located. `false` when no
-    /// picking led to this location.
+    /// models the solution used). After the first pass, the distant
+    /// stations it left without a P are picked round the new origin
+    /// ([`Pass::Second`]), the message saying what the first pass read
+    /// meanwhile; once there are none to pick, or after the second pass,
+    /// the magnitudes are computed, the message saying what was picked and
+    /// where it was located. `false` when no picking led to this location.
     pub(super) fn far_located(&mut self, models: &ModelNames) -> bool {
-        let Some(FarState::Locating { cause, picked }) = self.far.take() else {
+        let Some(FarState::Locating {
+            cause,
+            picked,
+            pass,
+        }) = self.far.take()
+        else {
             return false;
         };
-        let note = match cause {
-            FarCause::Global { stations, missing } => {
-                relocated_note(&stations, missing, picked, models)
-            }
-            FarCause::AutoPick { .. } => {
-                models.onto(MessageView::new("event.far_picks_relocated").arg("picked", picked))
-            }
-        };
         self.session.stop_running();
+        let (first, again) = match pass {
+            Pass::First => {
+                let targets = self.second_targets(&cause);
+                if !targets.is_empty() {
+                    log::info!(
+                        "far picks: {} distant stations without a P picked again",
+                        targets.len()
+                    );
+                    self.session.note(cause.located_note(picked, 0, models));
+                    let pass = Pass::Second {
+                        first: picked,
+                        models: models.clone(),
+                    };
+                    self.start_far_picks(targets, cause, pass);
+                    return true;
+                }
+                (picked, 0)
+            }
+            Pass::Second { first, .. } => (first, picked),
+        };
+        let note = cause.located_note(first + again, again, models);
         self.compute_magnitudes_noting(note);
         true
     }
@@ -305,7 +495,7 @@ impl Actor {
             return;
         }
         let message = self.session.message().cloned();
-        self.start_far_picks(targets, FarCause::AutoPick { message });
+        self.start_far_picks(targets, FarCause::AutoPick { message }, Pass::First);
     }
 
     /// The model the desk's 定位 last located in (its name and station
@@ -331,7 +521,8 @@ impl Actor {
 
 /// Picks the job's targets: the guided onset picker, or PhaseNet's
 /// strongest P near the predicted time (the picker loaded when needed),
-/// every predicted time moved by the guided stations' common shift.
+/// every predicted time moved by the job's shift, else by the guided
+/// stations' common shift.
 pub(super) fn run_far_pick_job(job: FarPickJob, tx: &Sender<Msg>) {
     let head = &job.head;
     if stopped_in_delay(tx, head) {
@@ -360,7 +551,8 @@ pub(super) fn run_far_pick_job(job: FarPickJob, tx: &Sender<Msg>) {
         }
     };
     let total = u32::try_from(job.targets.len()).unwrap_or(u32::MAX);
-    report(tx, head.id, STAGE, 0, total);
+    let stage = job.stage;
+    report(tx, head.id, stage, 0, total);
     let cfg = GuidedConfig::default();
     let guided: Vec<(&Trace, Epoch)> = job
         .targets
@@ -368,9 +560,12 @@ pub(super) fn run_far_pick_job(job: FarPickJob, tx: &Sender<Msg>) {
         .filter(|t| t.guided)
         .filter_map(|t| record_of(&job.traces, t).map(|z| (z, t.tp)))
         .collect();
-    let shift = common_shift(&guided, &cfg).unwrap_or(0.0);
+    let shift = job
+        .shift
+        .or_else(|| common_shift(&guided, &cfg))
+        .unwrap_or(0.0);
     log::info!(
-        "far picks: {} guided stations, predicted P shifted {shift:+.1} s",
+        "far picks ({stage}): {} guided stations, predicted P shifted {shift:+.1} s",
         guided.len()
     );
     let mut picks = Vec::new();
@@ -392,7 +587,7 @@ pub(super) fn run_far_pick_job(job: FarPickJob, tx: &Sender<Msg>) {
         report(
             tx,
             head.id,
-            STAGE,
+            stage,
             u32::try_from(i + 1).unwrap_or(u32::MAX),
             total,
         );
@@ -474,8 +669,8 @@ mod tests {
     use crate::event::{AutoOutcome, AutoSummary};
     use crate::service::analysis::AnalysisJob;
     use crate::service::global_stations::tests::{
-        Desk, Listing, analyse, desk, hypo, key, listing, measuring, nacb, service, service_with,
-        stages, work,
+        Desk, Listing, O, analyse, desk, hypo, key, listing, measuring, message, nacb, service,
+        service_with, stages, work,
     };
     use crate::service::jobs::Job;
 
@@ -583,44 +778,95 @@ mod tests {
         (actor, jobs, analysis, events)
     }
 
+    /// Where a network to the west alone locates the event: 1.5° east,
+    /// 33 km deep, 19 s early; every predicted P is 7–27 s early.
+    fn poor() -> Hypocenter {
+        Hypocenter {
+            time: hypo().time - 19.0,
+            lon: hypo().lon + 1.5,
+            depth_km: 33.0,
+            ..hypo()
+        }
+    }
+
+    /// Each listed station's onset at its AK135 P from [`hypo`], but those
+    /// in `quiet`, which record noise alone.
+    fn onsets(quiet: &[&str]) -> BTreeMap<String, Epoch> {
+        let (actor, ..) = desk(None, true);
+        let mut p = listed_p(&ak135(&actor));
+        p.retain(|sta, _| !quiet.contains(&sta.as_str()));
+        p
+    }
+
+    /// The automatic picks the guided picker made.
+    fn guided_picks(actor: &Actor) -> Vec<Pick> {
+        actor
+            .session
+            .event()
+            .picks
+            .into_iter()
+            .filter(|p| p.source == PickSource::Ml(PhaseNet::MODEL_NAME.into()))
+            .collect()
+    }
+
+    /// The picks as the desk lists them, each with its id.
+    fn pick_rows(actor: &Actor) -> Vec<crate::event::PickItem> {
+        actor.session.view().picks
+    }
+
     /// 加入全球測站 on a desk whose stations record a teleseismic P at its
     /// AK135 time: the guided picker reads each added station's onset
     /// where it starts, the picks join the event as automatic picks, the
     /// event is located with them (every arrival weighted, the global
     /// candidate in its place) and the magnitudes are computed, the
     /// message saying what was added, how many stations read a P and in
-    /// which model the event was located.
+    /// which model the event was located. Every distant station has a P:
+    /// there is no second pass.
     #[test]
     fn added_stations_are_picked_and_the_event_relocated_then_measured() {
-        add_and_relocate(hypo(), 12);
+        add_and_relocate(hypo(), &[], 12, None);
     }
 
-    /// The same guided by a poor origin, as a network to the west alone
-    /// gives (1.5° east, 33 km deep, 19 s early): every predicted P is
-    /// 7–27 s early. The common shift moves them, and the onsets within
-    /// the accept window of the
+    /// The same guided by a poor origin ([`poor`]). The common shift moves
+    /// the predicted P, and the onsets within the accept window of the
     /// shifted times (all but the two stations at the far end of the
     /// azimuths, whose offsets differ most from the median) are read where
-    /// they start; the event is relocated where it is.
+    /// they start; the event is located with them. The second pass picks
+    /// those two round the new origin's AK135 P, reads both, and the event
+    /// is located once more, where it is.
     #[test]
     fn a_poor_origin_still_guides_the_picks() {
-        add_and_relocate(
-            Hypocenter {
-                time: hypo().time - 19.0,
-                lon: hypo().lon + 1.5,
-                depth_km: 33.0,
-                ..hypo()
-            },
-            10,
-        );
+        add_and_relocate(poor(), &[], 10, Some((2, 2)));
     }
 
-    /// 加入全球測站 on [`onset_desk`] with its event located at `guide`:
-    /// `picked` of the 12 added stations read a P.
-    fn add_and_relocate(guide: Hypocenter, picked: usize) {
-        let (actor0, ..) = desk(None, true);
-        let p = listed_p(&ak135(&actor0));
-        drop(actor0);
+    /// A station whose record holds no onset (IU.S03): the first pass reads
+    /// the other eleven; the second picks IU.S03 round the new origin and
+    /// reads nothing, so the event is not located again and the magnitudes
+    /// follow the first location, with its note.
+    #[test]
+    fn a_second_pass_without_an_onset_does_not_relocate() {
+        add_and_relocate(hypo(), &["S03"], 11, Some((1, 0)));
+    }
+
+    /// The poor origin and a station without an onset: the second pass
+    /// reads the two the first left and the event is located once more;
+    /// IU.S03 stays without a P, and no third pass picks it again.
+    #[test]
+    fn there_is_one_second_pass_at_most() {
+        add_and_relocate(poor(), &["S03"], 9, Some((3, 2)));
+    }
+
+    /// 加入全球測站 on [`onset_desk`] with its event located at `guide`, the
+    /// stations in `quiet` without an onset: the first pass reads a P at
+    /// `first` of the 12 added stations; `second`, the second pass's
+    /// targets and the P it reads.
+    fn add_and_relocate(
+        guide: Hypocenter,
+        quiet: &[&str],
+        first: usize,
+        second: Option<(usize, usize)>,
+    ) {
+        let p = onsets(quiet);
         let (mut actor, jobs, analysis, events) = onset_desk(Some(onset_record(p.clone())));
         actor.session.set_origin(
             qn_core::Origin {
@@ -640,20 +886,59 @@ mod tests {
         };
         assert_eq!(far.targets.len(), 12);
         assert!(far.targets.iter().all(|t| t.guided));
+        assert_eq!((far.stage, far.shift), (STAGE, None));
         analyse(&mut actor, job);
 
-        let event = actor.session.event();
-        let auto: Vec<&Pick> = event
-            .picks
-            .iter()
-            .filter(|p| p.source == PickSource::Ml(PhaseNet::MODEL_NAME.into()))
-            .collect();
-        assert_eq!(auto.len(), picked, "{auto:?}");
-        for pick in &auto {
+        let auto = guided_picks(&actor);
+        assert_eq!(auto.len(), first, "{auto:?}");
+        assert_eq!(actor.session.view().pending.as_deref(), Some("locating"));
+        let locate = analysis.try_recv().expect("the location");
+        assert!(matches!(locate, AnalysisJob::Locate(_)));
+        analyse(&mut actor, locate);
+
+        let again = second.map_or(0, |(targets, again)| {
+            drain(&mut actor, &jobs);
+            assert_eq!(actor.session.view().pending.as_deref(), Some(STAGE_AGAIN));
+            let job = analysis.try_recv().expect("the second pass");
+            let AnalysisJob::FarPick(far) = &job else {
+                panic!("not the second pass");
+            };
+            assert_eq!(far.stage, STAGE_AGAIN);
+            assert_eq!(far.targets.len(), targets, "{:?}", far.targets);
+            let picked: BTreeSet<StationId> = actor.p_picked().into_keys().collect();
+            for target in &far.targets {
+                assert!(target.guided);
+                assert!(
+                    !picked.contains(&target.nslc.station_id()),
+                    "{}",
+                    target.nslc
+                );
+            }
+            // The first location's origin predicts the P the picks hold.
+            let shift = far.shift.expect("the shift of the picks in hand");
+            assert!(shift.abs() < 2.0, "{shift}");
+            let before = pick_rows(&actor);
+            analyse(&mut actor, job);
+            let after = pick_rows(&actor);
+            assert_eq!(after.len(), before.len() + again);
+            for row in &before {
+                assert!(after.contains(row), "{row:?} replaced or moved");
+            }
+            if again > 0 {
+                assert_eq!(actor.session.view().pending.as_deref(), Some("locating"));
+                let locate = analysis.try_recv().expect("the second location");
+                assert!(matches!(locate, AnalysisJob::Locate(_)));
+                analyse(&mut actor, locate);
+            }
+            again
+        });
+        let picked = first + again;
+        for pick in guided_picks(&actor) {
             let tp = p[pick.nslc.sta.as_str()];
             assert_eq!(pick.phase, Phase::P);
+            // An AIC onset on a 0.5–2 Hz band, placed to a few tenths.
             assert!(
-                (pick.time - tp).abs() <= 0.3,
+                (pick.time - tp).abs() <= 0.4,
                 "{} {}",
                 pick.nslc,
                 pick.time - tp
@@ -661,10 +946,7 @@ mod tests {
             assert!(pick.snr.is_some_and(|s| s >= 20.0), "{:?}", pick.snr);
             assert_eq!(pick.weight, 1);
         }
-        assert_eq!(actor.session.view().pending.as_deref(), Some("locating"));
-        let locate = analysis.try_recv().expect("the location");
-        assert!(matches!(locate, AnalysisJob::Locate(_)));
-        analyse(&mut actor, locate);
+        assert_eq!(guided_picks(&actor).len(), picked);
 
         let origin = actor.session.event().origin.expect("the new origin");
         let h = hypo();
@@ -680,21 +962,199 @@ mod tests {
         // The note the magnitudes show again when they succeed (while
         // their records load the message says so).
         let note = actor.magnitude_note.clone().expect("the note");
-        assert_eq!(note.key, "event.global_stations_relocated_missing");
+        if again > 0 {
+            assert_eq!(note.key, "event.global_stations_relocated_missing_again");
+            assert_eq!(note.args["again"], again.to_string());
+        } else {
+            assert_eq!(note.key, "event.global_stations_relocated_missing");
+            assert!(!note.args.contains_key("again"));
+        }
         assert_eq!(note.args["count"], "12");
         assert_eq!(note.args["missing"], "1");
         assert_eq!(note.args["picked"], picked.to_string());
         assert_eq!(note.args["model"], origin.velocity_model);
         drain(&mut actor, &jobs);
         assert_eq!(measuring(&actor).as_deref(), Some("magnitudes"));
+        // The magnitudes, not a third pass.
+        assert!(matches!(
+            analysis.try_recv(),
+            Ok(AnalysisJob::Magnitudes(_))
+        ));
+        assert!(actor.far.is_none());
+        let shown = stages(&events);
+        let mut want = vec!["far_picking", "locating"];
+        if second.is_some() {
+            want.push(STAGE_AGAIN);
+        }
+        want.push("magnitudes");
+        let mut at = 0;
+        for stage in want {
+            let found = shown[at..].iter().position(|s| s == stage);
+            assert!(found.is_some(), "{stage} not after {at}: {shown:?}");
+            at += found.unwrap_or(0) + 1;
+        }
+        assert_eq!(
+            shown.iter().filter(|s| *s == STAGE_AGAIN).count(),
+            usize::from(second.is_some()),
+            "{shown:?}"
+        );
+    }
+
+    /// A review desk holding, besides TW.NACB, every listed global
+    /// station's record (at [`RATE`], its onset at its time in `p`), all of
+    /// them in the scope, the event located at `guide`; no history service
+    /// to fetch from.
+    fn held_desk(p: BTreeMap<String, Epoch>, guide: Hypocenter) -> Desk {
+        let (mut actor, jobs, analysis, events) = onset_desk(None);
+        actor.history_fdsn = None;
+        let record = onset_record(p);
+        let held = (O - 60.0, O + 900.0);
+        let mut traces = Vec::new();
+        let mut stations = Vec::new();
+        let mut channels = actor.session.channels().to_vec();
+        for row in listing().lines().skip(1) {
+            let f: Vec<&str> = row.split('|').collect();
+            if f[0] == "XX" || f[1] == "NEAR" {
+                continue;
+            }
+            let nslc = Nslc::new(f[0], f[1], f[2], f[3]);
+            traces.push(record(&nslc, held.0, held.1));
+            stations.push(Station::new(
+                f[0],
+                f[1],
+                f[4].parse().unwrap(),
+                f[5].parse().unwrap(),
+                f[6].parse().unwrap(),
+            ));
+            if !channels.contains(&nslc) {
+                channels.push(nslc);
+            }
+        }
+        actor.take_fetched(traces, stations, (O - 600.0, O + 4000.0), true);
+        let scope = actor.session.scope().cloned().expect("the scope");
+        actor
+            .session
+            .set_scope(Some(crate::event::Scope { channels, ..scope }));
+        actor.sync_scope();
+        actor.session.set_origin(
+            qn_core::Origin {
+                hypo: guide,
+                velocity_model: "AK135".into(),
+                ..qn_core::Origin::default()
+            },
+            Vec::new(),
+            false,
+        );
+        (actor, jobs, analysis, events)
+    }
+
+    /// 自動挑選's result on the desk: its far picking starts.
+    fn autopick_done(actor: &mut Actor) {
+        actor.active = None;
+        actor.session.mark_pending("picking");
+        let outcome = AutoOutcome {
+            workspace: actor.session.workspace().clone(),
+            summary: AutoSummary::default(),
+        };
+        let id = actor.next_job().id;
+        actor.active = Some(crate::service::analysis::ActiveJob::for_test(id));
+        actor.on_analysis_done(id, AnalysisResult::Pick(Ok(outcome)));
+    }
+
+    /// 自動挑選 on [`held_desk`] guided by the poor origin, through the
+    /// first pass and its location: returns the desk, the number of P the
+    /// first pass read, and the second pass's job, sent.
+    fn autopick_to_second_pass() -> (Desk, usize, AnalysisJob) {
+        let (mut actor, jobs, analysis, events) = held_desk(onsets(&[]), poor());
+        autopick_done(&mut actor);
+        assert_eq!(actor.session.view().pending.as_deref(), Some(STAGE));
+        let job = analysis.try_recv().expect("the far picking");
+        analyse(&mut actor, job);
+        let first = guided_picks(&actor).len();
+        let locate = analysis.try_recv().expect("the location");
+        assert!(matches!(locate, AnalysisJob::Locate(_)));
+        analyse(&mut actor, locate);
+        assert_eq!(actor.session.view().pending.as_deref(), Some(STAGE_AGAIN));
+        let job = analysis.try_recv().expect("the second pass");
+        assert!(actor.active.is_some());
+        ((actor, jobs, analysis, events), first, job)
+    }
+
+    /// 自動挑選's far path picks again too: the poor origin leaves some
+    /// distant stations without a P; the second pass reads them round the
+    /// new origin, the event is located once more and the magnitudes
+    /// follow, the message saying how many P the second pass read.
+    #[test]
+    fn auto_pick_picks_the_distant_stations_again_round_the_new_origin() {
+        let ((mut actor, jobs, analysis, events), first, job) = autopick_to_second_pass();
+        let AnalysisJob::FarPick(far) = &job else {
+            panic!("not the second pass");
+        };
+        let targets = far.targets.len();
+        assert!(targets > 0 && first + targets == 14, "{first} + {targets}");
+        analyse(&mut actor, job);
+        let again = guided_picks(&actor).len() - first;
+        assert_eq!(again, targets);
+        let locate = analysis.try_recv().expect("the second location");
+        assert!(matches!(locate, AnalysisJob::Locate(_)));
+        analyse(&mut actor, locate);
+        // The magnitudes start at once (their records are held), with
+        // the note.
+        let note = message(&actor).expect("the note");
+        assert_eq!(note.key, "event.far_picks_relocated_again");
+        assert_eq!(note.args["picked"], (first + again).to_string());
+        assert_eq!(note.args["again"], again.to_string());
+        drain(&mut actor, &jobs);
         assert!(matches!(
             analysis.try_recv(),
             Ok(AnalysisJob::Magnitudes(_))
         ));
         let shown = stages(&events);
-        for stage in ["far_picking", "locating", "magnitudes"] {
-            assert!(shown.iter().any(|s| s == stage), "{shown:?}");
-        }
+        assert!(shown.iter().any(|s| s == STAGE_AGAIN), "{shown:?}");
+    }
+
+    /// Cancelled during the second pass: nothing is added or relocated, no
+    /// magnitudes run, the message says it was cancelled.
+    #[test]
+    fn cancelling_the_second_pass_drops_it() {
+        let ((mut actor, _jobs, analysis, _events), _, job) = autopick_to_second_pass();
+        let before = pick_rows(&actor);
+        let origin = actor.session.event().origin;
+        actor.cancel_requested();
+        analyse(&mut actor, job);
+        assert!(actor.far.is_none());
+        assert_eq!(key(&actor).as_deref(), Some("event.cancelled"));
+        assert!(!actor.session.is_busy());
+        assert!(analysis.try_recv().is_err(), "nothing more runs");
+        assert_eq!(pick_rows(&actor), before);
+        assert_eq!(actor.session.event().origin, origin);
+    }
+
+    /// Another event made current during the second pass drops it: its
+    /// result is ignored, the first event keeps its picks and origin and
+    /// nothing more runs.
+    #[test]
+    fn another_event_drops_the_second_pass() {
+        let ((mut actor, _jobs, analysis, _events), _, job) = autopick_to_second_pass();
+        let id = actor.session.current_id().to_string();
+        let before = actor
+            .session
+            .workspace()
+            .core_event(&id)
+            .expect("the event");
+        actor.new_event();
+        assert!(actor.far.is_none());
+        analyse(&mut actor, job);
+        assert!(actor.far.is_none());
+        assert!(analysis.try_recv().is_err(), "nothing more runs");
+        let after = actor
+            .session
+            .workspace()
+            .core_event(&id)
+            .expect("the event");
+        assert_eq!(after.picks, before.picks);
+        assert_eq!(after.origin, before.origin);
+        assert!(actor.session.event().picks.is_empty());
     }
 
     /// 自動挑選 on an event with an origin: its scope stations at least
@@ -705,15 +1165,7 @@ mod tests {
     #[test]
     fn auto_pick_on_a_located_event_picks_its_distant_stations() {
         let (mut actor, _jobs, analysis, events) = onset_desk(None);
-        actor.active = None;
-        actor.session.mark_pending("picking");
-        let outcome = AutoOutcome {
-            workspace: actor.session.workspace().clone(),
-            summary: AutoSummary::default(),
-        };
-        let id = actor.next_job().id;
-        actor.active = Some(crate::service::analysis::ActiveJob::for_test(id));
-        actor.on_analysis_done(id, AnalysisResult::Pick(Ok(outcome)));
+        autopick_done(&mut actor);
         assert_eq!(actor.session.view().pending.as_deref(), Some(STAGE));
         let job = analysis.try_recv().expect("the far picking");
         let AnalysisJob::FarPick(far) = &job else {

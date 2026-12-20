@@ -129,6 +129,7 @@ it("maps the pending job to its section", () => {
   expect(runningSection("loading")).toBe("picks")
   expect(runningSection("picking")).toBe("picks")
   expect(runningSection("far_picking")).toBe("picks")
+  expect(runningSection("far_repicking")).toBe("picks")
   expect(runningSection("locating")).toBe("locate")
   expect(runningSection("model")).toBeNull()
 })
@@ -1147,13 +1148,37 @@ describe("the note when the engine used another model", () => {
       "3 distant stations read a P; relocated in AK135"
     )
     expect(messagePlace(auto.key, "locate")).toBe("picks")
+    // A second pass round the new location read some of the P.
+    const again = note("event.global_stations_relocated_missing_again", {
+      ...added.args,
+      again: "4",
+    })
+    expect(messageText(again, tw, models)).toBe(
+      "已加入 25 個全球測站（26°–88°），方位涵蓋 12/12；5 站沒有資料；25 站讀到 P 波，其中 4 站是依新震源再挑一次讀到的，已重新定位（台灣 H14 1-D + 測站校正（1000 km 外用 AK135））"
+    )
+    expect(messagePlace(again.key, "picks")).toBe("magnitude")
+    const autoAgain = note("event.far_picks_relocated_again", {
+      picked: "7",
+      again: "2",
+      model: "AK135",
+    })
+    expect(messageText(autoAgain, en)).toBe(
+      "7 distant stations read a P, 2 of them on a second pass round the new location; relocated in AK135"
+    )
+    expect(messagePlace(autoAgain.key, "locate")).toBe("picks")
     for (const locale of ["zh-TW", "zh-CN", "en", "ja"] as const) {
       for (const message of [
         far,
         added,
         auto,
+        again,
+        autoAgain,
         note("event.global_stations_relocated", {
           ...added.args,
+          far_model: undefined as unknown as string,
+        }),
+        note("event.global_stations_relocated_again", {
+          ...again.args,
           far_model: undefined as unknown as string,
         }),
       ]) {
@@ -1167,6 +1192,9 @@ describe("the note when the engine used another model", () => {
         )
         expect(text, `${locale} ${message.key}`).not.toMatch(/[{}]/)
         expect(text).toContain(args.picked ?? args.far)
+        if (args.again !== undefined) {
+          expect(text).toContain(args.again)
+        }
       }
     }
   })

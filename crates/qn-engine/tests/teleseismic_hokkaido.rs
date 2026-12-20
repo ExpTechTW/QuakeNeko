@@ -22,11 +22,18 @@
 //! within ±5 s, none more within ±20 s; 7 with a P threshold of 0.3).
 //!
 //! A fourth checks the guided onset picker in the desk's place: the public
-//! stations within 1000 km (all west of the event) locate it alone, the 25
-//! global stations' P are read round that origin's AK135 P (shifted by
-//! their common shift) and the event is located again (on 2026-12-19:
-//! before 165 km from USGS, GAP 285°, 6 P; after 33 km, GAP 82°, 27 P with
-//! 21 global, depth held at 33 km both times).
+//! stations within 1000 km (all west of the event) locate it alone (or a
+//! poorer first origin is given), the global stations' P are read round
+//! that origin's AK135 P (shifted by their common shift) and the event is
+//! located again; the stations still without a P are read once more round
+//! the new origin's AK135 P and, when one reads a P, the event is located
+//! once more. On 2026-12-20 (25 of the 30 stations chosen had data; depth
+//! held at 33 km throughout): from the near stations' origin, 79 km from
+//! USGS, 24 read a P and the event moved to 26.0 km from USGS, GAP 37°;
+//! the second pass read IU.SLBS, 23.8 km, GAP 34°. From an origin 1.5°
+//! east, 120 km off and 19 s early, 21 read a P, 35.2 km, GAP 82°; the
+//! second pass read 3 of the 4 left at the east end of the azimuths
+//! (IU.COR, IU.POHA, IU.JOHN; not IU.SLBS), 27.8 km, GAP 37°.
 //!
 //! `#[ignore]`: it needs the network. Run with
 //! `cargo test -p qn-engine --test teleseismic_hokkaido -- --ignored --nocapture`.
@@ -756,21 +763,28 @@ const NEAR_RECORD_S: (f64, f64) = (-30.0, 240.0);
 /// 加入全球測站 on the event as the desk runs it, before and after: the
 /// public stations within 1000 km (PhaseNet over their three components,
 /// each station's P and S nearest the AK135 times from a start origin)
-/// locate it first, as a network to its west alone does; then the 25
-/// global stations' P, read by the guided onset picker round the AK135 P
-/// of that first origin, join, and the event is located again from it.
-/// Both locations go through `locate_desk` with the desk's models (the
-/// catalogue's default, the other regions' models whose validity holds
-/// the stations within 1000 km, AK135). Prints, for each, the distance
-/// from the USGS epicentre, depth, GAP, RMS, picks used and the model.
+/// locate it first, as a network to its west alone does (or a poorer
+/// first origin is given); then the global stations' P, read by the guided
+/// onset picker round the AK135 P of that first origin, join, and the
+/// event is located again from it. The second pass follows: the global
+/// stations still without a P are read round the new origin's AK135 P,
+/// moved by the median offset of the distant P in hand from it, and the
+/// event is located once more when one reads a P. Every location goes
+/// through `locate_desk` with the desk's models (the catalogue's default,
+/// the other regions' models whose validity holds the stations within
+/// 1000 km, AK135). Prints, for each, the distance from the USGS
+/// epicentre, depth, GAP, RMS, picks used and the model, and what the
+/// second pass read.
 #[test]
 #[ignore = "needs the network: EarthScope FDSN station and dataselect"]
 fn hokkaido_m7_relocates_with_the_global_stations() {
     use qn_core::pick::DEFAULT_WEIGHT_BOUNDS;
     use qn_core::{Pick, PickSource, Station, Trace};
     use qn_locate::LocateConfig;
+    use qn_picker::guided::MIN_DISTANCE_KM;
     use qn_picker::{
-        GuidedConfig, GuidedPick, PhaseNet, PhaseNetConfig, pick_guided, pick_guided_set,
+        GuidedConfig, GuidedPick, PhaseNet, PhaseNetConfig, common_shift, median_shift,
+        pick_guided, pick_guided_set,
     };
     use qn_pipeline::autopick::{AutoPickConfig, auto_pick};
     use qn_pipeline::grouping::{GroupConfig, group_traces};
@@ -957,15 +971,40 @@ fn hokkaido_m7_relocates_with_the_global_stations() {
         );
     };
 
-    for (label, from) in [("from the start", Some(start)), ("without a start", None)] {
+    // A poorer first origin than the near stations give: 1.5° east, 33 km
+    // deep, 19 s early.
+    let poor = Hypocenter {
+        time: USGS.time - 19.0,
+        lon: USGS.lon + 1.5,
+        depth_km: 33.0,
+        ..USGS
+    };
+    for (label, from, given) in [
+        ("from the start", Some(start), None),
+        ("without a start", None, None),
+        ("from a poor first origin", None, Some(poor)),
+    ] {
         println!("--- {label}");
-        let Some(before) = locate(&near_picks, from) else {
-            continue;
+        let first = match given {
+            Some(first) => {
+                println!(
+                    "before: given, {:.1} km from USGS, depth {:.1} km, origin {:+.2} s",
+                    geo::distance_km(USGS.lat, USGS.lon, first.lat, first.lon),
+                    first.depth_km,
+                    first.time - USGS.time
+                );
+                first
+            }
+            None => {
+                let Some(before) = locate(&near_picks, from) else {
+                    continue;
+                };
+                report("before", &before);
+                before.origin.hypo
+            }
         };
-        report("before", &before);
         // The guided picker round each global station's AK135 P from the
         // first origin, as the desk predicts it.
-        let first = before.origin.hypo;
         let cfg = GuidedConfig::default();
         let wanted: Vec<DataRequest> = chosen
             .iter()
@@ -999,29 +1038,123 @@ fn hokkaido_m7_relocates_with_the_global_stations() {
             set.len(),
             found.iter().filter(|f| f.is_ok()).count()
         );
+        let guided_pick = |c: &global_stations::Candidate, found: qn_picker::GuidedPick| Pick {
+            nslc: c.nslc.clone(),
+            phase: Phase::P,
+            time: found.time,
+            uncertainty: DEFAULT_WEIGHT_BOUNDS[usize::from(found.weight.min(3))],
+            weight: found.weight,
+            polarity: GuidedPick::POLARITY,
+            onset: GuidedPick::ONSET,
+            source: PickSource::Ml(PhaseNet::MODEL_NAME.into()),
+            probability: None,
+            snr: Some(found.snr as f32),
+        };
         let mut picks = near_picks.clone();
         let mut read = 0;
+        let mut missed: Vec<&global_stations::Candidate> = Vec::new();
         for (&(c, _, _), found) in held.iter().zip(found) {
-            if let Ok(found) = found {
-                read += 1;
-                picks.push(Pick {
-                    nslc: c.nslc.clone(),
-                    phase: Phase::P,
-                    time: found.time,
-                    uncertainty: DEFAULT_WEIGHT_BOUNDS[usize::from(found.weight.min(3))],
-                    weight: found.weight,
-                    polarity: GuidedPick::POLARITY,
-                    onset: GuidedPick::ONSET,
-                    source: PickSource::Ml(PhaseNet::MODEL_NAME.into()),
-                    probability: None,
-                    snr: Some(found.snr as f32),
-                });
+            match found {
+                Ok(found) => {
+                    read += 1;
+                    picks.push(guided_pick(c, found));
+                }
+                Err(_) => missed.push(c),
             }
         }
         println!("  {read} of {} global stations read a P", chosen.len());
         let again = from.or(Some(first));
-        if let Some(after) = locate(&picks, again) {
-            report("after", &after);
+        let Some(after) = locate(&picks, again) else {
+            continue;
+        };
+        report("after", &after);
+
+        // The second pass, as the desk runs it: the global stations
+        // still without a P, round the new origin's AK135 P moved by the
+        // median offset of the P picks in hand 1000 km or more from it.
+        let second = after.origin.hypo;
+        let far_km = |s: &Station| geo::distance_km(second.lat, second.lon, s.lat, s.lon);
+        let offsets: Vec<f64> = picks
+            .iter()
+            .filter(|p| p.phase == Phase::P)
+            .filter_map(|p| {
+                let s = index.get(&p.nslc.station_id())?;
+                if far_km(s) < MIN_DISTANCE_KM {
+                    return None;
+                }
+                Some(p.time - arrival(&second, Phase::P, s)?)
+            })
+            .collect();
+        let targets: Vec<(&global_stations::Candidate, f64)> = missed
+            .iter()
+            .filter(|c| far_km(&c.station) >= MIN_DISTANCE_KM)
+            .filter_map(|&c| Some((c, arrival(&second, Phase::P, &c.station)?)))
+            .collect();
+        let wanted: Vec<DataRequest> = targets
+            .iter()
+            .map(|&(c, tp)| {
+                let (t0, t1) = cfg.set_span(tp);
+                DataRequest::from_nslc(&c.nslc, t0 - 5.0, t1 + 5.0)
+            })
+            .collect();
+        let again_traces = if wanted.is_empty() {
+            Vec::new()
+        } else {
+            client.dataselect(&wanted).expect("dataselect")
+        };
+        let records: Vec<(&global_stations::Candidate, &Trace, f64)> = targets
+            .iter()
+            .filter_map(|&(c, tp)| {
+                let z = again_traces
+                    .iter()
+                    .filter(|t: &&Trace| t.nslc == c.nslc)
+                    .max_by_key(|t| t.data.len())?;
+                Some((c, z, tp))
+            })
+            .collect();
+        let known = median_shift(&offsets, &cfg);
+        let set: Vec<(&Trace, f64)> = records.iter().map(|&(_, z, tp)| (z, tp)).collect();
+        let shift = known.or_else(|| common_shift(&set, &cfg)).unwrap_or(0.0);
+        println!(
+            "  second pass: {} without a P ({}), {} with data; shift {shift:+.2} s ({})",
+            missed.len(),
+            missed
+                .iter()
+                .map(|c| format!("{} Δ{:.0}° az{:.0}°", c.nslc, c.distance_deg, c.azimuth_deg))
+                .collect::<Vec<_>>()
+                .join(", "),
+            records.len(),
+            if known.is_some() {
+                format!("median of {} P in hand", offsets.len())
+            } else {
+                "their own common shift".into()
+            }
+        );
+        let mut read_again = 0;
+        for &(c, z, tp) in &records {
+            match pick_guided(z, tp + shift, &cfg) {
+                Ok(found) => {
+                    read_again += 1;
+                    println!(
+                        "    {}: P {:+.2} s from the new AK135 P, SNR {:.1}",
+                        c.nslc,
+                        found.time - tp,
+                        found.snr
+                    );
+                    picks.push(guided_pick(c, found));
+                }
+                Err(miss) => println!("    {}: {miss:?}", c.nslc),
+            }
+        }
+        println!(
+            "  {} of {} global stations read a P after the second pass",
+            read + read_again,
+            chosen.len()
+        );
+        if read_again > 0
+            && let Some(last) = locate(&picks, from.or(Some(second)))
+        {
+            report("after the second pass", &last);
         }
     }
 }

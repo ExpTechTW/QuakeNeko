@@ -196,6 +196,7 @@ export function runningSection(pending: string | null): Section | null {
     case "loading":
     case "picking":
     case "far_picking":
+    case "far_repicking":
       return "picks"
     case "locating":
       return "locate"
@@ -539,6 +540,7 @@ const PICK_KEYS = new Set([
   "event.auto_result",
   "event.auto_result_missing",
   "event.far_picks_relocated",
+  "event.far_picks_relocated_again",
   "event.no_earthquake",
   "event.no_earthquake_missing",
   "event.loading",
@@ -574,6 +576,8 @@ const MAGNITUDE_KEYS = new Set([
   "event.global_stations_added_missing",
   "event.global_stations_relocated",
   "event.global_stations_relocated_missing",
+  "event.global_stations_relocated_again",
+  "event.global_stations_relocated_missing_again",
   "event.global_stations_failed",
   "event.global_stations_fetch_failed",
   "event.global_stations_none",
@@ -644,8 +648,11 @@ export function isFailure(key: string): boolean {
 const MODEL_NOTE_KEYS = new Set([
   "event.located_far",
   "event.far_picks_relocated",
+  "event.far_picks_relocated_again",
   "event.global_stations_relocated",
   "event.global_stations_relocated_missing",
+  "event.global_stations_relocated_again",
+  "event.global_stations_relocated_missing_again",
   "event.global_model",
   "event.global_model_only",
   "event.global_model_outside",

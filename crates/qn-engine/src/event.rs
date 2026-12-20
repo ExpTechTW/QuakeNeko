@@ -449,10 +449,10 @@ pub struct EventView {
     /// event.
     pub global_stations: GlobalStationsView,
     /// `loading` while waveforms or stations are still arriving, otherwise the
-    /// running job: `picking`, `locating`, `far_picking`, or
-    /// `global_stations` while 加入全球測站 queries and fetches. Edits and
-    /// further jobs wait while it is set. The magnitude run is never here:
-    /// it locks nothing ([`Self::measuring`]).
+    /// running job: `picking`, `locating`, `far_picking` (`far_repicking`
+    /// in its second pass), or `global_stations` while 加入全球測站 queries
+    /// and fetches. Edits and further jobs wait while it is set. The
+    /// magnitude run is never here: it locks nothing ([`Self::measuring`]).
     pub pending: Option<String>,
     /// Set only while [`Self::pending`] is set. `None` when nothing is running.
     pub progress: Option<ProgressView>,
