@@ -59,3 +59,10 @@ with `BoreholeCorr` 0.25), `ml_star` (`Rescale` on Guan 2020), `pd_one`
 grid of distances, depths and latitudes around every branch boundary,
 `combine`, `on`, `combinePd`, `MpdOf`, the medians, `spreading`, and
 `fitStation` on noisy Brune spectra.
+
+## `wphase/` — Syngine Green's functions for the W phase
+
+Ten `prem_a_10s` Green's functions from IRIS Syngine (30 km, 45°, 2 s) and
+Syngine's own ZNE synthetic of one moment tensor at that distance, for the
+unit tests of `qn_magnitude::wphase`; how they were fetched, with the exact
+requests, is in `wphase/README.md`.

@@ -32,6 +32,11 @@
 //!   and negative P displacement over the rupture's duration T0 (from the
 //!   1–5 Hz P envelope), 5°–90°, with Early-est's depth and size
 //!   corrections ([`mwpd`]).
+//! - **Mww**: the W-phase moment magnitude of Kanamori & Rivera (2008) as
+//!   Duputel et al. (2012) and the USGS (Hayes et al. 2009) run it — a
+//!   deviatoric moment tensor fitted to the 1–20 mHz W phase from P to
+//!   P + 15 s/° × Δ at broadband stations 5°–90° away, with Syngine PREM
+//!   Green's functions ([`wphase`]).
 //!
 //! All of them saturate for large earthquakes: [`qualifier`] says when a
 //! value is only a lower bound (ML/ML* ≥ 6.5, Mpd ≥ 6.0, a spectral Mw ≥ 6.0
@@ -64,6 +69,7 @@ pub mod qualifier;
 pub mod scale;
 pub mod teleseismic;
 pub mod warning;
+pub mod wphase;
 
 pub use cmt::{
     CmtBand, CmtConfig, CmtFailure, CmtFit, CmtInput, CmtResult, GfStore, HIGHER_BAND,
