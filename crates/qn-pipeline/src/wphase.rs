@@ -22,8 +22,8 @@ use qn_core::{
     StationMagnitude, Trace, geo,
 };
 use qn_magnitude::wphase::{
-    GreensProvider, WChannel, WStation, WphaseConfig, WphaseFailReason, WphaseFailure,
-    WphaseResult, invert_wphase_with, required_span,
+    GreensProvider, NO_POLES_ZEROS, WChannel, WSkip, WSkipReason, WStation, WphaseConfig,
+    WphaseFailReason, WphaseFailure, WphaseResult, invert_wphase_with, required_span,
 };
 use qn_magnitude::{ChannelResponse, MagnitudeDiagnostic};
 
@@ -193,10 +193,48 @@ fn candidates(
     out
 }
 
+/// What a station left out of the inversion is counted as in
+/// [`skip_summary`]: the responses without poles and zeros apart from the
+/// missing ones, since the W phase reads only full responses.
+fn skip_code(reason: &WSkipReason) -> &'static str {
+    match reason {
+        WSkipReason::NoResponse(text) if text == NO_POLES_ZEROS => "no_poles_zeros",
+        WSkipReason::Gaps(_) => "gaps",
+        other => other.code(),
+    }
+}
+
+/// The stations `skipped` left out, by why, for a diagnostic's detail:
+/// `code=count` joined with `;`, most stations first, then by code. Each
+/// station counts once, by its first reason ([`skip_code`]). `None` when
+/// none was left out.
+fn skip_summary(skipped: &[WSkip]) -> Option<String> {
+    let mut first: BTreeMap<&StationId, &'static str> = BTreeMap::new();
+    for skip in skipped {
+        first
+            .entry(&skip.station)
+            .or_insert_with(|| skip_code(&skip.reason));
+    }
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for code in first.into_values() {
+        *counts.entry(code).or_default() += 1;
+    }
+    let mut counts: Vec<(&'static str, usize)> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    (!counts.is_empty()).then(|| {
+        counts
+            .iter()
+            .map(|(code, n)| format!("{code}={n}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    })
+}
+
 /// The diagnostic of `failure` at `now`: records too short becomes
 /// `record_too_short` with when enough will exist (epoch seconds) while
 /// that is still to come, else `too_few_stations` (the records that should
-/// exist are missing).
+/// exist are missing). `too_few_stations` and `no_response` say, in their
+/// detail, which stations were left out and why ([`skip_summary`]).
 fn diagnostic(failure: &WphaseFailure, now: Epoch) -> MagnitudeDiagnostic {
     let diag =
         |reason: &str, detail: Option<String>, have: usize, need: usize| MagnitudeDiagnostic {
@@ -206,11 +244,12 @@ fn diagnostic(failure: &WphaseFailure, now: Epoch) -> MagnitudeDiagnostic {
             n_valid: have,
             min_stations: need,
         };
+    let skipped = || skip_summary(&failure.skipped);
     match &failure.reason {
         WphaseFailReason::TooFewStations { have, need } => {
-            diag("too_few_stations", None, *have, *need)
+            diag("too_few_stations", skipped(), *have, *need)
         }
-        WphaseFailReason::NoResponse { have, need } => diag("no_response", None, *have, *need),
+        WphaseFailReason::NoResponse { have, need } => diag("no_response", skipped(), *have, *need),
         WphaseFailReason::RecordTooShort { have, need, until } if *until > now => diag(
             "record_too_short",
             Some(format!("{until:.0}")),
@@ -218,7 +257,7 @@ fn diagnostic(failure: &WphaseFailure, now: Epoch) -> MagnitudeDiagnostic {
             *need,
         ),
         WphaseFailReason::RecordTooShort { have, need, .. } => {
-            diag("too_few_stations", None, *have, *need)
+            diag("too_few_stations", skipped(), *have, *need)
         }
         WphaseFailReason::GreensFailed(e) => {
             let mut text = e.trim().to_string();
@@ -603,7 +642,40 @@ mod tests {
         let r = run(&e, &stations, &traces, &gf, T0 + 86_400.0);
         let d = r.diagnostic.expect("a diagnostic");
         assert_eq!(d.reason, "too_few_stations");
+        assert_eq!(d.detail.as_deref(), Some("record_too_short=6"));
         assert!(r.rerun_at.is_none());
+    }
+
+    /// Too few stations with poles and zeros (six of eight have only their
+    /// sensitivity): `no_response`, its detail the stations left out and
+    /// why. Too few stations left (four with gaps, one without any
+    /// response): `too_few_stations`, most stations first.
+    #[test]
+    fn left_out_stations_are_counted_by_why() {
+        let (mut stations, traces, picks) = ring("R", 8, 45.0, TP_S, 1298.0);
+        let mut e = event();
+        e.picks = picks;
+        for st in &mut stations[..6] {
+            st.channels[0].paz = None;
+        }
+        let r = run(&e, &stations, &traces, &provider(), T0 + 86_400.0);
+        let d = r.diagnostic.expect("a diagnostic");
+        assert_eq!(d.reason, "no_response");
+        assert_eq!(d.detail.as_deref(), Some("no_poles_zeros=6"));
+        assert_eq!((d.n_valid, d.min_stations), (2, 5));
+
+        let (mut stations, mut traces, picks) = ring("R", 8, 45.0, TP_S, 1298.0);
+        for t in &mut traces[..4] {
+            t.data[700..710].fill(f32::NAN);
+        }
+        stations[4].channels[0].paz = None;
+        stations[4].channels[0].sensitivity = None;
+        e.picks = picks;
+        let r = run(&e, &stations, &traces, &provider(), T0 + 86_400.0);
+        let d = r.diagnostic.expect("a diagnostic");
+        assert_eq!(d.reason, "too_few_stations");
+        assert_eq!(d.detail.as_deref(), Some("gaps=4;no_response=1"));
+        assert_eq!((d.n_valid, d.min_stations), (3, 5));
     }
 
     /// Green's functions unavailable (offline): `greens_failed` with the

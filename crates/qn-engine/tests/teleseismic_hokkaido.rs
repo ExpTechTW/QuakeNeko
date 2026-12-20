@@ -35,6 +35,12 @@
 //! second pass read 3 of the 4 left at the east end of the azimuths
 //! (IU.COR, IU.POHA, IU.JOHN; not IU.SLBS), 27.8 km, GAP 37°.
 //!
+//! A fifth runs the review desk itself ([`qn_engine::Engine`]): the history
+//! fetch of the public stations within 1000 km, P picks, Locate,
+//! 加入全球測站 and the magnitudes with Mww (its Green's functions from IRIS
+//! Syngine), twice with one response store, the second desk finding the
+//! global stations' responses stored (`hokkaido_m7_desk_mww`).
+//!
 //! `#[ignore]`: it needs the network. Run with
 //! `cargo test -p qn-engine --test teleseismic_hokkaido -- --ignored --nocapture`.
 
@@ -1157,4 +1163,330 @@ fn hokkaido_m7_relocates_with_the_global_stations() {
             report("after the second pass", &last);
         }
     }
+}
+
+/// How long one stage of the desk run may take.
+const DESK_STAGE: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// The views `engine` sends until `ready` holds for one, which is
+/// returned; `None` after `timeout`. Progress is printed every 30 s.
+fn wait_desk(
+    engine: &qn_engine::EngineHandle,
+    timeout: std::time::Duration,
+    mut ready: impl FnMut(&qn_engine::EventView) -> bool,
+) -> Option<qn_engine::EventView> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + timeout;
+    let mut noted = Instant::now();
+    while Instant::now() < deadline {
+        match engine.events().recv_timeout(Duration::from_millis(50)) {
+            Ok(qn_engine::EngineEvent::EventChanged(view)) => {
+                if noted.elapsed() > Duration::from_secs(30) {
+                    println!(
+                        "    .. pending {:?} progress {:?} measuring {:?}",
+                        view.pending,
+                        view.progress
+                            .as_ref()
+                            .map(|p| (p.stage.clone(), p.done, p.total)),
+                        view.measuring
+                            .as_ref()
+                            .map(|p| (p.stage.clone(), p.done, p.total)),
+                    );
+                    noted = Instant::now();
+                }
+                if ready(&view) {
+                    return Some(*view);
+                }
+            }
+            Ok(_) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    None
+}
+
+/// The view once the event is idle: nothing pending or measuring, and no
+/// other view within 3 s.
+fn idle_desk(
+    engine: &qn_engine::EngineHandle,
+    first: qn_engine::EventView,
+) -> qn_engine::EventView {
+    let mut view = first;
+    loop {
+        match wait_desk(engine, std::time::Duration::from_secs(3), |_| true) {
+            Some(next) => view = next,
+            None if view.pending.is_none() && view.measuring.is_none() => return view,
+            None => {}
+        }
+    }
+}
+
+/// One review desk as the app runs it: the history fetch of the public
+/// stations within 1000 km from EarthScope over the user's window
+/// (12:55:00–13:03:30 UTC), a P placed on each vertical (AK135's from the
+/// USGS hypocentre), Locate, then 加入全球測站 (its
+/// stations' P, the relocation and the magnitudes, Mww among them, its
+/// Green's functions from IRIS Syngine cached under `data_dir`). Returns
+/// the event's view once idle.
+fn desk_mww_run(data_dir: &Path, what: &str) -> qn_engine::EventView {
+    use qn_engine::{
+        Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, HistoryFetchTarget,
+        ManualClock, SourceProtocol,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    println!("== desk run: {what}");
+    let client = FdsnClient::new(EARTHSCOPE_FDSN);
+    let near = client
+        .stations(&StationQuery {
+            network: Some("II,IU,JP,G,PS".into()),
+            channel: Some("BH?".into()),
+            start: Some(USGS.time),
+            end: Some(USGS.time),
+            area: Some(Area::Circle {
+                lat: USGS.lat,
+                lon: USGS.lon,
+                min_radius: 0.0,
+                max_radius: 1000.0 / geo::KM_PER_DEG,
+            }),
+            ..StationQuery::default()
+        })
+        .expect("station service");
+    let channels: Vec<qn_core::Nslc> = near
+        .iter()
+        .flat_map(|s| {
+            s.channels
+                .iter()
+                .map(|c| qn_core::Nslc::new(&s.id.net, &s.id.sta, &c.loc, &c.cha))
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let t0 = 1_797_598_500.0; // 2026-12-18 12:55:00 UTC
+    let t1 = t0 + 510.0; // 13:03:30
+    let engine = Engine::spawn(
+        EngineConfig {
+            tick: Duration::from_millis(20),
+            offline: true,
+            catalog_url: Some("http://127.0.0.1:1".into()),
+            data_dir: Some(data_dir.to_path_buf()),
+            events_dir: None,
+            magnitude_settle: Duration::ZERO,
+            magnitude_relocate_settle: Duration::ZERO,
+            ..EngineConfig::default()
+        },
+        Arc::new(ManualClock::new(USGS.time + 86_400.0)) as Arc<dyn EngineClock>,
+    );
+    engine
+        .send(EngineCommand::FetchHistory {
+            t0,
+            t1,
+            targets: vec![HistoryFetchTarget {
+                id: "earthscope".into(),
+                name: "EarthScope".into(),
+                protocol: SourceProtocol::Fdsn,
+                endpoint: EARTHSCOPE_FDSN.into(),
+                filter: String::new(),
+                channels,
+            }],
+            fallback_sources: Vec::new(),
+        })
+        .expect("engine");
+    let deadline = std::time::Instant::now() + DESK_STAGE;
+    let loaded = loop {
+        assert!(std::time::Instant::now() < deadline, "history fetch");
+        if let Ok(EngineEvent::HistoryState(v)) =
+            engine.events().recv_timeout(Duration::from_millis(50))
+        {
+            match v.state.as_str() {
+                "ready" => break v,
+                "error" => panic!("history fetch: {:?}", v.error),
+                _ => {}
+            }
+        }
+    };
+    println!(
+        "  history: {} channels, {} traces",
+        loaded.channels.len(),
+        loaded.traces
+    );
+    // The analyst's P on each vertical: AK135's from the USGS hypocentre.
+    let registry =
+        ModelRegistry::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime"));
+    let global = registry
+        .resolve_global(
+            &ModelChoice::new(BundledModel::with_role(Role::Default)),
+            BundledModel::with_role(Role::DeskGlobal),
+        )
+        .expect("AK135");
+    let src = TtSource {
+        lat: USGS.lat,
+        lon: USGS.lon,
+        depth_km: USGS.depth_km,
+    };
+    let mut placed = 0;
+    for nslc in loaded.channels.iter().filter(|n| n.is_vertical()) {
+        let Some(st) = near.iter().find(|s| s.id == nslc.station_id()) else {
+            continue;
+        };
+        let rcv = TtReceiver {
+            id: st.id.to_string(),
+            lat: st.lat,
+            lon: st.lon,
+            elev_km: st.elev_km(),
+        };
+        let Some(tp) = global.travel_time(Phase::P, &src, &rcv) else {
+            continue;
+        };
+        engine
+            .send(EngineCommand::PlacePick {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                time: USGS.time + tp.time,
+            })
+            .expect("engine");
+        placed += 1;
+    }
+    println!("  {placed} P placed");
+    engine
+        .send(EngineCommand::Locate {
+            model: "taiwan_h14_1d".into(),
+            station_terms: false,
+        })
+        .expect("engine");
+    let mut locating = false;
+    let located = wait_desk(&engine, DESK_STAGE, |v| {
+        locating |= v.pending.as_deref() == Some("locating");
+        locating && v.pending.is_none() && v.origin.is_some()
+    })
+    .expect("located");
+    let located = idle_desk(&engine, located);
+    if let Some(o) = &located.origin {
+        println!(
+            "  located: {:?} N {:?} E {:?} km, {} model",
+            o.lat, o.lon, o.depth_km, o.velocity_model
+        );
+    }
+    engine
+        .send(EngineCommand::AddGlobalStations)
+        .expect("engine");
+    let mut adding = false;
+    let added = wait_desk(&engine, DESK_STAGE, |v| {
+        adding |= v.pending.as_deref() == Some("global_stations");
+        adding
+            && v.pending.is_none()
+            && v.measuring.is_none()
+            && v.magnitudes.iter().any(|m| m.mag_type == "mb")
+    })
+    .expect("global stations");
+    let view = idle_desk(&engine, added);
+    if let Some(m) = &view.message {
+        println!("  message: {} {:?}", m.key, m.args);
+    }
+    if let Some(o) = &view.origin {
+        println!(
+            "  origin: {:?} N {:?} E {:?} km, GAP {:?}, {} model",
+            o.lat, o.lon, o.depth_km, o.gap_deg, o.velocity_model
+        );
+    }
+    for m in &view.magnitudes {
+        println!(
+            "  {:<6} {:?} ({} st){}",
+            m.mag_type,
+            m.value,
+            m.n_used,
+            if m.lower_bound { " lower bound" } else { "" }
+        );
+    }
+    for d in &view.magnitude_diagnostics {
+        println!(
+            "  {:<6} not read: {} {:?} ({}/{})",
+            d.mag_type, d.reason, d.detail, d.n_valid, d.min_stations
+        );
+    }
+    if let Some(w) = &view.wphase {
+        let s = &w.solution;
+        println!(
+            "  W phase: Mww {:?}, {} st, misfit {:?}, DC {:.0}%, depth {:.0} km, NP1 {:.0}/{:.0}/{:.0}, NP2 {:.0}/{:.0}/{:.0}, band {:.4}–{:.4} Hz",
+            s.mw,
+            s.n_sta,
+            w.misfit,
+            s.dc * 100.0,
+            s.depth_km,
+            s.plane1.strike,
+            s.plane1.dip,
+            s.plane1.rake,
+            s.plane2.strike,
+            s.plane2.dip,
+            s.plane2.rake,
+            s.band_lo,
+            s.band_hi
+        );
+    }
+    engine.shutdown();
+    view
+}
+
+/// The review desk's Mww of the event, as the app computes it: history
+/// data, P picks, Locate, 加入全球測站 ([`desk_mww_run`]), twice with
+/// one response store. The first desk finds the store empty and fetches
+/// the stations' responses; the second finds them stored, as every desk
+/// after the first does, and its station metadata gets them from the store
+/// (once only the sensitivity, which left the W phase without poles and
+/// zeros: `no_response` while every teleseismic scale was read). Both
+/// measure the same Mww from the global stations, with its mechanism.
+///
+/// On 2026-12-20: the desk located the event 14 km from USGS with the
+/// depth held at 33 km (USGS: 79.7 km); 25 global stations read a P (26°–
+/// 89°, 5 more without data). Mww 7.18 from 21 stations, misfit 0.39,
+/// DC 85%, NP1 145/32/−10, NP2 244/85/−122, the band 2.0–8.3 mHz, both
+/// times. At the USGS hypocentre the same stations give 7.06
+/// (`wphase_parity.rs`; USGS Mww 7.10, GCMT Mw 7.14): the inversion is at
+/// the hypocentre's depth, and the desk's is held far too shallow. Before
+/// the poles and zeros came from the store the second desk had no Mww:
+/// `no_response`, all 27 stations in range without poles and zeros.
+#[test]
+#[ignore = "needs the network: EarthScope FDSN station and dataselect, IRIS Syngine"]
+fn hokkaido_m7_desk_mww() {
+    qn_engine::install_responses(qn_engine::ResponseStore::open_in_memory().expect("store"));
+    let data_dir = std::env::temp_dir().join(format!("qn-hokkaido-desk-{}", std::process::id()));
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let runs = [
+        desk_mww_run(&data_dir, "an empty response store"),
+        desk_mww_run(&data_dir, "the responses stored by the first desk"),
+    ];
+    let _ = std::fs::remove_dir_all(&data_dir);
+    for view in &runs {
+        let mww = view
+            .magnitudes
+            .iter()
+            .find(|m| m.mag_type == "Mww")
+            .unwrap_or_else(|| {
+                panic!(
+                    "no Mww: {:?}",
+                    view.magnitude_diagnostics
+                        .iter()
+                        .find(|d| d.mag_type == "Mww")
+                )
+            });
+        let value = mww.value.expect("Mww value");
+        assert!((7.0..=7.25).contains(&value), "Mww {value}");
+        assert!(mww.n_used >= 15, "Mww from {} stations", mww.n_used);
+        let w = view.wphase.as_ref().expect("the W-phase solution");
+        assert_eq!(w.solution.n_sta, mww.n_used);
+        assert!(w.misfit.is_some_and(|m| m < 0.6), "misfit {:?}", w.misfit);
+        assert!(w.solution.dc > 0.5, "DC {}", w.solution.dc);
+    }
+    let mww = |v: &qn_engine::EventView| {
+        v.magnitudes
+            .iter()
+            .find(|m| m.mag_type == "Mww")
+            .and_then(|m| m.value.map(|x| (x, m.n_used)))
+    };
+    let (first, second) = (mww(&runs[0]).unwrap(), mww(&runs[1]).unwrap());
+    assert!(
+        (first.0 - second.0).abs() < 0.01 && first.1 == second.1,
+        "the stored responses give {second:?}, fetched ones {first:?}"
+    );
 }

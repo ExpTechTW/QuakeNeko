@@ -595,6 +595,59 @@ describe("magnitude table", () => {
     )
   })
 
+  it("names why Mww left stations out, and how many", () => {
+    const left = (reason: string, detail: string | null, n = 0, min = 5) => ({
+      ...diag("Mww", reason, detail),
+      n_valid: n,
+      min_stations: min,
+    })
+    expect(
+      magnitudeDiagnosticText(left("no_response", "no_poles_zeros=25"), tw)
+    ).toBe("缺少儀器響應：25 站的響應沒有極零點（僅有靈敏度）")
+    expect(
+      magnitudeDiagnosticText(
+        left("too_few_stations", "gaps=4;no_response=1;clipped=1", 3),
+        tw
+      )
+    ).toBe("合格站不足（3/5）：4 站記錄有缺口、1 站缺少儀器響應、1 站削波")
+    expect(
+      magnitudeDiagnosticText(
+        left("too_few_stations", "record_too_short=6;no_p_time=2"),
+        en
+      )
+    ).toBe(
+      "Too few stations (0/5): 6 stations with records too short; 2 stations without a P time"
+    )
+    // Unknown reasons are left out; with none known, the reason alone.
+    expect(
+      magnitudeDiagnosticText(
+        left("no_response", "something_new=3;no_response=2"),
+        tw
+      )
+    ).toBe("缺少儀器響應：2 站缺少儀器響應")
+    for (const detail of [null, "", "something_new=3", "gaps=x", "gaps=0"]) {
+      expect(magnitudeDiagnosticText(left("no_response", detail), tw)).toBe(
+        "缺少儀器響應"
+      )
+    }
+    // Only Mww's diagnostics carry stations.
+    expect(
+      magnitudeDiagnosticText(diag("ML", "no_response", "gaps=2"), tw)
+    ).toBe("缺少儀器響應")
+    for (const [code, text] of [
+      ["wrong_band", "2 站不是寬頻地震儀"],
+      ["record_starts_late", "2 站記錄起點太晚"],
+      ["greens_failed", "2 站無法取得格林函數"],
+      ["median_screen", "2 站振幅偏離中位數過多"],
+      ["misfit_screen", "2 站擬合不佳"],
+      ["out_of_range", "2 站超出 5°–90°"],
+    ] as const) {
+      expect(
+        magnitudeDiagnosticText(left("too_few_stations", `${code}=2`, 1), tw)
+      ).toBe(`合格站不足（1/5）：${text}`)
+    }
+  })
+
   it("keeps the other reasons, and says not computed without a diagnostic", () => {
     expect(magnitudeDiagnosticText(undefined, tw)).toBe("未計算")
     expect(magnitudeDiagnosticText(diag("ML", "no_response"), tw)).toBe(

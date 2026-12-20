@@ -360,7 +360,9 @@ export interface MagnitudeDiagnosticView {
    * degrees (`20°–100°`). Mww (the W phase) adds `record_too_short` (detail:
    * the epoch second by which enough records will exist, `1800001215`),
    * `greens_failed` (detail: the error) and `poor_fit` (detail: the misfit,
-   * `0.84`); its `out_of_range` detail is `5°–90°`.
+   * `0.84`); its `out_of_range` detail is `5°–90°`, and its `no_response`
+   * and `too_few_stations` detail the stations left out, by why, most
+   * first: `code=count` joined with `;` (`no_poles_zeros=8;gaps=2`).
    */
   reason: string
   detail?: string | null

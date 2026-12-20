@@ -623,6 +623,61 @@ mod tests {
         assert_eq!(mww(&desk).and_then(|m| m.value), Some(value));
     }
 
+    /// Channels whose responses the store held already (an earlier desk
+    /// fetched them): a desk does not fetch them again, and its stations
+    /// carry only their sensitivity. The W phase takes their poles and
+    /// zeros from the store; the desk's own stations keep what they had.
+    /// With none stored, Mww's diagnostic says that the eight stations had
+    /// no poles and zeros.
+    #[test]
+    fn poles_and_zeros_come_from_the_response_store() {
+        use crate::responses::{
+            INSTALL_TEST_LOCK, ResponseOrigin, ResponseStore, install_responses,
+        };
+        let _guard = INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (url, _) = syngine();
+        let held = (T0 - LEAD, T0 - LEAD + LEN as f64 - 1.0);
+        let (mut desk, records) = desk(T0 + 86_400.0, &RING, held, &url, None);
+        for ch in desk.actor.stations.iter_mut().flat_map(|s| &mut s.channels) {
+            ch.paz = None;
+        }
+        install_responses(ResponseStore::open_in_memory().unwrap());
+        measure(&mut desk);
+        assert!(mww(&desk).is_none());
+        let d = mww_diagnostic(&desk).expect("Mww's diagnostic");
+        assert_eq!(d.reason, "no_response");
+        assert_eq!(d.detail.as_deref(), Some("no_poles_zeros=8"));
+
+        let store = ResponseStore::open_in_memory().unwrap();
+        install_responses(store.clone());
+        let epochs = records
+            .iter()
+            .map(|(nslc, _)| {
+                let mut epoch = qn_dsp::RespEpoch::from_paz(nslc, &broadband_paz(), "IU.xml");
+                epoch.start = T0 - 365.0 * 86_400.0;
+                epoch
+            })
+            .collect();
+        store.insert_epochs(epochs, ResponseOrigin::Fdsn).unwrap();
+        desk.actor.compute_magnitudes();
+        let job = started(&desk).expect("a magnitude job");
+        analyse(&mut desk, job);
+        let m = mww(&desk).unwrap_or_else(|| panic!("no Mww: {:?}", mww_diagnostic(&desk)));
+        let value = m.value.expect("a value");
+        assert!((value - 7.27).abs() < 0.05, "{value}");
+        assert_eq!(m.n_used, 8);
+        assert!(
+            desk.actor
+                .stations
+                .iter()
+                .flat_map(|s| &s.channels)
+                .all(|c| c.paz.is_none())
+        );
+        install_responses(ResponseStore::open_in_memory().unwrap());
+    }
+
     /// Syngine unreachable: Mww's diagnostic says why, the rest of the
     /// measurement is applied, and nothing is due again.
     #[test]

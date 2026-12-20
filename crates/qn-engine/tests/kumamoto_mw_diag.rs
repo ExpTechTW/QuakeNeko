@@ -5,6 +5,10 @@
 //! `kumamoto_flags_and_headline` pins the lower bound, the
 //! possibly-inaccurate warnings and the headline the desk gives it.
 //!
+//! `kumamoto_imported_desk_mww` needs no folder: an imported-files desk of
+//! public records with 加入全球測站 measures Mww (the network: EarthScope
+//! FDSN and IRIS Syngine).
+//!
 //! `QN_DIAG_DIR`: the folder of `*_acc.csv`; `QN_DIAG_OUT`: where the
 //! dumps go (and `picks_1.tsv` is read from). Run with
 //! `cargo test -p qn-engine --test kumamoto_mw_diag -- --ignored --nocapture --test-threads 1`.
@@ -1293,4 +1297,300 @@ fn kumamoto_flags_and_headline() {
     }
     let head = headline_magnitude(&mags, Some(&h), &q).map(|m| (m.mag_type.to_string(), m.value));
     assert_eq!(head, Some(("Mwp".to_string(), 6.65)));
+}
+
+// ------------------------------------------------------------ Mww, imported files
+
+/// USGS us6000tgb9: 2026-07-28 07:27:14.658 UTC, 32.6177 N 130.6601 E,
+/// 8.0 km.
+const USGS_2026: Hypocenter = Hypocenter {
+    time: 1_785_223_634.658,
+    lat: 32.6177,
+    lon: 130.6601,
+    depth_km: 8.0,
+};
+
+/// The view once the event is idle: nothing pending or measuring, and no
+/// other view within 3 s.
+fn idle_view(rx: &Receiver<EngineEvent>, first: EventView) -> EventView {
+    let mut view = first;
+    loop {
+        match wait_view(rx, Duration::from_secs(3), |_| true) {
+            Some(next) => view = next,
+            None if view.pending.is_none() && view.measuring.is_none() => return view,
+            None => {}
+        }
+    }
+}
+
+/// One imported-files desk: `paths` imported (their headers alone, no
+/// responses), a P placed on each vertical of `stations` (AK135's from the
+/// USGS hypocentre), Locate, then 加入全球測站 from the FDSN source of
+/// `shared`'s settings, the Green's functions cached under `data_dir`.
+/// Returns the event's view once idle.
+fn imported_desk_run(
+    shared: &Arc<qn_engine::SharedState>,
+    data_dir: &Path,
+    paths: &[PathBuf],
+    stations: &[Station],
+    what: &str,
+) -> EventView {
+    println!("== imported desk: {what}");
+    let engine = Engine::spawn(
+        EngineConfig {
+            tick: Duration::from_millis(20),
+            offline: true,
+            catalog_url: Some("http://127.0.0.1:1".into()),
+            data_dir: Some(data_dir.to_path_buf()),
+            events_dir: None,
+            shared: Some(Arc::clone(shared)),
+            magnitude_settle: Duration::ZERO,
+            magnitude_relocate_settle: Duration::ZERO,
+            ..EngineConfig::default()
+        },
+        Arc::new(ManualClock::new(USGS_2026.time + 86_400.0)) as Arc<dyn EngineClock>,
+    );
+    let rx = engine.events();
+    engine
+        .send(EngineCommand::LoadMseed {
+            paths: paths.to_vec(),
+            append: false,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let loaded = loop {
+        assert!(Instant::now() < deadline, "MseedLoaded");
+        if let Ok(EngineEvent::MseedLoaded(v)) = rx.recv_timeout(Duration::from_millis(50)) {
+            break v;
+        }
+    };
+    println!(
+        "  imported {} files, {} channels",
+        loaded.files.len(),
+        loaded.channels.len()
+    );
+    let registry = ModelRegistry::new(velocity_dir());
+    let global = registry
+        .resolve_global(
+            &ModelChoice::new(BundledModel::with_role(Role::Default)),
+            BundledModel::with_role(Role::DeskGlobal),
+        )
+        .expect("AK135");
+    let src = Source {
+        lat: USGS_2026.lat,
+        lon: USGS_2026.lon,
+        depth_km: USGS_2026.depth_km,
+    };
+    let mut placed = 0;
+    for nslc in loaded.channels.iter().filter(|n| n.is_vertical()) {
+        let Some(st) = stations.iter().find(|s| s.id == nslc.station_id()) else {
+            continue;
+        };
+        let rcv = Rcv {
+            id: st.id.to_string(),
+            lat: st.lat,
+            lon: st.lon,
+            elev_km: st.elev_km(),
+        };
+        let Some(tp) = global.travel_time(Phase::P, &src, &rcv) else {
+            continue;
+        };
+        engine
+            .send(EngineCommand::PlacePick {
+                nslc: nslc.clone(),
+                phase: Phase::P,
+                time: USGS_2026.time + tp.time,
+            })
+            .unwrap();
+        placed += 1;
+    }
+    println!("  {placed} P placed");
+    engine
+        .send(EngineCommand::Locate {
+            model: "taiwan_h14_1d".into(),
+            station_terms: false,
+        })
+        .unwrap();
+    let mut last = None;
+    if wait_view(&rx, Duration::from_secs(120), |v| {
+        last = Some((v.pending.clone(), v.message.clone(), v.picks.len()));
+        v.pending.as_deref() == Some("locating")
+    })
+    .is_none()
+    {
+        panic!("Locate did not start: {last:?}");
+    }
+    let located =
+        wait_view(&rx, Duration::from_secs(900), |v| v.pending.is_none()).expect("located");
+    let located = idle_view(&rx, located);
+    if let Some(m) = &located.message {
+        println!("  message: {} {:?}", m.key, m.args);
+    }
+    let Some(o) = &located.origin else {
+        panic!("no origin: {:?}", located.message);
+    };
+    println!(
+        "  located: {:?} N {:?} E {:?} km, {} model",
+        o.lat, o.lon, o.depth_km, o.velocity_model
+    );
+    engine.send(EngineCommand::AddGlobalStations).unwrap();
+    let mut adding = false;
+    let added = wait_view(&rx, Duration::from_secs(900), |v| {
+        adding |= v.pending.as_deref() == Some("global_stations");
+        adding
+            && v.pending.is_none()
+            && v.measuring.is_none()
+            && v.magnitudes.iter().any(|m| m.mag_type == "mb")
+    })
+    .expect("global stations");
+    let view = idle_view(&rx, added);
+    if let Some(m) = &view.message {
+        println!("  message: {} {:?}", m.key, m.args);
+    }
+    print_view(&view);
+    if let Some(w) = &view.wphase {
+        let s = &w.solution;
+        println!(
+            "  W phase: Mww {:?}, {} st, misfit {:?}, DC {:.0}%, depth {:.0} km, NP1 {:.0}/{:.0}/{:.0}, NP2 {:.0}/{:.0}/{:.0}",
+            s.mw,
+            s.n_sta,
+            w.misfit,
+            s.dc * 100.0,
+            s.depth_km,
+            s.plane1.strike,
+            s.plane1.dip,
+            s.plane1.rake,
+            s.plane2.strike,
+            s.plane2.dip,
+            s.plane2.rake
+        );
+    }
+    engine.shutdown();
+    view
+}
+
+/// 加入全球測站 on an imported-files desk, the 2026 Kumamoto M6.8 from
+/// public data: the broadband records within 1500 km (II, IU, JP, G, PS;
+/// one location per station) from EarthScope written to miniSEED files and
+/// imported (their coordinates from the station registry, as an earlier
+/// station query leaves them), P placed, Locate, then 加入全球測站 from the
+/// FDSN source in the
+/// settings (EarthScope), twice with one response store
+/// ([`imported_desk_run`]): the second desk finds the global stations'
+/// responses stored. Both measure the same Mww (USGS Mww 6.76, GCMT Mw
+/// 6.77).
+///
+/// On 2026-12-20: 26 stations, 72 channel files; 26 global stations added
+/// (23°–68°, 4 without data), 15 read a P; relocated 1 km from USGS,
+/// 4.5 km deep. Mww 6.75 from 18 stations, misfit 0.35, DC 87%,
+/// NP1 118/78/−8, NP2 210/82/−168, the headline, both times.
+#[test]
+#[ignore = "needs the network: EarthScope FDSN station and dataselect, IRIS Syngine"]
+fn kumamoto_imported_desk_mww() {
+    use qn_net::{Area, DataRequest, EARTHSCOPE_FDSN, FdsnClient, StationQuery};
+
+    let shared =
+        qn_engine::SharedState::in_memory(qn_engine::ClockSpec::System).expect("shared state");
+    shared
+        .config
+        .apply(qn_engine::ConfigCommand::SourceUpsert {
+            source: serde_json::json!({
+                "id": "earthscope-fdsn-test", "name": "EarthScope", "protocol": "fdsn",
+                "enabled": true, "auto_connect": false, "endpoint": EARTHSCOPE_FDSN,
+            }),
+        })
+        .expect("source");
+    shared.install_responses();
+    let dir = std::env::temp_dir().join(format!("qn-kumamoto-desk-{}", std::process::id()));
+    let files = dir.join("files");
+    std::fs::create_dir_all(&files).expect("dir");
+
+    let client = FdsnClient::new(EARTHSCOPE_FDSN);
+    let stations: Vec<Station> = client
+        .stations(&StationQuery {
+            network: Some("II,IU,JP,G,PS".into()),
+            channel: Some("BH?".into()),
+            start: Some(USGS_2026.time),
+            end: Some(USGS_2026.time),
+            area: Some(Area::Circle {
+                lat: USGS_2026.lat,
+                lon: USGS_2026.lon,
+                min_radius: 0.0,
+                max_radius: 1500.0 / geo::KM_PER_DEG,
+            }),
+            ..StationQuery::default()
+        })
+        .expect("station service");
+    let requests: Vec<DataRequest> = stations
+        .iter()
+        .flat_map(|s| {
+            let first = s
+                .channels
+                .first()
+                .map(|c| c.loc.clone())
+                .unwrap_or_default();
+            s.channels
+                .iter()
+                .filter(move |c| c.loc == first)
+                .map(move |c| {
+                    DataRequest::from_nslc(
+                        &Nslc::new(&s.id.net, &s.id.sta, &c.loc, &c.cha),
+                        USGS_2026.time - 60.0,
+                        USGS_2026.time + 600.0,
+                    )
+                })
+        })
+        .collect();
+    let traces = client.dataselect(&requests).expect("dataselect");
+    let mut paths = Vec::new();
+    let mut by_channel: BTreeMap<Nslc, Vec<Trace>> = BTreeMap::new();
+    for t in traces {
+        by_channel.entry(t.nslc.clone()).or_default().push(t);
+    }
+    for (nslc, list) in &by_channel {
+        let path = files.join(format!("{nslc}.mseed"));
+        let bytes = qn_mseed::write_traces(list, qn_mseed::Encoding::Float32, 4096).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path);
+    }
+    println!("{} stations, {} channel files", stations.len(), paths.len());
+    // miniSEED carries no coordinates (the user's strong-motion files do):
+    // the stations as an earlier station query left them in the registry.
+    shared.stations.record(&stations);
+
+    let runs = [
+        imported_desk_run(&shared, &dir, &paths, &stations, "an empty response store"),
+        imported_desk_run(
+            &shared,
+            &dir,
+            &paths,
+            &stations,
+            "the responses stored by the first desk",
+        ),
+    ];
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut values = Vec::new();
+    for view in &runs {
+        let mww = view
+            .magnitudes
+            .iter()
+            .find(|m| m.mag_type == "Mww")
+            .unwrap_or_else(|| {
+                panic!(
+                    "no Mww: {:?}",
+                    view.magnitude_diagnostics
+                        .iter()
+                        .find(|d| d.mag_type == "Mww")
+                )
+            });
+        let value = mww.value.expect("Mww value");
+        assert!((6.6..=6.95).contains(&value), "Mww {value}");
+        assert!(mww.n_used >= 10, "Mww from {} stations", mww.n_used);
+        assert!(view.wphase.is_some(), "the W-phase solution");
+        values.push((value, mww.n_used));
+    }
+    assert!(
+        (values[0].0 - values[1].0).abs() < 0.01 && values[0].1 == values[1].1,
+        "{values:?}"
+    );
 }

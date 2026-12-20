@@ -43,7 +43,7 @@ use crate::event::{
     settled_count,
 };
 use crate::frame::ArrivalMark;
-use crate::stations::enrich_stations_from_response_db;
+use crate::stations::{enrich_stations_from_response_db, fill_poles_zeros_from_response_db};
 use crate::store::{Coverage, VisibleWindow};
 use crate::workspace::Workspace;
 
@@ -1739,6 +1739,13 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         gf_store.as_deref(),
         |measured| {
             let setup = job.wphase.as_ref().filter(|_| !head.cancelled())?;
+            // The W phase needs poles and zeros: those of a channel whose
+            // response the store held already, and so was not fetched
+            // again, come from the store.
+            let mut stations = stations.clone();
+            if let Some(origin) = job.event.origin.as_ref() {
+                fill_poles_zeros_from_response_db(&mut stations, origin.hypo.time);
+            }
             let greens = SyngineGreens::new(setup, Arc::clone(&head.cancel));
             let progress = |done: usize, total: usize| {
                 report(tx, head.id, "greens", as_u32(done), as_u32(total));

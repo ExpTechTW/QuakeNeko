@@ -477,12 +477,70 @@ export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
  * seconds, rounded up). Mww: `record_too_short` says when enough records
  * will exist, `HH:MM:SS` in the display zone `offsetSeconds` east of UTC;
  * `greens_failed` that the Green's functions could not be had; `poor_fit`
- * the misfit.
+ * the misfit; `no_response` and `too_few_stations` add how many stations
+ * were left out and why.
  */
 export function magnitudeDiagnosticText(
   diag: MagnitudeDiagnosticView | undefined,
   t: Translate,
   offsetSeconds = 0
+): string {
+  const reason = reasonText(diag, t, offsetSeconds)
+  const stations = diag ? mwwSkipText(diag, t) : null
+  return stations
+    ? fill(t("event.mag_reason_with_stations"), { reason, stations })
+    : reason
+}
+
+/** Each reason a station was left out of Mww, its text's key. */
+const MWW_SKIP_KEY: Partial<Record<string, string>> = {
+  no_response: "event.mww_skip_no_response",
+  no_poles_zeros: "event.mww_skip_no_poles_zeros",
+  wrong_band: "event.mww_skip_wrong_band",
+  record_too_short: "event.mww_skip_record_too_short",
+  record_starts_late: "event.mww_skip_record_starts_late",
+  gaps: "event.mww_skip_gaps",
+  clipped: "event.mww_skip_clipped",
+  greens_failed: "event.mww_skip_greens_failed",
+  median_screen: "event.mww_skip_median_screen",
+  misfit_screen: "event.mww_skip_misfit_screen",
+  no_p_time: "event.mww_skip_no_p_time",
+  out_of_range: "event.mww_skip_out_of_range",
+}
+
+/**
+ * The stations Mww left out and why, from the detail of its `no_response`
+ * or `too_few_stations` (`code=count;…`, most stations first): `8 站的響應
+ * 沒有極零點（僅有靈敏度）、2 站記錄有缺口`. Unknown reasons are left out;
+ * null when none is known.
+ */
+function mwwSkipText(
+  diag: MagnitudeDiagnosticView,
+  t: Translate
+): string | null {
+  if (
+    diag.mag_type !== "Mww" ||
+    !diag.detail ||
+    (diag.reason !== "no_response" && diag.reason !== "too_few_stations")
+  ) {
+    return null
+  }
+  const parts = diag.detail.split(";").flatMap((item) => {
+    const [code, count] = item.split("=")
+    const key = code === undefined ? undefined : MWW_SKIP_KEY[code]
+    const n = Number(count)
+    return key && Number.isInteger(n) && n > 0
+      ? [fill(t(key), { n: String(n) })]
+      : []
+  })
+  return parts.length > 0 ? parts.join(t("event.mww_skip_separator")) : null
+}
+
+/** {@link magnitudeDiagnosticText}'s reason, without Mww's stations. */
+function reasonText(
+  diag: MagnitudeDiagnosticView | undefined,
+  t: Translate,
+  offsetSeconds: number
 ): string {
   if (!diag) {
     return t("event.mag_reason_unavailable")

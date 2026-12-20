@@ -459,6 +459,81 @@ pub(crate) fn enrich_stations_from_response_db(
     fills
 }
 
+/// Gives each vertical seismometer channel (instrument code `H` or `L`) of
+/// `stations` without poles and zeros those of its response-store epoch at
+/// `epoch_s` ([`paz_of_epoch`]), for the W phase, which divides the records
+/// by the whole response down to 1 mHz and reads no channel without them.
+///
+/// A channel's poles and zeros reach the station metadata only from a
+/// StationXML fetched for it; a channel whose response the store holds
+/// already is not fetched again, and
+/// [`enrich_stations_from_response_db`] fills only its sensitivity. Meant
+/// for a magnitude job's own copy of the stations: what it writes is never
+/// kept. Does nothing for a non-finite `epoch_s`. Returns how many channels
+/// it filled.
+pub(crate) fn fill_poles_zeros_from_response_db(stations: &mut [Station], epoch_s: Epoch) -> usize {
+    if !epoch_s.is_finite() {
+        return 0;
+    }
+    let mut filled = 0;
+    for st in stations.iter_mut() {
+        for ch in st
+            .channels
+            .iter_mut()
+            .filter(|c| c.paz.is_none() && matches!(c.cha.as_bytes(), [_, b'H' | b'L', b'Z']))
+        {
+            let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+            if let crate::responses::ResponseLookup::Matched(epoch) =
+                crate::responses::lookup_response(&nslc, epoch_s)
+                && let Some(paz) = paz_of_epoch(&epoch)
+            {
+                ch.paz = Some(paz);
+                filled += 1;
+            }
+        }
+    }
+    filled
+}
+
+/// The poles and zeros of a stored response epoch as station metadata
+/// gives them (`qn_net::parse_station_xml`): its first poles-and-zeros
+/// stage whose input is ground motion (the analogue sensor; a digital
+/// stage's input is counts), with the epoch's overall sensitivity. `None`
+/// without such a stage or a finite, non-zero sensitivity and
+/// normalisation.
+pub(crate) fn paz_of_epoch(epoch: &qn_dsp::RespEpoch) -> Option<qn_core::Paz> {
+    use qn_core::ResponseUnits;
+    let (stage, pz) = epoch.stages.iter().find_map(|s| match &s.filter {
+        Some(qn_dsp::RespFilter::Paz(pz))
+            if !matches!(
+                ResponseUnits::from_seed(&s.input_units),
+                ResponseUnits::Other(_)
+            ) =>
+        {
+            Some((s, pz))
+        }
+        _ => None,
+    })?;
+    let sensitivity = epoch.overall_sensitivity();
+    if !(sensitivity.is_finite() && sensitivity != 0.0 && pz.a0.is_finite() && pz.a0 != 0.0) {
+        return None;
+    }
+    Some(qn_core::Paz {
+        zeros: pz.zeros.clone(),
+        poles: pz.poles.clone(),
+        normalization: pz.a0,
+        normalization_freq: pz.a0_freq,
+        sensitivity,
+        sensitivity_freq: epoch
+            .sensitivity
+            .map(|(_, f)| f)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(pz.a0_freq),
+        input_units: ResponseUnits::from_seed(&stage.input_units),
+        hertz: pz.laplace_hz,
+    })
+}
+
 /// The bundled `GDMSstations.csv` with the networks it names, parsed once
 /// and indexed by id and by station code; the first line wins either way.
 struct GdmsList {
@@ -642,6 +717,50 @@ mod tests {
             name: name.into(),
             channels,
         }
+    }
+
+    /// A stored epoch's poles and zeros as station metadata gives them:
+    /// the analogue stage (a digital one after it is skipped), the
+    /// overall sensitivity and its frequency, the input units, SEED type B
+    /// kept. None without such a stage or a sensitivity.
+    #[test]
+    fn a_stored_epoch_gives_its_poles_and_zeros() {
+        use num_complex::Complex64;
+        use qn_core::{Paz, ResponseUnits};
+        let paz = Paz {
+            zeros: vec![Complex64::new(0.0, 0.0); 2],
+            poles: vec![
+                Complex64::new(-0.037, 0.037),
+                Complex64::new(-0.037, -0.037),
+            ],
+            normalization: 1.002,
+            normalization_freq: 0.02,
+            sensitivity: 2.5e9,
+            sensitivity_freq: 0.05,
+            input_units: ResponseUnits::Velocity,
+            hertz: false,
+        };
+        let nslc = Nslc::new("IU", "MAJO", "00", "BHZ");
+        let mut epoch = qn_dsp::RespEpoch::from_paz(&nslc, &paz, "IU.xml");
+        let mut digital = epoch.stages[0].clone();
+        digital.sequence = 2;
+        digital.input_units = "COUNTS".into();
+        if let Some(qn_dsp::RespFilter::Paz(p)) = digital.filter.as_mut() {
+            p.zeros.clear();
+            p.poles = vec![Complex64::new(0.5, 0.0)];
+        }
+        epoch.stages.push(digital);
+        assert_eq!(paz_of_epoch(&epoch), Some(paz.clone()));
+        if let Some(qn_dsp::RespFilter::Paz(p)) = epoch.stages[0].filter.as_mut() {
+            p.laplace_hz = true;
+        }
+        assert!(paz_of_epoch(&epoch).is_some_and(|p| p.hertz));
+        epoch.stages[0].input_units = "COUNTS".into();
+        assert_eq!(paz_of_epoch(&epoch), None);
+        let mut flat = qn_dsp::RespEpoch::from_paz(&nslc, &paz, "IU.xml");
+        flat.sensitivity = None;
+        flat.stages[0].gain = None;
+        assert_eq!(paz_of_epoch(&flat), None);
     }
 
     #[test]

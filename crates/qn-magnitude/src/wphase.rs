@@ -311,6 +311,10 @@ impl WphaseConfig {
     }
 }
 
+/// [`WSkipReason::NoResponse`]'s text for a response with only its
+/// sensitivity: the W phase divides by the whole response.
+pub const NO_POLES_ZEROS: &str = "no poles and zeros";
+
 /// Why a station or channel was not used.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WSkipReason {
@@ -966,7 +970,7 @@ pub fn invert_wphase_with(
                 continue;
             };
             if resp.paz.is_none() {
-                skip(WSkipReason::NoResponse("no poles and zeros".into()));
+                skip(WSkipReason::NoResponse(NO_POLES_ZEROS.into()));
                 continue;
             }
             if let Err(r) = instrument(resp) {
@@ -2063,7 +2067,7 @@ mod tests {
         assert!(
             f.skipped
                 .iter()
-                .any(|s| s.reason == WSkipReason::NoResponse("no poles and zeros".into()))
+                .any(|s| s.reason == WSkipReason::NoResponse(NO_POLES_ZEROS.into()))
         );
         // Records ending 100 s before the window does (P + 675 s + 60 s):
         // enough of them at T0 + 1215 s.
