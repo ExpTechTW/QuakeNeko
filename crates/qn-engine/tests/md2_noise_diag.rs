@@ -51,7 +51,8 @@ use qn_engine::{
     global_stations,
 };
 use qn_magnitude::{
-    MagnitudeConfig, SkipReason, TeleConfig, TeleResult, TeleScale, pp_time, required_span,
+    MagnitudeConfig, SkipReason, TeleConfig, TeleResult, TeleScale, fetch_span, pp_time,
+    required_span,
 };
 use qn_net::{DataRequest, EARTHSCOPE_FDSN, EventQuery, FdsnClient, StationQuery, USGS_FDSN};
 use qn_pipeline::magnitude::{MagnitudeTravelTimes, magnitude_report};
@@ -324,12 +325,28 @@ fn md2_desk() {
     println!("== located");
     print_magnitudes(&located);
     engine.send(EngineCommand::AddGlobalStations).unwrap();
+    let sent = Instant::now();
     let mut adding = false;
+    let mut stages: Vec<(String, f64)> = Vec::new();
     let added = wait_view(&rx, Duration::from_secs(1800), |v| {
         adding |= v.pending.as_deref() == Some("global_stations");
-        adding && v.pending.is_none() && v.measuring.is_none()
+        if let Some(p) = v.progress.as_ref().or(v.measuring.as_ref())
+            && stages.last().map(|(s, _)| s) != Some(&p.stage)
+        {
+            stages.push((p.stage.clone(), sent.elapsed().as_secs_f64()));
+        }
+        let done = adding && v.pending.is_none() && v.measuring.is_none();
+        if done {
+            stages.push(("done".into(), sent.elapsed().as_secs_f64()));
+        }
+        done
     })
     .expect("global stations");
+    let timeline: Vec<String> = stages
+        .iter()
+        .map(|(s, t)| format!("{s} at {t:.1} s"))
+        .collect();
+    println!("加入全球測站 stages: {}", timeline.join(", "));
     let view = idle_view(&rx, added);
     println!("== after 加入全球測站");
     if let Some(m) = &view.message {
@@ -458,8 +475,10 @@ fn taiwan() -> (Vec<Station>, Vec<Trace>) {
 
 /// The global stations 加入全球測站 adds at `hypo` (the scope holding
 /// `in_scope`): the chosen candidates, their responses, and their records
-/// over the spans the desk asks for (the teleseismic span joined to the W
-/// phase's, P the pick else the model's), each request `(nslc, from, to)`.
+/// over the spans the desk asks for ([`fetch_span`] with the W phase, P the
+/// pick else the model's), each request `(nslc, from, to)`. Prints what
+/// each asks for beyond the span asked before the fetch margin (the
+/// teleseismic span joined to the W phase's).
 #[allow(clippy::type_complexity)]
 fn global(
     hypo: &Hypocenter,
@@ -485,6 +504,7 @@ fn global(
     let s = src(hypo);
     let cfg = MagnitudeConfig::default();
     let mut asked = Vec::new();
+    let mut before = Vec::new();
     for c in &chosen {
         let st = &c.station;
         let id = c.nslc.station_id();
@@ -499,15 +519,11 @@ fn global(
             });
         let deg = geo::distance_deg(hypo.lat, hypo.lon, st.lat, st.lon);
         let km = geo::distance_km(hypo.lat, hypo.lon, st.lat, st.lon);
-        let mut span = required_span(hypo, deg, km, tp, &cfg);
-        if let Some(tp) = tp
-            && (5.0..=90.0).contains(&deg)
-        {
-            let w = qn_magnitude::wphase::required_span(tp, deg);
-            span = Some(span.map_or(w, |(a, b)| (a.min(w.0), b.max(w.1))));
-        }
-        if let Some((a, b)) = span {
+        let w = w_delta(hypo, st);
+        let old = old_span(hypo, deg, km, tp, w);
+        if let Some((a, b)) = fetch_span(hypo, deg, km, tp, &cfg, w) {
             asked.push((c.nslc.clone(), a, b));
+            before.push((c.nslc.clone(), deg, old));
         }
     }
     let requests: Vec<DataRequest> = asked
@@ -518,8 +534,72 @@ fn global(
         client.dataselect_raw(&requests).expect("dataselect")
     });
     let traces = qn_mseed::read_traces(&raw).expect("miniSEED");
+    println!(
+        "global.mseed: {} bytes, {} samples",
+        raw.len(),
+        traces.iter().map(|t| t.data.len()).sum::<usize>()
+    );
+    println!("extra record asked per station against the span before the margin:");
+    let mut extra_s = Vec::new();
+    let mut extra_n = Vec::new();
+    for ((nslc, a, b), (_, deg, old)) in asked.iter().zip(&before) {
+        let rate = traces
+            .iter()
+            .find(|t| &t.nslc == nslc)
+            .map_or(f64::NAN, |t| t.rate);
+        let Some((o0, o1)) = *old else { continue };
+        let s = (o0 - a) + (b - o1);
+        extra_s.push(s);
+        extra_n.push(s * rate);
+        println!(
+            "  {:<16} Δ {deg:6.2}°  {rate:5.1} Hz  before {:7.1} s  after {:7.1} s  +{s:7.1} s  +{:8.0} samples",
+            nslc.to_string(),
+            o1 - o0,
+            b - a,
+            s * rate
+        );
+    }
+    let med = |v: &mut Vec<f64>| {
+        v.retain(|x| x.is_finite());
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+    };
+    let total: f64 = extra_n.iter().filter(|x| x.is_finite()).sum();
+    println!(
+        "  median +{:.0} s, +{:.0} samples per station; {:.0} samples in all",
+        med(&mut extra_s),
+        med(&mut extra_n),
+        total
+    );
     let stations = responses(&client, &chosen, hypo.time, "global.responses.json");
     (chosen, stations, traces, asked)
+}
+
+/// The station's W-phase distance when the W phase measures it: a desk's
+/// rule (the default W distance range, the geocentric distance).
+fn w_delta(h: &Hypocenter, st: &Station) -> Option<f64> {
+    let cfg = qn_magnitude::wphase::WphaseConfig::default();
+    let (_, delta, _, _) = cfg.greens_key(h, st.lat, st.lon);
+    (delta >= cfg.distance_deg.0 && delta <= cfg.distance_deg.1).then_some(delta)
+}
+
+/// The span a desk asked for before the fetch margin: the teleseismic span
+/// joined to the W phase's.
+fn old_span(
+    h: &Hypocenter,
+    deg: f64,
+    km: f64,
+    tp: Option<Epoch>,
+    w: Option<f64>,
+) -> Option<(Epoch, Epoch)> {
+    let span = required_span(h, deg, km, tp, &MagnitudeConfig::default());
+    match (tp, w) {
+        (Some(tp), Some(w)) => {
+            let w = qn_magnitude::wphase::required_span(tp, w);
+            Some(span.map_or(w, |(a, b)| (a.min(w.0), b.max(w.1))))
+        }
+        _ => span,
+    }
 }
 
 /// The chosen stations with their responses at `at`, cached as `name`.
@@ -1069,9 +1149,8 @@ const fn hy(time: f64, lat: f64, lon: f64, depth_km: f64) -> Hypocenter {
 /// stations 加入全球測站 adds (the station lists and responses of
 /// `QN_PARITY_CACHE`), their records from 2300 s before P to 200 s past the
 /// 2.5 km/s arrival (kept in `QN_MD2_OUT`): once whole, once cut to the span
-/// the desk asks for (the teleseismic span joined to the W phase's), once
-/// to the teleseismic span alone (120 s before P: what a desk without the W
-/// span, or beyond 90°, holds).
+/// the desk asks for ([`fetch_span`] with the W phase), once to the span
+/// without it (a streaming session's archive fetch).
 #[test]
 #[ignore = "diagnosis: needs QN_PARITY_CACHE and the network (EarthScope FDSN)"]
 fn real_events_all_scales() {
@@ -1114,15 +1193,11 @@ fn real_events_all_scales() {
                 tp - 2300.0,
                 h.time + km / 2.5 + 200.0,
             ));
-            let mut span = required_span(h, deg, km, Some(tp), &MagnitudeConfig::default());
-            if let Some(span) = span {
+            let plan = MagnitudeConfig::default();
+            if let Some(span) = fetch_span(h, deg, km, Some(tp), &plan, None) {
                 tele.push((c.nslc.clone(), span));
             }
-            if (5.0..=90.0).contains(&deg) {
-                let w = qn_magnitude::wphase::required_span(tp, deg);
-                span = Some(span.map_or(w, |(a, b)| (a.min(w.0), b.max(w.1))));
-            }
-            if let Some(span) = span {
+            if let Some(span) = fetch_span(h, deg, km, Some(tp), &plan, w_delta(h, st)) {
                 desk.push((c.nslc.clone(), span));
             }
         }
@@ -1173,6 +1248,84 @@ fn real_events_all_scales() {
                 z.value,
                 z.n
             );
+            if std::env::var_os("QN_MD2_VERBOSE").is_some() {
+                // Stations read whole but not on the desk's span: why.
+                for r in x.stations.iter().filter(|r| r.used) {
+                    if y.stations.iter().any(|q| q.used && q.station == r.station) {
+                        continue;
+                    }
+                    let why = y
+                        .stations
+                        .iter()
+                        .find(|q| q.station == r.station)
+                        .map(|q| format!("read, unused, snr {:.2}", q.snr))
+                        .or_else(|| {
+                            y.skipped
+                                .iter()
+                                .find(|k| k.station == r.station)
+                                .map(|k| format!("{:?}", k.reason))
+                        })
+                        .unwrap_or_else(|| "absent".into());
+                    let span = desk
+                        .iter()
+                        .find(|(n, _)| n.station_id() == r.station)
+                        .map(|(n, (a, b))| format!("{n} {:.0}..{:.0}", a - h.time, b - h.time));
+                    let notes: Vec<&String> = y
+                        .notes
+                        .iter()
+                        .filter(|t| t.contains(r.station.sta.as_str()))
+                        .collect();
+                    let held = whole
+                        .iter()
+                        .filter(|t| t.nslc.station_id() == r.station && t.nslc.cha.ends_with('Z'))
+                        .map(|t| {
+                            format!(
+                                "{} {:.0}..{:.0}",
+                                t.nslc,
+                                t.start - h.time,
+                                t.end_exclusive() - h.time
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    // Waveform QC (magnitude_report drops faulty traces) of
+                    // the record whole, cut to the desk's span, and cut to
+                    // the span asked before the margin.
+                    let qc = |cut: Option<(f64, f64)>| -> Vec<String> {
+                        whole
+                            .iter()
+                            .filter(|t| {
+                                t.nslc.station_id() == r.station && t.nslc.cha.ends_with('Z')
+                            })
+                            .map(|t| {
+                                let t = cut
+                                    .map_or_else(|| t.clone(), |(a, b)| qn_magnitude::cut(t, a, b));
+                                format!("{:?}", qn_pipeline::qc::check_trace_qc(&t))
+                            })
+                            .collect()
+                    };
+                    let st = stations.iter().find(|s| s.id == r.station);
+                    let old = st.and_then(|st| {
+                        let tp = global_model
+                            .travel_time(Phase::P, &s, &rcv(st))
+                            .map(|t| h.time + t.time)?;
+                        old_span(h, r.delta_deg, r.delta_km, Some(tp), w_delta(h, st))
+                    });
+                    let new = desk
+                        .iter()
+                        .find(|(n, _)| n.station_id() == r.station)
+                        .map(|(_, x)| *x);
+                    println!(
+                        "    {} {} Δ {:.1}° whole snr {:.2}; desk: {why}; notes {notes:?}; desk span {span:?}, whole {held:?}; QC whole {:?} new {:?} old {:?}",
+                        r.station,
+                        r.channel,
+                        r.delta_deg,
+                        r.snr,
+                        qc(None),
+                        qc(new),
+                        qc(old)
+                    );
+                }
+            }
         }
     }
 }

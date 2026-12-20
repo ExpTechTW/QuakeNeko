@@ -1084,8 +1084,16 @@ pub(super) mod tests {
             .collect();
         want.sort();
         assert_eq!(chosen, want);
+        // From the surface waves' noise window before the origin to the
+        // surface waves themselves, 20-odd minutes after it.
         for r in requests {
-            assert!(r.t0 > O && r.t1 > r.t0, "{} {} {}", r.nslc, r.t0, r.t1);
+            assert!(
+                r.t0 < O && r.t1 > O + 1_200.0,
+                "{} {} {}",
+                r.nslc,
+                r.t0,
+                r.t1
+            );
         }
         work(&mut actor, fetch);
 

@@ -273,7 +273,7 @@ struct Actor {
     /// the job.
     scope_settled: BTreeSet<Nslc>,
     /// The record each scope vertical needs for the teleseismic magnitudes
-    /// beyond the scope window ([`qn_magnitude::required_span`]), set when a
+    /// beyond the scope window ([`qn_magnitude::fetch_span`]), set when a
     /// magnitude job starts waiting. While it waits the store loads them
     /// like a viewer's windows ([`analysis::MAGNITUDE_VIEWER`]); the job
     /// reads them with the scope window.

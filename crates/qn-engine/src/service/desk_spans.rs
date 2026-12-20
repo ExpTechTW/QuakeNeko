@@ -260,9 +260,10 @@ mod tests {
         Listing, O, desk_holding, key, nacb, service, stages, work,
     };
 
-    /// TW.NACB held over its first ten minutes only: its teleseismic span
-    /// (the surface waves at 30°) ends some 15 minutes after the record.
-    const SHORT: (Epoch, Epoch) = (O - 60.0, O + 540.0);
+    /// TW.NACB held from ten minutes before the origin to nine after: its
+    /// teleseismic span (the surface waves at 30°, their noise window
+    /// before P inside the record) ends some 15 minutes after the record.
+    const SHORT: (Epoch, Epoch) = (O - 600.0, O + 540.0);
     /// TW.NACB held over its whole teleseismic span.
     const LONG: (Epoch, Epoch) = (O - 600.0, O + 4000.0);
 
@@ -319,7 +320,7 @@ mod tests {
             .collect()
     }
 
-    /// A desk whose distant station holds only the first ten minutes: the
+    /// A desk whose distant station holds only the first minutes: the
     /// magnitudes wait (loading, the station not yet settled) while the
     /// rest of its teleseismic span is fetched from the desk's history
     /// service, which joins the record with the pick kept; then the job
@@ -362,8 +363,9 @@ mod tests {
         assert!(!actor.session.magnitudes_waiting);
         let job = magnitude_job(&analysis);
         let (r0, r1) = read_of(job.traces(), &nacb()).expect("NACB read");
+        // Within a sample (1 Hz) of each end.
         assert!(
-            r0 <= span.0 + 1e-6 && r1 >= span.1 - 1.0,
+            r0 <= span.0 + 1.0 && r1 >= span.1 - 1.0,
             "{r0} {r1} {span:?}"
         );
         assert_eq!(stages(&events), ["loading", "magnitudes"]);

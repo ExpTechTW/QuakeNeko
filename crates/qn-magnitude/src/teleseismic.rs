@@ -909,15 +909,8 @@ pub fn required_span(
     let tp = tp.filter(|t| t.is_finite());
     let mut span: Option<(Epoch, Epoch)> = None;
     for scale in TeleScale::ALL {
-        let Some(c) = cfg.tele(scale).map(|c| c.with_defaults(scale)) else {
-            continue;
-        };
-        if hypo.depth_km > c.max_depth_km
-            || !(delta_deg >= c.min_dist_deg && delta_deg <= c.max_dist_deg)
-        {
-            continue;
-        }
-        let Ok((signal, noise)) = windows(scale, tp, None, None, delta_km, hypo) else {
+        let Some((c, signal, noise)) = planned_windows(scale, hypo, delta_deg, delta_km, tp, cfg)
+        else {
             continue;
         };
         let (from, to) = (noise.0 - c.taper_s, signal.1 + c.taper_s);
@@ -926,6 +919,30 @@ pub fn required_span(
     let (from, to) = span?;
     let to = to.min(hypo.time + SPAN_MAX_AFTER_ORIGIN_S);
     (to > from).then_some((from, to))
+}
+
+/// `scale`'s settings (its defaults applied) and its signal and shortest
+/// noise windows ([`windows`]) at a station `delta_deg` (`delta_km`) from
+/// `hypo`, P at `tp`, S and PP unknown — when the scale measures there:
+/// configured, the focus no deeper than its limit, the station in its
+/// distance range, and a P time for the body waves. What [`required_span`]
+/// and the fetch planner ([`crate::fetch`]) read.
+pub(crate) fn planned_windows(
+    scale: TeleScale,
+    hypo: &Hypocenter,
+    delta_deg: f64,
+    delta_km: f64,
+    tp: Option<Epoch>,
+    cfg: &MagnitudeConfig,
+) -> Option<(TeleConfig, Window, Window)> {
+    let c = cfg.tele(scale)?.with_defaults(scale);
+    if hypo.depth_km > c.max_depth_km
+        || !(delta_deg >= c.min_dist_deg && delta_deg <= c.max_dist_deg)
+    {
+        return None;
+    }
+    let (signal, noise) = windows(scale, tp, None, None, delta_km, hypo).ok()?;
+    Some((c, signal, noise))
 }
 
 /// The instrument response the processing divides by: the poles and zeros

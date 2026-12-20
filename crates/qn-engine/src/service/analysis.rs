@@ -20,7 +20,7 @@ use qn_core::{
 };
 use qn_locate::LocateConfig;
 use qn_magnitude::wphase::WStage;
-use qn_magnitude::{MagnitudeConfig, required_span};
+use qn_magnitude::{MagnitudeConfig, fetch_span};
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
 use qn_pipeline::grouping::{GroupConfig, group_traces};
@@ -456,9 +456,11 @@ impl Actor {
         self.spans_for(receivers)
     }
 
-    /// The record each of `receivers` (a channel and its station) needs for
-    /// the teleseismic magnitudes ([`qn_magnitude::required_span`] with the
-    /// job's settings) at a station 2° or more from the current event's
+    /// The record each of `receivers` (a channel and its station) is
+    /// fetched over for the teleseismic magnitudes, and in a review desk
+    /// the W phase ([`Self::wphase_delta`]): [`qn_magnitude::fetch_span`]
+    /// with the job's settings, a margin before what each scale needs, at
+    /// a station 2° or more from the current event's
     /// epicentre: P its earliest P pick, else the magnitudes' travel times
     /// ([`MagnitudeTravelTimes`]: the regional 1-D model
     /// ([`Self::magnitude_1d`]) out to 1000 km and the desk's global table
@@ -529,8 +531,8 @@ impl Actor {
                     .map(|t| hypo.time + t.time)
                     .filter(|t| t.is_finite())
             });
-            let span = required_span(&hypo, deg, km, tp, &cfg);
-            if let Some(span) = self.with_wphase_span(span, &hypo, station.lat, station.lon, tp) {
+            let w_delta = self.wphase_delta(&hypo, station.lat, station.lon, tp);
+            if let Some(span) = fetch_span(&hypo, deg, km, tp, &cfg, w_delta) {
                 spans.insert(nslc.clone(), span);
             }
         }
@@ -2459,14 +2461,23 @@ mod tests {
         ]
     }
 
-    /// NACB's span: what [`required_span`] asks of its P pick.
+    /// NACB's span: what [`fetch_span`] asks of its P pick (no W phase
+    /// outside a review desk).
     fn nacb_span() -> (Epoch, Epoch) {
         let h = hypo();
         let s = &stations()[0];
         let deg = geo::distance_deg(h.lat, h.lon, s.lat, s.lon);
         assert!((25.0..35.0).contains(&deg), "{deg}");
         let km = geo::distance_km(h.lat, h.lon, s.lat, s.lon);
-        required_span(&h, deg, km, Some(O + 370.0), &MagnitudeConfig::default()).unwrap()
+        fetch_span(
+            &h,
+            deg,
+            km,
+            Some(O + 370.0),
+            &MagnitudeConfig::default(),
+            None,
+        )
+        .unwrap()
     }
 
     /// The scope window: origin − 30 s to + 150 s.
@@ -2639,8 +2650,13 @@ mod tests {
     fn a_distant_station_waits_for_and_reads_its_teleseismic_span() {
         let (mut actor, jobs, _events) = desk(O + 3.0 * 3600.0, &[nacb(), nacb_n(), near()]);
         let span = nacb_span();
-        // Ms needs the surface waves 20-odd minutes after the origin.
-        assert!(span.0 > WINDOW.1 && span.1 > O + 1_200.0, "{span:?}");
+        // Ms needs the surface waves 20-odd minutes after the origin, and
+        // a noise window as long before P: beyond the scope's viewport.
+        let margin = WINDOW.1 - WINDOW.0;
+        assert!(
+            span.0 < WINDOW.0 - margin && span.1 > O + 1_200.0,
+            "{span:?}"
+        );
         actor.compute_magnitudes();
         assert!(actor.session.magnitudes_waiting && actor.active.is_none());
         assert_eq!(stage(&actor), Some(("loading".into(), 0, 3)));
@@ -2654,8 +2670,11 @@ mod tests {
                 .fold((f64::MAX, f64::MIN), |(a, b), r| (a.min(r.t0), b.max(r.t1)))
         };
         // The scope viewport loads one window's length either side.
-        let margin = WINDOW.1 - WINDOW.0;
-        let (_, nacb_end) = reach(&nacb());
+        let (nacb_start, nacb_end) = reach(&nacb());
+        assert!(
+            (nacb_start - span.0).abs() < 1e-6,
+            "{nacb_start} vs {span:?}"
+        );
         assert!((nacb_end - span.1).abs() < 1e-6, "{nacb_end} vs {span:?}");
         for other in [nacb_n(), near()] {
             let (t0, t1) = reach(&other);
@@ -2669,7 +2688,7 @@ mod tests {
         let (t0, t1, overlap) = read_of(&job.traces, &nacb()).unwrap();
         assert!(!overlap, "every sample read once");
         assert!(
-            (t0 - WINDOW.0).abs() < 1e-6 && ends_at(t1, span.1),
+            (t0 - span.0).abs() < 1e-6 && ends_at(t1, span.1),
             "{t0}..{t1}"
         );
         let held_in = |a: Epoch, b: Epoch| {

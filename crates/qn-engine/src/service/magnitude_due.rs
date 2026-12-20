@@ -375,8 +375,9 @@ mod tests {
 
     /// TW.NACB held over its whole teleseismic span.
     const LONG: (Epoch, Epoch) = (O - 600.0, O + 4000.0);
-    /// TW.NACB held over its first ten minutes only.
-    const SHORT: (Epoch, Epoch) = (O - 60.0, O + 540.0);
+    /// TW.NACB held from ten minutes before the origin to nine after: the
+    /// end of its teleseismic span is missing.
+    const SHORT: (Epoch, Epoch) = (O - 600.0, O + 540.0);
 
     /// A review desk (no history service) holding TW.NACB with its P pick,
     /// located when `located`, measuring as soon as nothing runs.

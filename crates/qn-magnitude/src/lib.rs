@@ -38,6 +38,10 @@
 //!   P + 15 s/° × Δ at broadband stations 5°–90° away, with Syngine PREM
 //!   Green's functions ([`wphase`]).
 //!
+//! [`fetch_span`] is the record a fetch asks for at a distant station: how
+//! much each of the teleseismic scales and the W phase needs before P
+//! ([`record_need`]), with a margin.
+//!
 //! All of them saturate for large earthquakes: [`qualifier`] says when a
 //! value is only a lower bound (ML/ML* ≥ 6.5, Mpd ≥ 6.0, a spectral Mw ≥ 6.0
 //! or a corner below the band, Mj ≥ 8.0, mb ≥ 6.0, mB_BB / Ms ≥ 8.0,
@@ -55,6 +59,7 @@ pub mod cmt;
 pub mod compute;
 pub mod config;
 pub mod error;
+pub mod fetch;
 pub mod input;
 pub mod md;
 pub mod mj;
@@ -85,6 +90,9 @@ pub use config::{
     TeleConfig,
 };
 pub use error::MagnitudeError;
+pub use fetch::{
+    FETCH_MARGIN_S, FETCH_MAX_BEFORE_P_S, FetchScale, RecordNeed, fetch_span, record_need,
+};
 pub use input::{ChannelResponse, Component, Instrument3C, cut, group_instruments};
 pub use md::{
     CodaFailure, MD_MAX, MdCoefficients, MdReading, MdResult, MdSite, MdWithheld, coda_duration,

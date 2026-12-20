@@ -4,9 +4,11 @@
 //!
 //! - **Data.** Each scope vertical 5°–90° from the epicentre reads from
 //!   300 s before its P to 15 s/° × Δ + 60 s after it
-//!   ([`qn_magnitude::wphase::required_span`]), joined to its teleseismic
-//!   span ([`Actor::spans_for`]), so the desk fetches it like any span the
-//!   magnitudes need ([`super::desk_spans`]).
+//!   ([`qn_magnitude::wphase::required_span`]). Its record is fetched with
+//!   the teleseismic scales' ([`Actor::spans_for`],
+//!   [`qn_magnitude::fetch_span`]), from 60 s earlier still so that a P
+//!   moved earlier by a relocation or a pick edit keeps it, and the desk
+//!   fetches it like any span the magnitudes need ([`super::desk_spans`]).
 //! - **Green's functions.** IRIS Syngine (`prem_a_10s`), four at a time,
 //!   each key once ([`GreensCache::get_or_fetch`]), kept under the app data
 //!   directory in `wphase-gf/`; the progress counts those at the
@@ -137,30 +139,23 @@ impl Actor {
         })
     }
 
-    /// `span` joined to `nslc`'s W-phase span when the W phase applies (a
-    /// review desk) and its station, at `lat`, `lon`, lies in the W
-    /// distance range, P at `tp`.
-    pub(super) fn with_wphase_span(
+    /// The W-phase distance of a station at `lat`, `lon` (P at `tp`) when
+    /// the W phase measures it: a review desk, a P time, and the station in
+    /// the W distance range. What [`qn_magnitude::fetch_span`] plans the W
+    /// phase's record with.
+    pub(super) fn wphase_delta(
         &self,
-        span: Option<(Epoch, Epoch)>,
         hypo: &qn_core::Hypocenter,
         lat: f64,
         lon: f64,
         tp: Option<Epoch>,
-    ) -> Option<(Epoch, Epoch)> {
-        let Some(tp) = tp.filter(|_| self.cfg.offline) else {
-            return span;
-        };
+    ) -> Option<f64> {
+        if !self.cfg.offline || tp.is_none() {
+            return None;
+        }
         let cfg = &self.cfg.wphase;
         let (_, delta, _, _) = cfg.greens_key(hypo, lat, lon);
-        if !(delta >= cfg.distance_deg.0 && delta <= cfg.distance_deg.1) {
-            return span;
-        }
-        let w = qn_magnitude::wphase::required_span(tp, delta);
-        Some(match span {
-            Some((t0, t1)) => (t0.min(w.0), t1.max(w.1)),
-            None => w,
-        })
+        (delta >= cfg.distance_deg.0 && delta <= cfg.distance_deg.1).then_some(delta)
     }
 
     /// Whether the current event lacks the Mww a magnitude job would
@@ -755,6 +750,60 @@ mod tests {
         install_responses(ResponseStore::open_in_memory().unwrap());
     }
 
+    /// The fetch's margin: records fetched for an origin up to a minute
+    /// later than the one measured (a relocation or a pick edit moved it
+    /// earlier) still start by P − 300 s, so Mww measures from all eight
+    /// stations. Fetched from P − 300 s of the later origin, as before the
+    /// margin, they start too late. A focus deeper than the surface waves'
+    /// limit makes the W phase's lead the earliest need.
+    #[test]
+    fn a_p_moved_up_to_a_minute_earlier_keeps_mww() {
+        let (url, _) = syngine();
+        let end = T0 - LEAD + LEN as f64 - 1.0;
+        let deep = |time: Epoch| Origin {
+            hypo: Hypocenter {
+                time,
+                depth_km: 70.0,
+                ..hypo()
+            },
+            velocity_model: "AK135".into(),
+            ..Origin::default()
+        };
+        // Where the fetch for the origin `shift` s later starts.
+        let planned = |shift: f64| {
+            let (mut desk, _) = desk(T0 + 86_400.0, &RING, (T0 - LEAD, end), &url, None);
+            desk.actor
+                .session
+                .set_origin(deep(T0 + shift), Vec::new(), false);
+            let nslc = lhz("R0");
+            let station = desk.actor.stations.iter().find(|s| s.id.sta == "R0");
+            let spans = desk.actor.spans_for([(&nslc, station.expect("R0"))]);
+            spans[&nslc].0
+        };
+        // The desk holding the records from `start`, the origin moved back.
+        let measured = |start: Epoch| {
+            let (mut desk, _) = desk(T0 + 86_400.0, &RING, (start, end), &url, None);
+            desk.actor.session.set_origin(deep(T0), Vec::new(), false);
+            measure(&mut desk);
+            desk
+        };
+        for shift in [0.3, 30.0, 59.0] {
+            let desk = measured(planned(shift));
+            let m = mww(&desk)
+                .unwrap_or_else(|| panic!("{shift} s: no Mww: {:?}", mww_diagnostic(&desk)));
+            assert_eq!(m.n_used, 8, "{shift} s");
+        }
+        let desk = measured(planned(30.0) + qn_magnitude::FETCH_MARGIN_S);
+        assert!(mww(&desk).is_none());
+        let d = mww_diagnostic(&desk).expect("Mww's diagnostic");
+        assert!(
+            d.detail
+                .as_deref()
+                .is_some_and(|t| t.contains("record_starts_late=8")),
+            "{d:?}"
+        );
+    }
+
     /// Syngine unreachable: Mww's diagnostic says why, the rest of the
     /// measurement is applied, and nothing is due again.
     #[test]
@@ -891,7 +940,11 @@ mod tests {
         let Job::DeskSpans { requests, .. } = &fetch else {
             panic!("not the desk's span fetch");
         };
-        assert_eq!(requests.len(), list.len());
+        // Each station's span after its record, and before it the surface
+        // waves' noise window.
+        let after = requests.iter().filter(|r| r.t0 >= held.1 - 1e-6).count();
+        assert_eq!(after, list.len(), "{requests:?}");
+        assert_eq!(requests.len(), 2 * list.len(), "{requests:?}");
         for r in requests {
             assert!(r.t1 <= now + 1e-6, "up to now: {r:?}");
         }
