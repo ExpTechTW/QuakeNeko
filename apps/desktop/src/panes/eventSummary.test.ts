@@ -174,6 +174,7 @@ it("an automatic event reads its row: magnitude, status, place and counts", () =
     source: "auto",
     magnitude: "ML 3.4",
     magnitudeLowerBound: false,
+    magnitudeWarnings: [],
     status: { key: "monitor.status_open", args: { revision: "3" } },
     autoStatus: "open",
     time: AT,
@@ -228,6 +229,7 @@ it("an automatic event whose row is not listed reads the event view", () => {
     source: "auto",
     magnitude: "ML 3.6",
     magnitudeLowerBound: false,
+    magnitudeWarnings: [],
     status: null,
     autoStatus: null,
     time: AT + 1,
@@ -274,6 +276,7 @@ it("a catalogue earthquake reads its reference until it is located", () => {
     source: "catalog",
     magnitude: "mb 4.2",
     magnitudeLowerBound: false,
+    magnitudeWarnings: [],
     status: { key: "events.catalog", args: {} },
     autoStatus: null,
     time: AT - 60,
@@ -366,4 +369,51 @@ it("an event without a source has no status and the epicentre as its place", () 
   expect(summary.quality).toBeNull()
   expect(summary.place).toBe("23.95°N 121.60°E")
   expect(eventSummary(emptyEventView(), []).place).toBe("—")
+})
+
+it("carries the headline magnitude's warnings, with a lower bound too", () => {
+  const few = { key: "event.mag_warning.few_stations", args: { n: "2" } }
+  const mismatch = {
+    key: "event.mag_warning.moment_mismatch",
+    args: { median: "6.68", diff: "0.38", count: "2" },
+  }
+  // An automatic event: its row's.
+  const flagged = auto("a", {
+    magnitude: { value: 6.3, type: "Mw", lower_bound: true, warnings: [few] },
+  })
+  const fromRow = eventSummary(emptyEventView({ auto_id: "a" }), [flagged])
+  expect(fromRow.magnitude).toBe("Mw ≥6.3")
+  expect(fromRow.magnitudeLowerBound).toBe(true)
+  expect(fromRow.magnitudeWarnings).toEqual([few])
+  expect(
+    eventSummary(emptyEventView({ auto_id: "a" }), [auto("a")])
+      .magnitudeWarnings
+  ).toEqual([])
+  // Any other event: the engine's headline row's, not another row's.
+  const view = emptyEventView({
+    origin: origin(),
+    magnitudes: [
+      {
+        mag_type: "Mw",
+        value: 6.3,
+        uncertainty: null,
+        n_used: 4,
+        warnings: [mismatch],
+        preferred: true,
+      },
+      {
+        mag_type: "Mpd",
+        value: 6.1,
+        uncertainty: null,
+        n_used: 3,
+        warnings: [few],
+        preferred: false,
+      },
+    ],
+  })
+  expect(eventSummary(view, []).magnitudeWarnings).toEqual([mismatch])
+  // A catalogue reference's magnitude carries none.
+  expect(
+    eventSummary(emptyEventView({ reference: REFERENCE }), []).magnitudeWarnings
+  ).toEqual([])
 })

@@ -3,10 +3,9 @@ import { TriangleAlertIcon } from "lucide-react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import type { EventView } from "@/engine/client.ts"
-import { depthText, fixed, preferredMagnitude } from "@/event/format.ts"
+import { MagnitudeWarning } from "@/event/MagnitudeWarning.tsx"
 import { fill } from "@/i18n/index.ts"
 import { isDocumentVisible, subscribeVisibility } from "@/lib/visibility.ts"
-import { magnitudeLabel } from "@/monitor/format.ts"
 import { historyProgressDisplay } from "@/shell/job.ts"
 import { clockMs, sMinusP } from "@/state/readout.ts"
 import {
@@ -28,6 +27,7 @@ import {
 } from "@/wave/interact.ts"
 import { useWaveReadout } from "@/wave/readout.ts"
 import { cn } from "cn"
+import { statusEventSummary } from "./statusSummary.ts"
 
 /** Cursor readout, S−P, event summary · problems, link stats, clocks, NTP. */
 export function StatusBar() {
@@ -41,7 +41,8 @@ export function StatusBar() {
   const packetsPerS = useSessionSelector((state) => state.packetsPerS)
   const medianLatencyS = useSessionSelector((state) => state.medianLatencyS)
   const actions = useActions()
-  const summary = eventSummary(event, t)
+  const summary = statusEventSummary(event, t)
+  const warned = summary.magnitude !== null && summary.warnings.length > 0
   const packets = fill(t("status.packets"), {
     n: packetsPerS.toFixed(1),
   })
@@ -57,10 +58,23 @@ export function StatusBar() {
       <span
         data-ui="label"
         data-event-summary
-        className="min-w-0 flex-1 truncate"
-        title={summary}
+        className={cn(
+          "min-w-0 flex-1",
+          warned ? "flex items-center gap-1 overflow-hidden" : "truncate"
+        )}
+        title={summary.text}
       >
-        {summary}
+        {warned ? (
+          <>
+            <span className="shrink-0">{summary.magnitude}</span>
+            <MagnitudeWarning warnings={summary.warnings} t={t} />
+            {summary.rest !== "" ? (
+              <span className="min-w-0 truncate">{` · ${summary.rest}`}</span>
+            ) : null}
+          </>
+        ) : (
+          summary.text
+        )}
       </span>
       {problems > 0 ? (
         <button
@@ -171,40 +185,6 @@ function CursorReadoutActive({ cursor }: { cursor: Cursor }) {
 }
 
 const EMPTY_PICKS: NonNullable<EventView["picks"]> = []
-
-function eventSummary(
-  event: EventView | null,
-  t: (key: string) => string
-): string {
-  const origin = event?.origin ?? null
-  const magnitude = preferredMagnitude(event?.magnitudes ?? [])
-  if (!origin && !magnitude) {
-    return "—"
-  }
-  const parts: string[] = []
-  if (magnitude) {
-    parts.push(
-      magnitudeLabel(
-        magnitude.value,
-        magnitude.mag_type,
-        magnitude.lower_bound === true
-      )
-    )
-  }
-  if (origin) {
-    parts.push(
-      fill(t("status.origin"), {
-        lat: fixed(origin.lat, 2),
-        lon: fixed(origin.lon, 2),
-        depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
-      })
-    )
-    if (origin.quality) {
-      parts.push(origin.quality)
-    }
-  }
-  return parts.join(" · ")
-}
 
 /** The engine's clock now: its last `now` plus the time since it arrived. */
 function engineEpoch(now: number | null, clockAt: number): number | null {

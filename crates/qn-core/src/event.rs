@@ -197,12 +197,15 @@ pub const MWP_HEADLINE_FROM: f64 = 6.5;
 pub const MWPD_HEADLINE_FROM: f64 = 7.2;
 
 /// What the headline rule needs to know of a magnitude besides its type and
-/// value: whether it is only a lower bound (the method saturates) and
-/// whether it was measured outside its calibration region.
+/// value: whether it is only a lower bound (the method saturates), whether
+/// it was measured outside its calibration region, and whether it may be
+/// inaccurate (a warning: its stations scatter, disagree with the other
+/// scales or sit too close to the rupture).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeadlineFlags {
     pub lower_bound: bool,
     pub out_of_region: bool,
+    pub inaccurate: bool,
 }
 
 /// The teleseismic moment magnitude a headline takes, if any: Mwp from at
@@ -231,10 +234,13 @@ fn moment_headline<'a>(find: impl Fn(MagType) -> Option<&'a Magnitude>) -> Optio
 /// 5. the teleseismic scales in [`teleseismic_preference`]'s order;
 /// 6. the first finite one.
 ///
-/// A lower bound chosen by any step but 3 gives way to the first of the
-/// moment magnitude of 3, Mj, then the teleseismic scales in that order,
-/// that is neither a lower bound nor out of its region; the moment
-/// magnitude itself never does (a saturated Mwp stays, as a lower bound).
+/// A lower bound or a possibly inaccurate value chosen by any step but 3
+/// gives way to the first of the moment magnitude of 3, Mj, then the
+/// teleseismic scales in that order, that is none of a lower bound, out of
+/// its region or possibly inaccurate. Without one, a lower bound still gives
+/// way to the first that is neither a lower bound nor out of its region
+/// (inaccurate or not), and an inaccurate value stays. The moment magnitude
+/// itself never gives way (a saturated Mwp stays, as a lower bound).
 pub fn headline_magnitude(
     magnitudes: &[Magnitude],
     depth_km: f64,
@@ -259,21 +265,32 @@ pub fn headline_magnitude(
         })
         .or_else(|| magnitudes.iter().find(|m| m.value.is_finite()))?;
     let is_moment = moment.is_some_and(|m| std::ptr::eq(m, chosen));
-    if is_moment || !flags(chosen).lower_bound {
+    let own = flags(chosen);
+    if is_moment || !(own.lower_bound || own.inaccurate) {
         return Some(chosen);
     }
-    let definite = moment
-        .into_iter()
-        .chain(
+    let candidates = || {
+        moment.into_iter().chain(
             std::iter::once(MagType::Mj)
-                .chain(tele)
+                .chain(tele.iter().copied())
                 .filter(|t| *t != chosen.mag_type)
                 .filter_map(find),
         )
-        .find(|m| {
-            let f = flags(m);
-            !f.lower_bound && !f.out_of_region
-        });
+    };
+    let sound = candidates().find(|m| {
+        let f = flags(m);
+        !f.lower_bound && !f.out_of_region && !f.inaccurate
+    });
+    if let Some(m) = sound {
+        return Some(m);
+    }
+    if !own.lower_bound {
+        return Some(chosen);
+    }
+    let definite = candidates().find(|m| {
+        let f = flags(m);
+        !f.lower_bound && !f.out_of_region
+    });
     Some(definite.unwrap_or(chosen))
 }
 
@@ -753,7 +770,7 @@ mod tests {
         let bound = |types: &'static [MagType]| {
             move |m: &Magnitude| HeadlineFlags {
                 lower_bound: types.contains(&m.mag_type),
-                out_of_region: false,
+                ..HeadlineFlags::default()
             }
         };
         let of = |mags: &[Magnitude], types: &'static [MagType]| {
@@ -795,6 +812,62 @@ mod tests {
         let outside = headline_magnitude(&ml, 30.0, |m| HeadlineFlags {
             lower_bound: m.mag_type == MagType::ML,
             out_of_region: m.mag_type == MagType::Mj,
+            ..HeadlineFlags::default()
+        });
+        assert_eq!(outside.map(|m| m.mag_type), Some(MagType::ML));
+    }
+
+    /// A possibly inaccurate value gives way like a lower bound, but only
+    /// to a candidate that is sound (no lower bound, in region, no
+    /// warning). The 2026-07-28 Kumamoto Mww 6.8: Mw ≥6.30 (flagged too)
+    /// gives way to Mwp 6.65, though Mj 6.82 is flagged; offline (no Mwp)
+    /// the flagged Mj still takes over from the lower bound.
+    #[test]
+    fn headline_inaccurate_values_give_way_to_sound_ones() {
+        let flags = |bound: &'static [MagType], warned: &'static [MagType]| {
+            move |m: &Magnitude| HeadlineFlags {
+                lower_bound: bound.contains(&m.mag_type),
+                inaccurate: warned.contains(&m.mag_type),
+                ..HeadlineFlags::default()
+            }
+        };
+        let of = |mags: &[Magnitude], bound: &'static [MagType], warned: &'static [MagType]| {
+            headline_magnitude(mags, 10.0, flags(bound, warned)).map(|m| (m.mag_type, m.value))
+        };
+        use MagType::{MbBb, Mj, Mw, Mwp, Mwpd};
+        let kumamoto = [
+            mag_n(Mw, 6.30, 37),
+            mag(Mj, 6.82),
+            mag_n(Mwp, 6.65, 16),
+            mag_n(Mwpd, 6.71, 10),
+            mag(MbBb, 6.70),
+        ];
+        assert_eq!(of(&kumamoto, &[Mw], &[Mw, Mj]), Some((Mwp, 6.65)));
+        // Flagged only (no lower bound): Mw gives way all the same.
+        assert_eq!(of(&kumamoto, &[], &[Mw]), Some((Mwp, 6.65)));
+        // The moment magnitude flagged too: past the flagged Mj to mB_BB.
+        assert_eq!(of(&kumamoto, &[Mw], &[Mw, Mj, Mwp]), Some((MbBb, 6.70)));
+        // Everything flagged: a lower bound falls back to the old rule (the
+        // moment magnitude first), an inaccurate value stays.
+        assert_eq!(
+            of(&kumamoto, &[Mw], &[Mw, Mj, Mwp, MbBb]),
+            Some((Mwp, 6.65))
+        );
+        assert_eq!(of(&kumamoto, &[], &[Mw, Mj, Mwp, MbBb]), Some((Mw, 6.30)));
+        // Offline: no teleseismic scales.
+        let offline = [mag_n(Mw, 6.30, 37), mag(Mj, 6.82)];
+        assert_eq!(of(&offline, &[Mw], &[Mw, Mj]), Some((Mj, 6.82)));
+        assert_eq!(of(&offline, &[], &[Mw, Mj]), Some((Mw, 6.30)));
+        assert_eq!(of(&offline, &[], &[Mw]), Some((Mj, 6.82)));
+        // A flagged moment headline never gives way.
+        let moment = [mag_n(Mwp, 6.9, 12), mag(Mj, 7.0)];
+        assert_eq!(of(&moment, &[], &[Mwp]), Some((Mwp, 6.9)));
+        // A sound candidate out of region does not take it.
+        let ml = [mag(MagType::ML, 6.7), mag(Mj, 7.0)];
+        let outside = headline_magnitude(&ml, 30.0, |m| HeadlineFlags {
+            inaccurate: m.mag_type == MagType::ML,
+            out_of_region: m.mag_type == Mj,
+            ..HeadlineFlags::default()
         });
         assert_eq!(outside.map(|m| m.mag_type), Some(MagType::ML));
     }

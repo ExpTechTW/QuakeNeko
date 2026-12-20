@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import type { EventCommand, EventView } from "@/engine/client.ts"
 import { MessageLine } from "@/event/controls.tsx"
+import { MagnitudeWarning } from "@/event/MagnitudeWarning.tsx"
 import {
   ArrivalTableView,
   LocateDetailsCard,
@@ -137,6 +138,7 @@ export function EventSummaryCard({
           >
             {summary.magnitude}
           </span>
+          <MagnitudeWarning warnings={summary.magnitudeWarnings} t={t} />
           {summary.status ? (
             <span
               data-ui="label"

@@ -26,10 +26,12 @@ import {
   qualityText,
   signed,
 } from "./format.ts"
+import { MagnitudeWarning } from "./MagnitudeWarning.tsx"
 import {
   arrivalRows,
   buildsTables,
   hasStationTerms,
+  magnitudeWarnings,
   modelGroups,
   modelLabel,
   runningSection,
@@ -280,6 +282,7 @@ export function OriginHeroCard({
             {t("eventpanel.no_magnitude_yet")}
           </span>
         )}
+        <MagnitudeWarning warnings={magnitudeWarnings(mag)} t={t} />
         <span
           title={t("inspector.quality")}
           className={cn(

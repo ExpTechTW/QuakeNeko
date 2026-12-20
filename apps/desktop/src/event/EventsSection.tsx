@@ -45,6 +45,7 @@ import {
   type EventListRow,
   type UnassociatedRow,
 } from "./list.ts"
+import { MagnitudeWarning } from "./MagnitudeWarning.tsx"
 import { formatPickMethod, type Section, type Translate } from "./panel.ts"
 import { useFocusPick } from "./PicksSection.tsx"
 
@@ -448,6 +449,7 @@ function EventRow({
           >
             {row.magnitude}
           </span>
+          <MagnitudeWarning warnings={row.magnitudeWarnings} t={t} />
           <span data-event-time className="shrink-0 text-foreground/90">
             {row.time === null ? "—" : stamp.slice(11)}
           </span>

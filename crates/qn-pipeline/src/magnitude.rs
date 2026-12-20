@@ -15,7 +15,9 @@ use std::borrow::Cow;
 
 use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use qn_core::{CmtSolution, Event, Hypocenter, Magnitude, Origin, Phase, Station, Trace, geo};
-pub use qn_magnitude::{BoundReason, MagnitudeDiagnostic, MagnitudeQualifier, SourcePlace};
+pub use qn_magnitude::{
+    BoundReason, MagnitudeDiagnostic, MagnitudeQualifier, SourcePlace, WarningFacts, WarningReason,
+};
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, MagnitudeReport};
 
 use crate::assoc::AssocConfig;
@@ -84,8 +86,8 @@ pub fn magnitude_flags(
 /// The headline (preferred) magnitude of `magnitudes` for an event at
 /// `hypocentre`: [`qn_core::headline_magnitude`] with each one's
 /// [`magnitude_flags`] (`measured`, plus what the value tells), so a lower
-/// bound gives way as the rule says. The one rule every view and export
-/// headlines by.
+/// bound or a possibly inaccurate value gives way as the rule says. The one
+/// rule every view and export headlines by.
 pub fn headline_magnitude<'a>(
     magnitudes: &'a [Magnitude],
     hypocentre: Option<&Hypocenter>,
@@ -97,8 +99,48 @@ pub fn headline_magnitude<'a>(
         qn_core::HeadlineFlags {
             lower_bound: flags.lower_bound,
             out_of_region: flags.out_of_region,
+            inaccurate: flags.is_inaccurate(),
         }
     })
+}
+
+/// Puts the possibly-inaccurate warnings of `magnitudes`
+/// ([`qn_magnitude::magnitude_warnings`]) into `measured` (their
+/// saturation and region flags, as [`MagnitudeReport::qualifiers`] gives
+/// them), replacing any there and adding an entry for a magnitude that had
+/// none. The rules read which magnitudes are lower bounds
+/// ([`magnitude_flags`]), `facts` (the station windows and distances,
+/// [`MagnitudeReport::warning_facts`]) and the event's reported magnitude:
+/// its headline before the warnings ([`headline_magnitude`] at
+/// `hypocentre`).
+pub fn add_warnings(
+    magnitudes: &[Magnitude],
+    hypocentre: Option<&Hypocenter>,
+    facts: &WarningFacts,
+    measured: &mut Vec<MagnitudeQualifier>,
+) {
+    for q in measured.iter_mut() {
+        q.warnings.clear();
+    }
+    measured.retain(MagnitudeQualifier::is_flagged);
+    let reported = headline_magnitude(magnitudes, hypocentre, measured).map(|m| m.value);
+    let warnings = qn_magnitude::magnitude_warnings(
+        magnitudes,
+        |m| magnitude_flags(m, hypocentre, measured).lower_bound,
+        facts,
+        reported,
+    );
+    for (mag_type, reasons) in warnings {
+        let kind = mag_type.to_string();
+        match measured.iter_mut().find(|q| q.mag_type == kind) {
+            Some(q) => q.warnings = reasons,
+            None => {
+                let mut q = MagnitudeQualifier::new(mag_type, None, false);
+                q.warnings = reasons;
+                measured.push(q);
+            }
+        }
+    }
 }
 
 /// [`headline_magnitude`] of `event` (its magnitudes and hypocentre).
@@ -120,8 +162,9 @@ pub struct MagnitudeOutcome {
     pub magnitudes: Vec<Magnitude>,
     /// Why each configured magnitude that is missing is missing.
     pub diagnostics: Vec<MagnitudeDiagnostic>,
-    /// The saturation and region flags of `magnitudes` (flagged ones only;
-    /// [`MagnitudeReport::qualifiers`]).
+    /// The saturation and region flags of `magnitudes`
+    /// ([`MagnitudeReport::qualifiers`]) and their possibly-inaccurate
+    /// warnings ([`add_warnings`]); flagged ones only.
     pub qualifiers: Vec<MagnitudeQualifier>,
     /// The CMT solution, when `Mw*` succeeded.
     pub cmt: Option<CmtSolution>,
@@ -347,8 +390,9 @@ pub(crate) fn magnitudes_of_clean(
 
 /// Computes every configured magnitude, diagnostics for any magnitude that
 /// could not be determined, their saturation and region flags (the region
-/// from the event's epicentre, [`in_calibration_region`]), and optional CMT
-/// (`Mw*`), automatically excluding stations that fail basic waveform QC.
+/// from the event's epicentre, [`in_calibration_region`]) and warnings
+/// ([`add_warnings`]), and optional CMT (`Mw*`), automatically excluding
+/// stations that fail basic waveform QC.
 pub fn compute_magnitudes_full(
     event: &Event,
     stations: &[Station],
@@ -372,10 +416,18 @@ pub fn compute_magnitudes_full(
         .origin
         .as_ref()
         .is_none_or(|o| in_calibration_region(o.hypo.lat, o.hypo.lon));
+    let magnitudes = report.magnitudes();
+    let mut qualifiers = report.qualifiers(cfg, in_region);
+    add_warnings(
+        &magnitudes,
+        event.origin.as_ref().map(|o| &o.hypo),
+        &report.warning_facts(),
+        &mut qualifiers,
+    );
     MagnitudeOutcome {
-        magnitudes: report.magnitudes(),
+        magnitudes,
         diagnostics,
-        qualifiers: report.qualifiers(cfg, in_region),
+        qualifiers,
         cmt: report.cmt_solution(),
     }
 }
@@ -596,7 +648,9 @@ mod tests {
 
     /// With Mj on, the same records off Hokkaido give an Mj inside its
     /// region (no flag) while ML and ML* are out of theirs; in Taiwan the
-    /// roles swap. The value rules agree with the measured flags.
+    /// roles swap. The value rules agree with the measured flags. The Mj's
+    /// three stations scatter by 0.42: a warning, which the values alone
+    /// cannot tell.
     #[test]
     fn mj_flags_follow_its_own_region() {
         let cfg = MagnitudeConfig {
@@ -606,14 +660,25 @@ mod tests {
         let types = |q: &[MagnitudeQualifier]| -> Vec<String> {
             q.iter().map(|q| q.mag_type.clone()).collect()
         };
+        let unwarned = |q: &[MagnitudeQualifier]| -> Vec<MagnitudeQualifier> {
+            q.iter()
+                .map(|q| MagnitudeQualifier {
+                    warnings: vec![],
+                    ..q.clone()
+                })
+                .filter(MagnitudeQualifier::is_flagged)
+                .collect()
+        };
         let (e, stations, traces) = synthetic_records(43.56, 146.49);
         let full = compute_magnitudes_full(&e, &stations, &traces, None, &[], &cfg, None);
         assert!(full.magnitudes.iter().any(|m| m.mag_type == MagType::Mj));
-        assert_eq!(types(&full.qualifiers), ["ML", "ML*"]);
+        assert_eq!(types(&full.qualifiers), ["ML", "ML*", "Mj"]);
+        assert_eq!(codes(&full.qualifiers, "Mj"), ["scatter"]);
+        assert!(!full.qualifiers[2].lower_bound && !full.qualifiers[2].out_of_region);
         let hypo = e.origin.as_ref().map(|o| o.hypo);
         assert_eq!(
             value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
-            full.qualifiers
+            unwarned(&full.qualifiers)
         );
         let (e, stations, traces) = synthetic_records(23.5, 121.0);
         let full = compute_magnitudes_full(&e, &stations, &traces, None, &[], &cfg, None);
@@ -622,7 +687,7 @@ mod tests {
         let hypo = e.origin.as_ref().map(|o| o.hypo);
         assert_eq!(
             value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
-            full.qualifiers
+            unwarned(&full.qualifiers)
         );
         let deep = Hypocenter {
             depth_km: 80.0,
@@ -904,5 +969,129 @@ mod tests {
             e.preferred_magnitude().map(|m| m.mag_type),
             Some(MagType::Mw)
         );
+    }
+    /// The 2026-07-28 Kumamoto Mww 6.8 as the desk measured it (Mw ≥6.30
+    /// from a 160 MPa corner, Mpd 6.55 and mb 6.27 saturated), with the
+    /// teleseismic scales the global stations gave.
+    fn kumamoto() -> (Hypocenter, Vec<Magnitude>, Vec<MagnitudeQualifier>) {
+        let hypo = Hypocenter {
+            time: 0.0,
+            lat: 32.639,
+            lon: 130.665,
+            depth_km: 11.0,
+        };
+        let sd = |t: MagType, v: f64, sd: f64, n: usize| Magnitude {
+            uncertainty: sd,
+            ..counted(t, v, n)
+        };
+        let mags = vec![
+            sd(MagType::Mw, 6.30, 0.20, 37),
+            sd(MagType::Mpd, 6.55, 0.25, 28),
+            sd(MagType::Mj, 6.82, 0.40, 40),
+            sd(MagType::Mb, 6.27, 0.25, 20),
+            sd(MagType::MbBb, 6.70, 0.20, 22),
+            sd(MagType::Mwp, 6.65, 0.20, 16),
+            sd(MagType::Mwpd, 6.71, 0.20, 10),
+        ];
+        let measured = vec![MagnitudeQualifier::new(
+            MagType::Mw,
+            Some(BoundReason::StressDropImplausible),
+            false,
+        )];
+        (hypo, mags, measured)
+    }
+
+    fn codes(q: &[MagnitudeQualifier], t: &str) -> Vec<&'static str> {
+        q.iter()
+            .find(|q| q.mag_type == t)
+            .map_or_else(Vec::new, |q| q.warnings.iter().map(|w| w.code()).collect())
+    }
+
+    /// The warnings go into the flags: Mw (short windows for the reported
+    /// Mwp 6.65, 0.38 from the median of Mwp and Mwpd, 0.25 below the Mpd
+    /// lower bound) and Mj (stations within the rupture length, scatter);
+    /// Mwp, Mwpd and mB_BB clean. The headline stays Mwp 6.65. Adding them
+    /// again changes nothing.
+    #[test]
+    fn add_warnings_flags_kumamoto() {
+        let (hypo, mags, mut q) = kumamoto();
+        let windows = |short: usize| WarningFacts {
+            mw_windows_s: (0..37)
+                .map(|i| if i < short { 5.0 } else { 20.0 })
+                .collect(),
+            epicentral_km: vec![(
+                MagType::Mj,
+                (0..40).map(|i| if i < 5 { 20.0 } else { 80.0 }).collect(),
+            )],
+        };
+        add_warnings(&mags, Some(&hypo), &windows(12), &mut q);
+        assert_eq!(
+            codes(&q, "Mw"),
+            ["short_window", "moment_mismatch", "below_lower_bound"]
+        );
+        let mw = q.iter().find(|q| q.mag_type == "Mw").unwrap();
+        assert!(mw.lower_bound && mw.is_inaccurate());
+        assert_eq!(codes(&q, "Mj"), ["near_rupture", "scatter"]);
+        for t in ["Mwp", "Mwpd", "mB_BB", "mb", "Mpd"] {
+            assert!(codes(&q, t).is_empty(), "{t}: {:?}", codes(&q, t));
+        }
+        assert_eq!(
+            headline_magnitude(&mags, Some(&hypo), &q).map(|m| (m.mag_type, m.value)),
+            Some((MagType::Mwp, 6.65))
+        );
+        let again = {
+            let mut a = q.clone();
+            add_warnings(&mags, Some(&hypo), &windows(12), &mut a);
+            a
+        };
+        assert_eq!(again, q);
+        // 9 short windows of 37 is under a quarter.
+        let (_, _, mut q) = kumamoto();
+        add_warnings(&mags, Some(&hypo), &windows(9), &mut q);
+        assert_eq!(codes(&q, "Mw"), ["moment_mismatch", "below_lower_bound"]);
+        // An entry that held only warnings goes when they do.
+        let mut q = vec![MagnitudeQualifier::new(MagType::Mwp, None, false)];
+        q[0].warnings = vec![WarningReason::FewStations { n: 1 }];
+        let mwp = [counted(MagType::Mwp, 6.65, 16)];
+        add_warnings(&mwp, Some(&hypo), &WarningFacts::default(), &mut q);
+        assert!(q.is_empty(), "{q:?}");
+    }
+
+    /// A flagged value gives way like a lower bound when a sound one follows
+    /// in the chain; offline (no teleseismic scales) the Mj, flagged as
+    /// well, still takes over from the lower-bound Mw, and an Mw that is
+    /// only flagged stays.
+    #[test]
+    fn headline_yields_a_flagged_value() {
+        let (hypo, mags, mut q) = kumamoto();
+        let facts = WarningFacts {
+            mw_windows_s: vec![5.0; 37],
+            epicentral_km: vec![(MagType::Mj, vec![10.0; 40])],
+        };
+        add_warnings(&mags, Some(&hypo), &facts, &mut q);
+        let head = |mags: &[Magnitude], q: &[MagnitudeQualifier]| {
+            headline_magnitude(mags, Some(&hypo), q).map(|m| (m.mag_type, m.value))
+        };
+        assert_eq!(head(&mags, &q), Some((MagType::Mwp, 6.65)));
+        let offline: Vec<Magnitude> = mags
+            .iter()
+            .filter(|m| matches!(m.mag_type, MagType::Mw | MagType::Mj | MagType::Mpd))
+            .cloned()
+            .collect();
+        let (_, _, mut q) = kumamoto();
+        add_warnings(&offline, Some(&hypo), &facts, &mut q);
+        assert!(!codes(&q, "Mj").is_empty());
+        assert_eq!(head(&offline, &q), Some((MagType::Mj, 6.82)));
+        // Mw only flagged (not a lower bound), Mj flagged too: Mw stays.
+        let mut q = vec![MagnitudeQualifier::new(MagType::Mw, None, false)];
+        q[0].warnings = vec![WarningReason::FewStations { n: 2 }];
+        let mut mj = MagnitudeQualifier::new(MagType::Mj, None, false);
+        mj.warnings = vec![WarningReason::Scatter { sigma: 0.4, n: 40 }];
+        q.push(mj);
+        let two = [counted(MagType::Mw, 5.2, 2), counted(MagType::Mj, 5.6, 40)];
+        assert_eq!(head(&two, &q), Some((MagType::Mw, 5.2)));
+        // With a sound Mj, the flagged Mw gives way.
+        q.pop();
+        assert_eq!(head(&two, &q), Some((MagType::Mj, 5.6)));
     }
 }

@@ -284,6 +284,8 @@ const REGIONAL_TYPES: readonly string[] = ["ML", "ML*", "Mj"]
 const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
   spectral_saturation: "event.mag_bound_spectral_saturation",
   corner_below_band: "event.mag_bound_corner_below_band",
+  stress_drop_implausible: "event.mag_bound_stress_drop_implausible",
+  plateau_below_band: "event.mag_bound_plateau_below_band",
   pd_saturation: "event.mag_bound_pd_saturation",
   ml_saturation: "event.mag_bound_ml_saturation",
   mj_saturation: "event.mag_bound_mj_saturation",
@@ -352,6 +354,82 @@ export function magnitudeValueTip(
   return lines.length > 0 ? lines.join("\n") : null
 }
 
+/**
+ * The reasons the page has words for why a magnitude may be inaccurate
+ * (`MagnitudeRow.warnings`), each filled with the numbers the engine
+ * formatted: the near-field Mw's S windows shorter than the source
+ * duration, a moment magnitude off the others' median, a value below
+ * another scale's lower bound, stations within one rupture length, a large
+ * station scatter, few stations.
+ */
+const MAG_WARNING_KEYS: readonly string[] = [
+  "event.mag_warning.short_window",
+  "event.mag_warning.moment_mismatch",
+  "event.mag_warning.below_lower_bound",
+  "event.mag_warning.near_rupture",
+  "event.mag_warning.scatter",
+  "event.mag_warning.few_stations",
+]
+
+/** No warnings: one shared empty list, so a selector returns the same value. */
+export const NO_WARNINGS: MessageView[] = []
+
+/**
+ * A magnitude's warnings: none for a value not shown (not finite), or when
+ * absent (an older payload) or malformed.
+ */
+export function magnitudeWarnings(
+  mag:
+    { value: number | null; warnings?: MessageView[] | null } | null | undefined
+): MessageView[] {
+  const warnings = mag?.warnings
+  return mag !== null &&
+    mag !== undefined &&
+    mag.value !== null &&
+    Number.isFinite(mag.value) &&
+    Array.isArray(warnings) &&
+    warnings.length > 0
+    ? warnings
+    : NO_WARNINGS
+}
+
+/**
+ * Why a magnitude may be inaccurate, one line per reason in the page's
+ * language with the engine's numbers; a reason the page has no words for
+ * reads as the general line, once. Empty without warnings.
+ */
+export function magnitudeWarningLines(
+  warnings: readonly MessageView[] | null | undefined,
+  t: Translate
+): string[] {
+  const lines: string[] = []
+  for (const warning of warnings ?? []) {
+    const key = typeof warning?.key === "string" ? warning.key : ""
+    const line = MAG_WARNING_KEYS.includes(key)
+      ? fill(t(key), warning.args ?? {})
+      : t("event.mag_warning.unknown")
+    if (!lines.includes(line)) {
+      lines.push(line)
+    }
+  }
+  return lines
+}
+
+/**
+ * The warning mark's accessible name: `可能不準確：` and the reasons, so the
+ * colour is never the only signal; null without a reason.
+ */
+export function magnitudeWarningLabel(
+  lines: readonly string[],
+  t: Translate
+): string | null {
+  return lines.length > 0
+    ? fill(t("event.mag_warning_label"), {
+        reasons: lines.join(t("event.mag_warning_sep")),
+      })
+    : null
+}
+
 /** An Mj value whose focus is deeper than Tsuboi's formula covers (60 km). */
 export function magnitudeDeepSource(
   mag: Pick<MagnitudeRow, "mag_type" | "deep_source">
@@ -361,12 +439,13 @@ export function magnitudeDeepSource(
 
 /**
  * The notes under the magnitude table: a value shown is a lower bound
- * (`lowerBound`), an ML / ML* value shown is outside Taiwan
- * (`outOfRegion`), an Mj shown is outside Japan (`mjOutOfRegion`) or for a
- * focus deeper than 60 km (`deepSource`).
+ * (`lowerBound`), may be inaccurate (`warning`), an ML / ML* value shown is
+ * outside Taiwan (`outOfRegion`), an Mj shown is outside Japan
+ * (`mjOutOfRegion`) or for a focus deeper than 60 km (`deepSource`).
  */
 export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
   lowerBound: boolean
+  warning: boolean
   outOfRegion: boolean
   mjOutOfRegion: boolean
   deepSource: boolean
@@ -377,6 +456,7 @@ export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
   const outside = shown.filter(magnitudeOutOfRegion)
   return {
     lowerBound: shown.some((mag) => mag.lower_bound === true),
+    warning: shown.some((mag) => magnitudeWarnings(mag).length > 0),
     outOfRegion: outside.some((mag) => mag.mag_type !== "Mj"),
     mjOutOfRegion: outside.some((mag) => mag.mag_type === "Mj"),
     deepSource: shown.some(magnitudeDeepSource),

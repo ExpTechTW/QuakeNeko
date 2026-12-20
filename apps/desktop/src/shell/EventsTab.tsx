@@ -34,6 +34,8 @@ import {
   magnitudeRowTitle,
   rowDepth,
 } from "@/event/list.ts"
+import { MagnitudeWarning } from "@/event/MagnitudeWarning.tsx"
+import { magnitudeWarnings } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
@@ -373,6 +375,11 @@ function DetectedSection() {
                   >
                     {row.magnitude}
                   </span>
+                  <MagnitudeWarning
+                    warnings={row.magnitudeWarnings}
+                    t={t}
+                    inButton
+                  />
                   <span className="min-w-0 flex-1 truncate text-muted-foreground">
                     {row.time === null ? "—" : stamp.slice(5)}
                   </span>
@@ -661,6 +668,11 @@ function AutoRow({
           >
             {magnitudeBadge(item)}
           </span>
+          <MagnitudeWarning
+            warnings={magnitudeWarnings(item.magnitude)}
+            t={t}
+            inButton
+          />
           <span className="min-w-0 flex-1 truncate font-mono text-ui-sm whitespace-nowrap text-muted-foreground">
             {originStamp(item.origin.time, offsetSeconds)}
           </span>

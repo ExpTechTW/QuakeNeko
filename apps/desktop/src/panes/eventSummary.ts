@@ -6,7 +6,7 @@ import type {
   MonitorView,
 } from "@/engine/client.ts"
 import { preferredMagnitude } from "@/event/format.ts"
-import { stationCount } from "@/event/panel.ts"
+import { magnitudeWarnings, stationCount } from "@/event/panel.ts"
 import { latLonText, magnitudeBadge, statusChip } from "@/monitor/format.ts"
 
 /**
@@ -89,6 +89,8 @@ export interface EventSummary {
   magnitude: string
   /** The magnitude is a lower bound: the method saturates. */
   magnitudeLowerBound: boolean
+  /** Why the magnitude may be inaccurate (the engine's); empty when none. */
+  magnitudeWarnings: MessageView[]
   /**
    * The status chip: `更新中 r3`, `定案` or `撤銷` for an automatic event,
    * `目錄` or `已存` for the others; null when unknown.
@@ -149,6 +151,7 @@ export function eventSummary(
       source,
       magnitude: magnitudeBadge(item),
       magnitudeLowerBound: item.magnitude?.lower_bound === true,
+      magnitudeWarnings: magnitudeWarnings(item.magnitude),
       status: statusChip(item),
       autoStatus: item.status,
       time: finite(item.origin.time) ? item.origin.time : null,
@@ -211,6 +214,8 @@ export function eventSummary(
     source,
     magnitude,
     magnitudeLowerBound: preferred?.lower_bound === true,
+    // The catalogue's magnitude carries no warning: only the engine's can.
+    magnitudeWarnings: magnitudeWarnings(preferred),
     status,
     autoStatus: null,
     time,

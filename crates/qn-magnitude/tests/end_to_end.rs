@@ -410,7 +410,9 @@ fn fnv(s: &str) -> u64 {
 /// every `f64` exactly, so the FNV-1a hash of each report's text changes
 /// with any bit of any reading. The constants were recorded before the
 /// sites borrowed the instruments and the Pd integration and hypocentral
-/// distance became shared helpers. The libm's last bits make them
+/// distance became shared helpers, and re-recorded when the Mw result
+/// gained `window_s`, `beta_km_s` and `f_min` (the text without those
+/// fields still hashes to the old ones). The libm's last bits make them
 /// platform-specific: recorded on Apple Silicon macOS, run only there. The
 /// texts go to `$CARGO_TARGET_TMPDIR/report_bits/` for diffing.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -470,7 +472,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
         ..Default::default()
     };
     let cases: [(&str, MagnitudeInput, &MagnitudeConfig, u64); 6] = [
-        ("model", input, &cfg, 0x801b_7253_903f_3929),
+        ("model", input, &cfg, 0x39e1_194c_87b3_b52a),
         (
             "no_model",
             MagnitudeInput {
@@ -478,7 +480,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
                 ..input
             },
             &cfg,
-            0xfb4c_916b_adfa_afda,
+            0xc62a_d60f_be8f_beef,
         ),
         (
             "cut_short",
@@ -487,10 +489,10 @@ fn reports_are_bit_identical_to_the_snapshot() {
                 ..input
             },
             &cfg,
-            0x6ddf_90f1_10e4_cd15,
+            0x766a_4de3_9c58_378d,
         ),
-        ("star", input, &star, 0xab59_854c_5697_fb1d),
-        ("elevated", elevated, &cfg, 0xd0d7_0f1b_5da1_2566),
+        ("star", input, &star, 0x0f62_116a_6f0a_823e),
+        ("elevated", elevated, &cfg, 0x047e_1a85_81fb_e0b9),
         (
             "elevated_no_model",
             MagnitudeInput {
@@ -498,7 +500,7 @@ fn reports_are_bit_identical_to_the_snapshot() {
                 ..elevated
             },
             &star,
-            0x7f4a_a89f_80af_7fb6,
+            0x12a0_51d4_13fb_2761,
         ),
     ];
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("report_bits");

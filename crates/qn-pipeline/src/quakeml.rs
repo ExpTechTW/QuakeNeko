@@ -104,7 +104,7 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
 
 /// The comment of a flagged magnitude: `lower bound (spectral_saturation)`,
 /// `outside the calibration region`, `deeper than the formula's 60 km`
-/// (Mj), joined by `; `.
+/// (Mj), `possibly inaccurate (scatter, few_stations)`, joined by `; `.
 fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
     let mut parts = Vec::new();
     if q.lower_bound {
@@ -121,6 +121,10 @@ fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
             "deeper than the formula's {:.0} km",
             qn_magnitude::MJ_MAX_DEPTH_KM
         ));
+    }
+    if !q.warnings.is_empty() {
+        let codes: Vec<&str> = q.warnings.iter().map(|w| w.code()).collect();
+        parts.push(format!("possibly inaccurate ({})", codes.join(", ")));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
@@ -579,6 +583,17 @@ mod tests {
         assert_eq!(
             qualifier_comment(&deep_mj).as_deref(),
             Some("lower bound (mj_saturation); deeper than the formula's 60 km")
+        );
+        let warned = MagnitudeQualifier {
+            warnings: vec![
+                qn_magnitude::WarningReason::Scatter { sigma: 0.4, n: 40 },
+                qn_magnitude::WarningReason::FewStations { n: 2 },
+            ],
+            ..MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::CornerBelowBand), false)
+        };
+        assert_eq!(
+            qualifier_comment(&warned).as_deref(),
+            Some("lower bound (corner_below_band); possibly inaccurate (scatter, few_stations)")
         );
         assert_eq!(mag_type(MagType::Mj), "Mj");
         for (t, name) in [

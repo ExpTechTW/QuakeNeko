@@ -1,4 +1,4 @@
-import type { EventView, WorkspaceEvent } from "@/engine/client.ts"
+import type { EventView, MessageView, WorkspaceEvent } from "@/engine/client.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import {
   componentLetter,
@@ -6,6 +6,7 @@ import {
   markHeldDepth,
   stationCode,
 } from "./format.ts"
+import { magnitudeWarnings } from "./panel.ts"
 
 /**
  * Pure models of the event panel's 0 事件清單 (docs/DESIGN.md, "Workspace",
@@ -30,6 +31,8 @@ export interface EventListRow {
   magnitudeTitle: string | null
   /** The magnitude is a lower bound: the method saturates. */
   magnitudeLowerBound: boolean
+  /** Why the magnitude may be inaccurate (the engine's); empty when none. */
+  magnitudeWarnings: MessageView[]
   /** `14 km`, or an em dash ({@link depthKm}); see {@link rowDepth}. */
   depth: string
   /** The locator held the depth fixed: drawn `33 km（固定）`. */
@@ -131,6 +134,7 @@ export function eventListRows(
             ? null
             : `${magnitude.type} ${lowerBound ? LOWER_BOUND : ""}${value.toFixed(2)}`,
         magnitudeLowerBound: lowerBound,
+        magnitudeWarnings: magnitudeWarnings(magnitude),
         depth: depthKm(item.depth_km, item.depth_fixed, 0),
         depthFixed: item.depth_fixed,
         quality: item.quality && item.quality !== "" ? item.quality : DASH,

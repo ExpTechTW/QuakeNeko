@@ -16,7 +16,14 @@
 //!   Mw at or above [`MW_SPECTRAL_LOWER_BOUND`], or a fitted corner within
 //!   [`MW_CORNER_BAND_FACTOR`] of the lowest frequency fitted, is a lower
 //!   bound. (The large-event correction lifts the value; it was calibrated
-//!   on Taiwan events up to about 6.5, not on larger ones.)
+//!   on Taiwan events up to about 6.5, not on larger ones.) So is one whose
+//!   fitted corner implies a stress drop above [`MW_MAX_STRESS_DROP_MPA`]
+//!   (no source has that corner: it is the window's), or whose band starts
+//!   at the floor at most stations while the Brune corner of an event its
+//!   size at [`MW_BRUNE_STRESS_DROP_MPA`] lies within
+//!   [`MW_CORNER_BAND_FACTOR`] of the floor (the 2026-07-28 Kumamoto Mww
+//!   6.8 read a spectral 5.99, corrected 6.30, from a corner at 0.87 Hz:
+//!   162 MPa).
 //! - **Md** is withheld outright instead ([`crate::md::MD_MAX`]).
 //! - **Mj** (5 s displacement seismograph) saturates above about 8
 //!   ([`MJ_LOWER_BOUND`]). Tsuboi's formula is JMA's for shallow events in
@@ -44,6 +51,7 @@ use crate::config::{MagnitudeConfig, MwConfig};
 use crate::mj::{MJ_MAX_DEPTH_KM, in_mj_region};
 use crate::mw::large_event_corrected;
 use crate::teleseismic::TeleScale;
+use crate::warning::WarningReason;
 
 /// ML and ML* at or above this are lower bounds (Wood-Anderson saturation).
 pub const ML_LOWER_BOUND: f64 = 6.5;
@@ -55,6 +63,15 @@ pub const MW_SPECTRAL_LOWER_BOUND: f64 = 6.0;
 /// A fitted corner frequency at or below this many times the lowest
 /// frequency fitted makes Mw a lower bound: the plateau is not in the band.
 pub const MW_CORNER_BAND_FACTOR: f64 = 2.0;
+/// A fitted corner implying a stress drop above this, MPa, makes Mw a
+/// lower bound: global earthquakes' stress drops lie between about 0.3 and
+/// 50 MPa, median 4 MPa (Allmann & Shearer 2009, JGR 114, B01310), so such
+/// a corner is not the source's but the window's or the attenuation's.
+pub const MW_MAX_STRESS_DROP_MPA: f64 = 100.0;
+/// The stress drop, MPa, of the Brune corner an Mw is checked against when
+/// most stations start their band at the floor: high for crustal events,
+/// so the corner it gives is on the high side.
+pub const MW_BRUNE_STRESS_DROP_MPA: f64 = 10.0;
 /// Mj at or above this is a lower bound (the 5 s displacement peak
 /// saturates).
 pub const MJ_LOWER_BOUND: f64 = 8.0;
@@ -75,6 +92,13 @@ pub enum BoundReason {
     /// Mw: the fitted corner frequency is at most [`MW_CORNER_BAND_FACTOR`]
     /// × the lowest frequency fitted.
     CornerBelowBand,
+    /// Mw: the fitted corner implies a stress drop above
+    /// [`MW_MAX_STRESS_DROP_MPA`].
+    StressDropImplausible,
+    /// Mw: most bands start at the floor and the Brune corner of the Mw at
+    /// [`MW_BRUNE_STRESS_DROP_MPA`] is within [`MW_CORNER_BAND_FACTOR`] of
+    /// it.
+    PlateauBelowBand,
     /// Mpd: at least [`MPD_LOWER_BOUND`].
     PdSaturation,
     /// ML / ML*: at least [`ML_LOWER_BOUND`].
@@ -100,6 +124,8 @@ impl BoundReason {
         match self {
             Self::SpectralSaturation => "spectral_saturation",
             Self::CornerBelowBand => "corner_below_band",
+            Self::StressDropImplausible => "stress_drop_implausible",
+            Self::PlateauBelowBand => "plateau_below_band",
             Self::PdSaturation => "pd_saturation",
             Self::MlSaturation => "ml_saturation",
             Self::MjSaturation => "mj_saturation",
@@ -113,9 +139,9 @@ impl BoundReason {
 }
 
 /// How far a reported magnitude can be taken: a lower bound, outside the
-/// region its formula was calibrated for, and/or deeper than its formula is
-/// for.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// region its formula was calibrated for, deeper than its formula is for,
+/// and/or possibly inaccurate ([`crate::warning`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MagnitudeQualifier {
     /// `ML`, `ML*`, `Mw`, `Mpd`, `Mj` (as [`MagType`]'s `Display`).
     pub mag_type: String,
@@ -133,6 +159,10 @@ pub struct MagnitudeQualifier {
     /// for shallow events.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deep_source: bool,
+    /// Why the value may be inaccurate ([`crate::warning`]), apart from
+    /// being a lower bound; empty when nothing is known against it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WarningReason>,
 }
 
 impl MagnitudeQualifier {
@@ -145,22 +175,35 @@ impl MagnitudeQualifier {
             bound_reason: reason,
             out_of_region,
             deep_source: false,
+            warnings: Vec::new(),
         }
     }
 
-    /// Whether it says anything (a lower bound, out of region, too deep).
+    /// Whether it says anything (a lower bound, out of region, too deep,
+    /// possibly inaccurate).
     pub fn is_flagged(&self) -> bool {
-        self.lower_bound || self.out_of_region || self.deep_source
+        self.lower_bound || self.out_of_region || self.deep_source || self.is_inaccurate()
+    }
+
+    /// Whether the value may be inaccurate ([`Self::warnings`]).
+    pub fn is_inaccurate(&self) -> bool {
+        !self.warnings.is_empty()
     }
 
     /// Adds `other`'s flags (for the same magnitude type): each flag set in
-    /// either is set; the reason is this one's, else `other`'s.
+    /// either is set; the reason is this one's, else `other`'s; `other`'s
+    /// warnings of a kind this one lacks are added.
     pub fn merge(&mut self, other: &Self) {
         self.lower_bound |= other.lower_bound;
         self.out_of_region |= other.out_of_region;
         self.deep_source |= other.deep_source;
         if self.bound_reason.is_none() {
             self.bound_reason = other.bound_reason;
+        }
+        for w in &other.warnings {
+            if !self.warnings.iter().any(|mine| mine.code() == w.code()) {
+                self.warnings.push(w.clone());
+            }
         }
     }
 }
@@ -403,9 +446,34 @@ mod tests {
             MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::SpectralSaturation), false);
         c.merge(&b);
         assert_eq!(c.bound_reason, Some(BoundReason::SpectralSaturation));
+        // Warnings: flagged and inaccurate; a kind already held stays as it is.
+        let mut d = MagnitudeQualifier::new(MagType::Mw, None, false);
+        assert!(!d.is_flagged() && !d.is_inaccurate());
+        d.warnings = vec![WarningReason::FewStations { n: 2 }];
+        assert!(d.is_flagged() && d.is_inaccurate() && !d.lower_bound);
+        let other = MagnitudeQualifier {
+            warnings: vec![
+                WarningReason::FewStations { n: 1 },
+                WarningReason::Scatter { sigma: 0.4, n: 3 },
+            ],
+            ..MagnitudeQualifier::new(MagType::Mw, None, false)
+        };
+        d.merge(&other);
+        assert_eq!(
+            d.warnings,
+            [
+                WarningReason::FewStations { n: 2 },
+                WarningReason::Scatter { sigma: 0.4, n: 3 }
+            ]
+        );
         for (r, code) in [
             (BoundReason::SpectralSaturation, "spectral_saturation"),
             (BoundReason::CornerBelowBand, "corner_below_band"),
+            (
+                BoundReason::StressDropImplausible,
+                "stress_drop_implausible",
+            ),
+            (BoundReason::PlateauBelowBand, "plateau_below_band"),
             (BoundReason::PdSaturation, "pd_saturation"),
             (BoundReason::MlSaturation, "ml_saturation"),
             (BoundReason::MjSaturation, "mj_saturation"),

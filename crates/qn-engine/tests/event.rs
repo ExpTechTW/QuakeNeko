@@ -2937,6 +2937,13 @@ fn a_catalogue_event_takes_the_auto_picks_of_its_earthquake() {
         "{:?}",
         done.magnitudes
     );
+    // A small local event: no value is a lower bound (the Mw stress-drop
+    // and floor rules included).
+    assert!(
+        done.magnitudes.iter().all(|m| !m.lower_bound),
+        "{:?}",
+        done.magnitudes
+    );
     assert_eq!(done.reference.as_ref().unwrap().catalog_id, "us6000nov8");
     let message = done.message.clone().unwrap();
     assert_eq!(message.key, "event.auto_result", "{message:?}");

@@ -20,12 +20,14 @@ import {
 } from "./cmtFit.ts"
 import { StaleBanner } from "./controls.tsx"
 import { fixed, preferredMagnitude } from "./format.ts"
+import { MagnitudeWarning } from "./MagnitudeWarning.tsx"
 import {
   magnitudeDiagnosticText,
   magnitudeNotes,
   magnitudeOutOfRegion,
   magnitudeValueText,
   magnitudeValueTip,
+  magnitudeWarnings,
   staleBanners,
   type Translate,
 } from "./panel.ts"
@@ -228,6 +230,15 @@ export function MagnitudeCard({
           {t("event.mag_lower_bound_note")}
         </p>
       ) : null}
+      {notes.warning ? (
+        <p
+          data-magnitude-note="warning"
+          className="flex items-center gap-1 text-micro leading-snug text-muted-foreground"
+        >
+          <StatusIcon level="warn" />
+          {t("event.mag_warning_note")}
+        </p>
+      ) : null}
       {notes.outOfRegion ? (
         <p
           data-magnitude-note="out-of-region"
@@ -270,7 +281,8 @@ function noteTitle(magType: string, t: Translate): string | undefined {
 /**
  * A magnitude's value cell, two decimals: `≥6.58` for a lower bound, its
  * tooltip saying why; an ML / ML* / Mj outside its calibration region is
- * marked and says so.
+ * marked and says so. A value that may be inaccurate has a ⚠ before it
+ * (the numbers stay aligned), whose tooltip lists the reasons.
  */
 function MagnitudeValue({
   magnitude,
@@ -281,13 +293,20 @@ function MagnitudeValue({
 }) {
   const tip = magnitudeValueTip(magnitude, t)
   const outOfRegion = magnitudeOutOfRegion(magnitude)
+  const warnings = magnitudeWarnings(magnitude)
   return (
     <td
       data-lower-bound={magnitude.lower_bound === true ? "true" : undefined}
       data-out-of-region={outOfRegion ? "true" : undefined}
+      data-warning={warnings.length > 0 ? "true" : undefined}
       title={tip ?? undefined}
       className={cn("truncate text-right", outOfRegion && "text-warn")}
     >
+      <MagnitudeWarning
+        warnings={warnings}
+        t={t}
+        className="mr-1 align-middle"
+      />
       {magnitudeValueText(magnitude)}
     </td>
   )

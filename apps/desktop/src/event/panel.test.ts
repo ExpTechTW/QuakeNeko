@@ -26,6 +26,9 @@ import {
   magnitudeSummary,
   magnitudeValueText,
   magnitudeValueTip,
+  magnitudeWarningLabel,
+  magnitudeWarningLines,
+  magnitudeWarnings,
   messagePlace,
   messageText,
   modelGroups,
@@ -37,6 +40,7 @@ import {
   pickRows,
   pickSummary,
   polarityGlyph,
+  NO_WARNINGS,
   rowForPick,
   runningSection,
   staleBanners,
@@ -313,6 +317,21 @@ describe("magnitude table", () => {
         tw(`event.mag_bound_${reason}`)
       )
     }
+    // Mw's corner is not the source's: the plateau lies below the band.
+    expect(tip({ bound_reason: "stress_drop_implausible" })).toBe(
+      "下限值：擬合角頻率隱含的應力降超過 100 MPa，此角頻率並非震源的，頻譜平台落在頻帶以下"
+    )
+    expect(tip({ bound_reason: "plateau_below_band" })).toBe(
+      "下限值：多數測站的最低擬合頻率落在 0.2 Hz 下限，而此規模的 Brune 角頻率低於該下限的 2 倍，頻譜平台落在頻帶以下"
+    )
+    expect(
+      magnitudeValueTip(
+        row({ lower_bound: true, bound_reason: "stress_drop_implausible" }),
+        en
+      )
+    ).toBe(
+      "Lower bound: the stress drop implied by the fitted corner frequency exceeds 100 MPa, so the corner is not the source's and the spectral plateau lies below the band"
+    )
     expect(tip({ bound_reason: null })).toBe(tw("event.mag_lower_bound"))
     // A reason this page does not know yet still reads as a lower bound.
     expect(
@@ -385,6 +404,7 @@ describe("magnitude table", () => {
   it("adds the notes under the table only for values it shows", () => {
     const none = {
       lowerBound: false,
+      warning: false,
       outOfRegion: false,
       mjOutOfRegion: false,
       deepSource: false,
@@ -410,6 +430,27 @@ describe("magnitude table", () => {
         row({ mag_type: "Mj", value: 7.5, deep_source: true }),
       ])
     ).toEqual({ ...none, mjOutOfRegion: true, deepSource: true })
+  })
+
+  it("adds the may-be-inaccurate note only when a value shown is flagged", () => {
+    const few = { key: "event.mag_warning.few_stations", args: { n: "2" } }
+    expect(magnitudeNotes([row({ warnings: [few] })]).warning).toBe(true)
+    // Beside a lower bound: both notes.
+    expect(
+      magnitudeNotes([
+        row({ warnings: [few] }),
+        row({ mag_type: "Mpd", lower_bound: true }),
+      ])
+    ).toMatchObject({ lowerBound: true, warning: true })
+    // A flagged value the table does not show, no list, an empty one.
+    expect(
+      magnitudeNotes([
+        row({ value: null, warnings: [few] }),
+        row({ value: Number.NaN, warnings: [few] }),
+        row({ mag_type: "ML", warnings: [] }),
+        row({ mag_type: "Mpd" }),
+      ]).warning
+    ).toBe(false)
   })
 
   it("names the formula's distance range, the Green's functions' for Mw*", () => {
@@ -1220,5 +1261,143 @@ describe("the note when the engine used another model", () => {
         }
       }
     }
+  })
+})
+
+describe("magnitude warnings", () => {
+  const tw = (key: string) => translate("zh-TW", key)
+  const en = (key: string) => translate("en", key)
+  const warning = (key: string, args: Record<string, string> = {}) => ({
+    key,
+    args,
+  })
+  const SHORT = warning("event.mag_warning.short_window", {
+    short: "3",
+    n: "5",
+    duration: "12.4",
+  })
+  const MISMATCH = warning("event.mag_warning.moment_mismatch", {
+    median: "6.68",
+    diff: "0.38",
+    count: "2",
+  })
+  const BELOW = warning("event.mag_warning.below_lower_bound", {
+    scale: "Mpd",
+    bound: "6.55",
+    diff: "0.21",
+  })
+  const NEAR = warning("event.mag_warning.near_rupture", {
+    near: "4",
+    n: "9",
+    length: "48",
+    magnitude: "7.0",
+  })
+  const SCATTER = warning("event.mag_warning.scatter", {
+    sigma: "0.62",
+    n: "7",
+  })
+  const FEW = warning("event.mag_warning.few_stations", { n: "2" })
+
+  it("words every reason with the engine's numbers, one line each", () => {
+    expect(
+      magnitudeWarningLines([SHORT, MISMATCH, BELOW, NEAR, SCATTER, FEW], tw)
+    ).toEqual([
+      "近場 Mw：5 站中有 3 站的 S 波時窗短於震源持續時間（12.4 秒）",
+      "與其他矩規模中位數 6.68 相差 0.38（2 個矩規模）",
+      "比 Mpd 的下限值 6.55 低 0.21",
+      "9 站中有 4 站距震央不到一個破裂長度（規模 7.0 約 48 km）",
+      "測站間離散度大：σ 0.62（7 站）",
+      "測站數少：僅 2 站",
+    ])
+    expect(
+      magnitudeWarningLines([SHORT, MISMATCH, BELOW, NEAR, SCATTER, FEW], en)
+    ).toEqual([
+      "Near-field Mw: the S window is shorter than the source duration (12.4 s) at 3 of 5 stations",
+      "Differs by 0.38 from the median 6.68 of 2 other moment magnitudes",
+      "0.21 below the Mpd lower bound of 6.55",
+      "4 of 9 stations lie within one rupture length of the epicentre (48 km for magnitude 7.0)",
+      "Large station scatter: σ 0.62 from 7 stations",
+      "Few stations: 2",
+    ])
+  })
+
+  it("fills every reason in every locale, with no placeholder left", () => {
+    for (const locale of ["zh-TW", "zh-CN", "en", "ja"] as const) {
+      const t = (key: string) => translate(locale, key)
+      const lines = magnitudeWarningLines(
+        [SHORT, MISMATCH, BELOW, NEAR, SCATTER, FEW],
+        t
+      )
+      expect(lines, locale).toHaveLength(6)
+      for (const line of lines) {
+        expect(line, `${locale} ${line}`).not.toMatch(/[{}]|event\./)
+      }
+      expect(lines[1]).toContain("6.68")
+      expect(lines[1]).toContain("0.38")
+      expect(lines[2]).toContain("Mpd")
+    }
+  })
+
+  it("reads a reason it has no words for as the general line, once", () => {
+    const general = "此值可能不準確"
+    expect(tw("event.mag_warning.unknown")).toBe(general)
+    expect(
+      magnitudeWarningLines([warning("event.mag_warning.future")], tw)
+    ).toEqual([general])
+    expect(
+      magnitudeWarningLines(
+        [
+          warning("event.mag_warning.future"),
+          FEW,
+          warning("event.mag_warning.other_future", { n: "3" }),
+        ],
+        tw
+      )
+    ).toEqual([general, "測站數少：僅 2 站"])
+    // A malformed entry never throws: missing args, no key at all.
+    expect(
+      magnitudeWarningLines(
+        [
+          { key: "event.mag_warning.few_stations" } as unknown as ReturnType<
+            typeof warning
+          >,
+          null as unknown as ReturnType<typeof warning>,
+        ],
+        tw
+      )
+    ).toEqual(["測站數少：僅  站", general])
+    expect(magnitudeWarningLines([], tw)).toEqual([])
+    expect(magnitudeWarningLines(undefined, tw)).toEqual([])
+    expect(magnitudeWarningLines(null, tw)).toEqual([])
+  })
+
+  it("names the mark: may be inaccurate, then every reason", () => {
+    const lines = magnitudeWarningLines([MISMATCH, FEW], tw)
+    expect(magnitudeWarningLabel(lines, tw)).toBe(
+      "可能不準確：與其他矩規模中位數 6.68 相差 0.38（2 個矩規模）；測站數少：僅 2 站"
+    )
+    expect(
+      magnitudeWarningLabel(magnitudeWarningLines([FEW, SCATTER], en), en)
+    ).toBe(
+      "May be inaccurate: Few stations: 2; Large station scatter: σ 0.62 from 7 stations"
+    )
+    expect(magnitudeWarningLabel([], tw)).toBeNull()
+  })
+
+  it("takes a value's warnings only when it is shown", () => {
+    expect(magnitudeWarnings({ value: 6.1, warnings: [FEW] })).toEqual([FEW])
+    expect(magnitudeWarnings({ value: null, warnings: [FEW] })).toBe(
+      NO_WARNINGS
+    )
+    expect(magnitudeWarnings({ value: Number.NaN, warnings: [FEW] })).toBe(
+      NO_WARNINGS
+    )
+    // An older payload, an empty list, no magnitude: the one shared list.
+    expect(magnitudeWarnings({ value: 6.1 })).toBe(NO_WARNINGS)
+    expect(magnitudeWarnings({ value: 6.1, warnings: [] })).toBe(NO_WARNINGS)
+    expect(magnitudeWarnings({ value: 6.1, warnings: null })).toBe(NO_WARNINGS)
+    expect(magnitudeWarnings(null)).toBe(NO_WARNINGS)
+    expect(magnitudeWarnings(undefined)).toBe(NO_WARNINGS)
+    expect(NO_WARNINGS).toEqual([])
   })
 })

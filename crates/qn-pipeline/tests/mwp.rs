@@ -185,7 +185,11 @@ fn five_distant_stations_give_the_analytic_mwp() {
         m.value,
         want[2]
     );
-    assert!(!out.qualifiers.iter().any(|q| q.mag_type == "Mwp"));
+    // Not a lower bound. The synthetic pulse's mb reads a saturated 7.32,
+    // so Mwp lies 0.88 below a lower bound: only a warning.
+    let mwp = out.qualifiers.iter().find(|q| q.mag_type == "Mwp");
+    assert!(mwp.is_none_or(|q| !q.lower_bound), "{mwp:?}");
+    assert!(mwp.is_some_and(|q| q.warnings.iter().all(|w| w.code() == "below_lower_bound")));
 
     let d = magnitude(&out, MagType::Mwpd)
         .unwrap_or_else(|| panic!("Mwpd missing: {:?}", diagnostic(&out, MagType::Mwpd)));

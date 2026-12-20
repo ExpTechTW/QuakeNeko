@@ -10,6 +10,8 @@ import {
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { ProgressTrack } from "@/components/ProgressBar.tsx"
 import { Button } from "@/components/ui/button.tsx"
+import { MagnitudeWarning } from "@/event/MagnitudeWarning.tsx"
+import { NO_WARNINGS } from "@/event/panel.ts"
 import { formatBinding, useKeybindings } from "@/state/keybindings.ts"
 import { isMac } from "@/state/keys.ts"
 import { noticeHub } from "@/state/hub.ts"
@@ -160,13 +162,18 @@ export function ReviewRoleChip() {
   const lowerBound = useSessionSelector(
     (state) => currentMagnitude(state.event)?.lower_bound ?? false
   )
+  // The engine's own list, or the shared empty one: the same value until
+  // the event changes.
+  const warnings = useSessionSelector(
+    (state) => currentMagnitude(state.event)?.warnings ?? NO_WARNINGS
+  )
   const dirty = useSessionSelector((state) => deskDirty(state.event))
   const view = roleChipView(
     {
       number: windowNumber(label),
       magnitude:
         value !== null && type !== null
-          ? { value, type, lower_bound: lowerBound }
+          ? { value, type, lower_bound: lowerBound, warnings }
           : null,
       reference: reference
         ? { value: reference.magnitude, type: reference.mag_type }
@@ -198,7 +205,8 @@ export function ReviewRoleChip() {
         >
           {view.magnitude}
         </span>
-      ) : null}{" "}
+      ) : null}
+      <MagnitudeWarning warnings={view.warnings} t={t} />{" "}
       {view.unsaved !== null ? (
         <span data-role-unsaved className="text-warn">
           <span aria-hidden="true">●</span> {view.unsaved}

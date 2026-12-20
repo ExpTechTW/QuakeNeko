@@ -61,6 +61,9 @@ mod words {
     pub const MAGNITUDE: &str = "規模";
     pub const NO_MAGNITUDE: &str = "尚未計算規模";
     pub const LOWER_BOUND: &str = "飽和下限";
+    /// After a value that may be inaccurate, and before its footnote.
+    pub const INACCURATE_MARK: &str = "*";
+    pub const INACCURATE: &str = "*可能不準確";
     pub const PREFERRED: &str = "較佳規模";
     pub const OTHER_MAGNITUDES: &str = "其他規模";
 
@@ -188,6 +191,8 @@ mod words {
         MAGNITUDE,
         NO_MAGNITUDE,
         LOWER_BOUND,
+        INACCURATE_MARK,
+        INACCURATE,
         PREFERRED,
         OTHER_MAGNITUDES,
         DEPTH,
@@ -436,16 +441,22 @@ pub struct MagnitudeInput {
     /// The method saturates: drawn as `≥6.6`.
     #[serde(default)]
     pub lower_bound: bool,
+    /// The value may be inaccurate (the engine's warnings): drawn as
+    /// `6.6*`, with the footnote `*可能不準確` at the end of its line.
+    #[serde(default)]
+    pub inaccurate: bool,
 }
 
 /// A magnitude as the report draws it: one decimal, `≥` before a lower
-/// bound.
-fn magnitude_text(value: f64, lower_bound: bool) -> String {
-    if lower_bound {
-        format!("≥{value:.1}")
+/// bound, `*` after a value that may be inaccurate.
+fn magnitude_text(value: f64, lower_bound: bool, inaccurate: bool) -> String {
+    let sign = if lower_bound { "≥" } else { "" };
+    let mark = if inaccurate {
+        words::INACCURATE_MARK
     } else {
-        format!("{value:.1}")
-    }
+        ""
+    };
+    format!("{sign}{value:.1}{mark}")
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -545,6 +556,9 @@ pub struct LocationReportInput {
     /// The preferred magnitude is a lower bound (the method saturates).
     #[serde(default)]
     pub preferred_mag_lower_bound: bool,
+    /// The preferred magnitude may be inaccurate (the engine's warnings).
+    #[serde(default)]
+    pub preferred_mag_inaccurate: bool,
     pub magnitudes: Vec<MagnitudeInput>,
     pub cmt: Option<CmtInput>,
     pub stations: Vec<StationPinInput>,
@@ -1720,7 +1734,11 @@ fn draw_hero(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
             }
             cx.fonts.draw(
                 pixmap,
-                &magnitude_text(v, input.preferred_mag_lower_bound),
+                &magnitude_text(
+                    v,
+                    input.preferred_mag_lower_bound,
+                    input.preferred_mag_inaccurate,
+                ),
                 tx,
                 y + 80.0,
                 Align::Left,
@@ -1781,6 +1799,9 @@ fn magnitude_note(input: &LocationReportInput) -> String {
     let mut parts: Vec<String> = Vec::new();
     if input.preferred_mag_lower_bound && input.preferred_mag_value.is_some() {
         parts.push(words::LOWER_BOUND.into());
+    }
+    if input.preferred_mag_inaccurate && input.preferred_mag_value.is_some() {
+        parts.push(words::INACCURATE.into());
     }
     if let Some(err) = input
         .preferred_mag_err
@@ -1880,7 +1901,8 @@ fn draw_cmt(pixmap: &mut Pixmap, cx: &Ctx, cmt: &CmtInput, x: f32, y: f32) {
     );
 }
 
-/// The other magnitudes on one line under the headline: its bottom.
+/// The other magnitudes on one line under the headline, and the footnote
+/// `*可能不準確` after them when any drawn is marked: its bottom.
 fn draw_other_magnitudes(
     pixmap: &mut Pixmap,
     cx: &Ctx,
@@ -1908,10 +1930,19 @@ fn draw_other_magnitudes(
     ) + 16.0;
     let kind = Style::new(15.0, pal.muted);
     let value = Style::new(17.0, pal.fg);
-    for m in others {
-        let v = magnitude_text(m.value, m.lower_bound);
+    let note = Style::new(14.0, pal.muted);
+    let note_w = cx.fonts.measure(words::INACCURATE, &note);
+    let mut marked = false;
+    for (k, m) in others.iter().enumerate() {
+        let v = magnitude_text(m.value, m.lower_bound, m.inaccurate);
         let w = cx.fonts.measure(&m.label, &kind) + 6.0 + cx.fonts.measure(&v, &value);
-        if x + w > CONTENT_R {
+        // Room for the footnote when this one or any after it is marked.
+        let footnote = if others[k..].iter().any(|m| m.inaccurate) || marked {
+            note_w + 8.0
+        } else {
+            0.0
+        };
+        if x + w + footnote > CONTENT_R {
             break;
         }
         x += cx
@@ -1919,6 +1950,17 @@ fn draw_other_magnitudes(
             .draw(pixmap, &m.label, x, baseline, Align::Left, &kind)
             + 6.0;
         x += cx.fonts.draw(pixmap, &v, x, baseline, Align::Left, &value) + 24.0;
+        marked |= m.inaccurate;
+    }
+    if marked {
+        cx.fonts.draw(
+            pixmap,
+            words::INACCURATE,
+            x - 16.0,
+            baseline,
+            Align::Left,
+            &note,
+        );
     }
     y + 38.0
 }
@@ -3420,6 +3462,7 @@ mod tests {
             stations: Some(6),
             preferred,
             lower_bound: false,
+            inaccurate: false,
         }
     }
 
@@ -3563,6 +3606,7 @@ mod tests {
             preferred_mag_err: Some(0.16),
             preferred_mag_stations: Some(14),
             preferred_mag_lower_bound: false,
+            preferred_mag_inaccurate: false,
             magnitudes: vec![
                 mag("ML", 5.2, true),
                 mag("ML*", 5.1, false),
@@ -3588,8 +3632,8 @@ mod tests {
     /// A lower bound reads `≥6.6`, a value `6.6`; both render.
     #[test]
     fn lower_bounds_are_drawn_with_a_sign() {
-        assert_eq!(magnitude_text(6.58, true), "≥6.6");
-        assert_eq!(magnitude_text(6.58, false), "6.6");
+        assert_eq!(magnitude_text(6.58, true, false), "≥6.6");
+        assert_eq!(magnitude_text(6.58, false, false), "6.6");
         let mut report = sample_report();
         report.preferred_mag_label = Some("Mw".into());
         report.preferred_mag_value = Some(6.58);
@@ -3598,6 +3642,34 @@ mod tests {
         assert_eq!(magnitude_note(&report), "飽和下限 · ±0.16 · 14 站");
         let png = render_location_report(&report, Theme::Dark, &test_fonts()).expect("render");
         assert!(is_png_1920x1080(&png));
+    }
+
+    /// A value that may be inaccurate reads `6.6*` (`≥6.6*` when a lower
+    /// bound too); the headline's note says why the mark is there, and the
+    /// other magnitudes' line ends with the footnote, so the image changes.
+    #[test]
+    fn inaccurate_values_are_drawn_with_a_mark() {
+        assert_eq!(magnitude_text(6.82, false, true), "6.8*");
+        assert_eq!(magnitude_text(6.3, true, true), "≥6.3*");
+        let fonts = test_fonts();
+        let plain = sample_report();
+        let before = render_location_report(&plain, Theme::Dark, &fonts).expect("render");
+        let mut report = sample_report();
+        report.preferred_mag_inaccurate = true;
+        assert_eq!(magnitude_note(&report), "*可能不準確 · ±0.16 · 14 站");
+        let headline = render_location_report(&report, Theme::Dark, &fonts).expect("render");
+        assert!(is_png_1920x1080(&headline));
+        assert_ne!(headline, before);
+        report.preferred_mag_lower_bound = true;
+        assert_eq!(
+            magnitude_note(&report),
+            "飽和下限 · *可能不準確 · ±0.16 · 14 站"
+        );
+        let mut other = sample_report();
+        other.magnitudes[2].inaccurate = true;
+        let row = render_location_report(&other, Theme::Dark, &fonts).expect("render");
+        assert!(is_png_1920x1080(&row));
+        assert_ne!(row, before);
     }
 
     /// A held depth reads as held and fixed, without a depth error.

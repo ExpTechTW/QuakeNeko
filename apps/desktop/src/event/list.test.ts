@@ -202,6 +202,49 @@ describe("eventListRows", () => {
   })
 })
 
+describe("event list warnings", () => {
+  it("carries the headline's warnings for a magnitude it shows", () => {
+    const few = { key: "event.mag_warning.few_stations", args: { n: "2" } }
+    const [flagged, bound, plain, unshown] = eventListRows({
+      current_id: "e1",
+      events: [
+        item({
+          id: "e1",
+          number: 1,
+          magnitude: { value: 4.62, type: "ML", warnings: [few] },
+        }),
+        item({
+          id: "e2",
+          number: 2,
+          magnitude: {
+            value: 6.58,
+            type: "Mw",
+            lower_bound: true,
+            warnings: [few],
+          },
+        }),
+        item({ id: "e3", number: 3, magnitude: { value: 3.1, type: "ML" } }),
+        item({
+          id: "e4",
+          number: 4,
+          magnitude: { value: Number.NaN, type: "ML", warnings: [few] },
+        }),
+      ],
+    })
+    expect(flagged?.magnitudeWarnings).toEqual([few])
+    // A lower bound flagged too: both marks.
+    expect(bound).toMatchObject({
+      magnitude: "Mw ≥6.6",
+      magnitudeLowerBound: true,
+      magnitudeWarnings: [few],
+    })
+    expect(plain?.magnitudeWarnings).toEqual([])
+    expect(unshown).toMatchObject({ magnitude: "—", magnitudeWarnings: [] })
+    // The tooltip of the value itself is unchanged.
+    expect(magnitudeRowTitle(flagged!, tw)).toBe("ML 4.62")
+  })
+})
+
 describe("unassociatedRows", () => {
   it("lists only picks without an event, earliest first", () => {
     const rows = unassociatedRows({
@@ -286,11 +329,45 @@ describe("locatedEventRows", () => {
     const view = {
       current_id: "e1",
       events: [
-        item({ id: "e1", number: 1, located: true, unreliable: false, n_picks: 6, n_stations: 4 }),
-        item({ id: "e2", number: 2, located: false, n_picks: 0, n_stations: 0, time: null }),
-        item({ id: "e3", number: 3, located: false, n_picks: 3, n_stations: 3 }),
-        item({ id: "e4", number: 4, located: true, unreliable: true, n_picks: 4, n_stations: 3 }),
-        item({ id: "e5", number: 5, located: true, unreliable: false, n_picks: 8, n_stations: 5 }),
+        item({
+          id: "e1",
+          number: 1,
+          located: true,
+          unreliable: false,
+          n_picks: 6,
+          n_stations: 4,
+        }),
+        item({
+          id: "e2",
+          number: 2,
+          located: false,
+          n_picks: 0,
+          n_stations: 0,
+          time: null,
+        }),
+        item({
+          id: "e3",
+          number: 3,
+          located: false,
+          n_picks: 3,
+          n_stations: 3,
+        }),
+        item({
+          id: "e4",
+          number: 4,
+          located: true,
+          unreliable: true,
+          n_picks: 4,
+          n_stations: 3,
+        }),
+        item({
+          id: "e5",
+          number: 5,
+          located: true,
+          unreliable: false,
+          n_picks: 8,
+          n_stations: 5,
+        }),
       ],
     }
     expect(locatedEventRows(view).map((r) => r.id)).toEqual(["e1", "e5"])

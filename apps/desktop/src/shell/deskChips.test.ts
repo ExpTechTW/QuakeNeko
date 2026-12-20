@@ -60,7 +60,7 @@ describe("currentMagnitude and deskDirty", () => {
   )
 
   it("takes the current event's row, else the engine's headline", () => {
-    const ml = { value: 3.42, type: "ML", lower_bound: false }
+    const ml = { value: 3.42, type: "ML", lower_bound: false, warnings: [] }
     expect(currentMagnitude(located)).toEqual(ml)
     const noRow = { ...located, events: [] }
     expect(currentMagnitude(noRow)).toEqual(ml)
@@ -87,7 +87,12 @@ describe("currentMagnitude and deskDirty", () => {
         ],
       })
     )
-    const headline = { value: 7.15, type: "Mwp", lower_bound: false }
+    const headline = {
+      value: 7.15,
+      type: "Mwp",
+      lower_bound: false,
+      warnings: [],
+    }
     expect(currentMagnitude(mwp)).toEqual(headline)
     expect(currentMagnitude({ ...mwp, events: [] })).toEqual(headline)
   })
@@ -110,8 +115,11 @@ describe("currentMagnitude and deskDirty", () => {
     )
     const bound = { value: 6.58, type: "Mw", lower_bound: true }
     expect(saturated.events[0]?.magnitude).toEqual(bound)
-    expect(currentMagnitude(saturated)).toEqual(bound)
-    expect(currentMagnitude({ ...saturated, events: [] })).toEqual(bound)
+    expect(currentMagnitude(saturated)).toEqual({ ...bound, warnings: [] })
+    expect(currentMagnitude({ ...saturated, events: [] })).toEqual({
+      ...bound,
+      warnings: [],
+    })
     // An older payload leaves the flag out: not a lower bound.
     const legacy = {
       ...saturated,
@@ -120,6 +128,40 @@ describe("currentMagnitude and deskDirty", () => {
       ],
     }
     expect(currentMagnitude(legacy)?.lower_bound).toBe(false)
+  })
+
+  it("carries the warnings from the row, else from the preferred magnitude", () => {
+    const few = { key: "event.mag_warning.few_stations", args: { n: "2" } }
+    const flagged = withCurrentEvent(
+      emptyEventView({
+        magnitudes: [
+          {
+            mag_type: "Mw",
+            value: 6.58,
+            uncertainty: null,
+            n_used: 2,
+            lower_bound: true,
+            bound_reason: "plateau_below_band",
+            warnings: [few],
+          },
+        ],
+      })
+    )
+    // The event's row keeps the headline's warnings.
+    expect(flagged.events[0]?.magnitude).toEqual({
+      value: 6.58,
+      type: "Mw",
+      lower_bound: true,
+      warnings: [few],
+    })
+    const both = { value: 6.58, type: "Mw", lower_bound: true, warnings: [few] }
+    expect(currentMagnitude(flagged)).toEqual(both)
+    expect(currentMagnitude({ ...flagged, events: [] })).toEqual(both)
+    // None: the same empty list every time, so a selector of it is stable.
+    expect(currentMagnitude(located)?.warnings).toBe(
+      currentMagnitude(located)?.warnings
+    )
+    expect(currentMagnitude(located)?.warnings).toEqual([])
   })
 
   it("is dirty when the current event or any other one is", () => {
@@ -227,6 +269,42 @@ describe("roleChipView", () => {
         tw
       ).fromReference
     ).toBe(false)
+  })
+
+  it("carries the desk's own magnitude's warnings, never the catalogue's", () => {
+    const few = { key: "event.mag_warning.few_stations", args: { n: "2" } }
+    const view = roleChipView(
+      {
+        number: 1,
+        magnitude: {
+          value: 6.58,
+          type: "Mw",
+          lower_bound: true,
+          warnings: [few],
+        },
+        dirty: false,
+      },
+      tw
+    )
+    expect(view.text).toBe("審閱 #1 Mw ≥6.6")
+    expect([view.lowerBound, view.warnings]).toEqual([true, [few]])
+    expect(
+      roleChipView(
+        { number: 1, magnitude: { value: 3.42, type: "ML" }, dirty: false },
+        tw
+      ).warnings
+    ).toEqual([])
+    expect(
+      roleChipView(
+        {
+          number: 1,
+          magnitude: null,
+          reference: { value: 7.1, type: "mww" },
+          dirty: false,
+        },
+        tw
+      ).warnings
+    ).toEqual([])
   })
 
   it("glues ≥ to a lower-bound magnitude, never to the catalogue's", () => {

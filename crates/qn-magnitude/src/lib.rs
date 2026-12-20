@@ -63,6 +63,7 @@ pub mod q_table;
 pub mod qualifier;
 pub mod scale;
 pub mod teleseismic;
+pub mod warning;
 
 pub use cmt::{
     CmtBand, CmtConfig, CmtFailure, CmtFit, CmtInput, CmtResult, GfStore, HIGHER_BAND,
@@ -91,8 +92,9 @@ pub use ml::{
     ML_PRE_P_S, MlResult, MlSite, StationMl, combine_ml, measure_ml, measure_ml_one, rescale,
 };
 pub use mw::{
-    DisplacementSpectrum, MwResult, MwSite, MwStation, StationFit, apply_large_event_correction,
-    fit_event, large_event_corrected, measure_mw, spreading, station_spectrum,
+    BRUNE_K, DisplacementSpectrum, MwResult, MwSite, MwStation, StationFit,
+    apply_large_event_correction, brune_corner, fit_event, implied_stress_drop,
+    large_event_corrected, measure_mw, spreading, station_spectrum,
 };
 pub use mwp::{
     MWP_LOWER_BOUND, distance_correction as mwp_distance_correction, moment_of_mw, moment_of_peak,
@@ -107,12 +109,16 @@ pub use pd::{
 pub use q_table::{QTable, q_pz};
 pub use qualifier::{
     BoundReason, MB_BB_LOWER_BOUND, MB_LOWER_BOUND, MJ_LOWER_BOUND, ML_LOWER_BOUND,
-    MPD_LOWER_BOUND, MS_LOWER_BOUND, MW_CORNER_BAND_FACTOR, MW_SPECTRAL_LOWER_BOUND,
-    MagnitudeQualifier, SourcePlace, mw_lower_bound_value, qualify_value,
+    MPD_LOWER_BOUND, MS_LOWER_BOUND, MW_BRUNE_STRESS_DROP_MPA, MW_CORNER_BAND_FACTOR,
+    MW_MAX_STRESS_DROP_MPA, MW_SPECTRAL_LOWER_BOUND, MagnitudeQualifier, SourcePlace,
+    mw_lower_bound_value, qualify_value,
 };
 pub use scale::{MlScale, guan2020, hutton_boore1987, iaspei, shin1993};
 pub use teleseismic::{
     PeakTrough, SPAN_MAX_AFTER_ORIGIN_S, SkipReason, TeleReading, TeleResult, TeleScale, TeleSite,
     TeleSkip, mb_bb_of, mb_of, measure_tele, ms_20_of, ms_bb_of, peak_to_trough, pp_time,
     required_span,
+};
+pub use warning::{
+    WarningFacts, WarningReason, magnitude_warnings, rupture_length_km, source_duration_s,
 };

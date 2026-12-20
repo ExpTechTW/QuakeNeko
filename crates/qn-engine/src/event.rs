@@ -16,7 +16,9 @@ use qn_core::{
     CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick,
     PickSource, Polarity, Station, StationId,
 };
-use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeOutcome, MagnitudeQualifier};
+use qn_pipeline::magnitude::{
+    MagnitudeDiagnostic, MagnitudeOutcome, MagnitudeQualifier, WarningReason,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::{ArrivalMark, XyEvent};
@@ -409,6 +411,53 @@ impl MessageView {
     }
 }
 
+/// The sentence for one reason a magnitude may be inaccurate: key
+/// `event.mag_warning.<code>`, its numbers formatted for the page
+/// (magnitudes and σ to 0.01, the source duration to 0.1 s, the rupture
+/// length to 1 km).
+pub fn warning_message(reason: &WarningReason) -> MessageView {
+    let m = MessageView::new(format!("event.mag_warning.{}", reason.code()));
+    match reason {
+        WarningReason::ShortWindow {
+            short,
+            n,
+            duration_s,
+        } => m
+            .arg("short", short)
+            .arg("n", n)
+            .arg("duration", format!("{duration_s:.1}")),
+        WarningReason::MomentMismatch {
+            median,
+            diff,
+            count,
+        } => m
+            .arg("median", format!("{median:.2}"))
+            .arg("diff", format!("{diff:.2}"))
+            .arg("count", count),
+        WarningReason::BelowLowerBound { scale, bound, diff } => m
+            .arg("scale", scale)
+            .arg("bound", format!("{bound:.2}"))
+            .arg("diff", format!("{diff:.2}")),
+        WarningReason::NearRupture {
+            near,
+            n,
+            length_km,
+            magnitude,
+        } => m
+            .arg("near", near)
+            .arg("n", n)
+            .arg("length", format!("{length_km:.0}"))
+            .arg("magnitude", format!("{magnitude:.2}")),
+        WarningReason::Scatter { sigma, n } => m.arg("sigma", format!("{sigma:.2}")).arg("n", n),
+        WarningReason::FewStations { n } => m.arg("n", n),
+    }
+}
+
+/// [`warning_message`] of each of `flags`' warnings.
+pub fn warning_messages(flags: &MagnitudeQualifier) -> Vec<MessageView> {
+    flags.warnings.iter().map(warning_message).collect()
+}
+
 /// The notice the shell forwards as `type: event`. Mirrors `EventView` in
 /// `apps/desktop/src/engine/client.ts`: the workspace (`picks`,
 /// `other_picks`, `events`, `current_id`, `unassociated`) and, in every
@@ -537,6 +586,10 @@ pub struct EventMagnitude {
     /// The method saturates: the magnitude is at least `value`
     /// ([`WsEvent::magnitude_flags`]).
     pub lower_bound: bool,
+    /// Why the value may be inaccurate ([`warning_messages`]); empty (not
+    /// sent) when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<MessageView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -599,8 +652,14 @@ pub struct MagnitudeView {
     /// Why `lower_bound` is set (`spectral_saturation`, `corner_below_band`,
     /// `pd_saturation`, `ml_saturation`, `mj_saturation`, `mb_saturation`,
     /// `mb_bb_saturation`, `ms_20_saturation`, `ms_bb_saturation`,
-    /// `mwp_saturation`); `None` otherwise.
+    /// `mwp_saturation`, `stress_drop_implausible`, `plateau_below_band`);
+    /// `None` otherwise.
     pub bound_reason: Option<String>,
+    /// Why the value may be inaccurate, apart from a lower bound: one
+    /// sentence per reason ([`warning_messages`]); empty (not sent) when
+    /// none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<MessageView>,
     /// The event's headline magnitude ([`WsEvent::summary_magnitude`]):
     /// exactly one row has it when any value is finite. The page shows
     /// this one and never chooses for itself.
@@ -1662,6 +1721,7 @@ impl EventSession {
                         out_of_region: flags.out_of_region,
                         deep_source: flags.deep_source,
                         bound_reason: flags.bound_reason.map(|r| r.code().to_string()),
+                        warnings: warning_messages(&flags),
                         preferred,
                     }
                 })
@@ -1948,10 +2008,14 @@ fn workspace_event(event: &WsEvent, number: usize, picks: &[&WsPick]) -> Workspa
         lon: origin.and_then(|o| finite(o.hypo.lon)),
         depth_km: origin.and_then(|o| finite(o.hypo.depth_km)),
         depth_fixed: origin.is_some_and(|o| o.depth_fixed),
-        magnitude: event.summary_magnitude().map(|mag| EventMagnitude {
-            value: mag.value,
-            mag_type: mag.mag_type.to_string(),
-            lower_bound: event.magnitude_flags(mag).lower_bound,
+        magnitude: event.summary_magnitude().map(|mag| {
+            let flags = event.magnitude_flags(mag);
+            EventMagnitude {
+                value: mag.value,
+                mag_type: mag.mag_type.to_string(),
+                lower_bound: flags.lower_bound,
+                warnings: warning_messages(&flags),
+            }
         }),
         quality: origin
             .map(|o| letter(o.quality))
@@ -3935,6 +3999,175 @@ mod tests {
         mw_only.set_magnitudes(vec![mag(MagType::Mw, 6.58)]);
         let listed = mw_only.view().events[0].magnitude.clone().unwrap();
         assert_eq!((listed.mag_type.as_str(), listed.lower_bound), ("Mw", true));
+    }
+
+    /// Each reason a magnitude may be inaccurate becomes one sentence for
+    /// the page, its numbers formatted.
+    #[test]
+    fn warning_messages_format_their_numbers() {
+        let msg = |w: WarningReason| {
+            let m = warning_message(&w);
+            let args: Vec<String> = m.args.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            (m.key, args.join(" "))
+        };
+        assert_eq!(
+            msg(WarningReason::ShortWindow {
+                short: 12,
+                n: 37,
+                duration_s: 10.327
+            }),
+            (
+                "event.mag_warning.short_window".into(),
+                "duration=10.3 n=37 short=12".into()
+            )
+        );
+        assert_eq!(
+            msg(WarningReason::MomentMismatch {
+                median: 6.68,
+                diff: 0.3800000001,
+                count: 2
+            }),
+            (
+                "event.mag_warning.moment_mismatch".into(),
+                "count=2 diff=0.38 median=6.68".into()
+            )
+        );
+        assert_eq!(
+            msg(WarningReason::BelowLowerBound {
+                scale: "Mpd".into(),
+                bound: 6.55,
+                diff: 0.25
+            }),
+            (
+                "event.mag_warning.below_lower_bound".into(),
+                "bound=6.55 diff=0.25 scale=Mpd".into()
+            )
+        );
+        assert_eq!(
+            msg(WarningReason::NearRupture {
+                near: 5,
+                n: 40,
+                length_km: 30.43,
+                magnitude: 6.65
+            }),
+            (
+                "event.mag_warning.near_rupture".into(),
+                "length=30 magnitude=6.65 n=40 near=5".into()
+            )
+        );
+        assert_eq!(
+            msg(WarningReason::Scatter {
+                sigma: 0.404,
+                n: 40
+            }),
+            ("event.mag_warning.scatter".into(), "n=40 sigma=0.40".into())
+        );
+        assert_eq!(
+            msg(WarningReason::FewStations { n: 2 }),
+            ("event.mag_warning.few_stations".into(), "n=2".into())
+        );
+    }
+
+    /// The 2026-07-28 Kumamoto Mww 6.8: the table rows carry their warnings
+    /// (Mw a lower bound and flagged, Mj flagged, Mwp clean); the headline
+    /// is the clean Mwp, so the list's carries none; without the
+    /// teleseismic scales the flagged Mj heads and the list carries its
+    /// warnings. Rows without warnings send none.
+    #[test]
+    fn magnitude_views_carry_warnings() {
+        use qn_core::{MagType, StationId, StationMagnitude};
+        use qn_pipeline::magnitude::BoundReason;
+        let counted = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.2,
+            station_magnitudes: (0..n)
+                .map(|i| StationMagnitude {
+                    station: StationId::new("JP", &format!("S{i}")),
+                    channel: "HN?".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 50.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        let mut mw =
+            MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::StressDropImplausible), false);
+        mw.warnings = vec![WarningReason::MomentMismatch {
+            median: 6.68,
+            diff: 0.38,
+            count: 2,
+        }];
+        let mut mj = MagnitudeQualifier::new(MagType::Mj, None, false);
+        mj.warnings = vec![WarningReason::Scatter { sigma: 0.4, n: 40 }];
+        let mut origin = Origin::default();
+        origin.hypo.lat = 32.639;
+        origin.hypo.lon = 130.665;
+        origin.hypo.depth_km = 11.0;
+        let session_with = |mags: Vec<Magnitude>| {
+            let mut session = EventSession::default();
+            let target = session.current_id().to_string();
+            session.set_origin_and_magnitudes_for(
+                &target,
+                origin.clone(),
+                Vec::new(),
+                false,
+                MagnitudeOutcome {
+                    magnitudes: mags,
+                    qualifiers: vec![mw.clone(), mj.clone()],
+                    ..MagnitudeOutcome::default()
+                },
+            );
+            session
+        };
+        let session = session_with(vec![
+            counted(MagType::Mw, 6.30, 37),
+            counted(MagType::Mj, 6.82, 40),
+            counted(MagType::Mwp, 6.65, 16),
+        ]);
+        let view = session.view();
+        let row = |t: &str| view.magnitudes.iter().find(|m| m.mag_type == t).unwrap();
+        let keys = |w: &[MessageView]| -> Vec<String> { w.iter().map(|m| m.key.clone()).collect() };
+        assert!(row("Mw").lower_bound);
+        assert_eq!(
+            keys(&row("Mw").warnings),
+            ["event.mag_warning.moment_mismatch"]
+        );
+        assert_eq!(row("Mw").warnings[0].args["median"], "6.68");
+        assert_eq!(keys(&row("Mj").warnings), ["event.mag_warning.scatter"]);
+        assert!(row("Mwp").warnings.is_empty() && row("Mwp").preferred);
+        let listed = view.events[0].magnitude.clone().unwrap();
+        assert_eq!(listed.mag_type, "Mwp");
+        assert!(listed.warnings.is_empty());
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["magnitudes"][0]["warnings"][0]["key"],
+            "event.mag_warning.moment_mismatch"
+        );
+        assert!(json["magnitudes"][2].get("warnings").is_none());
+        assert!(json["events"][0]["magnitude"].get("warnings").is_none());
+        // Offline: the flagged Mj heads, and the list says why.
+        let session = session_with(vec![
+            counted(MagType::Mw, 6.30, 37),
+            counted(MagType::Mj, 6.82, 40),
+        ]);
+        let view = session.view();
+        let listed = view.events[0].magnitude.clone().unwrap();
+        assert_eq!(listed.mag_type, "Mj");
+        assert_eq!(keys(&listed.warnings), ["event.mag_warning.scatter"]);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["events"][0]["magnitude"]["warnings"][0]["args"]["sigma"],
+            "0.40"
+        );
+        // A save keeps the warnings.
+        assert_eq!(
+            session.saved_state().magnitude_qualifiers,
+            vec![mw.clone(), mj.clone()]
+        );
     }
 
     /// The view marks the headline row and the list carries the same one:

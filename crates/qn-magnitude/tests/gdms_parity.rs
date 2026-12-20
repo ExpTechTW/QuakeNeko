@@ -256,6 +256,7 @@ fn mw_spectra_fit_and_event() {
                     r_km: site.r_km,
                     f,
                     a,
+                    window_s: sp.window_s,
                 });
             }
             Err(why) => assert_eq!(why, reason, "{}", inst.id),
@@ -300,7 +301,18 @@ fn mw_spectra_fit_and_event() {
     let (beyond, rest) = split_beyond(&r.skipped);
     assert_eq!(rest, strs(&w["skipped"]));
     assert_eq!(beyond, ["TW.EEE: beyond 150 km", "TW.FFF: beyond 150 km"]);
-    eprintln!("Mw {:.4} (Go {:.4}), fc {:.3}", r.mw, num(&w["mw"]), r.fc);
+    eprintln!(
+        "Mw {:.4} (Go {:.4}), fc {:.3}, {:.1} MPa, {:.0}% at the floor",
+        r.mw,
+        num(&w["mw"]),
+        r.fc,
+        r.implied_stress_drop_mpa(),
+        100.0 * r.floor_share()
+    );
+    // An ordinary event: no lower bound by any rule, the stress-drop and
+    // floor rules included.
+    assert_eq!(r.bound_reason(), None);
+    assert!(r.implied_stress_drop_mpa() < qn_magnitude::MW_MAX_STRESS_DROP_MPA);
 }
 
 #[test]
@@ -430,7 +442,9 @@ fn fnv(s: &str) -> u64 {
 /// libm's last bits) and run only there. Two constants: serde_json reads a
 /// few fixture distances one ulp apart when its `float_roundtrip` feature is
 /// on, which a build together with qn-pipeline turns on (`cargo test
-/// --workspace`); both were recorded on the old code.
+/// --workspace`); both were recorded on the old code, and re-recorded
+/// when the spectra and the Mw result gained `window_s`, `beta_km_s` and
+/// `f_min` (the text without those fields still hashes to the old ones).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn site_measurements_are_bit_identical_to_the_snapshot() {
@@ -485,7 +499,7 @@ fn site_measurements_are_bit_identical_to_the_snapshot() {
     let _ = std::fs::write(dir.join("gdms_sites.txt"), &text);
     let hash = fnv(&text);
     assert!(
-        [0x0e6c_5643_aefd_5f6e, 0x1fe3_0294_35d3_ce1a].contains(&hash),
+        [0x6703_33c9_1e3f_97e2, 0x1b6d_13f7_5882_25ba].contains(&hash),
         "site measurements changed: {hash:#x}"
     );
 }

@@ -2,9 +2,11 @@ import type {
   EventView,
   HeadlineMagnitude,
   HistoryView,
+  MessageView,
   MseedLoadedView,
 } from "@/engine/client.ts"
 import { preferredMagnitude } from "@/event/format.ts"
+import { magnitudeWarnings, NO_WARNINGS } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
 import { magnitudeLabel, windowText } from "@/monitor/format.ts"
 import type { DeskScope } from "@/state/review.ts"
@@ -35,6 +37,8 @@ export function windowNumber(label: string | null): number | null {
  * The current event's magnitude: its row's (the engine's headline), else
  * the magnitude the engine marks as the headline; null without one.
  * `lower_bound`: the method saturates, the true magnitude may be larger.
+ * `warnings`: why it may be inaccurate (the engine's own list, or one
+ * shared empty list, so a selector of it returns the same value).
  */
 export function currentMagnitude(
   event:
@@ -51,6 +55,7 @@ export function currentMagnitude(
       value: row.magnitude.value,
       type: row.magnitude.type,
       lower_bound: row.magnitude.lower_bound === true,
+      warnings: magnitudeWarnings(row.magnitude),
     }
   }
   const preferred = preferredMagnitude(event.magnitudes)
@@ -59,6 +64,7 @@ export function currentMagnitude(
         value: preferred.value,
         type: preferred.mag_type,
         lower_bound: preferred.lower_bound === true,
+        warnings: magnitudeWarnings(preferred),
       }
     : null
 }
@@ -79,6 +85,8 @@ export interface RoleChipView {
   magnitude: string | null
   /** The magnitude shown is a lower bound: the method saturates. */
   lowerBound: boolean
+  /** Why the magnitude shown may be inaccurate; empty when none. */
+  warnings: MessageView[]
   /**
    * The magnitude is the catalogue reference's (a catalogue hand-off), not
    * one of the desk's events.
@@ -123,8 +131,10 @@ export function roleChipView(
   const reference =
     own === null && shown(input.reference) ? input.reference : null
   const pick = own ?? reference
-  // The catalogue's magnitude carries no bound: only the desk's own can.
+  // The catalogue's magnitude carries no bound or warning: only the desk's
+  // own can.
   const lowerBound = own?.lower_bound === true
+  const warnings = own ? magnitudeWarnings(own) : NO_WARNINGS
   const magnitude = pick
     ? magnitudeLabel(pick.value, pick.type, lowerBound)
     : null
@@ -136,6 +146,7 @@ export function roleChipView(
     role,
     magnitude,
     lowerBound,
+    warnings,
     fromReference: reference !== null,
     unsaved,
     text,

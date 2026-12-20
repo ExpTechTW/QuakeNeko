@@ -13,8 +13,12 @@
 
 use crate::config::MwConfig;
 use crate::input::{Instrument3C, cut, finite_runs, index_of};
+use crate::mwp::moment_of_mw;
 use crate::network::median;
-use crate::qualifier::{BoundReason, MW_CORNER_BAND_FACTOR, MW_SPECTRAL_LOWER_BOUND};
+use crate::qualifier::{
+    BoundReason, MW_BRUNE_STRESS_DROP_MPA, MW_CORNER_BAND_FACTOR, MW_MAX_STRESS_DROP_MPA,
+    MW_SPECTRAL_LOWER_BOUND,
+};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{GroundMotion, amplitude_spectrum};
 use std::f64::consts::{LOG10_E, PI};
@@ -46,6 +50,8 @@ pub struct DisplacementSpectrum {
     pub instrument: String,
     /// Hypocentral distance, km.
     pub r_km: f64,
+    /// Length of the S window the spectrum was taken from, s.
+    pub window_s: f64,
     /// Frequencies, Hz.
     pub f: Vec<f64>,
     /// Displacement amplitudes, m·s.
@@ -71,6 +77,8 @@ pub struct MwStation {
     pub f_lo: f64,
     /// Highest frequency fitted, Hz.
     pub f_hi: f64,
+    /// Length of the S window measured, s.
+    pub window_s: f64,
 }
 
 impl MwStation {
@@ -101,6 +109,11 @@ pub struct MwResult {
     pub m0: f64,
     /// The shared corner frequency, Hz.
     pub fc: f64,
+    /// The S velocity at the source the moments were computed with, km/s.
+    pub beta_km_s: f64,
+    /// The lowest frequency any spectrum could start at (the configured
+    /// floor), Hz.
+    pub f_min: f64,
     /// Stations fitted.
     pub n: usize,
     /// Each station's fit.
@@ -110,34 +123,47 @@ pub struct MwResult {
 }
 
 impl MwResult {
-    fn empty() -> Self {
+    /// No result: every value `NaN`, no stations.
+    pub(crate) fn empty() -> Self {
         Self {
             mw: f64::NAN,
             mw_spectral: f64::NAN,
             m0: f64::NAN,
             fc: f64::NAN,
+            beta_km_s: f64::NAN,
+            f_min: f64::NAN,
             n: 0,
             stations: vec![],
             skipped: vec![],
         }
     }
 
-    /// Why this Mw is only a lower bound, if it is: its spectral value
-    /// (before the large-event correction; the value itself when there is
-    /// none) is at least [`MW_SPECTRAL_LOWER_BOUND`], or the shared corner
-    /// frequency is at most [`MW_CORNER_BAND_FACTOR`] × the lowest frequency
-    /// any station was fitted from — the plateau lies below the band. `None`
-    /// without an Mw.
+    /// Why this Mw is only a lower bound, if it is, the first of:
+    ///
+    /// 1. its spectral value (before the large-event correction; the value
+    ///    itself when there is none) is at least [`MW_SPECTRAL_LOWER_BOUND`]
+    ///    ([`BoundReason::SpectralSaturation`]);
+    /// 2. the shared corner frequency is at most [`MW_CORNER_BAND_FACTOR`] ×
+    ///    the lowest frequency any station was fitted from — the plateau lies
+    ///    below the band ([`BoundReason::CornerBelowBand`]);
+    /// 3. the stress drop that corner implies for the spectral moment
+    ///    ([`Self::implied_stress_drop_mpa`]) exceeds
+    ///    [`MW_MAX_STRESS_DROP_MPA`]: no source has such a corner, so it is
+    ///    the window's or the attenuation's and the plateau lies below the
+    ///    band ([`BoundReason::StressDropImplausible`]);
+    /// 4. more than half the stations start their band at the floor
+    ///    ([`Self::f_min`]) and the Brune corner of an event of this Mw at
+    ///    [`MW_BRUNE_STRESS_DROP_MPA`] lies at or below twice the floor: the
+    ///    plateau of an event this size cannot be in the band
+    ///    ([`BoundReason::PlateauBelowBand`]).
+    ///
+    /// `None` without an Mw; 3 and 4 need [`Self::beta_km_s`] (and 4
+    /// [`Self::f_min`]).
     pub fn bound_reason(&self) -> Option<BoundReason> {
         if !self.mw.is_finite() {
             return None;
         }
-        let spectral = if self.mw_spectral.is_finite() {
-            self.mw_spectral
-        } else {
-            self.mw
-        };
-        if spectral >= MW_SPECTRAL_LOWER_BOUND {
+        if self.spectral() >= MW_SPECTRAL_LOWER_BOUND {
             return Some(BoundReason::SpectralSaturation);
         }
         let f_lo = self
@@ -146,8 +172,49 @@ impl MwResult {
             .map(|s| s.f_lo)
             .filter(|f| f.is_finite() && *f > 0.0)
             .fold(f64::INFINITY, f64::min);
-        (f_lo.is_finite() && self.fc.is_finite() && self.fc <= MW_CORNER_BAND_FACTOR * f_lo)
-            .then_some(BoundReason::CornerBelowBand)
+        if f_lo.is_finite() && self.fc.is_finite() && self.fc <= MW_CORNER_BAND_FACTOR * f_lo {
+            return Some(BoundReason::CornerBelowBand);
+        }
+        if self.implied_stress_drop_mpa() > MW_MAX_STRESS_DROP_MPA {
+            return Some(BoundReason::StressDropImplausible);
+        }
+        let brune = brune_corner(
+            moment_of_mw(self.mw),
+            MW_BRUNE_STRESS_DROP_MPA * 1e6,
+            self.beta_km_s,
+        );
+        (self.floor_share() > 0.5 && brune <= MW_CORNER_BAND_FACTOR * self.f_min)
+            .then_some(BoundReason::PlateauBelowBand)
+    }
+
+    /// The spectral value (before the large-event correction), else the
+    /// value.
+    fn spectral(&self) -> f64 {
+        if self.mw_spectral.is_finite() {
+            self.mw_spectral
+        } else {
+            self.mw
+        }
+    }
+
+    /// The stress drop, MPa, the shared corner implies for the spectral
+    /// moment ([`implied_stress_drop`]); `NaN` without a corner or `β`.
+    pub fn implied_stress_drop_mpa(&self) -> f64 {
+        implied_stress_drop(moment_of_mw(self.spectral()), self.fc, self.beta_km_s) / 1e6
+    }
+
+    /// The share of the fitted stations whose band starts at the floor
+    /// ([`Self::f_min`], to rounding); 0 without stations or a floor.
+    pub fn floor_share(&self) -> f64 {
+        if self.stations.is_empty() || !(self.f_min.is_finite() && self.f_min > 0.0) {
+            return 0.0;
+        }
+        let at_floor = self
+            .stations
+            .iter()
+            .filter(|s| s.f_lo.is_finite() && s.f_lo <= self.f_min * (1.0 + 1e-6))
+            .count();
+        at_floor as f64 / self.stations.len() as f64
     }
 
     /// As a network [`Magnitude`] (uncertainty: SD of the station Mw).
@@ -166,6 +233,24 @@ impl MwResult {
             }
         })
     }
+}
+
+/// Brune's (1970) constant: `fc = 0.4906 β (Δσ / M₀)^⅓` (SI units).
+pub const BRUNE_K: f64 = 0.4906;
+
+/// The Brune (1970) corner frequency, Hz, of a source of moment `m0` (N·m)
+/// and stress drop `stress_drop_pa` (Pa) in rock of S velocity
+/// `beta_km_s`: `fc = 0.4906 β (Δσ / M₀)^⅓`.
+pub fn brune_corner(m0: f64, stress_drop_pa: f64, beta_km_s: f64) -> f64 {
+    BRUNE_K * beta_km_s * 1000.0 * (stress_drop_pa / m0).cbrt()
+}
+
+/// The stress drop, Pa, a corner `fc` (Hz) implies for a source of moment
+/// `m0` (N·m) in rock of S velocity `beta_km_s` (the inverse of
+/// [`brune_corner`]): `Δσ = M₀ (fc / (0.4906 β))³` (Allmann & Shearer 2009,
+/// eq. 3, with Brune's k).
+pub fn implied_stress_drop(m0: f64, fc: f64, beta_km_s: f64) -> f64 {
+    m0 * (fc / (BRUNE_K * beta_km_s * 1000.0)).powi(3)
 }
 
 /// gdms-eq `spreading`: `G(R)` per metre of source distance — `1/R` to 50
@@ -290,6 +375,8 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
         return res;
     }
     res.fc = best_fc;
+    res.beta_km_s = beta_km_s;
+    res.f_min = cfg.with_defaults().f_min;
     let beta_m = beta_km_s * 1000.0;
     for (sp, ft) in specs.iter().zip(&best) {
         let g = spreading(sp.r_km);
@@ -305,6 +392,7 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
             mw,
             f_lo: sp.f[0],
             f_hi: sp.f[sp.f.len() - 1],
+            window_s: sp.window_s,
         });
     }
     let mws: Vec<f64> = res.stations.iter().map(|s| s.mw).collect();
@@ -438,6 +526,7 @@ pub fn station_spectrum(
         station: site.station.clone(),
         instrument: instr.id.clone(),
         r_km: site.r_km,
+        window_s: win,
         f: vec![],
         a: vec![],
     };
@@ -542,6 +631,8 @@ mod tests {
             mw_spectral,
             m0: f64::NAN,
             fc,
+            beta_km_s: 3.5,
+            f_min: 0.2,
             n: f_lo.len(),
             stations: f_lo
                 .iter()
@@ -554,6 +645,7 @@ mod tests {
                     mw,
                     f_lo,
                     f_hi: 10.0,
+                    window_s: 20.0,
                 })
                 .collect(),
             skipped: vec![],
@@ -581,6 +673,79 @@ mod tests {
         // Stations without a usable band do not count.
         let r = result(4.0, 4.0, 0.5, &[f64::NAN, 0.0]);
         assert_eq!(r.bound_reason(), None);
+    }
+
+    /// Brune's corner and the stress drop it implies invert each other; an
+    /// M₀ 1e18 N·m source at 10 MPa in 3.5 km/s rock has its corner at
+    /// 0.4906 · 3500 · (1e7 / 1e18)^⅓ = 0.370 Hz.
+    #[test]
+    fn brune_corner_and_stress_drop_invert_each_other() {
+        let fc = brune_corner(1e18, 10e6, 3.5);
+        assert!((fc - 0.4906 * 3500.0 * 1e-11f64.cbrt()).abs() < 1e-12);
+        assert!((fc - 0.370).abs() < 1e-3, "{fc}");
+        assert!((implied_stress_drop(1e18, fc, 3.5) / 10e6 - 1.0).abs() < 1e-12);
+        assert!(implied_stress_drop(1e18, f64::NAN, 3.5).is_nan());
+    }
+
+    /// The stress drop the shared corner implies for the spectral moment
+    /// above 100 MPa (Allmann & Shearer 2009) makes Mw a lower bound. The
+    /// 2026-07-28 Kumamoto Mww 6.8 read Mw 6.30 from a spectral 5.993 with
+    /// its corner at 0.869 Hz: about 160 MPa.
+    #[test]
+    fn implausible_stress_drop_makes_a_lower_bound() {
+        let kumamoto = result(6.30, 5.993, 0.869, &[0.2; 37]);
+        let mpa = kumamoto.implied_stress_drop_mpa();
+        assert!((150.0..170.0).contains(&mpa), "{mpa}");
+        assert_eq!(
+            kumamoto.bound_reason(),
+            Some(BoundReason::StressDropImplausible)
+        );
+        // Either side of 100 MPa, the band well above the floor.
+        let at_100 = brune_corner(moment_of_mw(5.0), 100e6, 3.5);
+        let r = result(5.28, 5.0, at_100 * 1.01, &[0.4, 0.5]);
+        assert!(r.implied_stress_drop_mpa() > 100.0);
+        assert_eq!(r.bound_reason(), Some(BoundReason::StressDropImplausible));
+        let r = result(5.28, 5.0, at_100 * 0.99, &[0.4, 0.5]);
+        assert!(r.implied_stress_drop_mpa() < 100.0);
+        assert_eq!(r.bound_reason(), None);
+        // Without β there is no stress drop.
+        let mut r = result(5.28, 5.0, at_100 * 2.0, &[0.4, 0.5]);
+        r.beta_km_s = f64::NAN;
+        assert!(r.implied_stress_drop_mpa().is_nan());
+        assert_eq!(r.bound_reason(), None);
+    }
+
+    /// Most bands starting at the floor, for an Mw whose Brune corner at 10
+    /// MPa lies within twice the floor, make Mw a lower bound: the plateau
+    /// of an event that size cannot be in the band. With β 3.5 km/s and the
+    /// 0.2 Hz floor that is Mw 5.87 and above.
+    #[test]
+    fn plateau_below_the_floor_makes_a_lower_bound() {
+        let m0 = 10e6 * (BRUNE_K * 3500.0 / 0.4f64).powi(3);
+        let threshold = crate::mwp::mw_of_moment(m0);
+        assert!((threshold - 5.865).abs() < 0.01, "{threshold}");
+        // fc 0.6 Hz: above twice the floor, about 27 MPa for the spectral 5.8.
+        let above = threshold + 0.01;
+        let below = threshold - 0.01;
+        let r = result(above, 5.8, 0.6, &[0.2, 0.2, 0.32]);
+        assert!(r.implied_stress_drop_mpa() < 100.0);
+        assert!((r.floor_share() - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!(r.bound_reason(), Some(BoundReason::PlateauBelowBand));
+        let r = result(below, 5.8, 0.6, &[0.2, 0.2, 0.32]);
+        assert_eq!(r.bound_reason(), None);
+        // Half the stations at the floor is not more than half.
+        let r = result(above, 5.8, 0.6, &[0.2, 0.32]);
+        assert_eq!(r.floor_share(), 0.5);
+        assert_eq!(r.bound_reason(), None);
+        // Without the floor or β, no verdict.
+        let mut r = result(above, 5.8, 0.6, &[0.2, 0.2, 0.32]);
+        r.f_min = f64::NAN;
+        assert_eq!(r.floor_share(), 0.0);
+        assert_eq!(r.bound_reason(), None);
+        let mut r = result(above, 5.8, 0.6, &[0.2, 0.2, 0.32]);
+        r.beta_km_s = f64::NAN;
+        assert_eq!(r.bound_reason(), None);
+        assert_eq!(MwResult::empty().floor_share(), 0.0);
     }
 
     /// The large-event correction above 4.9 (gdms-eq: +0.278 per unit).
@@ -630,6 +795,7 @@ mod tests {
                 r_km: r,
                 f,
                 a,
+                window_s: 12.0,
             });
         }
         let mut res = fit_event(&specs, &cfg, 3.5);
@@ -637,6 +803,9 @@ mod tests {
         assert!((res.mw - target_mw).abs() < 0.01, "{}", res.mw);
         assert!((res.fc / 2.0 - 1.0).abs() < 0.05, "{}", res.fc);
         assert_eq!(res.n, 3);
+        assert_eq!(res.beta_km_s, 3.5);
+        assert_eq!(res.f_min, cfg.with_defaults().f_min);
+        assert!(res.stations.iter().all(|s| s.window_s == 12.0));
         apply_large_event_correction(&mut res, &cfg);
         assert_eq!(res.mw, res.mw_spectral);
         // Above the knee.

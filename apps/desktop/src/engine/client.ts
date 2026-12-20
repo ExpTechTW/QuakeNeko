@@ -290,7 +290,12 @@ export interface MessageView {
 /**
  * Why a magnitude is only a lower bound: the Brune spectral Mw reached 6.0
  * (`spectral_saturation`), the fitted Mw corner frequency is at most twice
- * the lowest usable frequency (`corner_below_band`), the 3 s P-window Pd
+ * the lowest usable frequency (`corner_below_band`), the stress drop the
+ * fitted Mw corner implies exceeds 100 MPa, so the corner is not the
+ * source's and the plateau lies below the band (`stress_drop_implausible`),
+ * the lowest fitted frequency sits at the 0.2 Hz floor at most stations and
+ * the Brune corner of an event this size lies below twice that floor
+ * (`plateau_below_band`), the 3 s P-window Pd
  * saturates at Mpd 6.0 (`pd_saturation`), Wood-Anderson ML / ML* saturate
  * at 6.5 (`ml_saturation`), the 5 s displacement Mj saturates at 8.0
  * (`mj_saturation`); of the IASPEI teleseismic scales, mb at 6.0
@@ -301,6 +306,8 @@ export interface MessageView {
 export type MagnitudeBoundReason =
   | "spectral_saturation"
   | "corner_below_band"
+  | "stress_drop_implausible"
+  | "plateau_below_band"
   | "pd_saturation"
   | "ml_saturation"
   | "mj_saturation"
@@ -323,6 +330,11 @@ export interface HeadlineMagnitude {
    * Always sent by the engine; absent (false) in older payloads.
    */
   lower_bound?: boolean
+  /**
+   * Why the value may be inaccurate (`EventView.magnitudes[].warnings` of
+   * the headline row); absent or empty when none.
+   */
+  warnings?: MessageView[]
 }
 
 export interface FocalPlaneView {
@@ -682,6 +694,12 @@ export interface EventView {
     deep_source?: boolean
     /** Why `lower_bound` is set; null (or absent) otherwise. */
     bound_reason?: MagnitudeBoundReason | null
+    /**
+     * Why the value may be inaccurate, apart from a lower bound: one
+     * message per reason (`event.mag_warning.*`, its numbers formatted by
+     * the engine). Absent or empty when none.
+     */
+    warnings?: MessageView[]
     /**
      * The event's headline magnitude, by the engine's one rule (ML, ML*,
      * Mw, Mw*, the teleseismic moment magnitude, Md, Mpd, Mj, the
@@ -4891,6 +4909,7 @@ export function currentEventItem(
           value: chosen.value,
           type: chosen.mag_type,
           lower_bound: chosen.lower_bound === true,
+          ...(chosen.warnings?.length ? { warnings: chosen.warnings } : {}),
         }
       : null,
     quality: located && origin.quality !== "" ? origin.quality : null,
@@ -5160,6 +5179,9 @@ function summaryDetail(item: WorkspaceEvent): EventDetail {
             uncertainty: null,
             n_used: 0,
             lower_bound: item.magnitude.lower_bound === true,
+            ...(item.magnitude.warnings?.length
+              ? { warnings: item.magnitude.warnings }
+              : {}),
             preferred: true,
           },
         ]

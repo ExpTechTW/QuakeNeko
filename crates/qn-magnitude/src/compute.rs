@@ -956,13 +956,8 @@ mod tests {
             ml: Some(ml(vec![late("A..HN"), late("B..HN")])),
             ml_star: Some(ml(vec![])),
             mw: Some(MwResult {
-                mw: f64::NAN,
-                mw_spectral: f64::NAN,
-                m0: f64::NAN,
-                fc: f64::NAN,
-                n: 0,
-                stations: vec![],
                 skipped: vec!["A..HN: no noise window before P".into()],
+                ..MwResult::empty()
             }),
             mpd: Some(PdResult {
                 m: f64::NAN,
@@ -1141,6 +1136,8 @@ mod tests {
                 mw_spectral: mw.1,
                 m0: f64::NAN,
                 fc: mw.2,
+                beta_km_s: 3.5,
+                f_min: 0.2,
                 n: 1,
                 stations: vec![MwStation {
                     station: StationId::new("TW", "A"),
@@ -1151,6 +1148,7 @@ mod tests {
                     mw: mw.0,
                     f_lo: 0.32,
                     f_hi: 5.0,
+                    window_s: 20.0,
                 }],
                 skipped: vec![],
             }),
