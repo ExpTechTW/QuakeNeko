@@ -15,11 +15,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use qn_core::{
-    CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase,
-    Pick, PickSource, Polarity, StationId, teleseismic_preference,
+    CmtSolution, Detection, Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick,
+    PickSource, Polarity, StationId,
 };
-use qn_magnitude::{MagnitudeConfig, qualify_value};
-use qn_pipeline::magnitude::{MagnitudeDiagnostic, MagnitudeQualifier, source_place};
+use qn_pipeline::magnitude::{
+    MagnitudeDiagnostic, MagnitudeQualifier, headline_magnitude, magnitude_flags,
+};
 
 use crate::event::{EditResult, EventSource, Reference};
 use crate::frame::ArrivalMark;
@@ -99,73 +100,26 @@ impl WsEvent {
     /// Whether `mag` is a lower bound, out of its calibration region or
     /// deeper than its formula: the flags measured with it
     /// ([`Self::magnitude_qualifiers`]) plus those its value and the
-    /// hypocentre tell ([`qualify_value`] on the default configuration the
-    /// app measures with; [`source_place`]), so magnitudes read from a file
-    /// or the monitor are flagged too.
+    /// hypocentre tell ([`qn_pipeline::magnitude::magnitude_flags`]), so
+    /// magnitudes read from a file or the monitor are flagged too.
     pub fn magnitude_flags(&self, mag: &Magnitude) -> MagnitudeQualifier {
-        let place = source_place(self.origin.as_ref().map(|o| &o.hypo));
-        let by_value = qualify_value(mag.mag_type, mag.value, &MagnitudeConfig::default(), &place);
-        let kind = mag.mag_type.to_string();
-        match self
-            .magnitude_qualifiers
-            .iter()
-            .find(|q| q.mag_type == kind)
-        {
-            Some(measured) => {
-                let mut flags = measured.clone();
-                flags.merge(&by_value);
-                flags
-            }
-            None => by_value,
-        }
+        magnitude_flags(
+            mag,
+            self.origin.as_ref().map(|o| &o.hypo),
+            &self.magnitude_qualifiers,
+        )
     }
 
-    /// ML when measured, else the preferred magnitude (Mw, Mw*, ML, ML*,
-    /// Md, Mpd, Mj, then the teleseismic scales in
-    /// [`teleseismic_preference`]'s order); finite values only. When that one
-    /// is only a lower bound (the method saturates): an Mj read in its own
-    /// region without saturating — the scale meant for such large regional
-    /// events — else the first teleseismic scale that is not a bound.
+    /// The headline magnitude: the one rule of
+    /// [`qn_core::headline_magnitude`] (ML, ML*, Mw, Mw*, the teleseismic
+    /// moment magnitude, Md, Mpd, Mj, the teleseismic scales, any; a lower
+    /// bound gives way) with [`Self::magnitude_flags`]; finite values only.
     pub fn summary_magnitude(&self) -> Option<&Magnitude> {
-        let finite = |m: &&Magnitude| m.value.is_finite();
-        let find = |t: MagType| {
-            self.magnitudes
-                .iter()
-                .filter(finite)
-                .find(|m| m.mag_type == t)
-        };
-        let depth = self.origin.as_ref().map_or(f64::NAN, |o| o.hypo.depth_km);
-        let tele = teleseismic_preference(|t| find(t).map(|m| m.value), depth);
-        let chosen = find(MagType::ML)
-            .or_else(|| {
-                [
-                    MagType::Mw,
-                    MagType::MwStar,
-                    MagType::ML,
-                    MagType::MlStar,
-                    MagType::Md,
-                    MagType::Mpd,
-                    MagType::Mj,
-                ]
-                .iter()
-                .chain(&tele)
-                .find_map(|t| find(*t))
-            })
-            .or_else(|| self.magnitudes.iter().find(finite))?;
-        if self.magnitude_flags(chosen).lower_bound {
-            let definite = std::iter::once(MagType::Mj)
-                .chain(tele.iter().copied())
-                .filter(|t| *t != chosen.mag_type)
-                .filter_map(find)
-                .find(|m| {
-                    let flags = self.magnitude_flags(m);
-                    !flags.lower_bound && !flags.out_of_region
-                });
-            if let Some(m) = definite {
-                return Some(m);
-            }
-        }
-        Some(chosen)
+        headline_magnitude(
+            &self.magnitudes,
+            self.origin.as_ref().map(|o| &o.hypo),
+            &self.magnitude_qualifiers,
+        )
     }
 }
 
@@ -681,6 +635,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qn_core::MagType;
 
     fn nslc(sta: &str) -> Nslc {
         Nslc::new("TW", sta, "", "BHZ")
@@ -731,6 +686,7 @@ mod tests {
         assert_eq!(ws.event_time(ws.current()), None);
     }
 
+    /// The headline rule: ML before Mw; an undetermined one does not count.
     #[test]
     fn the_summary_magnitude_prefers_a_measured_ml() {
         let mag = |mag_type: MagType, value: f64| Magnitude {
@@ -748,6 +704,53 @@ mod tests {
         assert_eq!(event.summary_magnitude().map(|m| m.value), Some(4.1));
         event.magnitudes.clear();
         assert!(event.summary_magnitude().is_none());
+    }
+
+    /// Without ML or a local Mw, the Mwp of the 2026-12-18 M7.1 off
+    /// Hokkaido (7.15 from 30 stations, Mwpd 7.11) heads its Mj 7.51; a
+    /// saturated Mw gives way to it too.
+    #[test]
+    fn the_summary_magnitude_takes_the_teleseismic_moment_magnitude() {
+        let mag = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: (0..n)
+                .map(|i| qn_core::StationMagnitude {
+                    station: StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        let mut hokkaido = origin_at(0.0);
+        hokkaido.hypo.lat = 44.03;
+        hokkaido.hypo.lon = 147.61;
+        hokkaido.hypo.depth_km = 40.0;
+        let mut event = WsEvent {
+            origin: Some(hokkaido),
+            magnitudes: vec![
+                mag(MagType::Mj, 7.51, 20),
+                mag(MagType::Mwp, 7.15, 30),
+                mag(MagType::Mwpd, 7.11, 30),
+            ],
+            ..WsEvent::default()
+        };
+        let summary = |e: &WsEvent| e.summary_magnitude().map(|m| (m.mag_type, m.value));
+        assert_eq!(summary(&event), Some((MagType::Mwp, 7.15)));
+        event.magnitudes.push(mag(MagType::Mw, 6.58, 5));
+        assert_eq!(summary(&event), Some((MagType::Mwp, 7.15)));
+        assert!(event.magnitude_flags(&event.magnitudes[3]).lower_bound);
+        // A saturated Mwp stays, flagged.
+        event.magnitudes.truncate(1);
+        event.magnitudes.push(mag(MagType::Mwp, 7.6, 30));
+        assert_eq!(summary(&event), Some((MagType::Mwp, 7.6)));
+        assert!(event.magnitude_flags(&event.magnitudes[1]).lower_bound);
     }
 
     /// Mj comes last in the order, and takes over from a lower bound when it
@@ -844,7 +847,7 @@ mod tests {
         // Without the broadband scales, mb ≥ 6 is a bound: Ms_20 takes over.
         event.magnitudes = vec![mag(MagType::Mb, 6.3), mag(MagType::Ms20, 6.8)];
         assert_eq!(summary(&event), Some(MagType::Ms20));
-        // ML stays first unless it is a bound.
+        // ML stays ahead of them unless it is a bound.
         event.magnitudes = vec![mag(MagType::ML, 5.8), mag(MagType::MbBb, 6.4)];
         assert_eq!(summary(&event), Some(MagType::ML));
         event.magnitudes[0].value = 7.6;

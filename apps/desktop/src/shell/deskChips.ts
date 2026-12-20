@@ -32,9 +32,8 @@ export function windowNumber(label: string | null): number | null {
 }
 
 /**
- * The current event's magnitude: its row's (ML when measured, else the
- * preferred one), else the preferred of its magnitudes (for its origin's
- * depth); null without one.
+ * The current event's magnitude: its row's (the engine's headline), else
+ * the magnitude the engine marks as the headline; null without one.
  * `lower_bound`: the method saturates, the true magnitude may be larger.
  */
 export function currentMagnitude(
@@ -54,10 +53,7 @@ export function currentMagnitude(
       lower_bound: row.magnitude.lower_bound === true,
     }
   }
-  const preferred = preferredMagnitude(
-    event.magnitudes,
-    event.origin?.depth_km ?? null
-  )
+  const preferred = preferredMagnitude(event.magnitudes)
   return preferred
     ? {
         value: preferred.value,

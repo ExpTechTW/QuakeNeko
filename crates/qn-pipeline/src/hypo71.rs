@@ -27,7 +27,8 @@
 //! date `YYMMDD` (1–6), `HHMM` (8–11), seconds (12–17), latitude degrees
 //! (18–20), hemisphere `N`/`S` (21), minutes (22–26), longitude degrees
 //! (27–30), `E`/`W` (31), minutes (32–36), depth km (38–43), `*` when the
-//! depth was held fixed (44), magnitude (45–50, blank without one), number
+//! depth was held fixed (44), the headline magnitude
+//! ([`crate::magnitude::headline_magnitude`]; 45–50, blank without one), number
 //! of phases used (51–53), gap (54–57), DMIN km (58–62), RMS s (63–67), ERH
 //! and ERZ km (68–72, 73–77, blank when undetermined), and in 78–80 the
 //! quality `A`–`D` followed by its fit (QS) and geometry (QD) parts. HYPO71
@@ -216,8 +217,7 @@ pub fn hypo71_summary_line(event: &Event) -> Result<String> {
     let (lod, lom) = deg_min(h.lon);
     let ns = if h.lat < 0.0 { 'S' } else { 'N' };
     let ew = if h.lon < 0.0 { 'W' } else { 'E' };
-    let mag = event
-        .preferred_magnitude()
+    let mag = crate::magnitude::event_headline(event, &[])
         .filter(|m| m.value.is_finite())
         .map_or_else(|| " ".repeat(6), |m| fortran_f(m.value, 6, 2));
     let opt = |v: f64| {
@@ -401,6 +401,64 @@ mod tests {
         assert!(hypo71_summary_line(&Event::default()).is_err());
         e.origin.as_mut().unwrap().hypo.lat = f64::NAN;
         assert!(hypo71_summary_line(&e).is_err());
+    }
+
+    /// The magnitude column is the headline: ML before Mw; without ML or a
+    /// local Mw, an Mwp of 6.5 or more from four stations before Mj; a
+    /// lower-bound Mw (6.58 by value) gives way to it.
+    #[test]
+    fn summary_card_writes_the_headline_magnitude() {
+        let counted = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: (0..n)
+                .map(|i| qn_core::StationMagnitude {
+                    station: qn_core::StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        let column = |mags: Vec<Magnitude>| {
+            let mut e = event();
+            e.magnitudes = mags;
+            hypo71_summary_line(&e).unwrap()[44..50].to_string()
+        };
+        assert_eq!(
+            column(vec![
+                counted(MagType::ML, 5.21, 9),
+                counted(MagType::Mw, 5.04, 6)
+            ]),
+            "  5.21"
+        );
+        assert_eq!(
+            column(vec![
+                counted(MagType::Mj, 7.51, 20),
+                counted(MagType::Mwp, 7.15, 30)
+            ]),
+            "  7.15"
+        );
+        assert_eq!(
+            column(vec![
+                counted(MagType::Mj, 7.51, 20),
+                counted(MagType::Mwp, 7.15, 3)
+            ]),
+            "  7.51"
+        );
+        assert_eq!(
+            column(vec![
+                counted(MagType::Mw, 6.58, 6),
+                counted(MagType::Mwp, 7.15, 30),
+                counted(MagType::Mwpd, 7.11, 30),
+            ]),
+            "  7.15"
+        );
     }
 
     /// Verbatim copy of `minute_fields` before it used qn-core's calendar.

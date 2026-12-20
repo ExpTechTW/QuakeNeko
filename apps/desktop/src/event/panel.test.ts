@@ -191,13 +191,25 @@ describe("section summaries", () => {
     expect(originSummary(null, t)).toBe("—")
   })
 
-  it("summarises the preferred magnitude, or a dash", () => {
+  it("summarises the headline magnitude the engine marks, or a dash", () => {
     expect(
       magnitudeSummary([
         { mag_type: "Mw", value: 4.31, uncertainty: null, n_used: 3 },
-        magnitude,
+        { ...magnitude, preferred: true },
       ])
     ).toBe("ML 4.5")
+    expect(
+      magnitudeSummary([
+        {
+          mag_type: "Mw",
+          value: 4.31,
+          uncertainty: null,
+          n_used: 3,
+          preferred: true,
+        },
+        { ...magnitude, preferred: false },
+      ])
+    ).toBe("Mw 4.3")
     expect(magnitudeSummary([])).toBe("—")
     expect(magnitudeSummary([{ ...magnitude, value: null }])).toBe("—")
     expect(
@@ -213,13 +225,24 @@ describe("section summaries", () => {
         },
       ])
     ).toBe("Mw ≥6.6")
-    // The teleseismic scales: Ms_BB for a shallow focus, mB_BB for a deep one.
+    // Whatever the engine marks: a teleseismic moment magnitude too.
     const tele: EventView["magnitudes"] = [
-      { mag_type: "mB_BB", value: 6.92, uncertainty: null, n_used: 12 },
-      { mag_type: "Ms_BB", value: 7.11, uncertainty: null, n_used: 9 },
+      {
+        mag_type: "Mj",
+        value: 7.51,
+        uncertainty: null,
+        n_used: 20,
+        preferred: false,
+      },
+      {
+        mag_type: "Mwp",
+        value: 7.15,
+        uncertainty: null,
+        n_used: 30,
+        preferred: true,
+      },
     ]
-    expect(magnitudeSummary(tele, 20)).toBe("Ms_BB 7.1")
-    expect(magnitudeSummary(tele, 300)).toBe("mB_BB 6.9")
+    expect(magnitudeSummary(tele)).toBe("Mwp 7.2")
   })
 })
 

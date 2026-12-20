@@ -601,6 +601,10 @@ pub struct MagnitudeView {
     /// `mb_bb_saturation`, `ms_20_saturation`, `ms_bb_saturation`,
     /// `mwp_saturation`); `None` otherwise.
     pub bound_reason: Option<String>,
+    /// The event's headline magnitude ([`WsEvent::summary_magnitude`]):
+    /// exactly one row has it when any value is finite. The page shows
+    /// this one and never chooses for itself.
+    pub preferred: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -1593,6 +1597,7 @@ impl EventSession {
         let ws = &self.ws;
         let current = ws.current();
         let current_id = current.id.as_str();
+        let headline = current.summary_magnitude();
         let by_event = ws.picks_by_event();
         let picks_of = |id: &str| by_event.get(id).map_or(&[][..], Vec::as_slice);
         let current_picks = picks_of(current_id);
@@ -1637,6 +1642,7 @@ impl EventSession {
                 .magnitudes
                 .iter()
                 .map(|mag| {
+                    let preferred = headline.is_some_and(|h| std::ptr::eq(h, mag));
                     let mut stations: Vec<String> = mag
                         .station_magnitudes
                         .iter()
@@ -1656,6 +1662,7 @@ impl EventSession {
                         out_of_region: flags.out_of_region,
                         deep_source: flags.deep_source,
                         bound_reason: flags.bound_reason.map(|r| r.code().to_string()),
+                        preferred,
                     }
                 })
                 .collect(),
@@ -3887,16 +3894,26 @@ mod tests {
         assert_eq!(row("Mpd").bound_reason.as_deref(), Some("pd_saturation"));
         assert!(!row("ML").lower_bound && row("ML").out_of_region);
         assert_eq!(row("ML").bound_reason, None);
-        // The list shows ML (measured) and it is not a lower bound; Mw alone is.
+        // The list shows ML (measured) and it is not a lower bound; Mw alone
+        // is. The ML row alone is the preferred one.
         let listed = view.events[0].magnitude.clone().unwrap();
         assert_eq!(
             (listed.mag_type.as_str(), listed.lower_bound),
             ("ML", false)
         );
+        let preferred: Vec<&str> = view
+            .magnitudes
+            .iter()
+            .filter(|m| m.preferred)
+            .map(|m| m.mag_type.as_str())
+            .collect();
+        assert_eq!(preferred, ["ML"]);
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["magnitudes"][0]["lower_bound"], true);
         assert_eq!(json["magnitudes"][0]["bound_reason"], "spectral_saturation");
+        assert_eq!(json["magnitudes"][0]["preferred"], false);
         assert_eq!(json["magnitudes"][2]["out_of_region"], true);
+        assert_eq!(json["magnitudes"][2]["preferred"], true);
         assert_eq!(json["events"][0]["magnitude"]["lower_bound"], false);
         let flagged: Vec<String> = session
             .magnitude_flags()
@@ -3918,6 +3935,52 @@ mod tests {
         mw_only.set_magnitudes(vec![mag(MagType::Mw, 6.58)]);
         let listed = mw_only.view().events[0].magnitude.clone().unwrap();
         assert_eq!((listed.mag_type.as_str(), listed.lower_bound), ("Mw", true));
+    }
+
+    /// The view marks the headline row and the list carries the same one:
+    /// without ML or a local Mw, an Mwp of 6.5 or more from four stations
+    /// heads the Mj (the 2026-12-18 Hokkaido event: Mj 7.51, Mwp 7.15, Mwpd
+    /// 7.11).
+    #[test]
+    fn the_view_marks_the_headline_row() {
+        use qn_core::{MagType, StationId, StationMagnitude};
+        let mag = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: (0..n)
+                .map(|i| StationMagnitude {
+                    station: StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        let mut session = EventSession::default();
+        assert!(session.view().magnitudes.is_empty());
+        session.set_magnitudes(vec![
+            mag(MagType::Mj, 7.51, 20),
+            mag(MagType::Mwp, 7.15, 30),
+            mag(MagType::Mwpd, 7.11, 30),
+        ]);
+        let view = session.view();
+        let preferred: Vec<(&str, bool)> = view
+            .magnitudes
+            .iter()
+            .map(|m| (m.mag_type.as_str(), m.preferred))
+            .collect();
+        assert_eq!(preferred, [("Mj", false), ("Mwp", true), ("Mwpd", false)]);
+        let listed = view.events[0].magnitude.clone().unwrap();
+        assert_eq!((listed.mag_type.as_str(), listed.value), ("Mwp", 7.15));
+        // Three stations are too few: the Mj again.
+        session.set_magnitudes(vec![mag(MagType::Mj, 7.51, 20), mag(MagType::Mwp, 7.15, 3)]);
+        let view = session.view();
+        assert!(view.magnitudes[0].preferred && !view.magnitudes[1].preferred);
     }
 
     /// The frames see the current epicentre from each located station: an

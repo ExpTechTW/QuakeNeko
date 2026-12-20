@@ -41,19 +41,55 @@ describe("currentMagnitude and deskDirty", () => {
   const located = withCurrentEvent(
     emptyEventView({
       magnitudes: [
-        { mag_type: "Mw", value: 3.6, uncertainty: null, n_used: 4 },
-        { mag_type: "ML", value: 3.42, uncertainty: 0.2, n_used: 7 },
+        {
+          mag_type: "Mw",
+          value: 3.6,
+          uncertainty: null,
+          n_used: 4,
+          preferred: false,
+        },
+        {
+          mag_type: "ML",
+          value: 3.42,
+          uncertainty: 0.2,
+          n_used: 7,
+          preferred: true,
+        },
       ],
     })
   )
 
-  it("takes the current event's ML, else its preferred magnitude", () => {
+  it("takes the current event's row, else the engine's headline", () => {
     const ml = { value: 3.42, type: "ML", lower_bound: false }
     expect(currentMagnitude(located)).toEqual(ml)
     const noRow = { ...located, events: [] }
     expect(currentMagnitude(noRow)).toEqual(ml)
     expect(currentMagnitude(withCurrentEvent(emptyEventView()))).toBeNull()
     expect(currentMagnitude(null)).toBeNull()
+    // The headline the engine marks, a teleseismic moment magnitude too.
+    const mwp = withCurrentEvent(
+      emptyEventView({
+        magnitudes: [
+          {
+            mag_type: "Mj",
+            value: 7.51,
+            uncertainty: null,
+            n_used: 20,
+            preferred: false,
+          },
+          {
+            mag_type: "Mwp",
+            value: 7.15,
+            uncertainty: 0.1,
+            n_used: 30,
+            preferred: true,
+          },
+        ],
+      })
+    )
+    const headline = { value: 7.15, type: "Mwp", lower_bound: false }
+    expect(currentMagnitude(mwp)).toEqual(headline)
+    expect(currentMagnitude({ ...mwp, events: [] })).toEqual(headline)
   })
 
   it("carries a lower bound from the row, else from the preferred magnitude", () => {

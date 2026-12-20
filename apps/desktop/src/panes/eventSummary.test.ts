@@ -208,8 +208,20 @@ it("an automatic event whose row is not listed reads the event view", () => {
     origin: origin(),
     picks: PICKS,
     magnitudes: [
-      { mag_type: "Mw", value: 3.9, uncertainty: null, n_used: 2 },
-      { mag_type: "ML", value: 3.62, uncertainty: 0.2, n_used: 3 },
+      {
+        mag_type: "Mw",
+        value: 3.9,
+        uncertainty: null,
+        n_used: 2,
+        preferred: false,
+      },
+      {
+        mag_type: "ML",
+        value: 3.62,
+        uncertainty: 0.2,
+        n_used: 3,
+        preferred: true,
+      },
     ],
   })
   expect(eventSummary(view, [auto("a")])).toEqual({
@@ -226,6 +238,34 @@ it("an automatic event whose row is not listed reads the event view", () => {
     picks: 3,
     stations: 2,
   })
+  // The engine's headline, whichever row it marks: a saturated Mwp too.
+  const mwp = emptyEventView({
+    auto_id: "gone",
+    origin: origin(),
+    magnitudes: [
+      {
+        mag_type: "Mj",
+        value: 7.9,
+        uncertainty: null,
+        n_used: 20,
+        preferred: false,
+      },
+      {
+        mag_type: "Mwp",
+        value: 7.62,
+        uncertainty: 0.1,
+        n_used: 30,
+        lower_bound: true,
+        bound_reason: "mwp_saturation",
+        preferred: true,
+      },
+    ],
+  })
+  const large = eventSummary(mwp, [auto("a")])
+  expect([large.magnitude, large.magnitudeLowerBound]).toEqual([
+    "Mwp ≥7.6",
+    true,
+  ])
 })
 
 it("a catalogue earthquake reads its reference until it is located", () => {

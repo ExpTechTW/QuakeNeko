@@ -717,6 +717,7 @@ it("selects events and keeps each event's fields across the switch", async () =>
       uncertainty: null,
       n_used: 0,
       lower_bound: false,
+      preferred: true,
     },
   ])
   expect(view).toMatchObject({ dirty: true, path: "x.json", reference: null })

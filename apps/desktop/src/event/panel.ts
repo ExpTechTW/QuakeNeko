@@ -262,14 +262,11 @@ export function originSummary(
 }
 
 /**
- * `ML 4.5` (the preferred magnitude, for a focus `depthKm` deep; `Mw ≥6.6`
- * for a lower bound), or an em dash.
+ * `ML 4.5` (the headline magnitude the engine marks; `Mw ≥6.6` for a lower
+ * bound), or an em dash.
  */
-export function magnitudeSummary(
-  magnitudes: EventView["magnitudes"],
-  depthKm: number | null = null
-): string {
-  const chosen = preferredMagnitude(magnitudes, depthKm)
+export function magnitudeSummary(magnitudes: EventView["magnitudes"]): string {
+  const chosen = preferredMagnitude(magnitudes)
   return chosen
     ? magnitudeLabel(chosen.value, chosen.mag_type, chosen.lower_bound === true)
     : DASH

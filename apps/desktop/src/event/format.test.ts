@@ -22,7 +22,6 @@ import {
   signed,
   stationCode,
   stationKey,
-  teleseismicOrder,
   utcStamp,
   zoneLabel,
 } from "./format.ts"
@@ -35,100 +34,41 @@ it("turns a day count since 1970 into a proleptic Gregorian date", () => {
   expect(civilFromDays(-719_468)).toEqual({ y: 0, m: 3, d: 1 })
 })
 
-it("prefers ML, then Mw, then the first finite magnitude", () => {
+it("takes the headline row the engine marks, never choosing itself", () => {
   expect(preferredMagnitude([])).toBeNull()
+  type Row = {
+    mag_type: string
+    value: number | null
+    preferred?: boolean
+    lower_bound?: boolean
+  }
+  const ml: Row = { mag_type: "ML", value: 6.6, preferred: false }
+  const mj: Row = { mag_type: "Mj", value: 7.51, preferred: false }
+  const mwp: Row = { mag_type: "Mwp", value: 7.15, preferred: true }
+  // The 2026-12-18 Hokkaido event: the engine headlines Mwp 7.15.
+  expect(preferredMagnitude([ml, mj, mwp])).toBe(mwp)
+  // A saturated Mwp keeps its lower-bound flag: the row itself comes back.
+  const saturated = { ...mwp, value: 7.6, lower_bound: true }
+  expect(preferredMagnitude([mj, saturated])?.lower_bound).toBe(true)
+  // A marked row without a finite value, or none marked: no headline.
   expect(
     preferredMagnitude([
-      { mag_type: "Mpd", value: 4 },
-      { mag_type: "ML", value: 5 },
-    ])?.mag_type
-  ).toBe("ML")
-  expect(
-    preferredMagnitude([
-      { mag_type: "Mw", value: 5.2 },
-      { mag_type: "ML", value: 5 },
-    ])?.value
-  ).toBe(5)
+      { ...mwp, value: null },
+      { ...ml, value: 5.2 },
+    ])
+  ).toBeNull()
+  expect(preferredMagnitude([ml, mj])).toBeNull()
+})
+
+it("takes the first finite row from a payload without the flag", () => {
   expect(
     preferredMagnitude([
       { mag_type: "mb", value: null },
-      { mag_type: "mb", value: 3.4 },
-    ])?.value
-  ).toBe(3.4)
-})
-
-it("takes a determined Mj in Japan over a lower bound", () => {
-  const mw = { mag_type: "Mw", value: 6.91, lower_bound: true }
-  const mj = (flags: { lower_bound?: boolean; out_of_region?: boolean }) => ({
-    mag_type: "Mj",
-    value: 7.47,
-    ...flags,
-  })
-  expect(preferredMagnitude([mw, mj({})])?.mag_type).toBe("Mj")
-  expect(preferredMagnitude([mw, mj({ out_of_region: true })])?.mag_type).toBe(
-    "Mw"
-  )
-  expect(preferredMagnitude([mw, mj({ lower_bound: true })])?.mag_type).toBe(
-    "Mw"
-  )
-  expect(
-    preferredMagnitude([{ mag_type: "Md", value: 4.1 }, mj({})])?.mag_type
-  ).toBe("Md")
-  expect(preferredMagnitude([mj({})])?.mag_type).toBe("Mj")
-})
-
-it("orders the teleseismic scales by size and depth", () => {
-  const values =
-    (v: Record<string, number>) =>
-    (type: string): number | null =>
-      v[type] ?? null
-  expect(teleseismicOrder(values({ mb: 5.4, mB_BB: 5.7 }), 10)).toEqual([
-    "mb",
-    "mB_BB",
-    "Ms_BB",
-    "Ms_20",
-  ])
-  const large = values({ mb: 6.2, mB_BB: 6.9, Ms_BB: 7.1 })
-  expect(teleseismicOrder(large, 30)[0]).toBe("Ms_BB")
-  expect(teleseismicOrder(large, null)[0]).toBe("Ms_BB")
-  expect(teleseismicOrder(large, Number.NaN)[0]).toBe("Ms_BB")
-  expect(teleseismicOrder(large, 60)[0]).toBe("Ms_BB")
-  expect(teleseismicOrder(large, 61)).toEqual(["mB_BB", "mb", "Ms_BB", "Ms_20"])
-  // Ms_BB undetermined: mB_BB leads even when shallow.
-  expect(teleseismicOrder(values({ mB_BB: 6.4 }), 10)[0]).toBe("mB_BB")
-})
-
-it("falls back to the teleseismic scales after the regional ones", () => {
-  const tele = [
-    { mag_type: "mb", value: 6.2, lower_bound: true },
-    { mag_type: "Ms_20", value: 7 },
-    { mag_type: "mB_BB", value: 6.9 },
-    { mag_type: "Ms_BB", value: 7.1 },
-  ]
-  expect(preferredMagnitude(tele, 20)?.mag_type).toBe("Ms_BB")
-  expect(preferredMagnitude(tele, 120)?.mag_type).toBe("mB_BB")
-  expect(
-    preferredMagnitude([
-      { mag_type: "Ms_BB", value: 5.3 },
-      { mag_type: "mb", value: 5.5 },
+      { mag_type: "Mw", value: 5.2 },
+      { mag_type: "ML", value: 5 },
     ])?.mag_type
-  ).toBe("mb")
-  // A saturated ML gives way to a determined teleseismic scale…
-  expect(
-    preferredMagnitude(
-      [{ mag_type: "ML", value: 7.4, lower_bound: true }, ...tele],
-      20
-    )?.mag_type
-  ).toBe("Ms_BB")
-  // …and a lone mb lower bound stays.
-  expect(
-    preferredMagnitude([{ mag_type: "mb", value: 6.3, lower_bound: true }])
-      ?.mag_type
-  ).toBe("mb")
-  // A determined ML stays first.
-  expect(
-    preferredMagnitude([{ mag_type: "ML", value: 5.9 }, ...tele], 20)?.mag_type
-  ).toBe("ML")
+  ).toBe("Mw")
+  expect(preferredMagnitude([{ mag_type: "mb", value: null }])).toBeNull()
 })
 
 it("formats determined numbers and leaves the rest as an em dash", () => {

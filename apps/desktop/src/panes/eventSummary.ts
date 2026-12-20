@@ -165,10 +165,7 @@ export function eventSummary(
 
   const origin = view.origin
   const reference = view.reference
-  const preferred = preferredMagnitude(
-    view.magnitudes,
-    origin?.depth_km ?? null
-  )
+  const preferred = preferredMagnitude(view.magnitudes)
   const magnitude = preferred
     ? magnitudeBadge({
         magnitude: {

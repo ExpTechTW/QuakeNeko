@@ -86,10 +86,7 @@ export function MagnitudeCard({
   t: Translate
 }) {
   const stale = staleBanners(event).magnitudes
-  const preferred = preferredMagnitude(
-    event.magnitudes,
-    event.origin?.depth_km ?? null
-  )
+  const preferred = preferredMagnitude(event.magnitudes)
   const diagnostics = event.magnitude_diagnostics ?? []
   const hasContent =
     event.origin !== null ||
@@ -159,9 +156,7 @@ export function MagnitudeCard({
           {CANONICAL_MAG_TYPES.map((magType) => {
             const magnitude = magByType.get(magType)
             if (magnitude && magnitude.value !== null) {
-              const isPreferred =
-                preferred?.mag_type === magnitude.mag_type &&
-                preferred.value === magnitude.value
+              const isPreferred = magnitude === preferred
               return (
                 <tr
                   key={magType}
@@ -202,9 +197,7 @@ export function MagnitudeCard({
             )
           })}
           {extras.map((magnitude, index) => {
-            const isPreferred =
-              preferred?.mag_type === magnitude.mag_type &&
-              preferred.value === magnitude.value
+            const isPreferred = magnitude === preferred
             return (
               <tr
                 key={`${magnitude.mag_type}-${index}`}

@@ -10,7 +10,7 @@
 //! to the station's source duration, reads the same moment (no depth or
 //! long-rupture correction applies at 30 km and a 6 s rupture). Too close
 //! a station and too few stations must each say why; the values reach the
-//! event and its QuakeML export but not the headline.
+//! event and its QuakeML export, and the headline as its rule says.
 
 use std::f64::consts::{PI, SQRT_2};
 use std::path::PathBuf;
@@ -152,8 +152,7 @@ fn expected(delta: f64) -> f64 {
 
 /// Five stations 30°–70° away: each reads its analytic Mwp and Mwpd, the
 /// network the median of the five; the event lists both, its QuakeML
-/// carries them, and the headline stays another magnitude whenever there
-/// is one.
+/// carries them, and the headline follows `qn_core::headline_magnitude`.
 #[test]
 fn five_distant_stations_give_the_analytic_mwp() {
     let deltas = [30.0, 40.0, 50.0, 60.0, 70.0];
@@ -218,8 +217,21 @@ fn five_distant_stations_give_the_analytic_mwp() {
     let xml = quakeml(&[ev.clone()]);
     assert!(xml.contains("<type>Mwp</type>"), "{xml}");
     assert!(xml.contains("<type>Mwpd</type>"), "{xml}");
-    if ev.magnitudes.len() > 2 {
-        let headline = ev.preferred_magnitude().map(|m| m.mag_type);
+    // The headline rule: without ML, ML*, Mw or Mw*, the Mwp from 6.5
+    // (five stations here; Mwpd when both reach 7.2); below 6.5 another
+    // magnitude whenever there is one.
+    let headline = ev.preferred_magnitude().map(|h| h.mag_type);
+    let local = ev.magnitudes.iter().any(|x| {
+        matches!(
+            x.mag_type,
+            MagType::ML | MagType::MlStar | MagType::Mw | MagType::MwStar
+        )
+    });
+    if !local && m.value >= qn_core::MWP_HEADLINE_FROM {
+        let both = m.value.min(d.value) >= qn_core::MWPD_HEADLINE_FROM;
+        let want = if both { MagType::Mwpd } else { MagType::Mwp };
+        assert_eq!(headline, Some(want), "Mwp {} Mwpd {}", m.value, d.value);
+    } else if ev.magnitudes.len() > 2 {
         assert_ne!(headline, Some(MagType::Mwp));
         assert_ne!(headline, Some(MagType::Mwpd));
     }

@@ -1,6 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core"
 
-import { civilFromDays } from "../event/format.ts"
+import { civilFromDays, preferredMagnitude } from "../event/format.ts"
 import type { KeyCombo } from "../state/keybindings.ts"
 import type { SpectroDbRange, SpectroPalette } from "../wave/spectro.ts"
 import type { Frame } from "./frame.ts"
@@ -265,7 +265,7 @@ export interface WorkspaceEvent {
   depth_km: number | null
   /** The origin's depth was held fixed (see `EventView.origin.depth_fixed`). */
   depth_fixed: boolean
-  /** ML when measured, else the preferred magnitude. */
+  /** The engine's headline magnitude (`EventView.magnitudes[].preferred`). */
   magnitude: HeadlineMagnitude | null
   quality: string | null
   n_picks: number
@@ -311,8 +311,9 @@ export type MagnitudeBoundReason =
   | "mwp_saturation"
 
 /**
- * An event's one magnitude (ML when measured, else the preferred one), as
- * the event list, the monitor and the role chip show it.
+ * An event's one magnitude (the engine's headline: ML, ML*, Mw, Mw*, the
+ * teleseismic moment magnitude, …), as the event list, the monitor and the
+ * role chip show it.
  */
 export interface HeadlineMagnitude {
   value: number
@@ -681,6 +682,14 @@ export interface EventView {
     deep_source?: boolean
     /** Why `lower_bound` is set; null (or absent) otherwise. */
     bound_reason?: MagnitudeBoundReason | null
+    /**
+     * The event's headline magnitude, by the engine's one rule (ML, ML*,
+     * Mw, Mw*, the teleseismic moment magnitude, Md, Mpd, Mj, the
+     * teleseismic scales; a lower bound gives way): exactly one row has it
+     * when any value is finite. Always sent by the engine; absent in older
+     * payloads. Read it through `preferredMagnitude`.
+     */
+    preferred?: boolean
   }[]
   /** Diagnostics explaining why uncomputed magnitudes could not be determined. */
   magnitude_diagnostics?: MagnitudeDiagnosticView[]
@@ -1882,7 +1891,7 @@ export interface MonitorSettings {
   step_s: number
   /** Association window in seconds; older open events become final. Default 3600. */
   window_s: number
-  /** Alert threshold (ML, else the event's preferred magnitude). Default 3.0. */
+  /** Alert threshold, against the event's headline magnitude. Default 3.0. */
   notify_magnitude: number
   /** Play a sound with the alert. Default true. */
   sound: boolean
@@ -2002,7 +2011,7 @@ export interface MonitorCirclesView {
   depth_km: number
   erh_km: number | null
   circles: ArrivalCircleItem[]
-  /** Deduplicated `NET.STA` codes of stations used in the preferred magnitude. */
+  /** Deduplicated `NET.STA` codes of stations used in the headline magnitude. */
   magnitude_stations?: string[]
 }
 
@@ -2103,7 +2112,7 @@ export interface AutoEventItem {
     /** HYPO71 quality A-D. */
     quality: string | null
   }
-  /** ML when measured, else the preferred magnitude. */
+  /** The engine's headline magnitude. */
   magnitude: HeadlineMagnitude | null
   picks: number
   stations: number
@@ -4856,7 +4865,8 @@ export function emptyEventView(extra: Partial<EventView> = {}): EventView {
 /**
  * The `events[]` entry of the view's current event, summarised from the
  * view's own fields the way the engine does: origin time else first pick,
- * ML else the first magnitude with a value, picks and stations counted.
+ * the headline magnitude (`preferredMagnitude`: the row marked `preferred`,
+ * else the first with a value), picks and stations counted.
  * `extra` overrides fields (`number` keeps the existing entry's by default).
  */
 export function currentEventItem(
@@ -4866,11 +4876,7 @@ export function currentEventItem(
   const id = view.current_id
   const known = (view.events ?? []).find((item) => item.id === id)
   const origin = view.origin
-  const magnitudes = view.magnitudes ?? []
-  const ml = magnitudes.find(
-    (item) => item.mag_type === "ML" && item.value != null
-  )
-  const chosen = ml ?? magnitudes.find((item) => item.value != null)
+  const chosen = preferredMagnitude(view.magnitudes ?? [])
   const located = origin?.lat != null && origin.lon != null
   return {
     id,
@@ -4880,14 +4886,13 @@ export function currentEventItem(
     lon: located ? origin.lon : null,
     depth_km: located ? origin.depth_km : null,
     depth_fixed: located ? origin.depth_fixed : false,
-    magnitude:
-      chosen?.value != null
-        ? {
-            value: chosen.value,
-            type: chosen.mag_type,
-            lower_bound: chosen.lower_bound === true,
-          }
-        : null,
+    magnitude: chosen
+      ? {
+          value: chosen.value,
+          type: chosen.mag_type,
+          lower_bound: chosen.lower_bound === true,
+        }
+      : null,
     quality: located && origin.quality !== "" ? origin.quality : null,
     n_picks: view.picks.length,
     n_stations: new Set(view.picks.map((pick) => stationKey(pick.nslc))).size,
@@ -5155,6 +5160,7 @@ function summaryDetail(item: WorkspaceEvent): EventDetail {
             uncertainty: null,
             n_used: 0,
             lower_bound: item.magnitude.lower_bound === true,
+            preferred: true,
           },
         ]
       : [],

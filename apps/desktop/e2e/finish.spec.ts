@@ -105,9 +105,22 @@ test("the event summary shows magnitude, origin and quality, or —", async ({
   await pushEvent(page, {
     revision: 3,
     origin: origin(),
+    // The engine marks its headline: ML before Mw.
     magnitudes: [
-      { mag_type: "Mw", value: 4.8, uncertainty: 0.2, n_used: 4 },
-      { mag_type: "ML", value: 4.6, uncertainty: 0.1, n_used: 6 },
+      {
+        mag_type: "Mw",
+        value: 4.8,
+        uncertainty: 0.2,
+        n_used: 4,
+        preferred: false,
+      },
+      {
+        mag_type: "ML",
+        value: 4.6,
+        uncertainty: 0.1,
+        n_used: 6,
+        preferred: true,
+      },
     ],
   })
   await expect(summary).toHaveText("ML 4.6 · 23.95N 121.60E 14.6 km · B")

@@ -243,6 +243,22 @@ it("fills stations that have a wave row and outlines the rest", () => {
   }
   expect([...locateStations(ev, null)]).toEqual(["TW.NACB"])
   expect([...magnitudeStations(ev, null)]).toEqual(["TW.NACB", "TW.YULB"])
+  // The headline the engine marks: here an Mwp read on distant stations.
+  const headline = {
+    ...ev,
+    magnitudes: [
+      { ...ev.magnitudes[0], preferred: false },
+      {
+        mag_type: "Mwp",
+        value: 7.15,
+        uncertainty: 0.1,
+        n_used: 2,
+        stations: ["IU.ANMO", "IU.MAJO"],
+        preferred: true,
+      },
+    ],
+  }
+  expect([...magnitudeStations(headline, null)]).toEqual(["IU.ANMO", "IU.MAJO"])
   expect([
     ...magnitudeStations(null, {
       event_id: "auto-1",

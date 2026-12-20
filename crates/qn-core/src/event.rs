@@ -121,11 +121,13 @@ pub enum MagType {
     MsBb,
     /// P-wave moment magnitude (Tsuboi et al. 1995): the peak of the
     /// integrated vertical P displacement on broadband records, 5°–105°.
-    /// Never the headline magnitude.
+    /// The headline from [`MWP_HEADLINE_FROM`] when there is no ML, ML*, Mw
+    /// or Mw* ([`headline_magnitude`]).
     Mwp,
     /// Duration–amplitude moment magnitude (Lomax & Michelini 2009): the
     /// area of the absolute vertical P displacement over the rupture's
-    /// duration, 5°–90°. Never the headline magnitude.
+    /// duration, 5°–90°. The headline instead of Mwp when both reach
+    /// [`MWPD_HEADLINE_FROM`] ([`headline_magnitude`]).
     Mwpd,
 }
 
@@ -179,6 +181,100 @@ pub fn teleseismic_preference(
         order.insert(0, first);
     }
     order
+}
+
+/// Mwp and Mwpd count for the headline from this many stations (Early-est
+/// Users Guide, Table 2: the network value's minimum).
+pub const MOMENT_HEADLINE_MIN_STATIONS: usize = 4;
+
+/// From this Mwp up, the teleseismic moment magnitude heads Md, Mpd, Mj
+/// and the teleseismic scales (after ML, ML*, Mw and Mw*): about where ML
+/// (6.5) and Mpd (6.0) saturate.
+pub const MWP_HEADLINE_FROM: f64 = 6.5;
+
+/// When Mwp and Mwpd both reach this, Mwpd is the headline instead of Mwp
+/// (Bernardi et al. 2015, NHESS 15; Early-est prefers Mwpd from 7.2).
+pub const MWPD_HEADLINE_FROM: f64 = 7.2;
+
+/// What the headline rule needs to know of a magnitude besides its type and
+/// value: whether it is only a lower bound (the method saturates) and
+/// whether it was measured outside its calibration region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeadlineFlags {
+    pub lower_bound: bool,
+    pub out_of_region: bool,
+}
+
+/// The teleseismic moment magnitude a headline takes, if any: Mwp from at
+/// least [`MOMENT_HEADLINE_MIN_STATIONS`] stations and at least
+/// [`MWP_HEADLINE_FROM`]; Mwpd instead when it too has the stations and
+/// both reach [`MWPD_HEADLINE_FROM`]. `find` gives a type's finite
+/// magnitude.
+fn moment_headline<'a>(find: impl Fn(MagType) -> Option<&'a Magnitude>) -> Option<&'a Magnitude> {
+    let counted = |t: MagType| find(t).filter(|m| m.n_used() >= MOMENT_HEADLINE_MIN_STATIONS);
+    let mwp = counted(MagType::Mwp).filter(|m| m.value >= MWP_HEADLINE_FROM)?;
+    let mwpd = counted(MagType::Mwpd)
+        .filter(|d| mwp.value >= MWPD_HEADLINE_FROM && d.value >= MWPD_HEADLINE_FROM);
+    Some(mwpd.unwrap_or(mwp))
+}
+
+/// The headline (preferred) magnitude of `magnitudes` for a focus
+/// `depth_km` deep (`NaN`: unknown), finite values only, `flags` telling
+/// each one's lower bound and region:
+///
+/// 1. ML, then ML*;
+/// 2. Mw, then Mw*;
+/// 3. the teleseismic moment magnitude: Mwp from at least
+///    [`MOMENT_HEADLINE_MIN_STATIONS`] stations and [`MWP_HEADLINE_FROM`] up,
+///    or Mwpd (as many stations) when both reach [`MWPD_HEADLINE_FROM`];
+/// 4. Md, Mpd, Mj;
+/// 5. the teleseismic scales in [`teleseismic_preference`]'s order;
+/// 6. the first finite one.
+///
+/// A lower bound chosen by any step but 3 gives way to the first of the
+/// moment magnitude of 3, Mj, then the teleseismic scales in that order,
+/// that is neither a lower bound nor out of its region; the moment
+/// magnitude itself never does (a saturated Mwp stays, as a lower bound).
+pub fn headline_magnitude(
+    magnitudes: &[Magnitude],
+    depth_km: f64,
+    flags: impl Fn(&Magnitude) -> HeadlineFlags,
+) -> Option<&Magnitude> {
+    let find = move |t: MagType| {
+        magnitudes
+            .iter()
+            .find(|m| m.mag_type == t && m.value.is_finite())
+    };
+    let tele = teleseismic_preference(|t| find(t).map(|m| m.value), depth_km);
+    let moment = moment_headline(find);
+    let chosen = [MagType::ML, MagType::MlStar, MagType::Mw, MagType::MwStar]
+        .into_iter()
+        .find_map(find)
+        .or(moment)
+        .or_else(|| {
+            [MagType::Md, MagType::Mpd, MagType::Mj]
+                .into_iter()
+                .chain(tele.iter().copied())
+                .find_map(find)
+        })
+        .or_else(|| magnitudes.iter().find(|m| m.value.is_finite()))?;
+    let is_moment = moment.is_some_and(|m| std::ptr::eq(m, chosen));
+    if is_moment || !flags(chosen).lower_bound {
+        return Some(chosen);
+    }
+    let definite = moment
+        .into_iter()
+        .chain(
+            std::iter::once(MagType::Mj)
+                .chain(tele)
+                .filter(|t| *t != chosen.mag_type)
+                .filter_map(find),
+        )
+        .find(|m| {
+            let f = flags(m);
+            !f.lower_bound && !f.out_of_region
+        });
+    Some(definite.unwrap_or(chosen))
 }
 
 impl fmt::Display for MagType {
@@ -378,25 +474,13 @@ impl Detection {
 }
 
 impl Event {
-    /// The preferred magnitude: Mw, Mw*, ML, ML*, Md, Mpd, Mj, then the
-    /// teleseismic scales in [`teleseismic_preference`]'s order for this
-    /// event's values and focal depth.
+    /// The preferred (headline) magnitude by [`headline_magnitude`] for this
+    /// event's focal depth, nothing flagged as a lower bound or out of
+    /// region (the flags need `qn-magnitude`'s rules: see
+    /// `qn_pipeline::magnitude::headline_magnitude`).
     pub fn preferred_magnitude(&self) -> Option<&Magnitude> {
-        let find = |t: MagType| self.magnitudes.iter().find(|m| m.mag_type == t);
         let depth = self.origin.as_ref().map_or(f64::NAN, |o| o.hypo.depth_km);
-        let tele = teleseismic_preference(|t| find(t).map(|m| m.value), depth);
-        [
-            MagType::Mw,
-            MagType::MwStar,
-            MagType::ML,
-            MagType::MlStar,
-            MagType::Md,
-            MagType::Mpd,
-            MagType::Mj,
-        ]
-        .into_iter()
-        .chain(tele)
-        .find_map(find)
+        headline_magnitude(&self.magnitudes, depth, |_| HeadlineFlags::default())
     }
 }
 
@@ -411,6 +495,29 @@ mod tests {
             uncertainty: 0.0,
             station_magnitudes: vec![],
         }
+    }
+
+    /// A magnitude from `n` used stations.
+    fn mag_n(t: MagType, v: f64, n: usize) -> Magnitude {
+        let sm = |i: usize| StationMagnitude {
+            station: StationId::new("IU", &format!("S{i}")),
+            channel: "BHZ".into(),
+            mag_type: t,
+            value: v,
+            amplitude: f64::NAN,
+            period: None,
+            distance_km: 5_000.0,
+            used: true,
+        };
+        Magnitude {
+            station_magnitudes: (0..n).map(sm).collect(),
+            ..mag(t, v)
+        }
+    }
+
+    /// The headline of `mags` (focus 30 km deep), nothing flagged.
+    fn headline(mags: &[Magnitude]) -> Option<(MagType, f64)> {
+        headline_magnitude(mags, 30.0, |_| HeadlineFlags::default()).map(|m| (m.mag_type, m.value))
     }
 
     #[test]
@@ -457,6 +564,8 @@ mod tests {
         ];
         assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::ML);
         e.magnitudes.push(mag(MagType::Mw, 5.2));
+        assert_eq!(e.preferred_magnitude().unwrap().value, 5.0);
+        e.magnitudes[2].value = f64::NAN;
         assert_eq!(e.preferred_magnitude().unwrap().value, 5.2);
     }
 
@@ -510,11 +619,11 @@ mod tests {
         assert!(!MagType::Mj.is_teleseismic() && !MagType::ML.is_teleseismic());
     }
 
-    /// Mwp and Mwpd keep their names and stay out of the teleseismic
-    /// headline order, so they are listed but never chosen while another
-    /// magnitude exists.
+    /// Mwp and Mwpd keep their names and stay out of the IASPEI
+    /// teleseismic scales; without the stations they are listed, not
+    /// headlined, while another magnitude exists.
     #[test]
-    fn mwp_is_listed_not_headlined() {
+    fn mwp_names_and_too_few_stations() {
         for (t, name) in [(MagType::Mwp, "Mwp"), (MagType::Mwpd, "Mwpd")] {
             assert_eq!(t.to_string(), name);
             assert_eq!(serde_json::to_string(&t).unwrap(), format!("\"{name}\""));
@@ -533,6 +642,161 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(e.preferred_magnitude().unwrap().mag_type, MagType::Mb);
+    }
+
+    /// ML (then ML*) heads Mw; Mw (then Mw*) heads even a large Mwp.
+    #[test]
+    fn headline_ml_then_local_mw() {
+        let mwp = || mag_n(MagType::Mwp, 7.15, 12);
+        let mwpd = || mag_n(MagType::Mwpd, 7.4, 12);
+        // A Taiwan local event with ML and Mw: ML.
+        let mags = [mag(MagType::Mw, 4.1), mag(MagType::ML, 3.9)];
+        assert_eq!(headline(&mags), Some((MagType::ML, 3.9)));
+        let mags = [mag(MagType::Mw, 4.1), mag(MagType::MlStar, 4.0)];
+        assert_eq!(headline(&mags), Some((MagType::MlStar, 4.0)));
+        let mags = [mwp(), mag(MagType::MwStar, 7.0), mag(MagType::ML, 6.0)];
+        assert_eq!(headline(&mags), Some((MagType::ML, 6.0)));
+        // Mw only: Mw.
+        assert_eq!(headline(&[mag(MagType::Mw, 4.4)]), Some((MagType::Mw, 4.4)));
+        let mags = [mwp(), mwpd(), mag(MagType::Mj, 7.5), mag(MagType::Mw, 6.9)];
+        assert_eq!(headline(&mags), Some((MagType::Mw, 6.9)));
+        let mags = [mwp(), mag(MagType::MwStar, 7.0), mag(MagType::Mj, 7.4)];
+        assert_eq!(headline(&mags), Some((MagType::MwStar, 7.0)));
+        // A Mw or ML that was not determined does not count.
+        let mags = [
+            mag(MagType::ML, f64::NAN),
+            mag(MagType::Mw, f64::NAN),
+            mwp(),
+        ];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 7.15)));
+    }
+
+    /// Below 6.5 the Mwp is only listed: Mj (or Mpd, Md) as before.
+    #[test]
+    fn headline_small_mwp_gives_way_to_the_regional_scales() {
+        let mwp = || mag_n(MagType::Mwp, 6.4, 12);
+        let mags = [mwp(), mag(MagType::Mj, 6.6), mag(MagType::Mpd, 6.2)];
+        assert_eq!(headline(&mags), Some((MagType::Mpd, 6.2)));
+        let mags = [mwp(), mag(MagType::Mj, 6.6)];
+        assert_eq!(headline(&mags), Some((MagType::Mj, 6.6)));
+        // With nothing else, the first finite one: the Mwp.
+        assert_eq!(headline(&[mwp()]), Some((MagType::Mwp, 6.4)));
+        // From exactly 6.5 it heads Md, Mpd and Mj.
+        let mags = [
+            mag_n(MagType::Mwp, 6.5, 4),
+            mag(MagType::Mj, 6.6),
+            mag(MagType::Md, 6.0),
+        ];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 6.5)));
+    }
+
+    /// The 2026-12-18 Hokkaido event: Mj 7.51, Mwp 7.15, Mwpd 7.11, no
+    /// local Mw. Mwp is under 7.2, so the headline is Mwp, not Mj.
+    #[test]
+    fn headline_hokkaido_takes_mwp() {
+        let mags = [
+            mag(MagType::Mj, 7.51),
+            mag_n(MagType::Mwp, 7.15, 30),
+            mag_n(MagType::Mwpd, 7.11, 30),
+            mag(MagType::Mb, 6.3),
+        ];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 7.15)));
+        let e = Event {
+            magnitudes: mags.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(e.preferred_magnitude().unwrap().value, 7.15);
+    }
+
+    /// Mwpd from 7.2 when both reach it; Mwp without an Mwpd, or with one
+    /// below 7.2 or from too few stations.
+    #[test]
+    fn headline_mwpd_from_seven_point_two() {
+        let mags = [
+            mag_n(MagType::Mwp, 7.3, 8),
+            mag_n(MagType::Mwpd, 7.45, 6),
+            mag(MagType::Mj, 7.6),
+        ];
+        assert_eq!(headline(&mags), Some((MagType::Mwpd, 7.45)));
+        let mags = [mag_n(MagType::Mwp, 7.3, 8), mag(MagType::Mj, 7.6)];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 7.3)));
+        let mags = [mag_n(MagType::Mwp, 7.3, 8), mag_n(MagType::Mwpd, 7.1, 8)];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 7.3)));
+        let mags = [mag_n(MagType::Mwp, 7.1, 8), mag_n(MagType::Mwpd, 7.3, 8)];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 7.1)));
+        let mags = [mag_n(MagType::Mwp, 7.3, 8), mag_n(MagType::Mwpd, 7.45, 3)];
+        assert_eq!(headline(&mags), Some((MagType::Mwp, 7.3)));
+    }
+
+    /// An Mwp from 3 stations is ignored: so is its Mwpd.
+    #[test]
+    fn headline_needs_four_mwp_stations() {
+        let mags = [
+            mag_n(MagType::Mwp, 7.3, 3),
+            mag_n(MagType::Mwpd, 7.45, 8),
+            mag(MagType::Mj, 7.6),
+        ];
+        assert_eq!(headline(&mags), Some((MagType::Mj, 7.6)));
+        // Unused station readings do not count.
+        let mut mwp = mag_n(MagType::Mwp, 7.3, 5);
+        mwp.station_magnitudes[0].used = false;
+        mwp.station_magnitudes[1].used = false;
+        let mags = [mwp, mag(MagType::ML, 6.6)];
+        assert_eq!(headline(&mags), Some((MagType::ML, 6.6)));
+    }
+
+    /// A saturated Mwp (7.5 up) stays the headline as a lower bound; a
+    /// lower-bound ML or Mw gives way to the moment magnitude, then to Mj or
+    /// a teleseismic scale, as before.
+    #[test]
+    fn headline_lower_bounds() {
+        let bound = |types: &'static [MagType]| {
+            move |m: &Magnitude| HeadlineFlags {
+                lower_bound: types.contains(&m.mag_type),
+                out_of_region: false,
+            }
+        };
+        let of = |mags: &[Magnitude], types: &'static [MagType]| {
+            headline_magnitude(mags, 30.0, bound(types)).map(|m| (m.mag_type, m.value))
+        };
+        let saturated = [
+            mag_n(MagType::Mwp, 7.6, 20),
+            mag(MagType::Mj, 7.9),
+            mag(MagType::MsBb, 7.8),
+        ];
+        assert_eq!(of(&saturated, &[MagType::Mwp]), Some((MagType::Mwp, 7.6)));
+        let mw_bound = [
+            mag(MagType::Mw, 6.58),
+            mag_n(MagType::Mwp, 7.15, 20),
+            mag(MagType::Mj, 7.51),
+        ];
+        assert_eq!(of(&mw_bound, &[MagType::Mw]), Some((MagType::Mwp, 7.15)));
+        // The moment magnitude a lower bound too: Mj.
+        assert_eq!(
+            of(&mw_bound, &[MagType::Mw, MagType::Mwp]),
+            Some((MagType::Mj, 7.51))
+        );
+        // No give-way without flags.
+        assert_eq!(of(&mw_bound, &[]), Some((MagType::Mw, 6.58)));
+        // A lower-bound ML gives way to an Mwp 7.3 (four stations) ahead
+        // of the Mj; the yield chain has no Mw in it.
+        let ml_bound = [
+            mag(MagType::ML, 6.8),
+            mag(MagType::Mw, 6.2),
+            mag(MagType::Mj, 7.4),
+            mag_n(MagType::Mwp, 7.3, 4),
+        ];
+        assert_eq!(of(&ml_bound, &[MagType::ML]), Some((MagType::Mwp, 7.3)));
+        assert_eq!(of(&ml_bound, &[]), Some((MagType::ML, 6.8)));
+        // An ML lower bound gives way to Mj as before; Mj out of region
+        // does not take it.
+        let ml = [mag(MagType::ML, 6.7), mag(MagType::Mj, 7.0)];
+        assert_eq!(of(&ml, &[MagType::ML]), Some((MagType::Mj, 7.0)));
+        let outside = headline_magnitude(&ml, 30.0, |m| HeadlineFlags {
+            lower_bound: m.mag_type == MagType::ML,
+            out_of_region: m.mag_type == MagType::Mj,
+        });
+        assert_eq!(outside.map(|m| m.mag_type), Some(MagType::ML));
     }
 
     /// Below 6 the default order; from 6 (mB_BB or Ms_BB) Ms_BB first for a

@@ -47,9 +47,7 @@ function buildDefaultFileName(
       parts.push(stamp)
     }
   }
-  const mag = event
-    ? preferredMagnitude(event.magnitudes, event.origin?.depth_km ?? null)
-    : null
+  const mag = event ? preferredMagnitude(event.magnitudes) : null
   if (mag) {
     const cleanType = mag.mag_type.replace(/[^A-Za-z0-9]/g, "")
     parts.push(`${cleanType}${mag.value.toFixed(1)}`)

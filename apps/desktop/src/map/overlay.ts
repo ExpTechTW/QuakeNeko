@@ -8,6 +8,7 @@ import {
   type WorkspaceEvent,
 } from "@/engine/client.ts"
 import { stationId, stationOf } from "@/engine/nslc.ts"
+import { preferredMagnitude } from "@/event/format.ts"
 import type { StatusLevel } from "@/lib/status.ts"
 import { instrumentsOf } from "@/shell/channels.ts"
 
@@ -88,9 +89,9 @@ export function locateStations(
 
 /**
  * `NET.STA` codes of stations that participated in the active event's
- * magnitude calculation: uses the current workspace event's preferred (ML, else
- * first finite) magnitude when located, otherwise falls back to the newest
- * automatic monitor event's magnitude stations.
+ * magnitude calculation: uses the current workspace event's headline
+ * magnitude (the one the engine marks) when located, otherwise falls back to
+ * the newest automatic monitor event's magnitude stations.
  */
 export function magnitudeStations(
   event: Pick<EventView, "origin" | "magnitudes"> | null,
@@ -99,9 +100,7 @@ export function magnitudeStations(
   const origin = event?.origin
   if (origin && finite(origin.lat) && finite(origin.lon)) {
     const mags = event?.magnitudes ?? []
-    const preferred =
-      mags.find((m) => m.mag_type.toUpperCase() === "ML" && finite(m.value)) ??
-      mags.find((m) => finite(m.value))
+    const preferred = preferredMagnitude(mags)
     if (preferred?.stations && preferred.stations.length > 0) {
       return new Set(preferred.stations)
     }

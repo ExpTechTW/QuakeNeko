@@ -998,9 +998,22 @@ test("事件清單: number, time, magnitude, depth, quality, picks and chips per
       revision: 3,
       dirty: true,
       origin: origin({ time: 28, depth_km: 14.4, quality: "B" }),
+      // The engine marks its headline: ML before Mw.
       magnitudes: [
-        { mag_type: "Mw", value: 4.41, uncertainty: 0.2, n_used: 4 },
-        { mag_type: "ML", value: 4.62, uncertainty: 0.18, n_used: 6 },
+        {
+          mag_type: "Mw",
+          value: 4.41,
+          uncertainty: 0.2,
+          n_used: 4,
+          preferred: false,
+        },
+        {
+          mag_type: "ML",
+          value: 4.62,
+          uncertainty: 0.18,
+          n_used: 6,
+          preferred: true,
+        },
       ],
       picks: [pick(Z, "P", 30), pick(N, "S", 38), pick(SSLB, "P", 33)],
       other_picks: [

@@ -57,6 +57,62 @@ pub fn value_qualifiers(
         .collect()
 }
 
+/// Whether `mag` is a lower bound, out of its calibration region or deeper
+/// than its formula: the flags `measured` with it (found by type), plus
+/// those its value and `hypocentre` tell ([`qn_magnitude::qualify_value`]
+/// on the default configuration the app measures with; [`source_place`]),
+/// so magnitudes read from a file or the monitor are flagged too.
+pub fn magnitude_flags(
+    mag: &Magnitude,
+    hypocentre: Option<&Hypocenter>,
+    measured: &[MagnitudeQualifier],
+) -> MagnitudeQualifier {
+    let place = source_place(hypocentre);
+    let by_value =
+        qn_magnitude::qualify_value(mag.mag_type, mag.value, &MagnitudeConfig::default(), &place);
+    let kind = mag.mag_type.to_string();
+    match measured.iter().find(|q| q.mag_type == kind) {
+        Some(measured) => {
+            let mut flags = measured.clone();
+            flags.merge(&by_value);
+            flags
+        }
+        None => by_value,
+    }
+}
+
+/// The headline (preferred) magnitude of `magnitudes` for an event at
+/// `hypocentre`: [`qn_core::headline_magnitude`] with each one's
+/// [`magnitude_flags`] (`measured`, plus what the value tells), so a lower
+/// bound gives way as the rule says. The one rule every view and export
+/// headlines by.
+pub fn headline_magnitude<'a>(
+    magnitudes: &'a [Magnitude],
+    hypocentre: Option<&Hypocenter>,
+    measured: &[MagnitudeQualifier],
+) -> Option<&'a Magnitude> {
+    let depth = hypocentre.map_or(f64::NAN, |h| h.depth_km);
+    qn_core::headline_magnitude(magnitudes, depth, |m| {
+        let flags = magnitude_flags(m, hypocentre, measured);
+        qn_core::HeadlineFlags {
+            lower_bound: flags.lower_bound,
+            out_of_region: flags.out_of_region,
+        }
+    })
+}
+
+/// [`headline_magnitude`] of `event` (its magnitudes and hypocentre).
+pub fn event_headline<'a>(
+    event: &'a Event,
+    measured: &[MagnitudeQualifier],
+) -> Option<&'a Magnitude> {
+    headline_magnitude(
+        &event.magnitudes,
+        event.origin.as_ref().map(|o| &o.hypo),
+        measured,
+    )
+}
+
 /// What [`compute_magnitudes_full`] measured.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MagnitudeOutcome {
@@ -756,5 +812,97 @@ mod tests {
             ]
         );
         assert!(value_qualifiers(&mags[2..], Some(&taiwan), &cfg).is_empty());
+    }
+
+    /// A magnitude from `n` used stations.
+    fn counted(t: MagType, v: f64, n: usize) -> Magnitude {
+        let sm = |i: usize| qn_core::StationMagnitude {
+            station: qn_core::StationId::new("IU", &format!("S{i}")),
+            channel: "BHZ".into(),
+            mag_type: t,
+            value: v,
+            amplitude: f64::NAN,
+            period: None,
+            distance_km: 5_000.0,
+            used: true,
+        };
+        Magnitude {
+            mag_type: t,
+            value: v,
+            uncertainty: f64::NAN,
+            station_magnitudes: (0..n).map(sm).collect(),
+        }
+    }
+
+    /// The flags measured with a magnitude add to those its value tells;
+    /// a magnitude measured without flags gets the value's.
+    #[test]
+    fn magnitude_flags_merge_measured_and_value() {
+        let taiwan = Hypocenter {
+            time: 0.0,
+            lat: 23.5,
+            lon: 121.0,
+            depth_km: 10.0,
+        };
+        let mw = counted(MagType::Mw, 5.9, 6);
+        assert!(!magnitude_flags(&mw, Some(&taiwan), &[]).is_flagged());
+        let corner =
+            MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::CornerBelowBand), false);
+        let flags = magnitude_flags(&mw, Some(&taiwan), std::slice::from_ref(&corner));
+        assert_eq!(flags.bound_reason, Some(BoundReason::CornerBelowBand));
+        let mwp = counted(MagType::Mwp, 7.6, 12);
+        let flags = magnitude_flags(&mwp, None, std::slice::from_ref(&corner));
+        assert_eq!(flags.bound_reason, Some(BoundReason::MwpSaturation));
+    }
+
+    /// The headline with the flags the app knows: a saturated Mw (6.58 is
+    /// a lower bound by value) gives way to the Mwp; a saturated Mwp stays;
+    /// a measured lower bound counts as one; the event form reads the
+    /// event's hypocentre.
+    #[test]
+    fn headline_magnitude_applies_the_flags() {
+        let hokkaido = Hypocenter {
+            time: 0.0,
+            lat: 44.03,
+            lon: 147.61,
+            depth_km: 40.0,
+        };
+        let mags = [
+            counted(MagType::Mw, 6.58, 5),
+            counted(MagType::Mj, 7.51, 20),
+            counted(MagType::Mwp, 7.15, 30),
+            counted(MagType::Mwpd, 7.11, 30),
+        ];
+        let head = |mags: &[Magnitude], measured: &[MagnitudeQualifier]| {
+            headline_magnitude(mags, Some(&hokkaido), measured).map(|m| (m.mag_type, m.value))
+        };
+        assert_eq!(head(&mags, &[]), Some((MagType::Mwp, 7.15)));
+        assert_eq!(head(&mags[1..], &[]), Some((MagType::Mwp, 7.15)));
+        let saturated = [
+            counted(MagType::Mwp, 7.6, 30),
+            counted(MagType::Mj, 7.9, 20),
+        ];
+        assert_eq!(head(&saturated, &[]), Some((MagType::Mwp, 7.6)));
+        assert!(magnitude_flags(&saturated[0], Some(&hokkaido), &[]).lower_bound);
+        // A Mw 5.9 bounded only by its measurement gives way to the Mj.
+        let mags = [counted(MagType::Mw, 5.9, 5), counted(MagType::Mj, 6.1, 20)];
+        let corner =
+            MagnitudeQualifier::new(MagType::Mw, Some(BoundReason::CornerBelowBand), false);
+        assert_eq!(head(&mags, &[]), Some((MagType::Mw, 5.9)));
+        assert_eq!(head(&mags, &[corner]), Some((MagType::Mj, 6.1)));
+        let mut e = ev(0.0, 44.03);
+        e.origin.as_mut().unwrap().hypo = hokkaido;
+        e.magnitudes = vec![
+            counted(MagType::Mw, 6.58, 5),
+            counted(MagType::Mj, 7.51, 20),
+        ];
+        assert_eq!(
+            event_headline(&e, &[]).map(|m| m.mag_type),
+            Some(MagType::Mj)
+        );
+        assert_eq!(
+            e.preferred_magnitude().map(|m| m.mag_type),
+            Some(MagType::Mw)
+        );
     }
 }

@@ -321,7 +321,7 @@ pub struct MonitorCirclesView {
     pub depth_km: f64,
     pub erh_km: Option<f64>,
     pub circles: Vec<ArrivalCircleItem>,
-    /// Deduplicated `NET.STA` codes of stations used in the preferred magnitude.
+    /// Deduplicated `NET.STA` codes of stations used in the headline magnitude.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnitude_stations: Vec<String>,
 }
@@ -405,23 +405,7 @@ pub(crate) fn monitor_circles(
             .cmp(&rank(&b.phase))
             .then_with(|| a.station.cmp(&b.station))
     });
-    let preferred_mag = event
-        .event
-        .magnitudes
-        .iter()
-        .find(|m| m.mag_type == MagType::ML && m.value.is_finite())
-        .or_else(|| event.event.magnitudes.iter().find(|m| m.value.is_finite()));
-    let mut magnitude_stations: Vec<String> = preferred_mag
-        .map(|m| {
-            m.station_magnitudes
-                .iter()
-                .filter(|sm| sm.used)
-                .map(|sm| sm.station.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    magnitude_stations.sort();
-    magnitude_stations.dedup();
+    let magnitude_stations = headline_stations(&event.event);
     Some(MonitorCirclesView {
         event_id: event.id.clone(),
         lat: origin.hypo.lat,
@@ -539,15 +523,28 @@ pub struct AutoEventItem {
     pub path: Option<String>,
 }
 
-/// ML when finite, else the first finite magnitude (the pipeline lists ML,
-/// Mw, Mpd, Md in that order).
+/// `NET.STA` of the stations used in `event`'s headline magnitude
+/// ([`alert_magnitude`]'s), sorted, each once.
+fn headline_stations(event: &Event) -> Vec<String> {
+    let mut stations: Vec<String> = qn_pipeline::magnitude::event_headline(event, &[])
+        .map(|m| {
+            m.station_magnitudes
+                .iter()
+                .filter(|sm| sm.used)
+                .map(|sm| sm.station.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    stations.sort();
+    stations.dedup();
+    stations
+}
+
+/// The event's headline magnitude
+/// ([`qn_pipeline::magnitude::headline_magnitude`], flagged by value): what
+/// the list shows and the alert threshold is compared with.
 fn alert_magnitude(event: &Event) -> Option<(f64, MagType)> {
-    event
-        .magnitudes
-        .iter()
-        .find(|m| m.mag_type == MagType::ML && m.value.is_finite())
-        .or_else(|| event.magnitudes.iter().find(|m| m.value.is_finite()))
-        .map(|m| (m.value, m.mag_type))
+    qn_pipeline::magnitude::event_headline(event, &[]).map(|m| (m.value, m.mag_type))
 }
 
 /// The list entry for `e`, or `None` without an origin (a monitor event
@@ -2493,14 +2490,36 @@ mod tests {
         assert!((chunks[0][0].end - 2100.0).abs() < 1e-9);
     }
 
+    /// The alert and the list take the headline magnitude: ML before Mw,
+    /// Mw before an Mwp of 6.5 or more from four stations, which comes when
+    /// neither was determined; nothing without a finite one.
     #[test]
-    fn alert_magnitude_prefers_ml() {
+    fn alert_magnitude_is_the_headline() {
         let mut e = auto("x", T0, EventStatus::Open).event;
         assert_eq!(alert_magnitude(&e), Some((3.4, MagType::ML)));
         e.magnitudes[1].value = f64::NAN;
         assert_eq!(alert_magnitude(&e), Some((3.9, MagType::Mw)));
+        let mut mwp = magnitude(MagType::Mwp, 6.8);
+        mwp.station_magnitudes = (0..4)
+            .map(|i| qn_core::StationMagnitude {
+                station: StationId::new("IU", &format!("S{i}")),
+                channel: "BHZ".into(),
+                mag_type: MagType::Mwp,
+                value: 6.8,
+                amplitude: f64::NAN,
+                period: None,
+                distance_km: 5_000.0,
+                used: true,
+            })
+            .collect();
+        e.magnitudes.push(mwp);
+        assert_eq!(alert_magnitude(&e), Some((3.9, MagType::Mw)));
+        e.magnitudes[0].value = f64::NAN;
+        assert_eq!(alert_magnitude(&e), Some((6.8, MagType::Mwp)));
+        assert_eq!(headline_stations(&e), ["IU.S0", "IU.S1", "IU.S2", "IU.S3"]);
         e.magnitudes.clear();
         assert_eq!(alert_magnitude(&e), None);
+        assert!(headline_stations(&e).is_empty());
     }
 
     /// The list's magnitude says when it is only a lower bound.

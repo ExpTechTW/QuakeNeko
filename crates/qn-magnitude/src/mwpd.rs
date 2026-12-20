@@ -55,7 +55,8 @@
 //! reach 7.0 (`MWPD_MIN_VALUE_USE`, `MIN_MWP_FOR_VALID_MWPD` = 6.95), and is
 //! then preferred to Mwp above a configured minimum — 7.2 in Bernardi et
 //! al. (2015), with mb below 5.8 and Mwp between. QuakeNeko measures it for
-//! every event and lists it; it never chooses the headline.
+//! every event and lists it; it heads the event instead of Mwp when both
+//! reach 7.2 and there is no ML or local Mw ([`qn_core::headline_magnitude`]).
 
 use qn_core::{Epoch, Hypocenter, Trace};
 use qn_dsp::{Band, butter, sosfilt_steady};

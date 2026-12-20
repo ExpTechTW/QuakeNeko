@@ -16,7 +16,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use qn_core::{Epoch, Event, MagType};
+use qn_core::{Epoch, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -284,31 +284,11 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// ML, then Mw, Md, Mpd, Mj, the teleseismic scales
-/// ([`qn_core::teleseismic_preference`]), then any finite magnitude.
-fn listed_magnitude(event: &Event) -> Option<(f64, String)> {
-    let find = |kind: MagType| {
-        event
-            .magnitudes
-            .iter()
-            .find(|mag| mag.mag_type == kind && mag.value.is_finite())
-    };
-    let depth = event.origin.as_ref().map_or(f64::NAN, |o| o.hypo.depth_km);
-    let tele = qn_core::teleseismic_preference(|t| find(t).map(|m| m.value), depth);
-    let order = [
-        MagType::ML,
-        MagType::MlStar,
-        MagType::Mw,
-        MagType::MwStar,
-        MagType::Md,
-        MagType::Mpd,
-        MagType::Mj,
-    ];
-    order
-        .iter()
-        .chain(&tele)
-        .find_map(|kind| find(*kind))
-        .or_else(|| event.magnitudes.iter().find(|mag| mag.value.is_finite()))
+/// The headline magnitude ([`qn_pipeline::magnitude::headline_magnitude`])
+/// with the flags saved with it (`measured`), as the workspace shows it
+/// once opened.
+fn listed_magnitude(event: &Event, measured: &[MagnitudeQualifier]) -> Option<(f64, String)> {
+    qn_pipeline::magnitude::event_headline(event, measured)
         .map(|mag| (mag.value, mag.mag_type.to_string()))
 }
 
@@ -351,7 +331,7 @@ pub fn list(dir: &Path) -> (Vec<SavedEvent>, Vec<String>) {
             .map(|reference| reference.place.trim().to_string())
             .filter(|place| !place.is_empty())
             .unwrap_or(stem);
-        let magnitude = listed_magnitude(&event);
+        let magnitude = listed_magnitude(&event, &state.magnitude_qualifiers);
         let epicentre = event
             .origin
             .as_ref()
@@ -382,7 +362,7 @@ pub fn list(dir: &Path) -> (Vec<SavedEvent>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qn_core::{Magnitude, Nslc, Origin, Phase, Pick};
+    use qn_core::{MagType, Magnitude, Nslc, Origin, Phase, Pick};
 
     pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -523,7 +503,7 @@ mod tests {
             station_magnitudes: Vec::new(),
         };
         let mut event = event_with(&[], Some(1_000.0), None);
-        let listed = |e: &Event| listed_magnitude(e).map(|(_, t)| t);
+        let listed = |e: &Event| listed_magnitude(e, &[]).map(|(_, t)| t);
         assert_eq!(listed(&event), None);
         event.magnitudes = vec![mag(MagType::MsBb, 5.2), mag(MagType::Mb, 5.4)];
         assert_eq!(listed(&event).as_deref(), Some("mb"));
@@ -543,6 +523,39 @@ mod tests {
         assert_eq!(listed(&event).as_deref(), Some("Mj"));
         event.magnitudes.push(mag(MagType::ML, f64::NAN));
         assert_eq!(listed(&event).as_deref(), Some("Mj"));
+        // ML before Mw; without ML, a saved flag makes Mw a lower bound that
+        // gives way to a determined teleseismic scale.
+        event.magnitudes = vec![mag(MagType::Mw, 5.9), mag(MagType::ML, 5.6)];
+        assert_eq!(listed(&event).as_deref(), Some("ML"));
+        event.magnitudes = vec![mag(MagType::Mw, 5.9), mag(MagType::MbBb, 6.4)];
+        assert_eq!(listed(&event).as_deref(), Some("Mw"));
+        let corner = MagnitudeQualifier::new(
+            MagType::Mw,
+            Some(qn_pipeline::magnitude::BoundReason::CornerBelowBand),
+            false,
+        );
+        assert_eq!(
+            listed_magnitude(&event, &[corner])
+                .map(|(_, t)| t)
+                .as_deref(),
+            Some("mB_BB")
+        );
+        // A large Mwp from four stations, without ML or Mw: the Mwp.
+        let mut mwp = mag(MagType::Mwp, 7.15);
+        mwp.station_magnitudes = (0..4)
+            .map(|i| qn_core::StationMagnitude {
+                station: qn_core::StationId::new("IU", &format!("S{i}")),
+                channel: "BHZ".into(),
+                mag_type: MagType::Mwp,
+                value: 7.15,
+                amplitude: f64::NAN,
+                period: None,
+                distance_km: 5_000.0,
+                used: true,
+            })
+            .collect();
+        event.magnitudes = vec![mag(MagType::Mj, 7.51), mwp];
+        assert_eq!(listed(&event).as_deref(), Some("Mwp"));
     }
 
     #[test]

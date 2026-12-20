@@ -9,6 +9,8 @@
 //! an origin is `manual` when any of its picks is. A magnitude that is a
 //! lower bound or outside its calibration region
 //! ([`quakeml_qualified`]) keeps its value and gets a comment saying so.
+//! `preferredMagnitudeID` names the headline magnitude
+//! ([`crate::magnitude::headline_magnitude`], with those flags).
 
 use std::fmt::Write as _;
 
@@ -137,7 +139,7 @@ fn write_event(out: &mut String, e: &Event, n: usize, qualifiers: &[MagnitudeQua
     if e.origin.is_some() {
         simple(out, i1, "preferredOriginID", format!("{base}/origin"));
     }
-    if let Some(m) = e.preferred_magnitude()
+    if let Some(m) = crate::magnitude::event_headline(e, qualifiers)
         && let Some(k) = e.magnitudes.iter().position(|x| std::ptr::eq(x, m))
     {
         simple(
@@ -590,6 +592,49 @@ mod tests {
             assert_eq!(mag_type(t), name);
             assert_eq!(t.to_string(), name);
         }
+    }
+
+    /// `preferredMagnitudeID` names the headline: the Mwp of a large event
+    /// without a local Mw; with the exports' flags, a lower-bound Mw gives
+    /// way to it.
+    #[test]
+    fn the_preferred_magnitude_is_the_headline() {
+        let counted = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: (0..n)
+                .map(|i| qn_core::StationMagnitude {
+                    station: qn_core::StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        let mut e = event();
+        e.magnitudes = vec![
+            counted(MagType::Mj, 7.51, 20),
+            counted(MagType::Mwp, 7.15, 30),
+            counted(MagType::Mwpd, 7.11, 30),
+        ];
+        let x = quakeml(std::slice::from_ref(&e));
+        let id = "<preferredMagnitudeID>smi:local/quakeneko/2026_09_28__x_/magnitude/";
+        assert!(x.contains(&format!("{id}1</preferredMagnitudeID>")), "{x}");
+        e.magnitudes.insert(0, counted(MagType::Mw, 5.9, 6));
+        let x = quakeml(std::slice::from_ref(&e));
+        assert!(x.contains(&format!("{id}0</preferredMagnitudeID>")));
+        let corner = MagnitudeQualifier::new(
+            MagType::Mw,
+            Some(qn_magnitude::BoundReason::CornerBelowBand),
+            false,
+        );
+        let x = quakeml_qualified(&[(&e, std::slice::from_ref(&corner))]);
+        assert!(x.contains(&format!("{id}2</preferredMagnitudeID>")));
     }
 
     #[test]

@@ -69,7 +69,7 @@ impl Actor {
             .iter()
             .filter(|m| m.value.is_some_and(f64::is_finite))
             .collect();
-        let preferred_idx = preferred_magnitude(&finite_mags, depth_km);
+        let preferred_idx = preferred_magnitude(&finite_mags);
         let pref = preferred_idx.map(|i| finite_mags[i]);
 
         let magnitudes: Vec<qn_report::MagnitudeInput> =
@@ -596,37 +596,11 @@ fn chip_magnitudes(n: usize, preferred: Option<usize>) -> Vec<usize> {
     shown
 }
 
-/// Which of the finite magnitudes `mags` the report headlines: ML > Mw* >
-/// Mw > ML* > Mpd > Md > Mj > the teleseismic scales in
-/// [`qn_core::teleseismic_preference`]'s order for a source `depth_km` deep >
-/// the first, except that a lower bound gives way to a determined Mj inside
-/// its calibration region, else to the first determined teleseismic scale.
-fn preferred_magnitude(mags: &[&crate::event::MagnitudeView], depth_km: f64) -> Option<usize> {
-    let position = |t: &str| mags.iter().position(|m| m.mag_type == t);
-    let tele: Vec<String> = qn_core::teleseismic_preference(
-        |t| position(&t.to_string()).and_then(|i| mags[i].value),
-        depth_km,
-    )
-    .iter()
-    .map(ToString::to_string)
-    .collect();
-    let i = ["ML", "Mw*", "Mw", "ML*", "Mpd", "Md", "Mj"]
-        .iter()
-        .map(|t| t.to_string())
-        .chain(tele.iter().cloned())
-        .find_map(|want| position(&want))
-        .or_else(|| (!mags.is_empty()).then_some(0))?;
-    if !mags[i].lower_bound {
-        return Some(i);
-    }
-    Some(
-        std::iter::once("Mj".to_string())
-            .chain(tele)
-            .filter(|t| *t != mags[i].mag_type)
-            .filter_map(|t| position(&t))
-            .find(|&j| !mags[j].lower_bound && !mags[j].out_of_region)
-            .unwrap_or(i),
-    )
+/// Which of the finite magnitudes `mags` the report headlines: the row the
+/// event view marks as its headline ([`crate::event::MagnitudeView::preferred`],
+/// the one rule of `qn_pipeline::magnitude::headline_magnitude`).
+fn preferred_magnitude(mags: &[&crate::event::MagnitudeView]) -> Option<usize> {
+    mags.iter().position(|m| m.preferred)
 }
 
 #[cfg(test)]
@@ -809,48 +783,65 @@ mod tests {
         })
     }
 
+    /// The report headlines the row the view marks, whatever its type.
     #[test]
-    fn the_report_headline_takes_mj_over_a_lower_bound() {
+    fn the_report_headline_is_the_view_s() {
         use crate::event::MagnitudeView;
-        let row = |t: &str, lower_bound: bool, out_of_region: bool| MagnitudeView {
+        let row = |t: &str, preferred: bool| MagnitudeView {
             mag_type: t.into(),
             value: Some(7.0),
             uncertainty: None,
             n_used: 3,
             stations: Vec::new(),
-            lower_bound,
-            out_of_region,
+            lower_bound: false,
+            out_of_region: false,
             deep_source: false,
             bound_reason: None,
+            preferred,
         };
         let pick = |rows: &[MagnitudeView]| {
             let refs: Vec<&MagnitudeView> = rows.iter().collect();
-            preferred_magnitude(&refs, 10.0).map(|i| rows[i].mag_type.clone())
+            preferred_magnitude(&refs).map(|i| rows[i].mag_type.clone())
         };
         assert_eq!(pick(&[]), None);
         assert_eq!(
-            pick(&[row("Mpd", false, false), row("Mw", false, false)]).as_deref(),
-            Some("Mw")
+            pick(&[row("ML", false), row("Mwp", true), row("Mj", false)]).as_deref(),
+            Some("Mwp")
         );
-        assert_eq!(
-            pick(&[row("Mj", false, false), row("Md", false, false)]).as_deref(),
-            Some("Md")
-        );
-        // A lower-bound Mw gives way to a determined Mj in Japan…
-        assert_eq!(
-            pick(&[row("Mw", true, false), row("Mj", false, false)]).as_deref(),
-            Some("Mj")
-        );
-        // …but not to one outside it or one that is itself a bound.
-        assert_eq!(
-            pick(&[row("Mw", true, false), row("Mj", false, true)]).as_deref(),
-            Some("Mw")
-        );
-        assert_eq!(
-            pick(&[row("Mw", true, false), row("Mj", true, false)]).as_deref(),
-            Some("Mw")
-        );
-        assert_eq!(pick(&[row("Mj", true, false)]).as_deref(), Some("Mj"));
+        assert_eq!(pick(&[row("ML", false)]), None);
+    }
+
+    /// The headline of a rendered report is the event's (the view's
+    /// preferred row): the Mwp of a large distant event without a local Mw.
+    #[test]
+    fn the_report_takes_the_event_s_headline() {
+        let mut actor = actor();
+        actor.session.set_origin(origin(), Vec::new(), false);
+        let counted = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: (0..n)
+                .map(|i| qn_core::StationMagnitude {
+                    station: qn_core::StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        actor.session.set_magnitudes(vec![
+            counted(MagType::Mj, 7.51, 20),
+            counted(MagType::Mwp, 7.15, 30),
+        ]);
+        let view = actor.session.view();
+        let finite: Vec<_> = view.magnitudes.iter().collect();
+        let i = preferred_magnitude(&finite).expect("a headline");
+        assert_eq!(finite[i].mag_type, "Mwp");
     }
 
     #[test]
@@ -861,51 +852,6 @@ mod tests {
         assert_eq!(chip_magnitudes(8, Some(1)), vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(chip_magnitudes(9, Some(8)), vec![0, 1, 2, 3, 4, 8]);
         assert_eq!(chip_magnitudes(11, Some(6)), vec![0, 1, 2, 3, 4, 6]);
-    }
-
-    #[test]
-    fn the_report_headline_falls_back_to_the_teleseismic_scales() {
-        use crate::event::MagnitudeView;
-        let row = |t: &str, value: f64, lower_bound: bool| MagnitudeView {
-            mag_type: t.into(),
-            value: Some(value),
-            uncertainty: None,
-            n_used: 3,
-            stations: Vec::new(),
-            lower_bound,
-            out_of_region: false,
-            deep_source: false,
-            bound_reason: None,
-        };
-        let pick = |rows: &[MagnitudeView], depth: f64| {
-            let refs: Vec<&MagnitudeView> = rows.iter().collect();
-            preferred_magnitude(&refs, depth).map(|i| rows[i].mag_type.clone())
-        };
-        // Below 6: mb first.
-        let small = [
-            row("Ms_BB", 5.4, false),
-            row("mB_BB", 5.6, false),
-            row("mb", 5.5, false),
-        ];
-        assert_eq!(pick(&small, 10.0).as_deref(), Some("mb"));
-        // From 6: Ms_BB for a shallow source, mB_BB for a deep one.
-        let large = [
-            row("mb", 6.2, true),
-            row("Ms_20", 7.0, false),
-            row("mB_BB", 6.9, false),
-            row("Ms_BB", 7.1, false),
-        ];
-        assert_eq!(pick(&large, 30.0).as_deref(), Some("Ms_BB"));
-        assert_eq!(pick(&large, 80.0).as_deref(), Some("mB_BB"));
-        // The regional scales stay first; a saturated one gives way to a
-        // determined teleseismic one.
-        let mut mixed = vec![row("ML", 6.6, true)];
-        mixed.extend(large.iter().cloned());
-        assert_eq!(pick(&mixed, 30.0).as_deref(), Some("Ms_BB"));
-        mixed[0].lower_bound = false;
-        assert_eq!(pick(&mixed, 30.0).as_deref(), Some("ML"));
-        // A lone mb lower bound stays.
-        assert_eq!(pick(&[row("mb", 6.3, true)], 10.0).as_deref(), Some("mb"));
     }
 
     #[test]

@@ -153,10 +153,9 @@ fn parse_source(s: &str) -> PickSource {
     }
 }
 
-fn preferred_mag_value(mags: &[Magnitude]) -> Option<(MagType, f64)> {
-    mags.iter()
-        .find(|m| m.mag_type == MagType::ML && m.value.is_finite())
-        .or_else(|| mags.iter().find(|m| m.value.is_finite()))
+/// The headline magnitude of a report ([`crate::magnitude::headline_magnitude`]).
+fn preferred_mag_value(mags: &[Magnitude], origin: &Origin) -> Option<(MagType, f64)> {
+    crate::magnitude::headline_magnitude(mags, Some(&origin.hypo), &[])
         .map(|m| (m.mag_type, m.value))
 }
 
@@ -558,7 +557,7 @@ fn write_event_head(out: &mut String, e: &AutoEvent, ids: &DocIds) {
     if e.event.origin.is_some() {
         simple(out, I1, "preferredOriginID", pref_origin_id);
     }
-    if let Some(m) = e.event.preferred_magnitude()
+    if let Some(m) = crate::magnitude::event_headline(&e.event, &[])
         && let Some(k) = e.event.magnitudes.iter().position(|x| std::ptr::eq(x, m))
     {
         simple(
@@ -848,8 +847,8 @@ fn write_report_delta(
         );
     }
     if let (Some((_, m1)), Some((_, m0))) = (
-        preferred_mag_value(&rep.magnitudes),
-        preferred_mag_value(&prev.magnitudes),
+        preferred_mag_value(&rep.magnitudes, curr_o),
+        preferred_mag_value(&prev.magnitudes, prev_o),
     ) {
         let _ = write!(out, " magnitude=\"{:.3}\"", m1 - m0);
     }
@@ -2262,6 +2261,46 @@ mod tests {
         assert_eq!(parse_mag_type(" Ms_BB "), Some(MagType::MsBb));
         assert_eq!(parse_mag_type("MB"), None);
         assert_eq!(parse_mag_type("Ms"), None);
+    }
+
+    /// The monitor's file names the headline as `preferredMagnitudeID`
+    /// (an Mwp of 6.5 or more from four stations heads the Mj) and the
+    /// revision delta compares headlines.
+    #[test]
+    fn auto_event_xml_prefers_the_headline_magnitude() {
+        let counted = |mag_type: MagType, value: f64, n: usize| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: (0..n)
+                .map(|i| StationMagnitude {
+                    station: StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type,
+                    value,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        let mut a = sample_event();
+        let large = vec![
+            counted(MagType::Mj, 7.51, 20),
+            counted(MagType::Mwp, 7.15, 30),
+        ];
+        a.event.magnitudes = large.clone();
+        let n = a.revisions.len();
+        a.revisions[n - 2].magnitudes = vec![counted(MagType::Mj, 7.4, 20)];
+        a.revisions[n - 1].magnitudes = large;
+        let xml = auto_event_xml(&a);
+        let pref = xml
+            .lines()
+            .find(|l| l.contains("<preferredMagnitudeID>"))
+            .expect("a preferred magnitude");
+        assert!(pref.ends_with("/1</preferredMagnitudeID>"), "{pref}");
+        assert!(xml.contains("magnitude=\"-0.250\""), "{xml}");
     }
 
     #[test]
