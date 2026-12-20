@@ -27,6 +27,15 @@
 //! `f32` times, the same accumulation order), so the candidates are the
 //! same; `tests/assoc_parity.rs` checks it against the Go code.
 //!
+//! Beyond the box, an out-of-network grid ([`AssocGrid::add_outer`],
+//! [`OuterConfig`]) holds coarser nodes out to about 10° from the nearest
+//! station, spaced wider the farther they lie, timed by the regional 1-D
+//! model to 1000 km and a global table beyond. It is searched after the
+//! box, over the picks the box's events left, with tolerances that grow
+//! with the travel time and stricter counts; its candidates are marked
+//! [`Candidate::outer`]. Without it (or with no candidate there) the
+//! association is the box's alone, as before.
+//!
 //! [`associate`] is the convenience form over [`Pick`]s that accepts every
 //! candidate; `crate::workflow` runs it with gdms-eq's locate-and-check
 //! consumer.
@@ -36,6 +45,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{Epoch, Phase, Pick};
 use qn_velocity::{LayeredModel, LayeredTable, TableSet};
 use rayon::prelude::*;
@@ -181,6 +191,109 @@ impl AssocConfig {
     }
 }
 
+/// The out-of-network search ([`AssocGrid::add_outer`]): nodes outside the
+/// association box out to [`Self::reach_km`] from the nearest station, and
+/// what a candidate there needs. Earthquakes beyond the stations reach them
+/// from one side, late and at a regional or teleseismic distance where the
+/// models are poorer, so the nodes are coarser, the tolerances grow with
+/// the travel time and the counts are higher than the box's
+/// (`docs/ASSOCIATION.md`, "Out-of-network earthquakes", for the values).
+/// The judge's own gates for these candidates are in
+/// [`crate::workflow::OuterJudge`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OuterConfig {
+    /// Search beyond the box. Default true.
+    pub enabled: bool,
+    /// Nodes up to this far from the nearest station, km. Default 1100
+    /// (about 10°).
+    pub reach_km: f64,
+    /// Node spacing next to the stations, degrees (north–south; east–west
+    /// the same distance in km). Default 0.2.
+    pub min_step_deg: f64,
+    /// The spacing grows with the distance to the nearest station, to this
+    /// share of it (in steps of 1.5×). Default 0.05: at 1000 km a node
+    /// 25 km off moves a P 500 km wide across the network by about 1.5 s.
+    pub step_share: f64,
+    /// Node depths, km. Default 10, 35, 70, 120, 200, 300.
+    pub depths: Vec<f64>,
+    /// Stations up to this far from a node take part, km. Default 2500.
+    pub max_station_km: f64,
+    /// Only nodes whose P time to the seed's station is under this take
+    /// part, s. Default 150: the P from [`Self::reach_km`].
+    pub seed_reach: f64,
+    /// Predictions past this travel time are ignored, s. Default 330: the
+    /// P from [`Self::max_station_km`].
+    pub max_tt: f64,
+    /// P tolerance at zero travel time, s: `tol_p + frac·tt`. Default 2.
+    pub tol_p: f64,
+    /// S tolerance at zero travel time, s. Default 3.
+    pub tol_s: f64,
+    /// Growth of the tolerances per second of travel time. Default 0.04.
+    pub frac: f64,
+    /// P sites a candidate needs. Default 6.
+    pub min_p: usize,
+    /// Sites a candidate needs. Default 6.
+    pub min_sta: usize,
+    /// P + S picks a candidate needs. Default 6.
+    pub min_picks: usize,
+}
+
+impl Default for OuterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reach_km: 1100.0,
+            min_step_deg: 0.2,
+            step_share: 0.05,
+            depths: vec![10.0, 35.0, 70.0, 120.0, 200.0, 300.0],
+            max_station_km: 2500.0,
+            seed_reach: 150.0,
+            max_tt: 330.0,
+            tol_p: 2.0,
+            tol_s: 3.0,
+            frac: 0.04,
+            min_p: 6,
+            min_sta: 6,
+            min_picks: 6,
+        }
+    }
+}
+
+impl OuterConfig {
+    /// Whether the settings make a search: enabled, positive and finite
+    /// reach, spacing and tolerances, some finite depths.
+    fn usable(&self) -> bool {
+        let pos = |v: f64| v.is_finite() && v > 0.0;
+        self.enabled
+            && pos(self.reach_km)
+            && pos(self.min_step_deg)
+            && self.step_share.is_finite()
+            && self.step_share >= 0.0
+            && pos(self.max_station_km)
+            && pos(self.seed_reach)
+            && pos(self.max_tt)
+            && pos(self.tol_p)
+            && pos(self.tol_s)
+            && self.frac.is_finite()
+            && self.frac >= 0.0
+            && !self.depths.is_empty()
+            && self.depths.iter().all(|z| z.is_finite())
+    }
+
+    /// The node spacing, degrees, at `d_km` from the nearest station:
+    /// [`Self::min_step_deg`] × 1.5^k, the largest such step not above
+    /// [`Self::step_share`] of the distance.
+    pub fn step_at(&self, d_km: f64) -> f64 {
+        let want = self.step_share * d_km / qn_core::geo::KM_PER_DEG;
+        let mut step = self.min_step_deg;
+        while step * 1.5 <= want {
+            step *= 1.5;
+        }
+        step
+    }
+}
+
 /// A site picks can come from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssocStation {
@@ -226,6 +339,9 @@ pub struct Candidate {
     pub picks: Vec<usize>,
     /// The probability-weighted support.
     pub score: f64,
+    /// A node of the out-of-network grid ([`AssocGrid::add_outer`]).
+    #[serde(default)]
+    pub outer: bool,
 }
 
 /// gdms-eq `geo.DistAz`'s distance: haversine on a 6371 km sphere.
@@ -236,6 +352,82 @@ fn dist_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let (sp, sl) = (((p2 - p1) / 2.0).sin(), (dl / 2.0).sin());
     let a = sp * sp + p1.cos() * p2.cos() * sl * sl;
     2.0 * 6371.0 * a.sqrt().min(1.0).asin()
+}
+
+/// The out-of-network grid's columns (latitude, longitude) and the area
+/// they stand for, km²: outside `inner`'s box, within `cfg.reach_km` of the
+/// nearest station, each at the spacing [`OuterConfig::step_at`] its
+/// distance asks (a regular grid per spacing, north–south in degrees,
+/// east–west the same distance in km).
+fn outer_columns(
+    stations: &[AssocStation],
+    inner: &AssocConfig,
+    cfg: &OuterConfig,
+) -> Result<(Vec<(f64, f64)>, f64)> {
+    use qn_core::geo::{KM_PER_DEG, distance_km};
+    let (mut la0, mut la1, mut lo0, mut lo1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for s in stations {
+        la0 = la0.min(s.lat);
+        la1 = la1.max(s.lat);
+        lo0 = lo0.min(s.lon);
+        lo1 = lo1.max(s.lon);
+    }
+    let reach_deg = cfg.reach_km / KM_PER_DEG;
+    let lat_lo = (la0 - reach_deg).max(-89.0);
+    let lat_hi = (la1 + reach_deg).min(89.0);
+    let in_box = |lat: f64, lon: f64| {
+        lat >= inner.lat_min && lat <= inner.lat_max && lon >= inner.lon_min && lon <= inner.lon_max
+    };
+    let nearest = |lat: f64, lon: f64| {
+        stations
+            .iter()
+            .map(|s| distance_km(lat, lon, s.lat, s.lon))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut steps = vec![cfg.min_step_deg];
+    while let Some(&last) = steps.last() {
+        if cfg.step_at(cfg.reach_km) <= last * 1.0001 {
+            break;
+        }
+        steps.push(last * 1.5);
+    }
+    let mut columns = Vec::new();
+    let mut area = 0.0;
+    for &step in &steps {
+        let mut lat = (lat_lo / step).floor() * step;
+        while lat <= lat_hi + 1e-9 {
+            let cos = lat.to_radians().cos().max(0.05);
+            let lon_step = step / cos;
+            // Wide enough for any station: the cosine at the highest
+            // latitude involved.
+            let top = lat.abs().max(la0.abs()).max(la1.abs()).min(85.0);
+            let widen = reach_deg / top.to_radians().cos();
+            let (a, b) = (lo0 - widen, lo1 + widen);
+            let mut lon = (a / lon_step).floor() * lon_step;
+            while lon <= b + 1e-9 {
+                if !in_box(lat, lon) {
+                    let d = nearest(lat, lon);
+                    if d <= cfg.reach_km && (cfg.step_at(d) - step).abs() <= 1e-9 * step.max(1.0) {
+                        columns.push((lat, lon));
+                        area += step * KM_PER_DEG * lon_step * KM_PER_DEG * cos;
+                        if columns.len() > MAX_OUTER_COLUMNS {
+                            return Err(PipelineError::InvalidInput(format!(
+                                "out-of-network grid over {MAX_OUTER_COLUMNS} columns"
+                            )));
+                        }
+                    }
+                }
+                lon += lon_step;
+            }
+            lat += step;
+        }
+    }
+    Ok((columns, area))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,6 +450,47 @@ pub struct AssocGrid {
     /// Per station: its site, the lowest station index of its site
     /// ([`AssocConfig::site_radius_km`]; itself when sites are off).
     site: Vec<usize>,
+    /// The out-of-network grid, when added ([`Self::add_outer`]).
+    outer: Option<Box<Outer>>,
+}
+
+/// The out-of-network grid's nodes and times ([`AssocGrid::add_outer`]).
+#[derive(Clone, Debug)]
+struct Outer {
+    cfg: OuterConfig,
+    nodes: Vec<Node>,
+    tt_p: Vec<f32>,
+    tt_s: Vec<f32>,
+    /// Per station: ascending node indices whose P time is ≤ `cfg.seed_reach`.
+    reachable: Vec<Vec<u32>>,
+    /// The area the nodes stand for, km².
+    area_km2: f64,
+}
+
+/// What one grid's search follows: the box's [`AssocConfig`] or the
+/// out-of-network grid's [`OuterConfig`].
+#[derive(Clone, Copy, Debug)]
+struct Rules {
+    seed_reach: f64,
+    max_tt: f64,
+    tol_p: f64,
+    tol_s: f64,
+    /// Tolerance growth per second of travel time (0 in the box).
+    frac: f64,
+    min_p: usize,
+    min_picks: usize,
+    min_sta: usize,
+    min_prob: f64,
+    outer: bool,
+}
+
+/// One grid as the search reads it.
+struct View<'a> {
+    nodes: &'a [Node],
+    tt_p: &'a [f32],
+    tt_s: &'a [f32],
+    reachable: &'a [Vec<u32>],
+    rules: Rules,
 }
 
 /// The most node × station entries a grid may hold.
@@ -270,7 +503,16 @@ pub const TABLE_MAX_KM: f64 = 900.0;
 
 /// How many 1-D tables [`layered_table`] keeps (each about 3.7 MB for
 /// Taiwan's grid down to 250 km).
-const TABLE_CACHE_LEN: usize = 4;
+const TABLE_CACHE_LEN: usize = 6;
+
+/// The out-of-network grid's regional table: to
+/// [`crate::magnitude::REGIONAL_TT_MAX_KM`] by this, km …
+const OUTER_TABLE_DD_KM: f64 = 2.0;
+/// … and in depth by this, km.
+const OUTER_TABLE_DZ_KM: f64 = 1.0;
+
+/// The most out-of-network columns (latitude, longitude) a grid may hold.
+pub const MAX_OUTER_COLUMNS: usize = 200_000;
 
 /// The 1-D travel-time table of `model` the grid reads (to
 /// [`TABLE_MAX_KM`] by 1 km, to `max_z` by 0.5 km), kept for the next grid
@@ -280,13 +522,26 @@ const TABLE_CACHE_LEN: usize = 4;
 /// bits of the layers and of `max_z`; the most recently used
 /// [`TABLE_CACHE_LEN`] are kept.
 fn layered_table(model: &LayeredModel, max_z: f64) -> Result<Arc<LayeredTable>> {
+    layered_table_with(model, TABLE_MAX_KM, 1.0, max_z, 0.5)
+}
+
+/// [`layered_table`] to `max_dist` by `dd` km and to `max_z` by `dz` km
+/// (the out-of-network grid's is coarser and reaches farther), kept the
+/// same way.
+fn layered_table_with(
+    model: &LayeredModel,
+    max_dist: f64,
+    dd: f64,
+    max_z: f64,
+    dz: f64,
+) -> Result<Arc<LayeredTable>> {
     type Key = Vec<u64>;
     static CACHE: Mutex<Vec<(Key, Arc<LayeredTable>)>> = Mutex::new(Vec::new());
     let key: Key = model
         .layers()
         .iter()
         .flat_map(|l| [l.top_km, l.vp, l.vs])
-        .chain([max_z])
+        .chain([max_z, max_dist, dd, dz])
         .map(f64::to_bits)
         .collect();
     {
@@ -300,7 +555,7 @@ fn layered_table(model: &LayeredModel, max_z: f64) -> Result<Arc<LayeredTable>> 
     }
     // Built without the lock: the build runs on rayon, whose waiting
     // threads may take up another grid's build meanwhile.
-    let tab = Arc::new(model.table(TABLE_MAX_KM, 1.0, max_z, 0.5)?);
+    let tab = Arc::new(model.table(max_dist, dd, max_z, dz)?);
     let mut cache = CACHE.lock();
     if !cache.iter().any(|(k, _)| *k == key) {
         if cache.len() >= TABLE_CACHE_LEN {
@@ -444,7 +699,216 @@ impl AssocGrid {
             tt_s,
             reachable,
             site,
+            outer: None,
         })
+    }
+
+    /// Adds the out-of-network grid ([`OuterConfig`]):
+    /// columns outside the box out to [`OuterConfig::reach_km`] from the
+    /// nearest of `stations` (the list this grid was built for), spaced
+    /// [`OuterConfig::step_at`] that distance, at [`OuterConfig::depths`].
+    /// Times: `model` through a table (2 km × 1 km) for a station within
+    /// [`crate::magnitude::REGIONAL_TT_MAX_KM`], `global` beyond, none
+    /// beyond [`OuterConfig::max_station_km`]; the station's 3-D table is
+    /// not read (it covers the box). A disabled or unusable `cfg`, or no
+    /// station, removes it.
+    ///
+    /// Errors, the grid unchanged, when `stations` is not the grid's list,
+    /// or the grid would be too large ([`MAX_OUTER_COLUMNS`],
+    /// [`MAX_GRID_ENTRIES`]).
+    pub fn add_outer(
+        &mut self,
+        stations: &[AssocStation],
+        model: &LayeredModel,
+        global: &dyn TravelTimeModel,
+        cfg: &OuterConfig,
+    ) -> Result<()> {
+        if stations.len() != self.n_sta {
+            return Err(PipelineError::InvalidInput(format!(
+                "out-of-network grid for {} stations, the grid has {}",
+                stations.len(),
+                self.n_sta
+            )));
+        }
+        if !cfg.usable() || stations.is_empty() {
+            self.outer = None;
+            return Ok(());
+        }
+        let (columns, area_km2) = outer_columns(stations, &self.cfg, cfg)?;
+        let n_sta = self.n_sta;
+        let n_z = cfg.depths.len();
+        if columns.len() as f64 * n_z as f64 * n_sta as f64 > MAX_GRID_ENTRIES as f64 {
+            return Err(PipelineError::InvalidInput(format!(
+                "out-of-network grid too large: {} columns × {n_z} depths × {n_sta} stations",
+                columns.len()
+            )));
+        }
+        let max_z = cfg.depths.iter().copied().fold(0.0f64, f64::max) + 5.0;
+        let regional_km = crate::magnitude::REGIONAL_TT_MAX_KM;
+        let tab = layered_table_with(
+            model,
+            regional_km,
+            OUTER_TABLE_DD_KM,
+            max_z.max(1.0),
+            OUTER_TABLE_DZ_KM,
+        )?;
+        let receivers: Vec<Receiver> = stations
+            .iter()
+            .map(|s| Receiver {
+                id: s.code.clone(),
+                lat: s.lat,
+                lon: s.lon,
+                elev_km: s.elev_km,
+            })
+            .collect();
+        let mut nodes = Vec::with_capacity(columns.len() * n_z);
+        for &(lat, lon) in &columns {
+            for &z in &cfg.depths {
+                nodes.push(Node { lat, lon, z });
+            }
+        }
+        let mut tt_p = vec![f32::INFINITY; nodes.len() * n_sta];
+        let mut tt_s = vec![f32::INFINITY; nodes.len() * n_sta];
+        let col_stride = n_z * n_sta;
+        tt_p.par_chunks_mut(col_stride)
+            .zip(tt_s.par_chunks_mut(col_stride))
+            .zip(columns.par_iter())
+            .for_each(|((cp, cs), &(lat, lon))| {
+                for (si, s) in stations.iter().enumerate() {
+                    let d = qn_core::geo::distance_km(lat, lon, s.lat, s.lon);
+                    if d.is_nan() || d > cfg.max_station_km {
+                        continue;
+                    }
+                    for (zi, &z0) in cfg.depths.iter().enumerate() {
+                        let off = zi * n_sta + si;
+                        let (p, sv) = if d <= regional_km {
+                            let z = z0 + s.elev_km;
+                            (tab.lookup(Phase::P, d, z), tab.lookup(Phase::S, d, z))
+                        } else {
+                            let src = Source {
+                                lat,
+                                lon,
+                                depth_km: z0,
+                            };
+                            let at = |phase| {
+                                global
+                                    .travel_time(phase, &src, &receivers[si])
+                                    .map_or(f64::INFINITY, |t| t.time)
+                            };
+                            (at(Phase::P), at(Phase::S))
+                        };
+                        cp[off] = p as f32;
+                        cs[off] = sv as f32;
+                    }
+                }
+            });
+        let reach = cfg.seed_reach;
+        let reachable: Vec<Vec<u32>> = (0..n_sta)
+            .into_par_iter()
+            .map(|si| {
+                (0..nodes.len())
+                    .filter(|&ni| f64::from(tt_p[ni * n_sta + si]) <= reach)
+                    .map(|ni| ni as u32)
+                    .collect()
+            })
+            .collect();
+        self.outer = Some(Box::new(Outer {
+            cfg: cfg.clone(),
+            nodes,
+            tt_p,
+            tt_s,
+            reachable,
+            area_km2,
+        }));
+        Ok(())
+    }
+
+    /// The number of out-of-network nodes (0 without that grid).
+    pub fn outer_nodes(&self) -> usize {
+        self.outer.as_ref().map_or(0, |o| o.nodes.len())
+    }
+
+    /// The out-of-network grid's settings and the area its nodes stand
+    /// for, km² (the Occam factor's prior there), when it was added.
+    pub fn outer(&self) -> Option<(&OuterConfig, f64)> {
+        self.outer.as_ref().map(|o| (&o.cfg, o.area_km2))
+    }
+
+    /// The tabulated (P, S) travel times from out-of-network node `node`
+    /// to station `sta`.
+    pub fn outer_travel_times(&self, node: usize, sta: usize) -> Option<(f32, f32)> {
+        let o = self.outer.as_ref()?;
+        if node >= o.nodes.len() || sta >= self.n_sta {
+            return None;
+        }
+        let i = node * self.n_sta + sta;
+        Some((o.tt_p[i], o.tt_s[i]))
+    }
+
+    /// The out-of-network grid's best candidate seeded by pick `seed`
+    /// among the picks not `assigned` (sorted by time, as [`Self::run`]
+    /// takes them); `None` without that grid or a candidate. The judge asks
+    /// it when the box accepts a candidate, to weigh a source beyond the
+    /// box against it.
+    pub fn outer_candidate(
+        &self,
+        picks: &[AssocPick],
+        assigned: &[bool],
+        seed: usize,
+    ) -> Option<Candidate> {
+        let o = self.outer.as_ref()?;
+        if seed >= picks.len() || assigned.len() != picks.len() || picks[seed].phase != Phase::P {
+            return None;
+        }
+        let view = self.outer_view(o);
+        let mut sc = Scratch::new(self.n_sta);
+        self.try_seed(&view, picks, assigned, seed, &mut sc)
+    }
+
+    /// The box's grid as the search reads it.
+    fn inner_view(&self) -> View<'_> {
+        let c = &self.cfg;
+        View {
+            nodes: &self.nodes,
+            tt_p: &self.tt_p,
+            tt_s: &self.tt_s,
+            reachable: &self.reachable,
+            rules: Rules {
+                seed_reach: c.seed_reach,
+                max_tt: c.max_tt,
+                tol_p: c.tol_p,
+                tol_s: c.tol_s,
+                frac: 0.0,
+                min_p: c.min_p,
+                min_picks: c.min_picks,
+                min_sta: c.min_sta,
+                min_prob: c.min_prob,
+                outer: false,
+            },
+        }
+    }
+
+    /// The out-of-network grid as the search reads it.
+    fn outer_view<'a>(&'a self, o: &'a Outer) -> View<'a> {
+        let c = &o.cfg;
+        View {
+            nodes: &o.nodes,
+            tt_p: &o.tt_p,
+            tt_s: &o.tt_s,
+            reachable: &o.reachable,
+            rules: Rules {
+                seed_reach: c.seed_reach,
+                max_tt: c.max_tt,
+                tol_p: c.tol_p,
+                tol_s: c.tol_s,
+                frac: c.frac,
+                min_p: c.min_p,
+                min_picks: c.min_picks,
+                min_sta: c.min_sta,
+                min_prob: self.cfg.min_prob,
+                outer: true,
+            },
+        }
     }
 
     /// Each station's site: the lowest station index of its site (itself
@@ -501,7 +965,9 @@ impl AssocGrid {
     }
 
     /// Associates `picks` (sorted by time), offering each candidate to
-    /// `consume` best first (gdms-eq `Grid.Run`).
+    /// `consume` best first (gdms-eq `Grid.Run`); then, with the
+    /// out-of-network grid ([`Self::add_outer`]), the same over the picks
+    /// left, its candidates marked [`Candidate::outer`].
     ///
     /// `consume` returns `None` to reject a candidate (nothing changes; its
     /// seed is not tried again), or the picks it used and those it judges to
@@ -517,30 +983,63 @@ impl AssocGrid {
         F: FnMut(&Candidate) -> Option<(Vec<usize>, Vec<usize>)>,
     {
         self.check_picks(picks)?;
-        let cfg = &self.cfg;
         let mut assigned = vec![false; picks.len()];
+        let mut accepted = Vec::new();
+        self.pass(
+            &self.inner_view(),
+            picks,
+            &mut assigned,
+            &mut consume,
+            &mut accepted,
+        );
+        if let Some(o) = &self.outer {
+            self.pass(
+                &self.outer_view(o),
+                picks,
+                &mut assigned,
+                &mut consume,
+                &mut accepted,
+            );
+        }
+        Ok(accepted)
+    }
+
+    /// One grid's best-first search over the picks not `assigned`.
+    fn pass<F>(
+        &self,
+        view: &View<'_>,
+        picks: &[AssocPick],
+        assigned: &mut [bool],
+        consume: &mut F,
+        accepted: &mut Vec<Candidate>,
+    ) where
+        F: FnMut(&Candidate) -> Option<(Vec<usize>, Vec<usize>)>,
+    {
+        let rules = &view.rules;
         let seeds: Vec<usize> = picks
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.phase == Phase::P && p.prob >= cfg.min_prob)
+            .filter(|&(i, p)| p.phase == Phase::P && p.prob >= rules.min_prob && !assigned[i])
             .map(|(i, _)| i)
             .collect();
-        let found: Vec<Option<Candidate>> = seeds
-            .par_iter()
-            .map_init(
-                || Scratch::new(self.n_sta),
-                |sc, &si| self.try_seed(picks, &assigned, si, sc),
-            )
-            .collect();
+        let found: Vec<Option<Candidate>> = {
+            let assigned: &[bool] = assigned;
+            seeds
+                .par_iter()
+                .map_init(
+                    || Scratch::new(self.n_sta),
+                    |sc, &si| self.try_seed(view, picks, assigned, si, sc),
+                )
+                .collect()
+        };
         let mut heap: BinaryHeap<Ranked> = found.into_iter().flatten().map(Ranked).collect();
         let mut sc = Scratch::new(self.n_sta);
-        let mut accepted = Vec::new();
         while let Some(Ranked(ev)) = heap.pop() {
             if assigned[ev.seed] {
                 continue;
             }
             if ev.picks.iter().any(|&k| assigned[k]) {
-                if let Some(ev2) = self.try_seed(picks, &assigned, ev.seed, &mut sc) {
+                if let Some(ev2) = self.try_seed(view, picks, assigned, ev.seed, &mut sc) {
                     heap.push(Ranked(ev2));
                 }
                 continue;
@@ -556,30 +1055,30 @@ impl AssocGrid {
             assigned[ev.seed] = true;
             accepted.push(ev);
         }
-        Ok(accepted)
     }
 
     /// The free picks that could share an origin with the seed, searched.
     /// Stations are counted by site.
     fn try_seed(
         &self,
+        view: &View<'_>,
         picks: &[AssocPick],
         assigned: &[bool],
         si: usize,
         sc: &mut Scratch,
     ) -> Option<Candidate> {
-        let cfg = &self.cfg;
+        let rules = &view.rules;
         let seed = picks[si];
-        let lo = picks.partition_point(|p| p.t < seed.t - cfg.seed_reach);
+        let lo = picks.partition_point(|p| p.t < seed.t - rules.seed_reach);
         sc.cand.clear();
         sc.mark += 1;
         let mut p_stations = 0;
         let mut all_stations = 0;
         for (k, p) in picks.iter().enumerate().skip(lo) {
-            if p.t > seed.t + cfg.max_tt {
+            if p.t > seed.t + rules.max_tt {
                 break;
             }
-            if assigned[k] || p.prob < cfg.min_prob {
+            if assigned[k] || p.prob < rules.min_prob {
                 continue;
             }
             sc.cand.push(k);
@@ -593,18 +1092,33 @@ impl AssocGrid {
                 p_stations += 1;
             }
         }
-        if sc.cand.len() < cfg.min_picks || p_stations < cfg.min_p || all_stations < cfg.min_sta {
+        if sc.cand.len() < rules.min_picks
+            || p_stations < rules.min_p
+            || all_stations < rules.min_sta
+        {
             return None;
         }
-        self.search(picks, si, sc)
+        if rules.outer {
+            self.search::<true>(view, picks, si, sc)
+        } else {
+            self.search::<false>(view, picks, si, sc)
+        }
     }
 
     /// Scans the grid for the seed and returns the best-supported candidate.
     /// Votes and station counts are per site (the best vote of a site's
     /// stations per phase); the candidate keeps the closest pick of every
-    /// station and phase.
-    fn search(&self, picks: &[AssocPick], si: usize, sc: &mut Scratch) -> Option<Candidate> {
-        let cfg = &self.cfg;
+    /// station and phase. With `GROW` the tolerances grow with the travel
+    /// time ([`Rules::frac`]); without, they are the box's constants, and
+    /// the arithmetic is gdms-eq's.
+    fn search<const GROW: bool>(
+        &self,
+        view: &View<'_>,
+        picks: &[AssocPick],
+        si: usize,
+        sc: &mut Scratch,
+    ) -> Option<Candidate> {
+        let rules = &view.rules;
         let seed = picks[si];
         let n = self.n_sta;
         let (mut b_score, mut b_node, mut b_t0) = (-1.0f64, 0usize, 0.0f64);
@@ -641,24 +1155,38 @@ impl AssocGrid {
             }
         }
         let max_s_score: f64 = sc.touch.iter().map(|&s| sc.bs[s]).sum();
-        let tol_p = cfg.tol_p;
-        let tol_s = cfg.tol_s;
+        let tol_p = rules.tol_p;
+        let tol_s = rules.tol_s;
+        let frac = rules.frac;
         let half_inv_tol_p = 0.5 / tol_p;
         let half_inv_tol_s = 0.5 / tol_s;
-        let max_tt = cfg.max_tt;
-        for &ni_u32 in &self.reachable[seed.sta] {
+        // The tolerance at travel time `tt` and half its inverse.
+        let tol_at = |tol: f64, half_inv: f64, tt: f64| {
+            if GROW {
+                let t = tol + frac * tt;
+                (t, 0.5 / t)
+            } else {
+                (tol, half_inv)
+            }
+        };
+        let max_tt = rules.max_tt;
+        for &ni_u32 in &view.reachable[seed.sta] {
             let ni = ni_u32 as usize;
             let base = ni * n;
-            let tp = f64::from(self.tt_p[base + seed.sta]);
+            let tp = f64::from(view.tt_p[base + seed.sta]);
             let t0 = seed.t - tp;
             sc.s_mark += 1;
             let mark = sc.s_mark;
             sc.touch.clear();
-            let row_p = &self.tt_p[base..base + n];
+            let row_p = &view.tt_p[base..base + n];
             for fp in &sc.cand_p {
                 let tt = f64::from(row_p[fp.sta]);
+                if tt > max_tt {
+                    continue;
+                }
+                let (tol, half_inv) = tol_at(tol_p, half_inv_tol_p, tt);
                 let r = (fp.t - t0 - tt).abs();
-                if tt > max_tt || r > tol_p {
+                if r > tol {
                     continue;
                 }
                 if sc.stamp[fp.site] != mark {
@@ -667,7 +1195,7 @@ impl AssocGrid {
                     sc.bs[fp.site] = 0.0;
                     sc.touch.push(fp.site);
                 }
-                let v = fp.prob * (1.0 - r * half_inv_tol_p);
+                let v = fp.prob * (1.0 - r * half_inv);
                 sc.bp[fp.site] = go_max(sc.bp[fp.site], v);
             }
             if b_score >= 0.0 {
@@ -676,11 +1204,15 @@ impl AssocGrid {
                     continue;
                 }
             }
-            let row_s = &self.tt_s[base..base + n];
+            let row_s = &view.tt_s[base..base + n];
             for fp in &sc.cand_s {
                 let tt = f64::from(row_s[fp.sta]);
+                if tt > max_tt {
+                    continue;
+                }
+                let (tol, half_inv) = tol_at(tol_s, half_inv_tol_s, tt);
                 let r = (fp.t - t0 - tt).abs();
-                if tt > max_tt || r > tol_s {
+                if r > tol {
                     continue;
                 }
                 if sc.stamp[fp.site] != mark {
@@ -689,7 +1221,7 @@ impl AssocGrid {
                     sc.bs[fp.site] = 0.0;
                     sc.touch.push(fp.site);
                 }
-                let v = fp.prob * (1.0 - r * half_inv_tol_s);
+                let v = fp.prob * (1.0 - r * half_inv);
                 sc.bs[fp.site] = go_max(sc.bs[fp.site], v);
             }
             let (mut score, mut np, mut ns) = (0.0, 0, 0);
@@ -707,22 +1239,29 @@ impl AssocGrid {
                 (b_np, b_ns, b_nsta) = (np, ns, sc.touch.len());
             }
         }
-        if b_score < 0.0 || b_np < cfg.min_p || b_np + b_ns < cfg.min_picks || b_nsta < cfg.min_sta
+        if b_score < 0.0
+            || b_np < rules.min_p
+            || b_np + b_ns < rules.min_picks
+            || b_nsta < rules.min_sta
         {
             return None;
         }
-        let nd = self.nodes[b_node];
+        let nd = view.nodes[b_node];
         let base = b_node * n;
         // The picks the node explains: the closest in time per station and phase.
         let mut chosen: HashMap<(usize, Phase), (usize, f64)> = HashMap::new();
         for &ci in &sc.cand {
             let p = picks[ci];
             let (tt, tol) = match p.phase {
-                Phase::P => (f64::from(self.tt_p[base + p.sta]), cfg.tol_p),
-                Phase::S => (f64::from(self.tt_s[base + p.sta]), cfg.tol_s),
+                Phase::P => (f64::from(view.tt_p[base + p.sta]), tol_p),
+                Phase::S => (f64::from(view.tt_s[base + p.sta]), tol_s),
             };
+            if tt > max_tt {
+                continue;
+            }
+            let tol = if GROW { tol + frac * tt } else { tol };
             let r = (p.t - b_t0 - tt).abs();
-            if tt > cfg.max_tt || r > tol {
+            if r > tol {
                 continue;
             }
             let e = chosen.entry((p.sta, p.phase)).or_insert((ci, r));
@@ -740,6 +1279,7 @@ impl AssocGrid {
             seed: si,
             picks: idx,
             score: b_score,
+            outer: rules.outer,
         })
     }
 }
@@ -1430,5 +1970,160 @@ mod tests {
         assert_eq!(ap.len(), 12);
         assert_eq!(order.len(), 12);
         assert!(ap.windows(2).all(|w| w[0].t <= w[1].t));
+    }
+
+    /// The outer spacing: the minimum near the network, ×1.5 steps once 5 %
+    /// of the distance allows them, never shrinking with distance.
+    #[test]
+    fn outer_spacing_grows_with_distance() {
+        let c = OuterConfig::default();
+        assert_eq!(c.step_at(0.0), 0.2);
+        assert_eq!(c.step_at(600.0), 0.2);
+        assert!((c.step_at(700.0) - 0.3).abs() < 1e-12);
+        assert!((c.step_at(1100.0) - 0.45).abs() < 1e-12);
+        let mut last = 0.0;
+        for d in (0..=1100).step_by(5) {
+            let s = c.step_at(f64::from(d));
+            assert!(s >= last && s <= c.min_step_deg.max(0.05 * f64::from(d) / 111.0));
+            last = s;
+        }
+    }
+
+    /// The outer grid: every column outside the box, within reach of a
+    /// station, at the spacing its distance asks; times from the regional
+    /// table out to 1000 km and the global model beyond; seeds within
+    /// `seed_reach`. The box's own times keep their bits. Bad input leaves
+    /// the grid as it was.
+    #[test]
+    fn outer_grid_surrounds_the_box_and_keeps_the_inner_bits() {
+        let m = model();
+        let sts = net();
+        let mut g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
+        let before = tt_hash(&g);
+        let global = qn_core::traveltime::Homogeneous::new(8.0, 4.6);
+        let cfg = OuterConfig {
+            depths: vec![10.0, 100.0],
+            ..OuterConfig::default()
+        };
+        assert!(g.add_outer(&sts[..3], &m, &global, &cfg).is_err());
+        assert!(g.outer().is_none());
+        g.add_outer(&sts, &m, &global, &cfg).unwrap();
+        assert_eq!(tt_hash(&g), before);
+        let (got_cfg, area) = g.outer().unwrap();
+        assert_eq!(got_cfg, &cfg);
+        // The disc within reach of the stations, less the box.
+        let disc = std::f64::consts::PI * 1100.0f64.powi(2);
+        assert!(area > 0.8 * disc && area < 1.3 * disc, "{area}");
+        let o = g.outer.as_ref().unwrap();
+        assert_eq!(o.nodes.len(), g.outer_nodes());
+        let box_cfg = g.config().clone();
+        let (mut regional, mut far) = (0, 0);
+        for (ni, n) in o.nodes.iter().enumerate() {
+            assert!(
+                !(n.lat >= box_cfg.lat_min
+                    && n.lat <= box_cfg.lat_max
+                    && n.lon >= box_cfg.lon_min
+                    && n.lon <= box_cfg.lon_max),
+                "{n:?} in the box"
+            );
+            let near = sts
+                .iter()
+                .map(|s| qn_core::geo::distance_km(n.lat, n.lon, s.lat, s.lon))
+                .fold(f64::INFINITY, f64::min);
+            assert!(near <= cfg.reach_km);
+            for (si, s) in sts.iter().enumerate() {
+                let d = qn_core::geo::distance_km(n.lat, n.lon, s.lat, s.lon);
+                let (tp, ts) = g.outer_travel_times(ni, si).unwrap();
+                let want = if d <= crate::magnitude::REGIONAL_TT_MAX_KM {
+                    regional += 1;
+                    m.travel(Phase::P, d, n.z, 0.0).time
+                } else {
+                    far += 1;
+                    let src = Source {
+                        lat: n.lat,
+                        lon: n.lon,
+                        depth_km: n.z,
+                    };
+                    let rcv = Receiver {
+                        id: s.code.clone(),
+                        lat: s.lat,
+                        lon: s.lon,
+                        elev_km: 0.0,
+                    };
+                    global.travel_time(Phase::P, &src, &rcv).unwrap().time
+                };
+                assert!((f64::from(tp) - want).abs() < 0.05, "{n:?} {d} {tp} {want}");
+                assert!(ts > tp);
+                let seeds = o.reachable[si].contains(&(ni as u32));
+                assert_eq!(seeds, f64::from(tp) <= cfg.seed_reach);
+            }
+        }
+        assert!(regional > 0 && far > 0);
+        assert!(g.outer_travel_times(o.nodes.len(), 0).is_none());
+        // Too fine a grid: an error, the grid kept.
+        let fine = OuterConfig {
+            min_step_deg: 0.01,
+            step_share: 0.0,
+            ..cfg.clone()
+        };
+        assert!(g.add_outer(&sts, &m, &global, &fine).is_err());
+        assert_eq!(g.outer().unwrap().0, &cfg);
+        // Disabled: removed.
+        let off = OuterConfig {
+            enabled: false,
+            ..cfg
+        };
+        g.add_outer(&sts, &m, &global, &off).unwrap();
+        assert!(g.outer().is_none() && g.outer_nodes() == 0);
+    }
+
+    /// A quake 400 km east of the stations (P only, from one side): the box
+    /// at most fits it at its edge; with the outer grid (the box's
+    /// candidates turned down), one candidate there, marked outer, with
+    /// every P. Picks at random times make none.
+    #[test]
+    fn the_outer_grid_finds_a_quake_beyond_the_box() {
+        let m = model();
+        let sts = net();
+        let mut g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
+        let global = qn_core::traveltime::Homogeneous::new(8.0, 4.6);
+        let (lat, lon) = (25.5, 125.0);
+        let mut picks: Vec<AssocPick> = event_picks(&m, &sts, lat, lon, 35.0, 100.0)
+            .into_iter()
+            .filter(|p| p.phase == Phase::P)
+            .collect();
+        picks.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let accept = |c: &Candidate| Some((c.picks.clone(), vec![]));
+        let only_outer = |c: &Candidate| c.outer.then(|| (c.picks.clone(), vec![]));
+        assert!(g.run(&picks, accept).unwrap().iter().all(|c| !c.outer));
+        g.add_outer(&sts, &m, &global, &OuterConfig::default())
+            .unwrap();
+        let got = g.run(&picks, only_outer).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        let c = &got[0];
+        assert!(c.outer);
+        assert_eq!(c.picks.len(), sts.len());
+        assert!(dist_km(c.lat, c.lon, lat, lon) < 150.0, "{c:?}");
+        assert_eq!(
+            g.outer_candidate(&picks, &vec![false; picks.len()], c.seed)
+                .map(|o| o.picks),
+            Some(c.picks.clone())
+        );
+        // An S seed, or a wrong mask: none.
+        assert!(g.outer_candidate(&picks, &[false], c.seed).is_none());
+        let mut noise = Vec::new();
+        for i in 0..sts.len() {
+            for k in 0..3usize {
+                let x = ((i * 7 + k * 13) * 2_654_435_761usize) % 600;
+                noise.push(AssocPick {
+                    sta: i,
+                    phase: Phase::P,
+                    t: x as f64,
+                    prob: 0.5,
+                });
+            }
+        }
+        noise.sort_by(|a, b| a.t.total_cmp(&b.t));
+        assert!(g.run(&noise, accept).unwrap().is_empty());
     }
 }

@@ -772,7 +772,7 @@ unfolds it, and only the user folds it.
     P within 20 s; every predicted P first moved by the guided stations' common shift (the
     median offset of their onsets read within ±45 s: the origin's own errors, its origin
     time first, shift them all alike). The picks join the event directly as automatic picks pending review (not
-    through the associator, whose tables reach 900 km; a manual pick of the phase at the
+    through the associator, whose tables reach 900 km, 2500 km beyond its box; a manual pick of the phase at the
     station stays), the event is relocated (*4 定位*'s model last used, else the bundled
     regional model of its origin, else the default; from its start, else its origin). Once
     located, the distant stations still without a P are picked once more round the new
@@ -917,6 +917,10 @@ every component of each instrument). Stages: `loading`, `model`, `picking` (read
    stale) and gets magnitudes in step 5, and when it takes none it stays as it is.
 4. *Associate*: `associate_and_locate` runs over the remaining free picks in the window.
    Every accepted solution becomes a new event (not edited) with its picks and origin.
+   Beyond the grid's box, an out-of-network grid out to 1100 km from the nearest station
+   finds earthquakes the network sees from one side (at least 6 P sites, stricter gates,
+   located as the desk locates such an event: the regional model within 1000 km, AK135
+   beyond), live and desk alike (`docs/ASSOCIATION.md`, "Out-of-network earthquakes").
 5. *Magnitudes* for every new or relocated unedited event. `progress` counts events.
 6. Picks that no event took stay **unassociated**. Nothing is thrown away.
 7. *Distant stations*: when the current event then has an origin, its scope verticals at

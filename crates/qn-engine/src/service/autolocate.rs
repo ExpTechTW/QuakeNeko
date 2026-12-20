@@ -153,18 +153,28 @@ impl Actor {
 
     /// The event panel's association model: TW-H14 1-D, or the 3-D model's
     /// tables ([`Role::Tables`]) once some have been built (stations without
-    /// one use its 1-D fallback).
+    /// one use its 1-D fallback); with the models for earthquakes beyond the
+    /// stations ([`ModelRegistry::far_models`](qn_pipeline::models::ModelRegistry::far_models)),
+    /// so the monitor and the desk's auto-pick also associate those.
     pub(super) fn monitor_model(&self) -> Result<ResolvedModel, String> {
         let three_d = self
             .tables
             .as_ref()
             .filter(|registry| registry.table_progress().ready > 0);
+        let far = match self.registry.far_models() {
+            Ok(far) => Some(far),
+            Err(err) => {
+                log::warn!("no out-of-network association: {err}");
+                None
+            }
+        };
         match three_d {
             Some(registry) => {
                 registry.resolve(&ModelChoice::new(BundledModel::with_role(Role::Tables)))
             }
             None => self.resolve_1d(),
         }
+        .map(|model| model.with_far(far))
         .map_err(|err| err.to_string())
     }
 

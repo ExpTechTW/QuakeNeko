@@ -154,11 +154,15 @@ impl Sides {
 /// first or last row or column): those of the accepted solutions, and of
 /// the ones rejected only because the locator took them outside the box.
 /// The search found its best node at the edge: the source lies beyond.
+/// The out-of-network grid's candidates do not count.
 fn edge_sides(out: &AssocOutcome, assoc: &AssocConfig) -> Sides {
     let c = assoc.effective();
     let half = c.step / 2.0;
     let mut sides = Sides::default();
     for j in &out.judged {
+        if j.outer.is_some() {
+            continue; // the out-of-network grid's: beyond the box already
+        }
         let beyond_only = !j.inside && j.gate && j.rescans && j.score.accepted;
         if !(j.accepted || beyond_only) {
             continue;

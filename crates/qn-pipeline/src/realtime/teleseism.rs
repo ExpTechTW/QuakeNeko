@@ -27,7 +27,10 @@
 //! picks fall within the predicted teleseismic P ± [`TeleConfig::p_tol_s`]
 //! or S ± [`TeleConfig::s_tol_s`] at their stations, it is not an event
 //! ([`TeleRejection`]) and those picks are marked as teleseismic phases, so
-//! the associator does not use them again.
+//! the associator does not use them again. An event located within
+//! [`TeleConfig::same_source_km`] of a detection's epicentre is kept: the
+//! out-of-network association ([`crate::assoc::OuterConfig`]) located that
+//! earthquake from the same P, it is not a ghost of it.
 //!
 //! Separately, every accepted event gets a plane wave fitted to its first P
 //! arrivals ([`plane_wave_of`]); a fast front that fits about as well as the
@@ -84,6 +87,10 @@ pub struct TeleConfig {
     /// A local candidate with at least this share of matching picks is not
     /// an event. Default 0.5.
     pub min_share: f64,
+    /// An accepted event whose epicentre lies within this of a detection's
+    /// is that earthquake (the out-of-network association located it from
+    /// the same distant P), not its ghost: it is kept, km. Default 600.
+    pub same_source_km: f64,
     /// Surface-wave speed that ends a detection at the network's far edge,
     /// km/s. Default 2.8.
     pub surface_km_s: f64,
@@ -112,6 +119,7 @@ impl Default for TeleConfig {
             p_tol_s: 6.0,
             s_tol_s: 10.0,
             min_share: 0.5,
+            same_source_km: 600.0,
             surface_km_s: 2.8,
             margin_s: 120.0,
             plane_min_vapp_km_s: 9.0,
@@ -968,6 +976,16 @@ impl Sentinel {
         let mut kept = Vec::new();
         let mut rejected = Vec::new();
         for e in events {
+            let same_source = e.origin.as_ref().is_some_and(|o| {
+                self.detections.iter().any(|d| {
+                    qn_core::geo::distance_km(o.hypo.lat, o.hypo.lon, d.lat, d.lon)
+                        <= cfg.same_source_km
+                })
+            });
+            if same_source {
+                kept.push(e);
+                continue;
+            }
             let mut best: Option<(u64, Vec<usize>)> = None;
             for d in &self.detections {
                 let matched = matching_picks(&table, d, &e, stations, cfg);
@@ -1558,6 +1576,23 @@ mod tests {
             .collect();
         let (kept, why) = s.screen(vec![event(s_picks, 0.2)], &idx, &cfg);
         assert_eq!((kept.len(), why.len()), (0, 1));
+        // The same picks in an event located near the detection's source
+        // (the out-of-network association's): that earthquake, kept;
+        // beyond `same_source_km` of it, screened.
+        let d = s.detections()[0].clone();
+        let mut at_source = event(picks.clone(), 0.2);
+        if let Some(o) = at_source.origin.as_mut() {
+            o.hypo.lat = d.lat + 2.0;
+            o.hypo.lon = d.lon;
+        }
+        let (kept, why) = s.screen(vec![at_source.clone()], &idx, &cfg);
+        assert_eq!((kept.len(), why.len()), (1, 0));
+        let narrow = TeleConfig {
+            same_source_km: 100.0,
+            ..cfg.clone()
+        };
+        let (kept, why) = s.screen(vec![at_source], &idx, &narrow);
+        assert_eq!((kept.len(), why.len()), (0, 1));
         // No detection: nothing screened.
         let mut idle = Sentinel::default();
         idle.set_table(Some(t));
@@ -1721,8 +1756,7 @@ mod tests {
                 .cloned()
                 .collect();
             let (list, grid) =
-                crate::realtime::cached_grid_for(&mut slot, &idx, &model, &cfg.locate.assoc)
-                    .unwrap();
+                crate::realtime::cached_grid_for(&mut slot, &idx, &model, &cfg.locate).unwrap();
             let out =
                 associate_and_judge(&win, &idx, &model, &cfg.locate, Some((list, grid)), None)
                     .unwrap();

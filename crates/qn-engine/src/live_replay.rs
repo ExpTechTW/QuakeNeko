@@ -34,6 +34,20 @@
 //!     live_replay -- --ignored --nocapture
 //! ```
 //!
+//! Out-of-network earthquakes (Ryukyu, Luzon Strait, Kyushu; M ≥ 4.5 at
+//! 200–800 km from the nearest station with data) are scored on whether an
+//! event is declared, its P and its location; the 2026-12-18 M 7.1 east of
+//! Hokkaido is replayed through the live monitor's Japanese and Taiwanese
+//! stations of that day (`Net::Japan`). `QN_LIVEPICK_OUTER=0` runs without
+//! the out-of-network association (the models' far part left out);
+//! `QN_LIVEPICK_OUTER_MINP`, `QN_LIVEPICK_OUTER_RMS` and
+//! `QN_LIVEPICK_OUTER_MARGIN` try other P-site counts, RMS bounds and
+//! likelihood margins. An event is an out-of-network earthquake's when at
+//! least half (and three) of its P lie within 10 s of AK135 from the
+//! catalogue hypocentre, wherever it was located. `QN_LIVEPICK_JUDGED=1`
+//! prints the judged candidates, `2` also each event's arrivals and its P
+//! against the catalogue hypocentre.
+//!
 //! `QN_LIVEPICK_VARIANTS` (comma list of variant names, default all) and
 //! `QN_LIVEPICK_ONLY` (comma list of window ids) narrow a run;
 //! `QN_LIVEPICK_LIVE=0`, `QN_LIVEPICK_DESK=0`, `QN_LIVEPICK_FAR=0` leave a
@@ -102,10 +116,61 @@ const STATIONS: &[(&str, &str, &str, &str)] = &[
     ("JP", "JMZ", "", "BH?"),
 ];
 
+/// The live monitor's Japanese and Taiwanese stations of 2026-12-18
+/// (`qn-pipeline/tests/fixtures/teleseism_20261218/stations.csv`, without
+/// the ExpTech stations), as EarthScope carries them.
+const JAPAN_STATIONS: &[(&str, &str, &str, &str)] = &[
+    ("JP", "JKA", "", "BH?"),
+    ("JP", "JEM", "", "BH?"),
+    ("IU", "YSS", "00", "BH?"),
+    ("JP", "JEW", "", "BH?"),
+    ("JP", "JTM", "", "BH?"),
+    ("JP", "JMM", "", "BH?"),
+    ("JP", "JSD", "", "BH?"),
+    ("JP", "JYT", "", "BH?"),
+    ("JP", "JHJ2", "", "BH?"),
+    ("PS", "OGS", "", "BH?"),
+    ("IU", "TATO", "00", "BH?"),
+    ("TW", "YHNB", "", "BH?"),
+    ("TW", "NACB", "", "BH?"),
+    ("TW", "SSLB", "", "BH?"),
+    ("TW", "YULB", "", "BH?"),
+    ("TW", "TPUB", "", "BH?"),
+    ("TW", "TWGB", "", "BH?"),
+    ("TW", "KMNB", "", "BH?"),
+];
+
+/// Which stations a window is replayed through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Net {
+    /// [`STATIONS`]: Taiwan and the southern Ryukyus.
+    Taiwan,
+    /// [`JAPAN_STATIONS`].
+    Japan,
+}
+
+impl Net {
+    fn stations(self) -> &'static [(&'static str, &'static str, &'static str, &'static str)] {
+        match self {
+            Net::Taiwan => STATIONS,
+            Net::Japan => JAPAN_STATIONS,
+        }
+    }
+
+    fn cache_name(self) -> &'static str {
+        match self {
+            Net::Taiwan => "stations.xml",
+            Net::Japan => "stations_japan.xml",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     /// A catalogued earthquake: its hypocentre, magnitude.
     Event(Hypocenter, f64),
+    /// A catalogued earthquake outside the stations' box.
+    Outer(Hypocenter, f64),
     /// No catalogued earthquake near Taiwan: scored over `[t0, t1]`.
     Quiet,
 }
@@ -113,6 +178,7 @@ enum Kind {
 #[derive(Clone, Copy, Debug)]
 struct Window {
     id: &'static str,
+    net: Net,
     /// Where the catalogue entry comes from.
     source: &'static str,
     kind: Kind,
@@ -138,14 +204,32 @@ fn windows() -> Vec<Window> {
         };
         Window {
             id,
+            net: Net::Taiwan,
             source,
             kind: Kind::Event(hypo, mag),
             data: (t - 900.0, t + 420.0),
             scored: (t - 60.0, t + 240.0),
         }
     };
+    let outer = |id, source, net, t: Epoch, lat, lon, depth_km, mag| Window {
+        id,
+        net,
+        source,
+        kind: Kind::Outer(
+            Hypocenter {
+                time: t,
+                lat,
+                lon,
+                depth_km,
+            },
+            mag,
+        ),
+        data: (t - 900.0, t + 600.0),
+        scored: (t - 60.0, t + 420.0),
+    };
     let quiet = |id, t0: Epoch| Window {
         id,
+        net: Net::Taiwan,
         source: "quiet",
         kind: Kind::Quiet,
         data: (t0 - 600.0, t0 + 3600.0),
@@ -254,6 +338,128 @@ fn windows() -> Vec<Window> {
         quiet("quiet20261210n", ymdhms(2026, 12, 10, 18, 0, 0.0)),
         quiet("quiet20261211d", ymdhms(2026, 12, 11, 7, 0, 0.0)),
         quiet("quiet20261212d", ymdhms(2026, 12, 12, 4, 0, 0.0)),
+        // Out of the network (USGS ComCat, retrieved 2026-12-20): M ≥ 4.5
+        // at 200–800 km from the nearest station with data.
+        outer(
+            "us6000u4m9",
+            "USGS mb4.7",
+            Net::Taiwan,
+            ymdhms(2026, 10, 24, 11, 48, 9.0),
+            19.901,
+            121.993,
+            10.0,
+            4.7,
+        ),
+        outer(
+            "us7000tuv5",
+            "USGS mb4.9",
+            Net::Taiwan,
+            ymdhms(2026, 11, 2, 8, 42, 45.0),
+            19.702,
+            121.340,
+            35.0,
+            4.9,
+        ),
+        outer(
+            "us7000tuqy",
+            "USGS mb4.6",
+            Net::Taiwan,
+            ymdhms(2026, 11, 1, 18, 42, 56.0),
+            19.778,
+            121.330,
+            35.0,
+            4.6,
+        ),
+        outer(
+            "us6000u1zc",
+            "USGS Mww5.0",
+            Net::Taiwan,
+            ymdhms(2026, 10, 13, 6, 1, 23.0),
+            19.318,
+            120.964,
+            29.0,
+            5.0,
+        ),
+        outer(
+            "us7000tth4",
+            "USGS Mww4.7",
+            Net::Taiwan,
+            ymdhms(2026, 10, 27, 16, 7, 53.0),
+            18.250,
+            119.827,
+            10.0,
+            4.7,
+        ),
+        outer(
+            "us6000tyf0",
+            "USGS mb4.7",
+            Net::Taiwan,
+            ymdhms(2026, 9, 29, 20, 45, 50.0),
+            17.523,
+            122.447,
+            10.0,
+            4.7,
+        ),
+        outer(
+            "us7000tipl",
+            "USGS Mww5.1",
+            Net::Taiwan,
+            ymdhms(2026, 9, 20, 7, 28, 22.0),
+            28.444,
+            129.327,
+            69.0,
+            5.1,
+        ),
+        outer(
+            "us7000tj4y",
+            "USGS Mww5.0",
+            Net::Taiwan,
+            ymdhms(2026, 9, 22, 10, 46, 21.0),
+            28.990,
+            128.908,
+            10.0,
+            5.0,
+        ),
+        outer(
+            "us6000ufzl",
+            "USGS mb4.6",
+            Net::Taiwan,
+            ymdhms(2026, 12, 5, 20, 28, 38.0),
+            29.313,
+            129.992,
+            74.0,
+            4.6,
+        ),
+        outer(
+            "us7000th1q",
+            "USGS Mww5.1",
+            Net::Taiwan,
+            ymdhms(2026, 9, 12, 20, 32, 57.0),
+            29.337,
+            130.384,
+            35.0,
+            5.1,
+        ),
+        outer(
+            "us7000tz1n",
+            "USGS Mww5.3",
+            Net::Taiwan,
+            ymdhms(2026, 11, 18, 17, 22, 23.0),
+            32.302,
+            130.460,
+            10.0,
+            5.3,
+        ),
+        outer(
+            "us7000u727",
+            "USGS Mww7.1",
+            Net::Japan,
+            ymdhms(2026, 12, 18, 12, 54, 45.853),
+            44.0264,
+            147.6085,
+            79.7,
+            7.1,
+        ),
     ]
 }
 
@@ -328,8 +534,8 @@ fn variants() -> Vec<Variant> {
 
 // ------------------------------------------------------------- data
 
-fn station_codes() -> String {
-    let mut s: Vec<&str> = STATIONS.iter().map(|s| s.1).collect();
+fn station_codes(net: Net) -> String {
+    let mut s: Vec<&str> = net.stations().iter().map(|s| s.1).collect();
     s.sort();
     s.dedup();
     s.join(",")
@@ -342,7 +548,9 @@ fn records_of(dir: &Path, w: &Window) -> Vec<u8> {
         return bytes;
     }
     let client = FdsnClient::new(FDSN);
-    let reqs: Vec<DataRequest> = STATIONS
+    let reqs: Vec<DataRequest> = w
+        .net
+        .stations()
         .iter()
         .map(|(n, s, l, c)| {
             DataRequest::new(
@@ -361,17 +569,17 @@ fn records_of(dir: &Path, w: &Window) -> Vec<u8> {
 }
 
 /// The stations with their responses, fetched once into `dir`.
-fn stations_of(dir: &Path) -> Vec<Station> {
-    let path = dir.join("stations.xml");
+fn stations_of(dir: &Path, net: Net) -> Vec<Station> {
+    let path = dir.join(net.cache_name());
     let xml = match std::fs::read_to_string(&path) {
         Ok(xml) => xml,
         Err(_) => {
             let client = FdsnClient::new(FDSN);
             let q = StationQuery {
                 network: Some("TW,IU,JP,PS".into()),
-                station: Some(station_codes()),
+                station: Some(station_codes(net)),
                 channel: Some("BH?,SH?".into()),
-                start: Some(ymdhms(2026, 10, 1, 0, 0, 0.0)),
+                start: Some(ymdhms(2026, 9, 1, 0, 0, 0.0)),
                 end: Some(ymdhms(2026, 12, 19, 0, 0, 0.0)),
                 ..StationQuery::default()
             };
@@ -383,7 +591,8 @@ fn stations_of(dir: &Path) -> Vec<Station> {
             xml
         }
     };
-    let wanted: HashSet<(String, String)> = STATIONS
+    let wanted: HashSet<(String, String)> = net
+        .stations()
         .iter()
         .map(|(n, s, _, _)| (n.to_string(), s.to_string()))
         .collect();
@@ -728,6 +937,37 @@ fn run_live(
             run.step_s += t0.elapsed().as_secs_f64();
             run.cycles += 1;
             run.triggered_cycles += usize::from(triggered);
+            if std::env::var("QN_LIVEPICK_JUDGED").is_ok_and(|v| v == "1" || v == "2") {
+                let mut shown = HashSet::new();
+                for j in report
+                    .judged
+                    .iter()
+                    .filter(|j| j.outer.is_some() || j.accepted)
+                {
+                    let line = j.summary();
+                    if shown.insert(line.clone()) {
+                        eprintln!("  [live judged {} @{}] {line}", w.id, fmt_t(now));
+                        print_arrivals(&j.origin);
+                    }
+                }
+                for r in &report.teleseismic_rejected {
+                    eprintln!("  [live tele-rejected {} @{}] {r:?}", w.id, fmt_t(now));
+                }
+                for d in report.new_teleseisms.iter() {
+                    if let Some(t) = report.teleseisms.iter().find(|t| t.id == *d) {
+                        eprintln!(
+                            "  [live teleseism {} @{}] {} {:.2}N {:.2}E {:.0} km, {} stations",
+                            w.id,
+                            fmt_t(now),
+                            fmt_t(t.origin_time),
+                            t.lat,
+                            t.lon,
+                            t.depth_km,
+                            t.stations.len()
+                        );
+                    }
+                }
+            }
             for p in monitor.pool().picks() {
                 pool.insert(key_of(p), p.clone());
                 run.first_seen.entry(key_of(p)).or_insert(now);
@@ -793,6 +1033,21 @@ fn tune_locate(locate: &mut AutoLocateConfig) {
     }
     if let Some(v) = env("QN_LIVEPICK_TOLFRAC") {
         locate.rescan.frac = v;
+    }
+    // The out-of-network evidence: P sites (candidate and event alike),
+    // the residual RMS bound and the likelihood margin.
+    if let Some(v) = env("QN_LIVEPICK_OUTER_MINP") {
+        let n = v as usize;
+        locate.outer.min_p = n;
+        locate.outer.min_sta = n;
+        locate.outer.min_picks = n;
+        locate.outer_judge.min_p = n;
+    }
+    if let Some(v) = env("QN_LIVEPICK_OUTER_RMS") {
+        locate.outer_judge.max_rms_s = v;
+    }
+    if let Some(v) = env("QN_LIVEPICK_OUTER_MARGIN") {
+        locate.outer_judge.llr_margin = v;
     }
 }
 
@@ -1461,6 +1716,242 @@ fn summary(label: &str, t: &Tally) {
     );
 }
 
+/// With `QN_LIVEPICK_JUDGED`, the desk's candidates as `integrate` logs
+/// them (`qn_engine::auto`, debug) go to stderr.
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.target().starts_with("qn_engine::auto") || m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("  [log {}] {}", r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+static STDERR_LOG: StderrLog = StderrLog;
+
+/// With `QN_LIVEPICK_JUDGED=2`, `origin`'s arrivals: station, phase,
+/// distance, residual, weight, used.
+fn print_arrivals(origin: &qn_core::Origin) {
+    if std::env::var("QN_LIVEPICK_JUDGED").as_deref() != Ok("2") {
+        return;
+    }
+    for a in &origin.arrivals {
+        eprintln!(
+            "      {:<10} {:?} {:6.0} km r {:+6.2} s w {:.2}{}",
+            a.nslc.station_id().to_string(),
+            a.phase,
+            a.distance_km,
+            a.residual,
+            a.weight,
+            if a.used { "" } else { " (unused)" }
+        );
+    }
+}
+
+/// Out-of-network events: declared, their P and their locations.
+#[derive(Default)]
+struct OuterTally {
+    events: usize,
+    declared: usize,
+    loc_err_km: Vec<f64>,
+    other_events: usize,
+}
+
+impl OuterTally {
+    fn summary(&self, label: &str) {
+        if self.events == 0 {
+            return;
+        }
+        eprintln!(
+            "SUMMARY outer {label}: declared {}/{}, loc err median {:.0} km (max {:.0}), other events {}",
+            self.declared,
+            self.events,
+            median(&self.loc_err_km),
+            self.loc_err_km.iter().copied().fold(f64::NAN, f64::max),
+            self.other_events
+        );
+    }
+}
+
+/// One out-of-network window: the P picked near the global table's P from
+/// the catalogue hypocentre (±10 s), and the event declared for it (if
+/// any), with its P, S and location error; every other event declared in
+/// the window.
+#[allow(clippy::too_many_arguments)]
+fn score_outer(
+    label: &str,
+    w: &Window,
+    h: &Hypocenter,
+    mag: f64,
+    picks: &[Pick],
+    events: &[qn_core::Event],
+    index: &StationIndex,
+    model: &ResolvedModel,
+    tally: &mut OuterTally,
+) {
+    tally.events += 1;
+    let src = Source {
+        lat: h.lat,
+        lon: h.lon,
+        depth_km: h.depth_km,
+    };
+    let mut near_p = 0;
+    let mut nearest = f64::INFINITY;
+    let mut sta: Vec<StationId> = picks.iter().map(|p| p.nslc.station_id()).collect();
+    sta.sort();
+    sta.dedup();
+    for st in index.stations() {
+        let d = geo::distance_km(h.lat, h.lon, st.lat, st.lon);
+        if sta.contains(&st.id) {
+            nearest = nearest.min(d);
+        }
+        let tp = model.far.as_ref().and_then(|f| {
+            f.global
+                .travel_time(Phase::P, &src, &receiver_of(st))
+                .map(|t| h.time + t.time)
+        });
+        if let Some(tp) = tp
+            && picks.iter().any(|p| {
+                p.phase == Phase::P && p.nslc.station_id() == st.id && (p.time - tp).abs() <= 10.0
+            })
+        {
+            near_p += 1;
+        }
+    }
+    // The earthquake's event: the one whose P are this earthquake's P (at
+    // least three, and at least half of its P, within 10 s of AK135), the
+    // most of them, wherever it was located.
+    let own_p = |e: &qn_core::Event| {
+        let mut own = 0;
+        let mut all = 0;
+        for p in e.picks.iter().filter(|p| p.phase == Phase::P) {
+            all += 1;
+            let tp = index.get(&p.nslc.station_id()).and_then(|st| {
+                model.far.as_ref().and_then(|f| {
+                    f.global
+                        .travel_time(Phase::P, &src, &receiver_of(st))
+                        .map(|t| h.time + t.time)
+                })
+            });
+            if tp.is_some_and(|tp| (p.time - tp).abs() <= 10.0) {
+                own += 1;
+            }
+        }
+        (own, all)
+    };
+    let found = events
+        .iter()
+        .filter_map(|e| e.origin.as_ref().map(|o| (e, o)))
+        .filter(|(e, _)| {
+            let (own, all) = own_p(e);
+            own >= 3 && 2 * own >= all
+        })
+        .max_by_key(|(e, _)| own_p(e).0);
+    let head = format!(
+        "OUTER {label} {} {} M{mag:.1} {:.2}N {:.2}E {:.0} km, nearest picked station {:.0} km, {near_p} P within 10 s of AK135",
+        w.id, w.source, h.lat, h.lon, h.depth_km, nearest
+    );
+    match found {
+        Some((e, o)) => {
+            tally.declared += 1;
+            let err = geo::distance_km(o.hypo.lat, o.hypo.lon, h.lat, h.lon);
+            tally.loc_err_km.push(err);
+            let np = e.picks.iter().filter(|p| p.phase == Phase::P).count();
+            let ns = e.picks.len() - np;
+            eprintln!(
+                "{head}: DECLARED {} P {ns} S, {:.3}N {:.3}E {:.0} km{} dt {:+.1} s, error {err:.0} km, GAP {:.0}°, RMS {:.2} s, model {}, LLR {:.1}",
+                np,
+                o.hypo.lat,
+                o.hypo.lon,
+                o.hypo.depth_km,
+                if o.depth_fixed { " (fixed)" } else { "" },
+                o.hypo.time - h.time,
+                o.gap_deg,
+                o.rms,
+                o.velocity_model,
+                e_llr(Some(e)),
+            );
+        }
+        None => eprintln!("{head}: missed"),
+    }
+    for e in events {
+        let Some(o) = e.origin.as_ref() else { continue };
+        if found.is_some_and(|(f, _)| std::ptr::eq(f, e)) {
+            truth_fit(h, e, index, model);
+            continue;
+        }
+        tally.other_events += 1;
+        eprintln!(
+            "  [{label}] {} other event {} {:.3}N {:.3}E {:.0} km, {} picks, LLR {:.1}, model {}",
+            w.id,
+            fmt_t(o.hypo.time),
+            o.hypo.lat,
+            o.hypo.lon,
+            o.hypo.depth_km,
+            e.picks.len(),
+            e_llr(Some(e)),
+            o.velocity_model
+        );
+        truth_fit(h, e, index, model);
+    }
+}
+
+/// With `QN_LIVEPICK_JUDGED=2`: an event's P picks against the catalogue
+/// hypocentre, AK135 and the regional model, each residual and the RMS
+/// with the mean (an origin-time shift) removed.
+fn truth_fit(h: &Hypocenter, e: &qn_core::Event, index: &StationIndex, model: &ResolvedModel) {
+    if std::env::var("QN_LIVEPICK_JUDGED").as_deref() != Ok("2") {
+        return;
+    }
+    let Some(far) = model.far.as_ref() else {
+        return;
+    };
+    let src = Source {
+        lat: h.lat,
+        lon: h.lon,
+        depth_km: h.depth_km,
+    };
+    let mut rows = Vec::new();
+    for p in e.picks.iter().filter(|p| p.phase == Phase::P) {
+        let Some(st) = index.get(&p.nslc.station_id()) else {
+            continue;
+        };
+        let r = receiver_of(st);
+        let d = geo::distance_km(h.lat, h.lon, st.lat, st.lon);
+        let g = far
+            .global
+            .travel_time(Phase::P, &src, &r)
+            .map(|t| p.time - h.time - t.time);
+        let l = model
+            .model
+            .travel_time(Phase::P, &src, &r)
+            .map(|t| p.time - h.time - t.time);
+        rows.push((p.nslc.station_id().to_string(), d, g, l));
+    }
+    let rms = |v: Vec<f64>| {
+        if v.is_empty() {
+            return f64::NAN;
+        }
+        let m = v.iter().sum::<f64>() / v.len() as f64;
+        (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / v.len() as f64).sqrt()
+    };
+    let g_rms = rms(rows.iter().filter_map(|r| r.2).collect());
+    let l_rms = rms(rows.iter().filter_map(|r| r.3).collect());
+    eprintln!("      truth fit: AK135 RMS {g_rms:.2} s, regional RMS {l_rms:.2} s (mean removed)");
+    for (code, d, g, l) in rows {
+        eprintln!(
+            "        {code:<10} {d:6.0} km  AK135 {}  regional {}",
+            g.map_or("   -   ".into(), |x| format!("{x:+7.2}")),
+            l.map_or("   -   ".into(), |x| format!("{x:+7.2}")),
+        );
+    }
+}
+
 fn velocity_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
 }
@@ -1487,20 +1978,37 @@ fn live_and_desk_recall_on_real_data() {
     let verbose = std::env::var("QN_LIVEPICK_VERBOSE").as_deref() == Ok("1");
     let far_on = std::env::var("QN_LIVEPICK_FAR").as_deref() != Ok("0");
     let explain = std::env::var("QN_LIVEPICK_EXPLAIN").as_deref() == Ok("1");
-    let stations = stations_of(&dir);
-    eprintln!("{} stations with metadata", stations.len());
-    let index = StationIndex::new(stations.clone());
+    let outer_on = std::env::var("QN_LIVEPICK_OUTER").as_deref() != Ok("0");
+    if std::env::var("QN_LIVEPICK_JUDGED").is_ok() && log::set_logger(&STDERR_LOG).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
     let registry = ModelRegistry::new(velocity_dir());
     let model = registry
         .resolve(&ModelChoice::new(BundledModel::with_role(Role::Default)))
-        .expect("Taiwan 1-D");
+        .expect("Taiwan 1-D")
+        .with_far(outer_on.then(|| registry.far_models().expect("far models")));
+    // Out-of-network windows are scored with the global table either way.
+    let scored = model
+        .clone()
+        .with_far(Some(registry.far_models().expect("far models")));
+    eprintln!("out-of-network association: {outer_on}");
     let wins: Vec<Window> = windows()
         .into_iter()
         .filter(|w| only.as_ref().is_none_or(|o| o.iter().any(|x| x == w.id)))
         .collect();
+    let mut nets: HashMap<Net, (Vec<Station>, StationIndex)> = HashMap::new();
+    for w in &wins {
+        nets.entry(w.net).or_insert_with(|| {
+            let stations = stations_of(&dir, w.net);
+            eprintln!("{:?}: {} stations with metadata", w.net, stations.len());
+            let index = StationIndex::new(stations.clone());
+            (stations, index)
+        });
+    }
     let vertical = std::env::var("QN_LIVEPICK_VERTICAL").unwrap_or_default();
     let mut data = Vec::new();
     for w in &wins {
+        let (_, index) = &nets[&w.net];
         let raw = records_of(&dir, w);
         let mut traces = merged(&raw);
         let mut pk = packets(&raw, latency, impair);
@@ -1530,8 +2038,8 @@ fn live_and_desk_recall_on_real_data() {
             });
         }
         let arr = match w.kind {
-            Kind::Event(h, _) => arrivals(&h, &index, &traces, &model),
-            Kind::Quiet => Vec::new(),
+            Kind::Event(h, _) => arrivals(&h, index, &traces, &model),
+            Kind::Outer(..) | Kind::Quiet => Vec::new(),
         };
         let mut sta: Vec<StationId> = traces.iter().map(|t| t.nslc.station_id()).collect();
         sta.sort();
@@ -1556,10 +2064,12 @@ fn live_and_desk_recall_on_real_data() {
             v.min_prob
         );
         let (mut live_tally, mut desk_tally) = (Tally::default(), Tally::default());
+        let (mut live_outer, mut desk_outer) = (OuterTally::default(), OuterTally::default());
         let mut far = (0, 0, 0);
         for (w, _raw, traces, pk, arr, n_sta) in &data {
+            let (stations, index) = &nets[&w.net];
             if live_on {
-                let run = run_live(w, pk, &stations, &model, &v);
+                let run = run_live(w, pk, stations, &model, &v);
                 if run.qc_excluded > 0 {
                     eprintln!(
                         "  [live] {}: {} instrument-cycles QC excluded",
@@ -1612,11 +2122,30 @@ fn live_and_desk_recall_on_real_data() {
                                 &with_times,
                                 Some(&run.first_seen),
                                 traces,
-                                &index,
+                                index,
                                 &model,
                                 &locate,
                             );
                         }
+                    }
+                    Kind::Outer(h, mag) => {
+                        let events: Vec<qn_core::Event> = run
+                            .events
+                            .iter()
+                            .filter(|e| e.status != EventStatus::Withdrawn)
+                            .map(|e| e.event.clone())
+                            .collect();
+                        score_outer(
+                            "live",
+                            w,
+                            &h,
+                            mag,
+                            &run.picks,
+                            &events,
+                            index,
+                            &scored,
+                            &mut live_outer,
+                        );
                     }
                     Kind::Quiet => {
                         let events: Vec<(qn_core::Event, &'static str)> = run
@@ -1634,7 +2163,7 @@ fn live_and_desk_recall_on_real_data() {
                             })
                             .collect();
                         let verify = Verify {
-                            index: &index,
+                            index,
                             traces,
                             model: &model,
                         };
@@ -1650,13 +2179,13 @@ fn live_and_desk_recall_on_real_data() {
                     }
                 }
             }
-            if far_on && matches!(w.kind, Kind::Event(..)) {
+            if far_on && w.net == Net::Taiwan && matches!(w.kind, Kind::Event(..)) {
                 let (c, h, x) = run_far(traces, arr, &v);
                 far = (far.0 + c, far.1 + h, far.2 + x);
             }
             if desk_on {
                 let t0 = std::time::Instant::now();
-                let desk = run_desk(w, traces, &stations, &model, &v);
+                let desk = run_desk(w, traces, stations, &model, &v);
                 desk_tally.step_s += t0.elapsed().as_secs_f64();
                 desk_tally.cycles += 1;
                 if !desk.qc_excluded.is_empty() {
@@ -1694,17 +2223,30 @@ fn live_and_desk_recall_on_real_data() {
                                 &with_times,
                                 None,
                                 traces,
-                                &index,
+                                index,
                                 &model,
                                 &locate,
                             );
                         }
                     }
+                    Kind::Outer(h, mag) => {
+                        score_outer(
+                            "desk",
+                            w,
+                            &h,
+                            mag,
+                            &desk.picks,
+                            &desk.events,
+                            index,
+                            &scored,
+                            &mut desk_outer,
+                        );
+                    }
                     Kind::Quiet => {
                         let events: Vec<(qn_core::Event, &'static str)> =
                             desk.events.iter().map(|e| (e.clone(), "created")).collect();
                         let verify = Verify {
-                            index: &index,
+                            index,
                             traces,
                             model: &model,
                         };
@@ -1723,9 +2265,11 @@ fn live_and_desk_recall_on_real_data() {
         }
         if live_on {
             summary(&format!("live {}", v.name), &live_tally);
+            live_outer.summary(&format!("live {}", v.name));
         }
         if desk_on {
             summary(&format!("desk {}", v.name), &desk_tally);
+            desk_outer.summary(&format!("desk {}", v.name));
         }
         if far_on {
             eprintln!(

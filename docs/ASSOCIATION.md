@@ -542,6 +542,100 @@ duplicate equations dropped, workbench grid to stations within 300 km):
   stations lie 60–100 km away with nothing silent within 150 km, so the dedup alone
   would not have removed it; the grid does.
 
+## Out-of-network earthquakes (2026-12-20)
+
+The box grid (the station extent plus 1°, or the Taiwan box) cannot hold an earthquake
+the network sees from one side. On the 2026-12-18 Hokkaido M7.1 (us7000u727, 401 km
+from the nearest public Japanese station) PhaseNet picked P at 7–8 stations and the
+associator declared nothing: seeds only reach nodes within 40 s of P, and the tables
+stop at 900 km. Worse, a far earthquake's P were often fitted at the box's edge with a
+late origin time (a ghost 230–680 km off, origin +26…+79 s).
+
+**Grid.** `AssocGrid::add_outer` (`OuterConfig`) adds columns outside the box out to
+1100 km (10°) from the nearest station. The spacing is 0.2°, ×1.5 wherever that stays
+under 5 % of the distance (0.2° to 667 km, 0.3° to 1000 km, 0.45° beyond), so a node is
+never more than about 4 s of P from the source, inside the P window. Depths 10, 35, 70,
+120, 200, 300 km. Times: the regional 1-D model (2 km × 1 km table) to 1000 km
+(`REGIONAL_TT_MAX_KM`, the split the locator uses), AK135 beyond, none past 2500 km.
+Seeds reach nodes within 150 s of P (P at 1100 km is about 140 s); picks count up to
+330 s after the seed. Windows 2 s (P) and 3 s (S) plus 4 % of the travel time: P
+residuals against AK135 at the catalogue hypocentres were −2.5…+2.6 s at 320–1040 km,
+against the regional model up to −4.3 s (mostly a constant shift that the origin time
+takes). The outer grid is searched after the box, over the picks the box's events left.
+The GDMS network (685 stations) gives 65,600 outer nodes beside 41,000 in the box.
+
+**Judge.** An outer candidate is located the way the desk locates an earthquake beyond
+its stations (`locate_beyond`: the chosen model where its validity holds, other
+regions' models, AK135; the regional model within 1000 km, AK135 beyond; the depth held
+at 33 km when the nearest station is over 100 km away; a grid-search start the first
+time, the two rescans refine from the solution). Its picks are chosen and scored in the
+kept model with stations out to 2500 km, over the outer grid's prior (its area, 300 km
+of depth). It is an event only when, besides τ and the floors, `OuterJudge` holds:
+
+| gate | value | data |
+|---|---|---|
+| P sites in the event | ≥ 6 | every replay event with ≥ 6 P picked was declared; 5 P gained nothing (below) |
+| residual RMS | ≤ 2.0 s | the catalogue hypocentres fit the events' P with 0.55–1.52 s; declared events 0.21–1.26 s |
+| apparent velocity (plane fit of the first P against the model's at the same stations) | ratio within 1/1.25…1.25 | accepted real events 0.88–1.10; noise and plane waves 0.41, 0.52, 2.2, 35 |
+| likelihood | τ + 3 = 10 | declared real events LLR 13.0–31.3 |
+| epicentre | outside the box, within 1100 km of a station | candidates the locator moves back into the box are the box's |
+
+When the box accepts a candidate, the outer grid's candidate from the same seed is
+judged as well, and takes its place when it holds at least half of its picks and its
+posterior odds are higher: `LLR_far − LLR_box + ln(V_far / V_box)`. Each LLR's Occam
+factor divides by its own prior volume; with earthquakes as likely per unit volume
+outside the box as in it, the prior odds are the ratio of the volumes and cancel that.
+Without it the Ryukyu M5.1 (us7000tipl) stayed a ghost on the desk (LLR 31.9 against
+the right solution's 31.3). An outer pick set already judged is not judged again until
+an event is accepted. Edge widening on the desk (`associate_widening`) ignores outer
+events. The teleseismic sentinel keeps an event within 600 km of a detection
+(`TeleConfig::same_source_km`): it is that earthquake, located from the same P.
+
+**Replay**, the 12 out-of-network windows (USGS, M ≥ 4.5, 320–720 km from the nearest
+picked station; Taiwan network, Hokkaido on the Japanese one). "P" counts the P picked
+within 10 s of AK135; an event is the earthquake's when at least half (and 3) of its P
+are; error is the epicentre's from USGS, dt the origin time's.
+
+| event | M | nearest | P live / desk | before, live | before, desk | after, live | after, desk |
+|---|---|---|---|---|---|---|---|
+| us6000u4m9 Luzon Strait | 4.7 | 338 km | 7 / 7 | ghost 281 km, +35 s | ghost 281 km, +35 s | 585 km, −69 s | 593 km, −69 s |
+| us7000tuv5 | 4.9 | 456 | 1 / 1 | – | – | – | – |
+| us7000tuqy | 4.6 | 339 | 5 / 5 | – | ghost 319 km | – | ghost 319 km |
+| us6000u1zc | 5.0 | 389 | 7 / 6 | ghost 237 km, +26 s | 141 km, +14 s | **41 km**, +0.3 s | 141 km, +14 s |
+| us7000tth4 | 4.7 | 568 | 2 / 2 | – | – | – | – |
+| us6000tyf0 Luzon | 4.7 | 606 | 7 / 7 | ghost 462 km, +55 s | ghost 419 km, +50 s | **13 km**, +2.6 s | 472 km, −53 s |
+| us7000tipl Ryukyu | 5.1 | 347 | 10 / 10 | ghost 676 km, +79 s | ghost 458 km, +50 s | **28 km**, +0.2 s | **39 km**, +1.1 s |
+| us7000tj4y | 5.0 | 420 | 3 / 5 | – | – | – | – |
+| us6000ufzl | 4.6 | 323 | 3 / 3 | – | – | – | – |
+| us7000th1q | 5.1 | 715 | 4 / 5 | – | ghost 657 km | – | ghost 657 km |
+| us7000tz1n | 5.3 | 644 | 3 / 3 | – | – | – | – |
+| us7000u727 Hokkaido | 7.1 | 401 | 11 / 12 | – | – | **83 km**, −7.9 s | **77 km**, −7.1 s |
+
+Every window with at least 6 P picked now makes one event (5/5 live, 5/5 desk); the
+rest are PhaseNet's recall at that range, and the two 5-P desk ghosts are the box's as
+before. Hokkaido: one event live (7 P 1 S, 43.76N 148.58E, AK135) and on the desk (8 P
+2 S, 43.77N 148.50E). Live locations 13, 28, 41, 83, 585 km off; desk 39, 77, 141, 472,
+593 km. P from one side fix the direction and leave the distance loose: on u4m9 the
+catalogue hypocentre fits the 7 P no better (RMS 1.19 s) than the solution 590 km
+farther out (1.26 s), and on the desk a late S at TW.YHNB drew tyf0 out by 470 km
+(live took ISG's S and was 13 km off). Such events are declared with a large GAP
+(249–345°) rather than located well.
+
+With 5 P sites (`QN_LIVEPICK_OUTER_MINP=5`) no window gained an event, th1q's desk
+ghost became an outer event 803 km off, and the quiet hours did not change: 6 stays.
+
+The 11 in-network events and the 3 quiet hours give, live and desk, the same lines with
+the outer search as without it (same events, picks, locations, LLRs; the same 2 quiet
+events). CPU (release, `monitor.step` with PhaseNet; two runs each): in-network and
+quiet windows 7.0 → 8.2 ms per live cycle and 271 → 293 ms per desk window (within the
+runs' spread), out-of-network windows 6.4 → 8.1 ms and 199 → 214 ms. The outer grid's
+build (once per station list live, per auto-pick on the desk) and the association
+alone on GDMS-sized networks (synthetic, 1.8 noise picks per station-hour, no data
+evidence): 60 stations 0.08 s and +12 ms (18 → 30 ms), 150 stations 0.18 s and +2.3 ms (5 → 7 ms),
+300 stations 0.34 s and +38 ms (73 → 111 ms), 685 stations 0.76 s and +237 ms (339 →
+577 ms); the search itself is +50 ms of that at 685 stations, the rest locating the
+outer candidates noise makes.
+
 ## Output
 
 Every event carries `detection`: its LLR, the magnitude estimate `M` and the top 5

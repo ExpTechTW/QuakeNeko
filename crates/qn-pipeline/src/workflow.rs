@@ -23,16 +23,33 @@
 //! between its P and S windows at each station (a P labelled S, triggers in
 //! its coda, far arrivals left unused), so they cannot seed a ghost copy of
 //! it.
+//!
+//! With the models for earthquakes beyond the stations
+//! ([`ResolvedModel::far`]) the grid also searches outside its box
+//! ([`crate::assoc::OuterConfig`]), over the picks the box's events left.
+//! Such a candidate is located the way the review desk locates
+//! ([`crate::locate::locate_beyond`]: the chosen model where it holds,
+//! other regions' models, the global table, the regional model within
+//! 1000 km and the global table beyond, each with an unresolvable depth
+//! held, from a grid-search start the first time), its picks chosen and
+//! scored in the kept model, over the outer grid's prior; and it must pass
+//! [`OuterJudge`]'s stricter gates. When the box accepts a candidate, the
+//! outer grid's candidate from the same seed is judged too and takes its
+//! place when its posterior odds are higher (a far earthquake fitted at
+//! the box's edge with a late origin time). `docs/ASSOCIATION.md`,
+//! "Out-of-network earthquakes".
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{Detection, Epoch, Event, Hypocenter, Origin, Phase, Pick, SilentStation, StationId};
 use qn_locate::LocateConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::assoc::{AssocConfig, AssocGrid, AssocPick, AssocStation, assoc_picks, assoc_stations};
+use crate::assoc::{
+    AssocConfig, AssocGrid, AssocPick, AssocStation, OuterConfig, assoc_picks, assoc_stations,
+};
 use crate::error::Result;
 #[cfg(doc)]
 use crate::likelihood::choose_pick;
@@ -40,8 +57,11 @@ use crate::likelihood::{
     Candidate, EvidenceSource, LikelihoodConfig, ModelTravelTimes, PickTerms, Prior, Score,
     TravelTimes, event_magnitude, laplace_information, score,
 };
-use crate::locate::{RescanConfig, observations};
-use crate::models::ResolvedModel;
+use crate::locate::{
+    DeskModels, Kept, RescanConfig, locate_beyond, observations, picked_positions,
+};
+use crate::magnitude::MagnitudeTravelTimes;
+use crate::models::{FarModels, ResolvedModel};
 use crate::stations::{StationIndex, receiver_of};
 
 /// The one hard limit left beside the likelihood: a diverged solution.
@@ -98,6 +118,43 @@ pub struct AutoLocateConfig {
     /// The likelihood: τ, pfail, σ, the structural floor (its tolerances
     /// are the rescan's, [`LikelihoodConfig::with_rescan`]).
     pub likelihood: LikelihoodConfig,
+    /// The out-of-network grid (searched when the model has
+    /// [`ResolvedModel::far`]).
+    pub outer: OuterConfig,
+    /// The out-of-network candidates' gates.
+    pub outer_judge: OuterJudge,
+}
+
+/// What an out-of-network candidate must also show, beyond the likelihood
+/// and the box's gates: its stations lie to one side, at distances where
+/// the models are poorer and a chance alignment of noise picks is fitted
+/// by a far, loosely constrained source, so the evidence asked is stronger
+/// (`docs/ASSOCIATION.md`, "Out-of-network earthquakes", for the values).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OuterJudge {
+    /// P sites the event holds at its last location, at least. Default 6.
+    pub min_p: usize,
+    /// The last location's RMS, at most, s. Default 2.
+    pub max_rms_s: f64,
+    /// A plane wave fitted to the first P must travel at the speed the
+    /// kept model predicts for the location within this factor (its
+    /// apparent velocity over the model's at the same stations). Default
+    /// 1.25.
+    pub vapp_factor: f64,
+    /// The LLR must reach τ plus this. Default 3.
+    pub llr_margin: f64,
+}
+
+impl Default for OuterJudge {
+    fn default() -> Self {
+        Self {
+            min_p: 6,
+            max_rms_s: 2.0,
+            vapp_factor: 1.25,
+            llr_margin: 3.0,
+        }
+    }
 }
 
 /// How much the association's pick windows (`tolφ = tol + frac·tt`, the
@@ -141,6 +198,8 @@ impl Default for AutoLocateConfig {
             },
             gate: QualityGate::default(),
             likelihood,
+            outer: OuterConfig::default(),
+            outer_judge: OuterJudge::default(),
         }
     }
 }
@@ -150,6 +209,25 @@ impl AutoLocateConfig {
     pub fn likelihood_config(&self) -> LikelihoodConfig {
         self.likelihood.clone().with_rescan(&self.rescan)
     }
+}
+
+/// The association grid for `stations` (the associator's list): `cfg`'s
+/// box in `model`, and, when `model` has [`ResolvedModel::far`], the
+/// out-of-network grid ([`AssocGrid::add_outer`]; one that cannot be built
+/// is logged and left out). The monitor and the review desk build theirs
+/// here.
+pub fn association_grid(
+    stations: &[AssocStation],
+    model: &ResolvedModel,
+    cfg: &AutoLocateConfig,
+) -> Result<AssocGrid> {
+    let mut grid = AssocGrid::new(&model.layered, stations, &cfg.assoc, model.tables.as_ref())?;
+    if let Some(far) = model.far.as_ref().filter(|_| cfg.outer.enabled)
+        && let Err(err) = grid.add_outer(stations, &model.layered, far.global.as_ref(), &cfg.outer)
+    {
+        log::warn!("no out-of-network association: {err}");
+    }
+    Ok(grid)
 }
 
 /// gdms-eq's event id: the origin time as `YYYYMMDDhhmmss.cc` (UTC).
@@ -291,8 +369,32 @@ pub struct Judgement {
     pub inside: bool,
     /// The rescans kept the structural floor's phase count.
     pub rescans: bool,
-    /// An event: `score.accepted`, `gate`, `inside` and `rescans`.
+    /// An event: `score.accepted`, `gate`, `inside` and `rescans` (and, out
+    /// of the network, [`OuterCheck::passes`]).
     pub accepted: bool,
+    /// An out-of-network candidate's readings ([`OuterJudge`]); `None` in
+    /// the box. For one, `gate` is [`OuterJudge::max_rms_s`] and `inside`
+    /// means outside the box within [`OuterConfig::reach_km`] of a station.
+    pub outer: Option<OuterCheck>,
+    /// The box accepted it, but an out-of-network solution of the same
+    /// picks scored higher and took its place (`accepted` is then false).
+    pub superseded: bool,
+}
+
+/// An out-of-network candidate's readings ([`OuterJudge`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OuterCheck {
+    /// P sites the event holds.
+    pub p_sites: usize,
+    /// The first P's apparent velocity over the kept model's at the same
+    /// stations (NaN without a fit).
+    pub vapp_ratio: f64,
+    /// The epicentre's distance to the nearest station of the list, km.
+    pub nearest_km: f64,
+    /// The model the location was kept in.
+    pub model: String,
+    /// [`Self::p_sites`] and [`Self::vapp_ratio`] passed.
+    pub passes: bool,
 }
 
 /// Whether `h` lies in the support of the location prior: the associator's
@@ -331,22 +433,52 @@ impl Judgement {
             .take(Detection::MAX_SILENT)
             .map(|(s, p)| format!("{s} {p:.2}"))
             .collect();
+        let outer_why = self.outer.as_ref().and_then(|o| {
+            if o.passes {
+                None
+            } else if o.vapp_ratio.is_finite() {
+                Some(format!(
+                    "rejected (outer: {} P sites, apparent velocity {:.2} of the model's)",
+                    o.p_sites, o.vapp_ratio
+                ))
+            } else {
+                Some(format!(
+                    "rejected (outer: {} P sites, no plane fit)",
+                    o.p_sites
+                ))
+            }
+        });
         let why = if self.accepted {
             "accepted"
+        } else if self.superseded {
+            "superseded (an out-of-network solution of its picks scored higher)"
         } else if !self.rescans {
             "rejected (rescan below the floor)"
         } else if !self.gate {
             "rejected (RMS)"
         } else if !self.inside {
-            "rejected (outside the grid)"
+            if self.outer.is_some() {
+                "rejected (outer: inside the box or beyond reach)"
+            } else {
+                "rejected (outside the grid)"
+            }
         } else if !self.score.floor {
             "rejected (floor)"
+        } else if let Some(why) = &outer_why {
+            why.as_str()
         } else {
             "rejected (LLR)"
         };
+        let place = match &self.outer {
+            Some(o) => format!(
+                " [out of network: {:.0} km from a station, {}, {} P sites, vapp {:.2}]",
+                o.nearest_km, o.model, o.p_sites, o.vapp_ratio
+            ),
+            None => String::new(),
+        };
         format!(
             "{why}: {} {:.3}N {:.3}E {:.1} km, LLR {:.2} (Occam {:.2}), M {}, \
-             {} stations {} phases, RMS {:.2} s; silent: {}",
+             {} stations {} phases, RMS {:.2} s; silent: {}{place}",
             qn_core::time::format_iso(h.time),
             h.lat,
             h.lon,
@@ -462,7 +594,7 @@ pub fn associate_and_judge(
     let grid: &AssocGrid = match cached_grid {
         Some((_, g)) => g,
         None => {
-            owned_grid = AssocGrid::new(&model.layered, &list, &cfg.assoc, model.tables.as_ref())?;
+            owned_grid = association_grid(&list, model, cfg)?;
             &owned_grid
         }
     };
@@ -477,33 +609,70 @@ pub fn associate_and_judge(
             &fallback
         }
     };
-    let run = Run::new(
+    let mut run = Run::new(
         picks, stations, model, cfg, lcfg, source, &list, reference, ap, order,
     );
+    if let (Some(far), Some((outer, area_km2))) = (model.far.as_deref(), grid.outer()) {
+        run.far = Some(FarRun::new(far, model, cfg, outer, area_km2, &run));
+    }
     let mut taken = vec![false; run.ap.len()];
     let mut events: Vec<Event> = Vec::new();
     let mut judged: Vec<Judgement> = Vec::new();
+    // The pick sets of out-of-network candidates judged since the last
+    // event: another seed often finds the same picks at a neighbouring
+    // node, and judging them again (a locate in several models) would
+    // cost the same and, with the pool unchanged, say the same.
+    let mut outer_seen: HashSet<Vec<usize>> = HashSet::new();
 
     grid.run(&run.ap, |cand| {
+        if cand.outer && !outer_seen.insert(cand.picks.clone()) {
+            return None;
+        }
+        let mut located = run.judge(cand, &taken)?;
+        // A source beyond the box that explains the accepted candidate's
+        // picks better (a far earthquake's P fitted at the box's edge with
+        // a late origin time) takes its place.
+        if !cand.outer
+            && located.judgement.accepted
+            && let Some(alt) = grid.outer_candidate(&run.ap, &taken, cand.seed)
+            && outer_seen.insert(alt.picks.clone())
+            && let Some(mut far) = run.judge_outer(&alt, &taken)
+        {
+            if run
+                .far
+                .as_ref()
+                .is_some_and(|f| supersedes(&far, &located, &f.prior, &run.prior))
+            {
+                located.judgement.accepted = false;
+                located.judgement.superseded = true;
+                judged.push(located.judgement);
+                located = far;
+            } else {
+                // Weighed and not taken: on the record, not an event.
+                far.judgement.accepted = false;
+                judged.push(far.judgement);
+            }
+        }
         let Located {
             origin: o,
             obs_idx,
             picks: ev_picks,
             judgement,
-        } = run.judge(cand, &taken)?;
+            absorbed,
+        } = located;
         let accepted = judgement.accepted;
         let detection = judgement.detection();
         judged.push(judgement);
         if !accepted {
             return None;
         }
+        outer_seen.clear();
         let used: Vec<usize> = o
             .arrivals
             .iter()
             .filter(|a| a.used)
             .filter_map(|a| obs_idx.get(a.pick_index).copied())
             .collect();
-        let absorbed = run.absorbed(&o, &taken);
         for &k in used.iter().chain(&absorbed) {
             taken[k] = true;
         }
@@ -525,6 +694,28 @@ pub fn associate_and_judge(
         t(a).total_cmp(&t(b))
     });
     Ok(AssocOutcome { events, judged })
+}
+
+/// Whether the out-of-network solution `far` takes the place of the box's
+/// accepted `near`: `far` is accepted, holds at least half of `near`'s
+/// picks (the same arrivals), and its posterior odds against `near` are
+/// above one. Each LLR carries an Occam factor that divides by its own
+/// prior volume (`far_prior`, `near_prior`); with earthquakes as likely
+/// per unit volume beyond the box as in it, the prior odds are the ratio
+/// of those volumes, which cancels that division: the odds are
+/// `LLR_far − LLR_near + ln(V_far / V_near)`.
+fn supersedes(far: &Located, near: &Located, far_prior: &Prior, near_prior: &Prior) -> bool {
+    if !far.judgement.accepted {
+        return false;
+    }
+    let shared = near
+        .obs_idx
+        .iter()
+        .filter(|k| far.obs_idx.contains(k))
+        .count();
+    let prior_odds = (far_prior.volume() / near_prior.volume()).ln();
+    2 * shared >= near.obs_idx.len()
+        && far.judgement.score.llr - near.judgement.score.llr + prior_odds > 0.0
 }
 
 /// The associator's station list (`cached`, else that of the picks'
@@ -566,6 +757,145 @@ struct Located {
     picks: Vec<Pick>,
     /// The verdict.
     judgement: Judgement,
+    /// When accepted, the free picks it absorbs ([`Run::absorbed`]).
+    absorbed: Vec<usize>,
+}
+
+/// The model an out-of-network candidate's location was kept in.
+#[derive(Clone, Copy)]
+enum FarKept<'a> {
+    /// A regional model (the chosen one or another region's), with the
+    /// global table beyond 1000 km.
+    Regional(&'a dyn TravelTimeModel),
+    /// The global table for every station.
+    Global,
+}
+
+/// What out-of-network candidates share ([`Run::judge_outer`]).
+struct FarRun<'a> {
+    models: &'a FarModels,
+    /// The chosen model, where it holds ([`ResolvedModel::validity`]).
+    chosen: &'a dyn TravelTimeModel,
+    choice: &'a crate::models::ModelId,
+    validity: Option<&'a crate::models::Validity>,
+    outer: OuterConfig,
+    judge: OuterJudge,
+    /// The likelihood with the stations out to
+    /// [`OuterConfig::max_station_km`] and τ raised by
+    /// [`OuterJudge::llr_margin`].
+    lcfg: LikelihoodConfig,
+    /// The outer grid's area and depths.
+    prior: Prior,
+    /// The box, effective.
+    inner: AssocConfig,
+    /// The positions of the associator's stations.
+    positions: Vec<(f64, f64)>,
+}
+
+impl<'a> FarRun<'a> {
+    fn new(
+        models: &'a FarModels,
+        model: &'a ResolvedModel,
+        cfg: &AutoLocateConfig,
+        outer: &OuterConfig,
+        area_km2: f64,
+        run: &Run<'_>,
+    ) -> Self {
+        let mut lcfg = run.lcfg.clone();
+        lcfg.max_r_km = outer.max_station_km;
+        lcfg.threshold += cfg.outer_judge.llr_margin;
+        let deepest = outer.depths.iter().copied().fold(0.0f64, f64::max);
+        Self {
+            models,
+            chosen: model.model.as_ref(),
+            choice: &model.choice.model,
+            validity: model.validity.as_ref(),
+            outer: outer.clone(),
+            judge: cfg.outer_judge.clone(),
+            lcfg,
+            prior: Prior {
+                area_km2,
+                depth_range_km: deepest,
+                span_s: run.prior.span_s,
+            },
+            inner: cfg.assoc.effective(),
+            positions: run
+                .receivers
+                .iter()
+                .flatten()
+                .map(|r| (r.lat, r.lon))
+                .collect(),
+        }
+    }
+
+    /// `picks` located as the review desk locates an earthquake beyond its
+    /// stations ([`locate_beyond`], from `start`): the chosen model where it
+    /// holds, the other regions' models that hold the event, the global
+    /// table, each with an unresolvable depth held and, with `search`, from
+    /// its grid search as well; the kept one's model.
+    fn locate(
+        &self,
+        picks: &[Pick],
+        stations: &StationIndex,
+        cfg: &LocateConfig,
+        start: Hypocenter,
+        search: bool,
+    ) -> Option<(Origin, FarKept<'a>)> {
+        let event = Event {
+            picks: picks.to_vec(),
+            ..Event::default()
+        };
+        let positions = picked_positions(&event, stations);
+        let others = self
+            .models
+            .others_for(self.choice, &positions, Some((start.lat, start.lon)));
+        let models = DeskModels {
+            chosen: self.chosen,
+            validity: self.validity,
+            others: &others,
+            global: self.models.global.as_ref(),
+        };
+        let desk = locate_beyond(&event, stations, &models, cfg, Some(start), search).ok()?;
+        let kept = match desk.kept {
+            Kept::Chosen => FarKept::Regional(self.chosen),
+            Kept::Other(i) => FarKept::Regional(*others.get(i)?),
+            Kept::Global => FarKept::Global,
+        };
+        Some((desk.origin, kept))
+    }
+
+    /// The travel times of `kept`: its regional model within 1000 km and
+    /// the global table beyond, or the global table alone.
+    fn split(&self, kept: FarKept<'a>) -> MagnitudeTravelTimes<'a> {
+        let global = Some(self.models.global.as_ref());
+        match kept {
+            FarKept::Regional(m) => MagnitudeTravelTimes::new(Some(m), global, false),
+            FarKept::Global => MagnitudeTravelTimes::new(None, global, true),
+        }
+    }
+
+    /// The distance from `h`'s epicentre to the nearest station, km.
+    fn nearest_km(&self, h: &Hypocenter) -> f64 {
+        self.positions
+            .iter()
+            .map(|&(la, lo)| qn_core::geo::distance_km(h.lat, h.lon, la, lo))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Whether `h` lies where the outer grid is: outside the box, within
+    /// [`OuterConfig::reach_km`] of a station, above its deepest node.
+    fn holds(&self, h: &Hypocenter, nearest_km: f64) -> bool {
+        let c = &self.inner;
+        let in_box = h.lat >= c.lat_min.min(c.lat_max)
+            && h.lat <= c.lat_max.max(c.lat_min)
+            && h.lon >= c.lon_min.min(c.lon_max)
+            && h.lon <= c.lon_max.max(c.lon_min);
+        let deepest = self.outer.depths.iter().copied().fold(0.0f64, f64::max);
+        !in_box
+            && nearest_km <= self.outer.reach_km
+            && h.depth_km.is_finite()
+            && h.depth_km <= deepest
+    }
 }
 
 /// What every candidate of one [`associate_and_judge`] run shares: the
@@ -594,6 +924,8 @@ struct Run<'a> {
     receivers: Vec<Option<Receiver>>,
     /// Per station of the list, its associator picks.
     by_station: Vec<Vec<usize>>,
+    /// The out-of-network candidates' models and settings, when searched.
+    far: Option<FarRun<'a>>,
 }
 
 impl<'a> Run<'a> {
@@ -649,6 +981,7 @@ impl<'a> Run<'a> {
             ap_of,
             receivers,
             by_station,
+            far: None,
         }
     }
 
@@ -660,7 +993,11 @@ impl<'a> Run<'a> {
     /// Locates `cand` from its grid node and relocates it from the picks
     /// [`choose_picks`] gives it among those not `taken`, `rescan.passes`
     /// times; then scores the last location. `None` when a location fails.
+    /// An out-of-network candidate is [`Self::judge_outer`]'s.
     fn judge(&self, cand: &crate::assoc::Candidate, taken: &[bool]) -> Option<Located> {
+        if cand.outer {
+            return self.judge_outer(cand, taken);
+        }
         let (cfg, lcfg, rc) = (self.cfg, &self.lcfg, &self.cfg.rescan);
         let (picks, order) = (self.picks, &self.order);
         let mut obs_idx = cand.picks.clone();
@@ -715,6 +1052,11 @@ impl<'a> Run<'a> {
         let gate = cfg.gate.passes(&o);
         let inside = inside_prior(&o.hypo, &cfg.assoc);
         let accepted = rescans && gate && inside && sc.accepted;
+        let absorbed = if accepted {
+            self.absorbed(&o, taken, self.tm)
+        } else {
+            Vec::new()
+        };
         let judgement = Judgement {
             node,
             origin: o.clone(),
@@ -724,12 +1066,149 @@ impl<'a> Run<'a> {
             inside,
             rescans,
             accepted,
+            outer: None,
+            superseded: false,
         };
         Some(Located {
             origin: o,
             obs_idx,
             picks: ev_picks,
             judgement,
+            absorbed,
+        })
+    }
+
+    /// An out-of-network candidate: located from its node as the review
+    /// desk locates ([`FarRun::locate`]), its picks chosen afresh in the
+    /// kept model `rescan.passes` times, then scored there over the outer
+    /// grid's prior, and checked by [`OuterJudge`].
+    fn judge_outer(&self, cand: &crate::assoc::Candidate, taken: &[bool]) -> Option<Located> {
+        let far = self.far.as_ref()?;
+        let (cfg, rc) = (self.cfg, &self.cfg.rescan);
+        let (picks, order) = (self.picks, &self.order);
+        let mut obs_idx = cand.picks.clone();
+        let mut start = Hypocenter {
+            time: self.reference + cand.t0,
+            lat: cand.lat,
+            lon: cand.lon,
+            depth_km: cand.depth,
+        };
+        let node = start;
+        let mut last = None;
+        let mut rescans = true;
+        for pass in 0..=rc.passes {
+            let ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| self.pick_of(k)).collect();
+            // The grid search once; the rescans refine its solution.
+            let (o, kept) = far.locate(&ev_picks, self.stations, &cfg.locate, start, pass == 0)?;
+            start = o.hypo;
+            // Back in the box (or beyond reach): not an out-of-network
+            // source, whatever the rescans would add.
+            if pass == rc.passes || !far.holds(&o.hypo, far.nearest_km(&o.hypo)) {
+                last = Some((o, kept));
+                break;
+            }
+            let split = far.split(kept);
+            let tt = ModelTravelTimes {
+                model: &split,
+                stations: self.stations,
+            };
+            let free: Vec<usize> = (0..self.ap.len())
+                .filter(|&k| !taken[k] && self.receivers[self.ap[k].sta].is_some())
+                .map(|k| order[k])
+                .collect();
+            let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
+            let mut next: Vec<usize> =
+                choose_picks(&o, &own, &free, picks, &self.run_ev, &tt, &far.lcfg)
+                    .into_iter()
+                    .map(|i| self.ap_of[i])
+                    .collect();
+            next.sort_unstable();
+            let site_phases = self
+                .run_ev
+                .sites
+                .phases(next.iter().map(|&k| &picks[order[k]]));
+            if site_phases < far.lcfg.min_phases {
+                rescans = false;
+                last = Some((o, kept));
+                break;
+            }
+            obs_idx = next;
+        }
+        let (o, kept) = last?;
+        let split = far.split(kept);
+        let tt = ModelTravelTimes {
+            model: &split,
+            stations: self.stations,
+        };
+        let ev_picks: Vec<Pick> = obs_idx.iter().map(|&k| self.pick_of(k)).collect();
+        let own: Vec<usize> = obs_idx.iter().map(|&k| order[k]).collect();
+        let mut candidate = Candidate::from_origin(&o, own);
+        candidate.information = Some(laplace_information(
+            &o.hypo,
+            picks,
+            &candidate.picks,
+            &tt,
+            &far.lcfg,
+        ));
+        let sc = score(&candidate, picks, &self.run_ev, &tt, &far.prior, &far.lcfg);
+        let gate = QualityGate {
+            max_rms: far.judge.max_rms_s,
+        }
+        .passes(&o);
+        let nearest_km = far.nearest_km(&o.hypo);
+        let inside = far.holds(&o.hypo, nearest_km);
+        // The P sites the event holds (each chosen for its positive
+        // evidence; the locator's residual weights, relative to a tight RMS,
+        // may still zero a P 1 s off at 900 km), and the first P's front
+        // against the kept model's at the same stations.
+        let mut p_sites = std::collections::BTreeSet::new();
+        let mut first: BTreeMap<StationId, Epoch> = BTreeMap::new();
+        for p in ev_picks.iter().filter(|p| p.phase == Phase::P) {
+            let id = p.nslc.station_id();
+            p_sites.insert(self.run_ev.sites.site(&id));
+            let t = first.entry(id).or_insert(p.time);
+            *t = t.min(p.time);
+        }
+        let vapp_ratio = apparent_velocity_ratio(&o, &first, self.stations, &split);
+        let f = far.judge.vapp_factor.max(1.0);
+        let passes = p_sites.len() >= far.judge.min_p
+            && vapp_ratio.is_finite()
+            && vapp_ratio <= f
+            && vapp_ratio >= 1.0 / f;
+        let accepted = rescans && gate && inside && sc.accepted && passes;
+        let absorbed = if accepted {
+            self.absorbed(&o, taken, &split)
+        } else {
+            Vec::new()
+        };
+        let model = match kept {
+            FarKept::Regional(m) => m.name().to_string(),
+            FarKept::Global => far.models.global.name().to_string(),
+        };
+        let judgement = Judgement {
+            node,
+            origin: o.clone(),
+            picks: ev_picks.clone(),
+            score: sc,
+            gate,
+            inside,
+            rescans,
+            accepted,
+            outer: Some(OuterCheck {
+                p_sites: p_sites.len(),
+                vapp_ratio,
+                nearest_km,
+                model,
+                passes,
+            }),
+            superseded: false,
+        };
+        Some(Located {
+            origin: o,
+            obs_idx,
+            picks: ev_picks,
+            judgement,
+            absorbed,
         })
     }
 
@@ -751,8 +1230,9 @@ impl<'a> Run<'a> {
     }
 
     /// The associator picks not `taken` that the accepted event at `o`
-    /// absorbs: every one from a station's P window to its S window.
-    fn absorbed(&self, o: &Origin, taken: &[bool]) -> Vec<usize> {
+    /// absorbs: every one from a station's P window to its S window, in
+    /// `tm`.
+    fn absorbed(&self, o: &Origin, taken: &[bool], tm: &dyn TravelTimeModel) -> Vec<usize> {
         let rc = &self.cfg.rescan;
         let mut absorbed = Vec::new();
         for (si, rcv) in self.receivers.iter().enumerate() {
@@ -760,10 +1240,9 @@ impl<'a> Run<'a> {
             if self.by_station[si].iter().all(|&k| taken[k]) {
                 continue; // nothing left to absorb here
             }
-            let (Some((ttp, tp)), Some((tts, ts))) = (
-                predict(self.tm, o, rcv, Phase::P),
-                predict(self.tm, o, rcv, Phase::S),
-            ) else {
+            let (Some((ttp, tp)), Some((tts, ts))) =
+                (predict(tm, o, rcv, Phase::P), predict(tm, o, rcv, Phase::S))
+            else {
                 continue;
             };
             let lo = tp - rc.tolerance(Phase::P, ttp);
@@ -776,6 +1255,34 @@ impl<'a> Run<'a> {
             }
         }
         absorbed
+    }
+}
+
+/// The apparent velocity of a plane wave fitted to the observed first P
+/// (`first`, per station) over that of one fitted to the P `tm` predicts
+/// from `origin` at the same stations: about 1 for a front that comes from
+/// where the location puts the source, well above it for a teleseism's
+/// front fitted with a nearer source. NaN without four stations to fit.
+fn apparent_velocity_ratio(
+    origin: &Origin,
+    first: &BTreeMap<StationId, Epoch>,
+    stations: &StationIndex,
+    tm: &dyn TravelTimeModel,
+) -> f64 {
+    let mut seen = Vec::new();
+    let mut predicted = Vec::new();
+    for (id, &t) in first {
+        let Some(st) = stations.get(id) else { continue };
+        let Some((_, tp)) = predict(tm, origin, &receiver_of(st), Phase::P) else {
+            continue;
+        };
+        seen.push((st.lat, st.lon, t));
+        predicted.push((st.lat, st.lon, tp));
+    }
+    let fit = |pts: &[(f64, f64, f64)]| crate::realtime::teleseism::plane_fit(pts).map(|f| f.0);
+    match (fit(&seen), fit(&predicted)) {
+        (Some(v), Some(m)) if v.is_finite() && m.is_finite() && m > 0.0 => v / m,
+        _ => f64::NAN,
     }
 }
 

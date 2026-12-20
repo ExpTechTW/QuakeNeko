@@ -72,7 +72,7 @@ pub use teleseism::{TeleConfig, TeleDetection, TeleRejection, matching_picks, pl
 pub use tracker::Tracker;
 pub use xml::{auto_event_xml, parse_auto_event_xml};
 
-use crate::assoc::{AssocConfig, AssocGrid, AssocStation};
+use crate::assoc::{AssocGrid, AssocStation};
 use crate::autopick::{AutoPickConfig, PickControl, QC_EXCLUDED};
 use crate::error::{PipelineError, Result};
 use crate::grouping::{GroupConfig, Instrument, group_traces};
@@ -352,10 +352,14 @@ struct GridKey {
     depths: Vec<u64>,
     site_radius_km: u64,
     site_elev_m: u64,
+    /// The out-of-network grid's settings, when the model has far models.
+    outer: Option<String>,
 }
 
 impl GridKey {
-    fn from_cfg(cfg: &AssocConfig) -> Self {
+    fn from_cfg(cfg: &AutoLocateConfig, far: bool) -> Self {
+        let outer = (far && cfg.outer.enabled).then(|| format!("{:?}", cfg.outer));
+        let cfg = &cfg.assoc;
         Self {
             lat_min: cfg.lat_min.to_bits(),
             lat_max: cfg.lat_max.to_bits(),
@@ -366,6 +370,7 @@ impl GridKey {
             depths: cfg.depths.iter().map(|d| d.to_bits()).collect(),
             site_radius_km: cfg.site_radius_km.to_bits(),
             site_elev_m: cfg.site_elev_m.to_bits(),
+            outer,
         }
     }
 }
@@ -845,8 +850,7 @@ impl Monitor {
                 cfg.window_s,
                 &locate_cfg.likelihood_config(),
             );
-            let cached =
-                cached_grid_for(&mut self.cached_grid, stations, model, &locate_cfg.assoc)?;
+            let cached = cached_grid_for(&mut self.cached_grid, stations, model, locate_cfg)?;
             let mut out = associate_and_judge(
                 picks,
                 stations,
@@ -1032,7 +1036,7 @@ fn cached_grid_for<'a>(
     slot: &'a mut Option<CachedGrid>,
     stations: &StationIndex,
     model: &ResolvedModel,
-    assoc_cfg: &AssocConfig,
+    cfg: &AutoLocateConfig,
 ) -> Result<(&'a [AssocStation], &'a AssocGrid)> {
     let mut assoc_list: Vec<AssocStation> = stations
         .stations()
@@ -1049,7 +1053,7 @@ fn cached_grid_for<'a>(
     assoc_list.dedup_by(|a, b| a.code == b.code);
     let model_name = model.layered.name();
     let tables_ready = model.tables_ready();
-    let grid_key = GridKey::from_cfg(assoc_cfg);
+    let grid_key = GridKey::from_cfg(cfg, model.far.is_some());
     let cache_hit = slot.as_ref().is_some_and(|c| {
         c.stations == assoc_list
             && c.model_name == model_name
@@ -1057,12 +1061,7 @@ fn cached_grid_for<'a>(
             && c.grid_key == grid_key
     });
     if !cache_hit {
-        let grid = AssocGrid::new(
-            &model.layered,
-            &assoc_list,
-            assoc_cfg,
-            model.tables.as_ref(),
-        )?;
+        let grid = crate::workflow::association_grid(&assoc_list, model, cfg)?;
         *slot = Some(CachedGrid {
             stations: assoc_list,
             model_name: model_name.to_owned(),

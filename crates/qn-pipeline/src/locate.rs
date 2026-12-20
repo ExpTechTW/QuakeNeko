@@ -622,10 +622,55 @@ pub fn locate_desk(
     cfg: &LocateConfig,
     start: Option<Hypocenter>,
 ) -> Result<DeskLocation> {
+    locate_desk_as(event, stations, models, cfg, start, None)
+}
+
+/// [`locate_desk`] for an earthquake beyond its stations (the automatic
+/// association's out-of-network candidates): the chosen model too is
+/// located with [`locate_regional`] (the regional window, an unresolvable
+/// depth held at [`REGIONAL_FIXED_DEPTH_KM`]), as the other regions'
+/// models and the global table are, so that no solution's free depth
+/// trades off against a one-sided network's origin time. With `search`
+/// each model also starts from its grid search ([`regional_start`]);
+/// without, from `start` alone (a refinement of an earlier solution). The
+/// rest is [`locate_desk`]'s.
+pub fn locate_beyond(
+    event: &Event,
+    stations: &StationIndex,
+    models: &DeskModels<'_>,
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+    search: bool,
+) -> Result<DeskLocation> {
+    locate_desk_as(event, stations, models, cfg, start, Some(search))
+}
+
+/// [`locate_desk`], or with `beyond` [`locate_beyond`] (the chosen model
+/// located as the others are; with `Some(false)`, no grid-search starts).
+fn locate_desk_as(
+    event: &Event,
+    stations: &StationIndex,
+    models: &DeskModels<'_>,
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+    beyond: Option<bool>,
+) -> Result<DeskLocation> {
+    let chosen_regional = beyond.is_some();
+    let grid = beyond != Some(false);
     let obs = observations(&event.picks, stations);
     let far = far_picks(&obs, start.as_ref());
     if far == 0 {
-        return locate_desk_with(event, stations, models, cfg, start, &obs, &obs, 0);
+        let grid_obs: &[Observation] = if grid { &obs } else { &[] };
+        return locate_desk_with(
+            event,
+            stations,
+            models,
+            cfg,
+            start,
+            (&obs, grid_obs),
+            0,
+            chosen_regional,
+        );
     }
     let centre = far_centre(&obs, start.as_ref());
     let near: Vec<Observation> = obs
@@ -652,7 +697,16 @@ pub fn locate_desk(
         others: &other_refs,
         global: models.global,
     };
-    let mut desk = locate_desk_with(event, stations, &mixed, &cfg, start, &obs, &near, far)?;
+    let mut desk = locate_desk_with(
+        event,
+        stations,
+        &mixed,
+        &cfg,
+        start,
+        (&obs, if grid { &near } else { &[] }),
+        far,
+        chosen_regional,
+    )?;
     desk.origin.velocity_model = match desk.kept {
         Kept::Chosen => models.chosen.name().to_string(),
         Kept::Other(i) => models
@@ -666,6 +720,8 @@ pub fn locate_desk(
 
 /// [`locate_desk`] in `models` with `cfg`, `obs` the event's arrivals and
 /// `grid_obs` those the grid-search starts read; `far_picks` is recorded.
+/// With `chosen_regional` the chosen model is located with
+/// [`locate_regional`] ([`locate_beyond`]).
 #[allow(clippy::too_many_arguments)]
 fn locate_desk_with(
     event: &Event,
@@ -673,9 +729,9 @@ fn locate_desk_with(
     models: &DeskModels<'_>,
     cfg: &LocateConfig,
     start: Option<Hypocenter>,
-    obs: &[Observation],
-    grid_obs: &[Observation],
+    (obs, grid_obs): (&[Observation], &[Observation]),
     far_picks: usize,
+    chosen_regional: bool,
 ) -> Result<DeskLocation> {
     // A solution without a misfit (it cannot happen: a locate needs
     // weighted picks) loses to any scored one.
@@ -701,7 +757,11 @@ fn locate_desk_with(
             })
             .collect();
         let chosen = (!outside).then(|| {
-            qn_locate::locate(models.chosen, obs, start, cfg).map_err(PipelineError::from)
+            if chosen_regional {
+                locate_regional_obs(obs, grid_obs, models.chosen, cfg, start)
+            } else {
+                qn_locate::locate(models.chosen, obs, start, cfg).map_err(PipelineError::from)
+            }
         });
         let others: Vec<Result<Origin>> = others.into_iter().map(joined).collect();
         (chosen, others, joined(global))

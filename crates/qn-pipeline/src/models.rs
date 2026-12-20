@@ -312,6 +312,58 @@ pub fn other_region_models(
         .collect()
 }
 
+/// What the association reads for earthquakes beyond its stations
+/// ([`crate::assoc::AssocGrid::add_outer`], the out-of-network judge): the
+/// global table for stations past 1000 km, and the other regions' 1-D
+/// models the event is located in as the review desk would
+/// ([`crate::locate::locate_desk`]'s region choice).
+#[derive(Clone)]
+pub struct FarModels {
+    /// The global table (AK135, [`Role::DeskGlobal`]).
+    pub global: Arc<dyn TravelTimeModel>,
+    /// Every regional, not 3-D, bundled model, resolved without station
+    /// terms; [`other_region_models`] picks those that hold an event.
+    pub others: Vec<(BundledModel, Arc<dyn TravelTimeModel>)>,
+}
+
+impl fmt::Debug for FarModels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FarModels")
+            .field("global", &self.global.name())
+            .field(
+                "others",
+                &self
+                    .others
+                    .iter()
+                    .map(|(_, m)| m.name())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl FarModels {
+    /// The models of [`Self::others`] whose region holds an event picked on
+    /// `stations` from about `source` ([`other_region_models`] with
+    /// `chosen`'s region left out).
+    pub fn others_for(
+        &self,
+        chosen: &ModelId,
+        stations: &[(f64, f64)],
+        source: Option<(f64, f64)>,
+    ) -> Vec<&dyn TravelTimeModel> {
+        other_region_models(chosen, stations, source)
+            .into_iter()
+            .filter_map(|b| {
+                self.others
+                    .iter()
+                    .find(|(m, _)| *m == b)
+                    .map(|(_, t)| t.as_ref())
+            })
+            .collect()
+    }
+}
+
 /// A model ready to use: the travel-time model the locator calls, and the
 /// parts the associator needs separately.
 #[derive(Clone)]
@@ -332,6 +384,10 @@ pub struct ResolvedModel {
     /// Where `model` holds ([`ModelRegistry::validity`]); `None`:
     /// everywhere.
     pub validity: Option<Validity>,
+    /// The models for earthquakes beyond the stations
+    /// ([`ModelRegistry::far_models`], attached with [`Self::with_far`]);
+    /// `None`: the association searches its box alone.
+    pub far: Option<Arc<FarModels>>,
 }
 
 impl fmt::Debug for ResolvedModel {
@@ -343,6 +399,7 @@ impl fmt::Debug for ResolvedModel {
             .field("terms", &self.terms.as_ref().map(|t| t.len()))
             .field("global", &self.global)
             .field("validity", &self.validity)
+            .field("far", &self.far)
             .finish()
     }
 }
@@ -359,7 +416,14 @@ impl ResolvedModel {
             terms: None,
             global: false,
             validity: None,
+            far: None,
         }
+    }
+
+    /// This model with `far` for earthquakes beyond the stations.
+    pub fn with_far(mut self, far: Option<Arc<FarModels>>) -> Self {
+        self.far = far;
+        self
     }
 
     /// The combined model's name.
@@ -808,6 +872,8 @@ pub struct ModelRegistry {
     /// [`Self::set_station_terms`]'s, for every model.
     terms_override: Mutex<Option<Arc<StationTerms>>>,
     first_arrival: Mutex<HashMap<BundledModel, Arc<GlobalTravelTimes>>>,
+    /// [`Self::far_models`]'s, once built.
+    far: Mutex<Option<Arc<FarModels>>>,
     tables: Option<RegistryTables>,
 }
 
@@ -835,6 +901,7 @@ impl ModelRegistry {
             terms: Mutex::default(),
             terms_override: Mutex::default(),
             first_arrival: Mutex::default(),
+            far: Mutex::default(),
             tables: None,
         }
     }
@@ -949,6 +1016,32 @@ impl ModelRegistry {
         *self.terms_override.lock() = Some(Arc::new(terms));
     }
 
+    /// The models for earthquakes beyond the stations ([`FarModels`]): the
+    /// global table ([`Role::DeskGlobal`], AK135) and every regional, not
+    /// 3-D, bundled model (one that fails to load is left out, logged);
+    /// built once.
+    pub fn far_models(&self) -> Result<Arc<FarModels>> {
+        if let Some(far) = self.far.lock().as_ref() {
+            return Ok(Arc::clone(far));
+        }
+        let global = self.table(BundledModel::with_role(Role::DeskGlobal))?;
+        let mut others: Vec<(BundledModel, Arc<dyn TravelTimeModel>)> = Vec::new();
+        for b in BundledModel::locatable()
+            .filter(|b| b.scope() == Scope::Regional && b.kind() != Kind::Grid3d)
+        {
+            match self.resolve(&ModelChoice::new(b)) {
+                Ok(r) => others.push((b, r.model)),
+                Err(err) => log::warn!("{} left out of the far models: {err}", b.name()),
+            }
+        }
+        let far = Arc::new(FarModels {
+            global: Arc::new(ArcTable(global)),
+            others,
+        });
+        *self.far.lock() = Some(Arc::clone(&far));
+        Ok(far)
+    }
+
     /// The first-arrival table of `model` (a catalogue [`Kind::Table`]
     /// model, such as a global one), loaded once and shared.
     pub fn table(&self, model: BundledModel) -> Result<Arc<GlobalTravelTimes>> {
@@ -989,6 +1082,7 @@ impl ModelRegistry {
             model: Arc::new(ArcTable(global)),
             global: true,
             validity: None,
+            far: None,
         })
     }
 
@@ -1009,6 +1103,7 @@ impl ModelRegistry {
             model: Arc::new(Base::Layered(ArcModel(layered))),
             global: false,
             validity,
+            far: None,
         })
     }
 
@@ -1072,6 +1167,7 @@ impl ModelRegistry {
             model,
             global: false,
             validity,
+            far: None,
         })
     }
 
@@ -1325,6 +1421,44 @@ mod tests {
 
     fn ids(models: &[BundledModel]) -> Vec<&'static str> {
         models.iter().map(|b| b.id()).collect()
+    }
+
+    /// The far models: AK135 and every regional 1-D bundled model, built
+    /// once; `others_for` names the same models as `other_region_models`;
+    /// `with_far` attaches them. Without the files: an error.
+    #[test]
+    fn far_models_are_the_global_table_and_the_regional_models_once() {
+        let r = ModelRegistry::new(assets());
+        let far = r.far_models().unwrap();
+        assert!(Arc::ptr_eq(&far, &r.far_models().unwrap()));
+        assert_eq!(far.global.name(), bundled("ak135").name());
+        assert!(!far.others.is_empty());
+        assert!(
+            far.others
+                .iter()
+                .all(|(b, _)| b.scope() == Scope::Regional && b.kind() != Kind::Grid3d)
+        );
+        let taiwan = ModelId::from(bundled("taiwan_h14_1d"));
+        let tohoku = [(38.3, 140.9), (39.0, 141.5), (40.5, 141.3), (37.8, 140.5)];
+        let off_tohoku = Some((38.5, 142.5));
+        let want: Vec<String> = other_region_models(&taiwan, &tohoku, off_tohoku)
+            .iter()
+            .map(|b| b.name().to_string())
+            .collect();
+        let got: Vec<String> = far
+            .others_for(&taiwan, &tohoku, off_tohoku)
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(got, want);
+        assert!(format!("{far:?}").contains(far.global.name()));
+        let flat = LayeredModel::new("flat", vec![qn_velocity::Layer::new(0.0, 6.0, 3.5)]);
+        let m = ResolvedModel::layered_only(flat.unwrap());
+        assert!(m.far.is_none());
+        assert!(m.with_far(Some(far.clone())).far.is_some());
+        let empty = ModelRegistry::new(std::env::temp_dir().join("qn-no-velocity-dir"));
+        assert!(empty.far_models().is_err());
     }
 
     /// Other regions' models the desk tries: those whose box holds the
