@@ -330,7 +330,7 @@ pub(crate) fn fill_from_global_catalog(stations: &mut [Station]) -> bool {
 }
 
 /// What [`enrich_stations_from_response_db`] wrote into a station list:
-/// for each channel it filled, the value it wrote and what was there
+/// for each channel it filled, the values it wrote and what was there
 /// before. An engine keeps it beside its stations so that, when the response
 /// store changes, it can take exactly those values out again and fill from
 /// the store as it is now, and so that it never hands them to the shared
@@ -346,6 +346,14 @@ struct ResponseFill {
     cha: String,
     start: Option<Epoch>,
     end: Option<Epoch>,
+    /// The sensitivity written, if one was, and what the channel held.
+    sensitivity: Option<SensitivityFill>,
+    /// The poles and zeros written (the channel had none).
+    paz: Option<qn_core::Paz>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SensitivityFill {
     /// The sensitivity written.
     filled: f64,
     sensitivity: Option<f64>,
@@ -364,16 +372,20 @@ impl ResponseFills {
                 continue;
             };
             for ch in st.channels.iter_mut().filter(|c| {
-                c.loc == fill.loc
-                    && c.cha == fill.cha
-                    && c.start == fill.start
-                    && c.end == fill.end
-                    && c.sensitivity == Some(fill.filled)
+                c.loc == fill.loc && c.cha == fill.cha && c.start == fill.start && c.end == fill.end
             }) {
-                ch.sensitivity = fill.sensitivity;
-                ch.sensitivity_freq = fill.sensitivity_freq;
-                ch.units = fill.units.clone();
-                changed = true;
+                if let Some(sens) = &fill.sensitivity
+                    && ch.sensitivity == Some(sens.filled)
+                {
+                    ch.sensitivity = sens.sensitivity;
+                    ch.sensitivity_freq = sens.sensitivity_freq;
+                    ch.units = sens.units.clone();
+                    changed = true;
+                }
+                if fill.paz.is_some() && ch.paz == fill.paz {
+                    ch.paz = None;
+                    changed = true;
+                }
             }
         }
         changed
@@ -387,11 +399,18 @@ impl ResponseFills {
     }
 }
 
-/// Fills each channel that has neither a usable sensitivity nor poles and
-/// zeros from the response store at `epoch_s`: overall sensitivity, its
-/// frequency (1 Hz when the response gives none) and the ground-motion units
-/// its input units name. Does nothing for a non-finite `epoch_s`. Returns
-/// what it filled.
+/// Fills each channel of `stations` from its response-store epoch at
+/// `epoch_s`, so that a channel whose response the store holds reads alike
+/// whether its StationXML was fetched just now or before (a channel the
+/// store holds is not fetched again):
+///
+/// - one without poles and zeros gets those of the epoch
+///   ([`paz_of_epoch`]), as the StationXML would have given them;
+/// - one with neither a usable sensitivity nor poles and zeros also gets
+///   the overall sensitivity, its frequency (1 Hz when the response gives
+///   none) and the ground-motion units its input units name.
+///
+/// Does nothing for a non-finite `epoch_s`. Returns what it filled.
 pub(crate) fn enrich_stations_from_response_db(
     stations: &mut [Station],
     epoch_s: Epoch,
@@ -403,96 +422,79 @@ pub(crate) fn enrich_stations_from_response_db(
     for st in stations.iter_mut() {
         for ch in st.channels.iter_mut() {
             let has_sens = ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0);
-            if has_sens || ch.paz.is_some() {
+            let has_paz = ch.paz.is_some();
+            if has_paz {
                 continue;
             }
             let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-            if let crate::responses::ResponseLookup::Matched(epoch) =
+            let crate::responses::ResponseLookup::Matched(epoch) =
                 crate::responses::lookup_response(&nslc, epoch_s)
-            {
-                let sens = epoch.overall_sensitivity();
-                if sens.is_finite() && sens != 0.0 {
-                    fills.0.push(ResponseFill {
-                        id: st.id.clone(),
-                        loc: ch.loc.clone(),
-                        cha: ch.cha.clone(),
-                        start: ch.start,
-                        end: ch.end,
-                        filled: sens,
-                        sensitivity: ch.sensitivity,
-                        sensitivity_freq: ch.sensitivity_freq,
-                        units: ch.units.clone(),
-                    });
-                    ch.sensitivity = Some(sens);
-                    ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
-                    let u = epoch.input_units().trim().to_ascii_uppercase();
-                    let u_head = u.split(['-', '(']).next().unwrap_or(&u).trim();
-                    if u.contains("M/S**2")
-                        || u.contains("M/S^2")
-                        || u.contains("M/S2")
-                        || u.contains("M/S/S")
-                        || u.contains("M/SEC**2")
-                        || u.contains("CM/S**2")
-                        || u.contains("CM/S2")
-                        || u.contains("ACCELERATION")
-                        || u_head == "GAL"
-                    {
-                        ch.units = qn_core::ResponseUnits::Acceleration;
-                    } else if u_head == "M/S"
-                        || u_head == "M/SEC"
-                        || u_head == "NM/S"
-                        || u_head == "CM/S"
-                        || u.contains("VELOCITY")
-                    {
-                        ch.units = qn_core::ResponseUnits::Velocity;
-                    } else if u_head == "M"
-                        || u_head == "NM"
-                        || u_head == "CM"
-                        || u.contains("DISPLACEMENT")
-                    {
-                        ch.units = qn_core::ResponseUnits::Displacement;
-                    }
+            else {
+                continue;
+            };
+            let mut fill = ResponseFill {
+                id: st.id.clone(),
+                loc: ch.loc.clone(),
+                cha: ch.cha.clone(),
+                start: ch.start,
+                end: ch.end,
+                sensitivity: None,
+                paz: None,
+            };
+            let sens = epoch.overall_sensitivity();
+            if !has_sens && sens.is_finite() && sens != 0.0 {
+                fill.sensitivity = Some(SensitivityFill {
+                    filled: sens,
+                    sensitivity: ch.sensitivity,
+                    sensitivity_freq: ch.sensitivity_freq,
+                    units: ch.units.clone(),
+                });
+                ch.sensitivity = Some(sens);
+                ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
+                if let Some(units) = ground_motion_units(epoch.input_units()) {
+                    ch.units = units;
                 }
+            }
+            if let Some(paz) = paz_of_epoch(&epoch) {
+                ch.paz = Some(paz.clone());
+                fill.paz = Some(paz);
+            }
+            if fill.sensitivity.is_some() || fill.paz.is_some() {
+                fills.0.push(fill);
             }
         }
     }
     fills
 }
 
-/// Gives each vertical seismometer channel (instrument code `H` or `L`) of
-/// `stations` without poles and zeros those of its response-store epoch at
-/// `epoch_s` ([`paz_of_epoch`]), for the W phase, which divides the records
-/// by the whole response down to 1 mHz and reads no channel without them.
-///
-/// A channel's poles and zeros reach the station metadata only from a
-/// StationXML fetched for it; a channel whose response the store holds
-/// already is not fetched again, and
-/// [`enrich_stations_from_response_db`] fills only its sensitivity. Meant
-/// for a magnitude job's own copy of the stations: what it writes is never
-/// kept. Does nothing for a non-finite `epoch_s`. Returns how many channels
-/// it filled.
-pub(crate) fn fill_poles_zeros_from_response_db(stations: &mut [Station], epoch_s: Epoch) -> usize {
-    if !epoch_s.is_finite() {
-        return 0;
+/// The ground motion a response's input units name (SEED or StationXML
+/// spellings), `None` for any other.
+fn ground_motion_units(units: &str) -> Option<qn_core::ResponseUnits> {
+    let u = units.trim().to_ascii_uppercase();
+    let u_head = u.split(['-', '(']).next().unwrap_or(&u).trim();
+    if u.contains("M/S**2")
+        || u.contains("M/S^2")
+        || u.contains("M/S2")
+        || u.contains("M/S/S")
+        || u.contains("M/SEC**2")
+        || u.contains("CM/S**2")
+        || u.contains("CM/S2")
+        || u.contains("ACCELERATION")
+        || u_head == "GAL"
+    {
+        Some(qn_core::ResponseUnits::Acceleration)
+    } else if u_head == "M/S"
+        || u_head == "M/SEC"
+        || u_head == "NM/S"
+        || u_head == "CM/S"
+        || u.contains("VELOCITY")
+    {
+        Some(qn_core::ResponseUnits::Velocity)
+    } else if u_head == "M" || u_head == "NM" || u_head == "CM" || u.contains("DISPLACEMENT") {
+        Some(qn_core::ResponseUnits::Displacement)
+    } else {
+        None
     }
-    let mut filled = 0;
-    for st in stations.iter_mut() {
-        for ch in st
-            .channels
-            .iter_mut()
-            .filter(|c| c.paz.is_none() && matches!(c.cha.as_bytes(), [_, b'H' | b'L', b'Z']))
-        {
-            let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-            if let crate::responses::ResponseLookup::Matched(epoch) =
-                crate::responses::lookup_response(&nslc, epoch_s)
-                && let Some(paz) = paz_of_epoch(&epoch)
-            {
-                ch.paz = Some(paz);
-                filled += 1;
-            }
-        }
-    }
-    filled
 }
 
 /// The poles and zeros of a stored response epoch as station metadata
@@ -761,6 +763,111 @@ mod tests {
         flat.sensitivity = None;
         flat.stages[0].gain = None;
         assert_eq!(paz_of_epoch(&flat), None);
+    }
+
+    /// A broadband channel's StationXML: an analogue poles-and-zeros
+    /// stage, a digitiser and a FIR filter, as FDSN serves them.
+    const BROADBAND_XML: &str = r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="IU"><Station code="MAJO">
+    <Latitude>36.5457</Latitude><Longitude>138.2041</Longitude><Elevation>399</Elevation>
+    <Channel code="BHZ" locationCode="00" startDate="2017-01-01T00:00:00Z">
+      <Latitude>36.5457</Latitude><Longitude>138.2041</Longitude><Elevation>399</Elevation>
+      <Depth>0</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>40</SampleRate>
+      <Response>
+        <InstrumentSensitivity><Value>2.4e9</Value><Frequency>0.05</Frequency>
+          <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+        </InstrumentSensitivity>
+        <Stage number="1">
+          <PolesZeros>
+            <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+            <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+            <NormalizationFactor>3.9488e17</NormalizationFactor>
+            <NormalizationFrequency>0.05</NormalizationFrequency>
+            <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+            <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+            <Pole number="0"><Real>-0.01234</Real><Imaginary>0.01234</Imaginary></Pole>
+            <Pole number="1"><Real>-0.01234</Real><Imaginary>-0.01234</Imaginary></Pole>
+            <Pole number="2"><Real>-39.18</Real><Imaginary>49.12</Imaginary></Pole>
+            <Pole number="3"><Real>-39.18</Real><Imaginary>-49.12</Imaginary></Pole>
+            <Pole number="4"><Real>-1.0e4</Real><Imaginary>0</Imaginary></Pole>
+          </PolesZeros>
+          <StageGain><Value>1500</Value><Frequency>0.05</Frequency></StageGain>
+        </Stage>
+        <Stage number="2">
+          <Coefficients>
+            <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+            <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+          </Coefficients>
+          <Decimation><InputSampleRate>40</InputSampleRate><Factor>1</Factor>
+            <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>
+          <StageGain><Value>1.6e6</Value><Frequency>0.05</Frequency></StageGain>
+        </Stage>
+        <Stage number="3">
+          <FIR>
+            <InputUnits><Name>COUNTS</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+            <Symmetry>NONE</Symmetry>
+            <NumeratorCoefficient i="0">0.25</NumeratorCoefficient>
+            <NumeratorCoefficient i="1">0.5</NumeratorCoefficient>
+            <NumeratorCoefficient i="2">0.25</NumeratorCoefficient>
+          </FIR>
+          <Decimation><InputSampleRate>40</InputSampleRate><Factor>1</Factor>
+            <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>
+          <StageGain><Value>1</Value><Frequency>0.05</Frequency></StageGain>
+        </Stage>
+      </Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#;
+
+    /// A channel whose response the store holds reads as it read when its
+    /// StationXML was fetched: the channel-level listing (a sensitivity,
+    /// no poles and zeros) gets the stored epoch's poles and zeros, a bare
+    /// channel the sensitivity too, and both come out again exactly.
+    #[test]
+    fn a_stored_response_reads_as_a_fetched_one() {
+        use crate::responses::{ResponseStore, install_responses};
+        let _guard = crate::responses::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        install_responses(ResponseStore::open_in_memory().unwrap());
+        let fetched = qn_net::parse_station_xml(BROADBAND_XML).unwrap();
+        assert!(fetched[0].channels[0].paz.is_some());
+        assert!(crate::responses::import_stationxml_str(BROADBAND_XML, "IU.xml").unwrap() > 0);
+
+        let at = 1_797_600_000.0;
+        let mut listed = fetched.clone();
+        listed[0].channels[0].paz = None;
+        let before = listed.clone();
+        let fills = enrich_stations_from_response_db(&mut listed, at);
+        assert_eq!(listed, fetched);
+        assert_eq!(fills.stripped(&listed), before);
+
+        // Nothing but the channel: the sensitivity, its frequency and the
+        // units come from the store too.
+        let mut bare = fetched.clone();
+        let ch = &mut bare[0].channels[0];
+        ch.paz = None;
+        ch.sensitivity = None;
+        ch.sensitivity_freq = None;
+        ch.units = qn_core::ResponseUnits::default();
+        let before = bare.clone();
+        let fills = enrich_stations_from_response_db(&mut bare, at);
+        assert_eq!(bare, fetched);
+        assert!(fills.strip(&mut bare));
+        assert_eq!(bare, before);
+
+        // Poles and zeros of the channel's own are never replaced.
+        let mut own = fetched.clone();
+        if let Some(paz) = own[0].channels[0].paz.as_mut() {
+            paz.normalization = 1.0;
+        }
+        let kept = own.clone();
+        assert_eq!(
+            enrich_stations_from_response_db(&mut own, at),
+            ResponseFills::default()
+        );
+        assert_eq!(own, kept);
+        install_responses(ResponseStore::open_in_memory().unwrap());
     }
 
     #[test]

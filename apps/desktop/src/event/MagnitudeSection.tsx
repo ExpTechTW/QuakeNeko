@@ -461,9 +461,10 @@ function NodalPlanes({ cmt }: { cmt: CmtView }) {
 }
 
 /**
- * The W-phase solution, labelled W 相位: beachball, Mww, depth and
- * centroid delay, misfit and double-couple share, nodal planes, the
- * stations used and the W passband (mHz).
+ * The W-phase solution, labelled W 相位: beachball, Mww, centroid depth
+ * (the depth the search chose) and centroid delay, misfit and
+ * double-couple share, nodal planes, the stations used and the W passband
+ * (mHz).
  */
 function WphaseSolution({
   wphase,
@@ -508,7 +509,10 @@ function WphaseSolution({
           </span>
         </div>
         <div className="mt-0.5 text-micro text-muted-foreground">
-          {wphase.depth_km.toFixed(0)} km · {wphase.shift_s >= 0 ? "+" : ""}
+          {fill(t("event.wphase_centroid_depth"), {
+            depth: wphase.depth_km.toFixed(0),
+          })}{" "}
+          · {wphase.shift_s >= 0 ? "+" : ""}
           {wphase.shift_s.toFixed(1)} s
         </div>
         <div

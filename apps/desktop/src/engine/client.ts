@@ -557,9 +557,10 @@ export interface CmtView {
 
 /**
  * Mirrors `WphaseView`: the W-phase moment tensor (Mww) as a `CmtView` —
- * `mw` is Mww, `shift_s` the centroid delay, `band_lo` / `band_hi` the W
- * passband (Hz), `n_sta` the stations used — and its misfit (the RMS
- * residual over the RMS data, 0–1).
+ * `mw` is Mww, `depth_km` the centroid depth its depth search chose,
+ * `shift_s` the centroid delay, `band_lo` / `band_hi` the W passband
+ * (Hz), `n_sta` the stations used — and its misfit (the RMS residual over
+ * the RMS data, 0–1).
  */
 export interface WphaseView extends CmtView {
   misfit: number | null
@@ -581,6 +582,7 @@ export type JobStage =
   | "far_picking"
   | "far_repicking"
   | "greens"
+  | "centroid"
 
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {
@@ -746,7 +748,9 @@ export interface EventView {
   /**
    * The magnitude run, while it waits for its data (`loading`) or measures
    * (`magnitudes`; `greens` while the W phase's Green's functions come,
-   * counted). It locks nothing: the engine drops its result when the
+   * counted, then `centroid` while those of its centroid-depth search
+   * come, the total growing when the search widens). It locks nothing:
+   * the engine drops its result when the
    * event changed meanwhile and measures again.
    */
   measuring?: ProgressView | null

@@ -176,7 +176,7 @@ describe("the focal mechanism card", () => {
     expect(body).toContain("NP2 131° / 52° / -8°")
     expect(body).toContain("25 站數")
     expect(body).toContain("1–5 mHz")
-    expect(body).toContain("12 km · +9.5 s")
+    expect(body).toContain("形心深度 12 km · +9.5 s")
     // The beachball is labelled by its first plane.
     expect(html).toMatch(/aria-label="[^"]*226[^"]*84[^"]*-142[^"]*"/)
   })

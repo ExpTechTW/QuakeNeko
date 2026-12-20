@@ -41,10 +41,15 @@
 //! surface-wave travel time, against W-phase periods of 50–1000 s) and
 //! sampling interval — in a directory the caller chooses, written whole
 //! (to a temporary name, then renamed) so a reader never sees half a file.
+//! A key is fetched once however many ask for it at the same time
+//! ([`GreensCache::get_or_fetch`]): the others wait for that fetch and
+//! take its answer, the Green's functions or its error.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use qn_core::Trace;
 
@@ -480,24 +485,132 @@ impl GreensCache {
     }
 }
 
-impl GreensProvider for GreensCache {
-    /// From disk; else fetched and kept (an unreadable file is fetched
-    /// again and replaced); else why not.
-    fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
+impl GreensCache {
+    /// The Green's functions of `key` from disk; else fetched with `fetch`
+    /// and kept (an unreadable file is fetched again and replaced). A key
+    /// is fetched once however many ask for it at the same time, in this
+    /// process and from any cache on the same directory: the first to miss
+    /// fetches, the others wait for it and take its answer — the Green's
+    /// functions, or its error without asking again. A later call after a
+    /// failed fetch tries again.
+    pub fn get_or_fetch(
+        &self,
+        key: &GfKey,
+        fetch: &dyn Fn(&GfKey) -> Result<WGreens, String>,
+    ) -> Result<WGreens, String> {
         if let Ok(Some(gf)) = self.load(key) {
             return Ok(gf);
         }
-        let fetch = self
-            .fetch
-            .as_ref()
-            .ok_or_else(|| format!("{} not cached", key.file_name().display()))?;
-        let gf = fetch(key)?;
-        if gf.key != *key {
-            return Err(format!("fetched {:?} for {key:?}", gf.key));
+        let path = self.path(key);
+        // Joined or started under the lock of every flight; waited for
+        // outside it, so that other keys go on meanwhile.
+        let flight = {
+            let mut flights = in_flight().lock().unwrap_or_else(PoisonError::into_inner);
+            match flights.get(&path) {
+                Some(f) => {
+                    f.joined.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(Arc::clone(f))
+                }
+                None => {
+                    let f = Arc::new(Flight::default());
+                    flights.insert(path.clone(), Arc::clone(&f));
+                    Ok(f)
+                }
+            }
+        };
+        let flight = match flight {
+            Ok(ours) => ours,
+            Err(theirs) => return theirs.wait(),
+        };
+        // Lands the answer however the fetch ends (a panic included) and
+        // lets the next miss fetch again.
+        let mut landing = Landing {
+            path,
+            flight,
+            answer: Err("the Green's-function fetch stopped".into()),
+        };
+        // A fetch that ended between the miss above and this flight kept
+        // its answer on disk.
+        landing.answer = match self.load(key) {
+            Ok(Some(gf)) => Ok(gf),
+            _ => fetch(key).and_then(|gf| {
+                if gf.key != *key {
+                    return Err(format!("fetched {:?} for {key:?}", gf.key));
+                }
+                // A cache that cannot be written still answers.
+                let _ = self.store(&gf);
+                Ok(gf)
+            }),
+        };
+        landing.answer.clone()
+    }
+}
+
+/// One fetch in progress and, once it ends, its answer.
+#[derive(Default)]
+struct Flight {
+    answer: Mutex<Option<Result<WGreens, String>>>,
+    landed: Condvar,
+    /// How many joined it to wait for its answer.
+    joined: std::sync::atomic::AtomicUsize,
+}
+
+impl Flight {
+    /// The answer, once the fetch ends.
+    fn wait(&self) -> Result<WGreens, String> {
+        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(a) = answer.as_ref() {
+                return a.clone();
+            }
+            answer = self
+                .landed
+                .wait(answer)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        // A cache that cannot be written still answers.
-        let _ = self.store(&gf);
-        Ok(gf)
+    }
+}
+
+/// Gives the waiters `answer` and ends the flight when dropped.
+struct Landing {
+    path: PathBuf,
+    flight: Arc<Flight>,
+    answer: Result<WGreens, String>,
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        *self
+            .flight
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(self.answer.clone());
+        self.flight.landed.notify_all();
+        in_flight()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.path);
+    }
+}
+
+/// The fetches in progress, by the file they will be kept in.
+fn in_flight() -> &'static Mutex<HashMap<PathBuf, Arc<Flight>>> {
+    static FLIGHTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Flight>>>> =
+        std::sync::OnceLock::new();
+    FLIGHTS.get_or_init(Default::default)
+}
+
+impl GreensProvider for GreensCache {
+    /// From disk; else fetched once and kept ([`GreensCache::get_or_fetch`]);
+    /// else why not.
+    fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
+        match self.fetch.as_ref() {
+            Some(fetch) => self.get_or_fetch(key, fetch.as_ref()),
+            None => match self.load(key) {
+                Ok(Some(gf)) => Ok(gf),
+                _ => Err(format!("{} not cached", key.file_name().display())),
+            },
+        }
     }
 }
 
@@ -581,6 +694,145 @@ mod tests {
         assert!(WGreens::from_bytes(b"nope").is_err());
         let b = g.to_bytes();
         assert!(WGreens::from_bytes(&b[..b.len() - 4]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `threads` threads ask `cache` for `key` at once (its fetch, a
+    /// [`gated_fetch`], answers once every other thread waits for it).
+    /// Returns each answer.
+    fn ask_together(
+        threads: usize,
+        cache: &GreensCache,
+        key: &GfKey,
+    ) -> Vec<Result<WGreens, String>> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| scope.spawn(|| cache.greens(key)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    /// Until `n` have joined the flight of the file `path` (at most 10 s).
+    fn until_joined(path: &Path, n: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let joined = in_flight()
+                .lock()
+                .unwrap()
+                .get(path)
+                .map_or(0, |f| f.joined.load(std::sync::atomic::Ordering::SeqCst));
+            if joined >= n || std::time::Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// A fetch of the file `path` that, the first time, waits until the
+    /// other `threads − 1` have joined its flight; it counts its calls and
+    /// answers with `answer`.
+    fn gated_fetch(
+        threads: usize,
+        path: PathBuf,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        answer: Result<usize, String>,
+    ) -> impl Fn(&GfKey) -> Result<WGreens, String> + Send + Sync + 'static {
+        use std::sync::atomic::Ordering;
+        move |k: &GfKey| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                until_joined(&path, threads - 1);
+            }
+            answer.clone().map(|n| gf(k.clone(), n))
+        }
+    }
+
+    /// Sixteen threads ask for one key at once: it is fetched once, every
+    /// thread gets the same Green's functions, and they are kept.
+    #[test]
+    fn one_key_asked_at_once_is_fetched_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("qn-wgf-once-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = GfKey::new("prem_a_10s", 30.0, 45.0, 1.0);
+        let path = GreensCache::new(&dir).path(&key);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache =
+            GreensCache::new(&dir).with_fetch(gated_fetch(16, path, Arc::clone(&calls), Ok(120)));
+        let answers = ask_together(16, &cache, &key);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let first = answers[0].clone().expect("the Green's functions");
+        assert_eq!(first.len(), 120);
+        assert!(answers.iter().all(|a| a.as_ref() == Ok(&first)));
+        assert_eq!(cache.load(&key).unwrap(), Some(first));
+        // Asked again: from disk.
+        assert!(cache.greens(&key).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The one fetch fails: every thread that waited for it gets its error
+    /// and none asks again; nothing is kept, and a later call tries again.
+    #[test]
+    fn a_failed_fetch_answers_every_waiter_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("qn-wgf-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = GfKey::new("prem_a_10s", 30.0, 45.0, 1.0);
+        let path = GreensCache::new(&dir).path(&key);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = GreensCache::new(&dir).with_fetch(gated_fetch(
+            16,
+            path,
+            Arc::clone(&calls),
+            Err("HTTP 503".into()),
+        ));
+        let answers = ask_together(16, &cache, &key);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(answers.iter().all(|a| a == &Err("HTTP 503".to_string())));
+        assert!(cache.load(&key).unwrap().is_none());
+        assert!(cache.greens(&key).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a later call tries again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A fetch that panics still answers the threads waiting for it (with
+    /// an error) and leaves the key to be fetched again.
+    #[test]
+    fn a_panicking_fetch_frees_its_waiters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("qn-wgf-panic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = GfKey::new("prem_a_10s", 30.0, 45.0, 1.0);
+        let path = GreensCache::new(&dir).path(&key);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = GreensCache::new(&dir).with_fetch({
+            let calls = Arc::clone(&calls);
+            move |_: &GfKey| -> Result<WGreens, String> {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err("again".into());
+                }
+                until_joined(&path, 3);
+                panic!("fetch broke");
+            }
+        });
+        let answers: Vec<Option<Result<WGreens, String>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4).map(|_| scope.spawn(|| cache.greens(&key))).collect();
+            handles.into_iter().map(|h| h.join().ok()).collect()
+        });
+        assert_eq!(
+            answers.iter().filter(|a| a.is_none()).count(),
+            1,
+            "one panicked"
+        );
+        assert!(
+            answers
+                .iter()
+                .flatten()
+                .all(|a| a.as_ref().is_err_and(|e| e.contains("stopped")))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.greens(&key), Err("again".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 

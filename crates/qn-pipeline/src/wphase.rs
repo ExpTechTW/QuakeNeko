@@ -22,7 +22,7 @@ use qn_core::{
     StationMagnitude, Trace, geo,
 };
 use qn_magnitude::wphase::{
-    GreensProvider, NO_POLES_ZEROS, WChannel, WSkip, WSkipReason, WStation, WphaseConfig,
+    GreensProvider, NO_POLES_ZEROS, WChannel, WSkip, WSkipReason, WStage, WStation, WphaseConfig,
     WphaseFailReason, WphaseFailure, WphaseResult, invert_wphase_with, required_span,
 };
 use qn_magnitude::{ChannelResponse, MagnitudeDiagnostic};
@@ -334,7 +334,7 @@ pub fn measure_wphase(
     greens: &dyn GreensProvider,
     cfg: &WphaseConfig,
     now: Epoch,
-    progress: &(dyn Fn(usize, usize) + Sync),
+    progress: &(dyn Fn(WStage, usize, usize) + Sync),
 ) -> WphaseRun {
     let Some(origin) = event.origin.as_ref() else {
         return WphaseRun::default();
@@ -423,12 +423,12 @@ mod tests {
         .unwrap()
     }
 
-    /// Serves the fixture for its own key; counts what it is asked.
-    struct Fixed(WGreens, std::sync::atomic::AtomicUsize);
+    /// Serves the fixture for its own key; keeps the keys it is asked.
+    struct Fixed(WGreens, std::sync::Mutex<Vec<GfKey>>);
 
     impl GreensProvider for Fixed {
         fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
-            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.1.lock().unwrap().push(key.clone());
             if *key == self.0.key {
                 Ok(self.0.clone())
             } else {
@@ -438,7 +438,7 @@ mod tests {
     }
 
     fn provider() -> Fixed {
-        Fixed(fixture(), std::sync::atomic::AtomicUsize::new(0))
+        Fixed(fixture(), std::sync::Mutex::new(Vec::new()))
     }
 
     fn cfg() -> WphaseConfig {
@@ -530,7 +530,7 @@ mod tests {
             greens,
             &cfg(),
             now,
-            &|_, _| {},
+            &|_, _, _| {},
         )
     }
 
@@ -610,7 +610,11 @@ mod tests {
             at - T0,
             far_end - T0
         );
-        assert_eq!(gf.1.load(std::sync::atomic::Ordering::SeqCst), 6);
+        // The six near stations' one key at 45°, then the centroid-depth
+        // search's seven other depths there; nothing at 80°.
+        let asked = gf.1.lock().unwrap().clone();
+        assert_eq!(asked.len(), 8, "{asked:?}");
+        assert!(asked.iter().all(|k| k.distance_deg() == 45.0), "{asked:?}");
         // Once the far windows end it is no longer fresh: all stations are
         // read (the far records end before their windows do, so the near
         // ones measure again), and nothing more is due.

@@ -8,10 +8,14 @@
 //!   span ([`Actor::spans_for`]), so the desk fetches it like any span the
 //!   magnitudes need ([`super::desk_spans`]).
 //! - **Green's functions.** IRIS Syngine (`prem_a_10s`), four at a time,
-//!   kept under the app data directory in `wphase-gf/`; the progress counts
-//!   them (`greens`, done / total). Unavailable (offline, the service
-//!   down): Mww's diagnostic says so (`greens_failed`) and the other
-//!   magnitudes stand.
+//!   each key once ([`GreensCache::get_or_fetch`]), kept under the app data
+//!   directory in `wphase-gf/`; the progress counts those at the
+//!   hypocentre's depth (`greens`, done / total), then those of the
+//!   centroid-depth search (`centroid`: a depth grid round the
+//!   hypocentre's, [`qn_magnitude::wphase::depth_grid`]; the solution's
+//!   depth is the centroid's, never fed back to the location).
+//!   Unavailable (offline, the service down): Mww's diagnostic says so
+//!   (`greens_failed`) and the other magnitudes stand.
 //! - **A fresh event.** The farther stations' W windows end up to 25
 //!   minutes after the origin. Until they are recorded the stations within
 //!   [`qn_pipeline::wphase::STAGED_MAX_DEG`] give Mww
@@ -95,24 +99,22 @@ impl SyngineGreens {
 }
 
 impl GreensProvider for SyngineGreens {
+    /// Kept, else fetched once however many ask for the key at the same
+    /// time ([`GreensCache::get_or_fetch`]) and kept.
     fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        if let Some(cache) = &self.cache
-            && let Ok(Some(gf)) = cache.load(key)
-        {
-            return Ok(gf);
+        let fetch = |key: &GfKey| {
+            if let Some(e) = self.unreachable.lock().ok().and_then(|g| g.clone()) {
+                return Err(e);
+            }
+            self.fetch(key)
+        };
+        match &self.cache {
+            Some(cache) => cache.get_or_fetch(key, &fetch),
+            None => fetch(key),
         }
-        if let Some(e) = self.unreachable.lock().ok().and_then(|g| g.clone()) {
-            return Err(e);
-        }
-        let gf = self.fetch(key)?;
-        if let Some(cache) = &self.cache {
-            // A cache that cannot be written still answers.
-            let _ = cache.store(&gf);
-        }
-        Ok(gf)
     }
 }
 
@@ -322,8 +324,10 @@ mod tests {
         qn_mseed::write_traces(&traces, qn_mseed::Encoding::Float32, 512).unwrap()
     }
 
-    /// A loopback Syngine serving the fixture for 45° and 30 km, 404
-    /// otherwise. Returns its base URL and the queries it got.
+    /// A loopback Syngine serving the fixture for 45° at any depth (the
+    /// centroid-depth search then finds every depth alike and keeps the
+    /// hypocentre's), 404 otherwise. Returns its base URL and the queries
+    /// it got.
     fn syngine() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -345,8 +349,7 @@ mod tests {
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 log.lock().unwrap().push(path.clone());
                 let ours = path.starts_with(qn_net::syngine::SYNGINE_PATH)
-                    && path.contains("sourcedistanceindegrees=45.0000")
-                    && path.contains("sourcedepthinmeters=30000");
+                    && path.contains("sourcedistanceindegrees=45.0000");
                 let (status, payload) = if ours {
                     (200, body.clone())
                 } else {
@@ -438,6 +441,18 @@ mod tests {
         syngine: &str,
         fdsn: Option<&str>,
     ) -> (Desk, Vec<(Nslc, Vec<f32>)>) {
+        desk_of(now, stations, held, syngine, fdsn, |st| st)
+    }
+
+    /// [`desk`] with each station's metadata as `listing` gives it.
+    fn desk_of(
+        now: Epoch,
+        stations: &[(&str, f64, f64)],
+        held: (Epoch, Epoch),
+        syngine: &str,
+        fdsn: Option<&str>,
+        listing: fn(Station) -> Station,
+    ) -> (Desk, Vec<(Nslc, Vec<f32>)>) {
         static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "qn-wphase-job-{}-{}",
@@ -478,7 +493,7 @@ mod tests {
             let nslc = lhz(name);
             traces.push(slice(&nslc, &data, held.0, held.1));
             records.push((nslc, data));
-            metas.push(st);
+            metas.push(listing(st));
         }
         actor.take_fetched(traces, metas, held, false);
         actor.session.set_origin(
@@ -575,9 +590,11 @@ mod tests {
 
     /// An event whose records all exist: the magnitude job measures Mww
     /// from the eight stations, counting the Green's functions as they come
-    /// from Syngine (kept in `wphase-gf/`), and Mww is the headline with
-    /// its W-phase tensor shown. Measured again, the Green's functions come
-    /// from the cache. The run locks nothing.
+    /// from Syngine (kept in `wphase-gf/`), then those of the centroid-depth
+    /// search, and Mww is the headline with its W-phase tensor shown, at
+    /// the hypocentre's depth (every depth served alike). Each key is
+    /// fetched once. Measured again, the Green's functions come from the
+    /// cache. The run locks nothing.
     #[test]
     fn the_magnitude_job_measures_mww() {
         let (url, asked) = syngine();
@@ -594,6 +611,14 @@ mod tests {
             .collect();
         assert_eq!(greens.first(), Some(&(0, 8)), "{stages:?}");
         assert_eq!(greens.last(), Some(&(8, 8)), "{stages:?}");
+        // Seven more depths (12, 20, 40, …, 80 km) for the eight stations.
+        let centroid: Vec<(u32, u32)> = stages
+            .iter()
+            .filter(|(s, _, _)| s == "centroid")
+            .map(|(_, d, t)| (*d, *t))
+            .collect();
+        assert_eq!(centroid.first(), Some(&(0, 56)), "{stages:?}");
+        assert_eq!(centroid.last(), Some(&(56, 56)), "{stages:?}");
         let m = mww(&desk).unwrap_or_else(|| {
             panic!("no Mww: {:?}", mww_diagnostic(&desk));
         });
@@ -606,14 +631,20 @@ mod tests {
         assert_eq!(w.solution.n_sta, 8);
         assert_eq!(w.solution.mw, Some(value));
         assert!(w.misfit.is_some_and(|m| m < 0.3), "{:?}", w.misfit);
+        assert_eq!(w.solution.depth_km, 30.0, "every depth fits alike");
         assert!(desk.actor.wphase_rerun_at().is_none());
         assert!(view.measuring.is_none());
-        // The eight share one key: the first fetches (four at a time) ask
-        // Syngine, the rest find it kept.
+        // The eight share one key per depth, fetched once: the others,
+        // four at a time, wait for that fetch or find it kept.
         let fetched = asked.lock().unwrap().len();
-        assert!((1..=4).contains(&fetched), "{fetched}");
-        let kept = std::fs::read_dir(desk.dir.join(GF_DIR)).unwrap().count();
-        assert_eq!(kept, 1);
+        assert_eq!(fetched, 8, "{:?}", asked.lock().unwrap());
+        let keys: std::collections::BTreeSet<String> =
+            asked.lock().unwrap().iter().cloned().collect();
+        assert_eq!(keys.len(), fetched, "each key is fetched exactly once");
+        let kept = std::fs::read_dir(desk.dir.join(GF_DIR).join("prem_a_10s"))
+            .unwrap()
+            .count();
+        assert_eq!(kept, 8);
 
         // Again: from the cache, the same result.
         desk.actor.compute_magnitudes();
@@ -623,14 +654,33 @@ mod tests {
         assert_eq!(mww(&desk).and_then(|m| m.value), Some(value));
     }
 
+    /// Every magnitude, value, station count and diagnostic of a desk,
+    /// and its W-phase tensor, to compare desks by.
+    fn measured(desk: &Desk) -> String {
+        let view = desk.actor.session.view();
+        let mut out: Vec<String> = view
+            .magnitudes
+            .iter()
+            .map(|m| format!("{} {:?} {} {}", m.mag_type, m.value, m.n_used, m.preferred))
+            .collect();
+        out.extend(
+            view.magnitude_diagnostics
+                .iter()
+                .map(|d| format!("{} {} {:?}", d.mag_type, d.reason, d.detail)),
+        );
+        out.push(format!("{:?}", view.wphase.map(|w| w.solution)));
+        out.join("\n")
+    }
+
     /// Channels whose responses the store held already (an earlier desk
-    /// fetched them): a desk does not fetch them again, and its stations
-    /// carry only their sensitivity. The W phase takes their poles and
-    /// zeros from the store; the desk's own stations keep what they had.
-    /// With none stored, Mww's diagnostic says that the eight stations had
-    /// no poles and zeros.
+    /// fetched them) are not fetched again, and are listed with their
+    /// sensitivity only. Their poles and zeros come from the store, so
+    /// every scale reads the same as on the desk that fetched them: all
+    /// the magnitudes, their counts and diagnostics, the W-phase tensor.
+    /// With nothing stored, Mww's diagnostic says that the eight stations
+    /// had no poles and zeros.
     #[test]
-    fn poles_and_zeros_come_from_the_response_store() {
+    fn a_stored_response_measures_as_a_fetched_one() {
         use crate::responses::{
             INSTALL_TEST_LOCK, ResponseOrigin, ResponseStore, install_responses,
         };
@@ -639,19 +689,25 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (url, _) = syngine();
         let held = (T0 - LEAD, T0 - LEAD + LEN as f64 - 1.0);
-        let (mut desk, records) = desk(T0 + 86_400.0, &RING, held, &url, None);
-        for ch in desk.actor.stations.iter_mut().flat_map(|s| &mut s.channels) {
-            ch.paz = None;
-        }
+        let listed = |mut st: Station| {
+            for ch in &mut st.channels {
+                ch.paz = None;
+            }
+            st
+        };
         install_responses(ResponseStore::open_in_memory().unwrap());
-        measure(&mut desk);
-        assert!(mww(&desk).is_none());
-        let d = mww_diagnostic(&desk).expect("Mww's diagnostic");
+        let (mut bare, _) = desk_of(T0 + 86_400.0, &RING, held, &url, None, listed);
+        measure(&mut bare);
+        assert!(mww(&bare).is_none());
+        let d = mww_diagnostic(&bare).expect("Mww's diagnostic");
         assert_eq!(d.reason, "no_response");
         assert_eq!(d.detail.as_deref(), Some("no_poles_zeros=8"));
 
+        // The first desk fetched the responses: its stations hold them and
+        // the store keeps them.
         let store = ResponseStore::open_in_memory().unwrap();
         install_responses(store.clone());
+        let (mut first, records) = desk(T0 + 86_400.0, &RING, held, &url, None);
         let epochs = records
             .iter()
             .map(|(nslc, _)| {
@@ -661,20 +717,39 @@ mod tests {
             })
             .collect();
         store.insert_epochs(epochs, ResponseOrigin::Fdsn).unwrap();
-        desk.actor.compute_magnitudes();
-        let job = started(&desk).expect("a magnitude job");
-        analyse(&mut desk, job);
-        let m = mww(&desk).unwrap_or_else(|| panic!("no Mww: {:?}", mww_diagnostic(&desk)));
-        let value = m.value.expect("a value");
-        assert!((value - 7.27).abs() < 0.05, "{value}");
-        assert_eq!(m.n_used, 8);
+        measure(&mut first);
+        assert!(mww(&first).is_some_and(|m| m.n_used == 8));
+
+        // The second has them from the store.
+        let (mut second, _) = desk_of(T0 + 86_400.0, &RING, held, &url, None, listed);
         assert!(
-            desk.actor
+            second
+                .actor
                 .stations
                 .iter()
                 .flat_map(|s| &s.channels)
-                .all(|c| c.paz.is_none())
+                .all(|c| c.paz == Some(broadband_paz())),
+            "the stations hold the stored poles and zeros"
         );
+        measure(&mut second);
+        assert_eq!(measured(&second), measured(&first));
+        // Read with the sensitivity alone, the other scales differ too.
+        let value = |desk: &Desk, scale: &str| {
+            desk.actor
+                .session
+                .view()
+                .magnitudes
+                .into_iter()
+                .find(|m| m.mag_type == scale)
+                .and_then(|m| m.value)
+        };
+        for scale in ["Ms_20", "Ms_BB", "Mwp"] {
+            let (with, without) = (value(&first, scale), value(&bare, scale));
+            assert!(
+                with.is_some() && without.is_some() && with != without,
+                "{scale}"
+            );
+        }
         install_responses(ResponseStore::open_in_memory().unwrap());
     }
 
@@ -862,7 +937,11 @@ mod tests {
         assert!(desk.actor.wphase_rerun_at().is_none(), "once");
         let queries = gf_asked.lock().unwrap().clone();
         let far: Vec<&String> = queries[near_queries.len()..].iter().collect();
-        assert_eq!(far.len(), 4, "the far ones, not served; the near ones kept");
+        assert_eq!(
+            far.len(),
+            1,
+            "the far ones' one key, not served; the near ones kept"
+        );
         assert!(
             far.iter()
                 .all(|q| q.contains("sourcedistanceindegrees=80.0000")),

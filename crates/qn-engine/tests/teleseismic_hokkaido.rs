@@ -1439,23 +1439,35 @@ fn desk_mww_run(data_dir: &Path, what: &str) -> qn_engine::EventView {
 ///
 /// On 2026-12-20: the desk located the event 14 km from USGS with the
 /// depth held at 33 km (USGS: 79.7 km); 25 global stations read a P (26°–
-/// 89°, 5 more without data). Mww 7.18 from 21 stations, misfit 0.39,
-/// DC 85%, NP1 145/32/−10, NP2 244/85/−122, the band 2.0–8.3 mHz, both
-/// times. At the USGS hypocentre the same stations give 7.06
-/// (`wphase_parity.rs`; USGS Mww 7.10, GCMT Mw 7.14): the inversion is at
-/// the hypocentre's depth, and the desk's is held far too shallow. Before
-/// the poles and zeros came from the store the second desk had no Mww:
-/// `no_response`, all 27 stations in range without poles and zeros.
+/// 89°, 5 more without data). Mww 7.11 from 21 stations, misfit 0.38,
+/// DC 95%, NP1 148/38/−10, NP2 246/84/−128, the band 2.0–8.3 mHz, the
+/// centroid 53 km (searched 13–83 km), both times, and every other scale
+/// alike (mb 7.23, mB_BB 7.52, Ms_20 6.74, Ms_BB 6.92, Mwp 7.16, Mwpd
+/// 7.11, Mj 6.98). The first desk fetched 179 Green's functions, the
+/// second 1. Held at 33 km (no centroid-depth search) the desk gave Mww
+/// 7.18. At the USGS hypocentre the same stations give 7.10, centroid
+/// 60 km (`wphase_parity.rs`; USGS Mww 7.10, centroid 80.5 km; GCMT Mw
+/// 7.14): the misfit varies by 2% from 50 to 80 km. Before the poles and
+/// zeros came from the store the second desk had no Mww: `no_response`,
+/// all 27 stations in range without poles and zeros.
 #[test]
 #[ignore = "needs the network: EarthScope FDSN station and dataselect, IRIS Syngine"]
 fn hokkaido_m7_desk_mww() {
     qn_engine::install_responses(qn_engine::ResponseStore::open_in_memory().expect("store"));
     let data_dir = std::env::temp_dir().join(format!("qn-hokkaido-desk-{}", std::process::id()));
     std::fs::create_dir_all(&data_dir).expect("data dir");
-    let runs = [
-        desk_mww_run(&data_dir, "an empty response store"),
-        desk_mww_run(&data_dir, "the responses stored by the first desk"),
-    ];
+    // The Green's functions the desks kept: one file per key fetched.
+    let kept = || {
+        std::fs::read_dir(data_dir.join("wphase-gf").join("prem_a_10s")).map_or(0, |d| d.count())
+    };
+    let first = desk_mww_run(&data_dir, "an empty response store");
+    let after_first = kept();
+    let second = desk_mww_run(&data_dir, "the responses stored by the first desk");
+    println!(
+        "  Green's functions fetched: {after_first} by the first desk, {} more by the second",
+        kept() - after_first
+    );
+    let runs = [first, second];
     let _ = std::fs::remove_dir_all(&data_dir);
     for view in &runs {
         let mww = view
@@ -1471,10 +1483,13 @@ fn hokkaido_m7_desk_mww() {
                 )
             });
         let value = mww.value.expect("Mww value");
-        assert!((7.0..=7.25).contains(&value), "Mww {value}");
+        assert!((7.0..=7.2).contains(&value), "Mww {value}");
         assert!(mww.n_used >= 15, "Mww from {} stations", mww.n_used);
         let w = view.wphase.as_ref().expect("the W-phase solution");
         assert_eq!(w.solution.n_sta, mww.n_used);
+        // The centroid is found below the 33 km the location holds.
+        let z = w.solution.depth_km;
+        assert!(z > 40.0 && z <= 100.0, "centroid {z} km");
         assert!(w.misfit.is_some_and(|m| m < 0.6), "misfit {:?}", w.misfit);
         assert!(w.solution.dc > 0.5, "DC {}", w.solution.dc);
     }
@@ -1489,4 +1504,59 @@ fn hokkaido_m7_desk_mww() {
         (first.0 - second.0).abs() < 0.01 && first.1 == second.1,
         "the stored responses give {second:?}, fetched ones {first:?}"
     );
+    same_scales(&runs[0], &runs[1]);
+}
+
+/// Every scale of the first desk beside the second's (value, stations);
+/// panics unless each agrees (to 0.005) with the same stations, and the
+/// W-phase solutions with them (Mww, centroid depth).
+fn same_scales(first: &qn_engine::EventView, second: &qn_engine::EventView) {
+    let row = |v: &qn_engine::EventView, t: &str| {
+        v.magnitudes
+            .iter()
+            .find(|m| m.mag_type == t)
+            .map(|m| (m.value, m.n_used))
+    };
+    let types: BTreeSet<&str> = first
+        .magnitudes
+        .iter()
+        .chain(&second.magnitudes)
+        .map(|m| m.mag_type.as_str())
+        .collect();
+    let shown = |r: Option<(Option<f64>, usize)>| match r {
+        Some((Some(v), n)) => format!("{v:.3} ({n})"),
+        Some((None, n)) => format!("— ({n})"),
+        None => "—".into(),
+    };
+    println!("  scale  first desk      second desk");
+    let mut differ = Vec::new();
+    for t in types {
+        let (a, b) = (row(first, t), row(second, t));
+        println!("  {t:<6} {:<15} {}", shown(a), shown(b));
+        let agree = match (a, b) {
+            (Some((Some(x), n)), Some((Some(y), m))) => (x - y).abs() < 0.005 && n == m,
+            (Some((None, n)), Some((None, m))) => n == m,
+            _ => false,
+        };
+        if !agree {
+            differ.push(t.to_string());
+        }
+    }
+    let w = |v: &qn_engine::EventView| {
+        v.wphase
+            .as_ref()
+            .map(|w| (w.solution.mw, w.solution.depth_km, w.solution.n_sta))
+    };
+    println!(
+        "  W phase (Mww, centroid km, stations): {:?} {:?}",
+        w(first),
+        w(second)
+    );
+    let wa = w(first).zip(w(second)).is_some_and(|(a, b)| {
+        a.0.zip(b.0).is_some_and(|(x, y)| (x - y).abs() < 0.005) && a.1 == b.1 && a.2 == b.2
+    });
+    if !wa {
+        differ.push("W phase".into());
+    }
+    assert!(differ.is_empty(), "the desks differ in {differ:?}");
 }

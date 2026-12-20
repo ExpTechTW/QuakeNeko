@@ -25,14 +25,15 @@
 //! | Green's functions | PREM (anisotropic, 10 s; IRIS Syngine `prem_a_10s`), 1 s, from the origin to 2400 s ([`W_GF_MODEL`]) | D12/H09 use PREM normal-mode sums; 1 sps as H09 |
 //! | Mww | `(2/3)(log10 M0 − 9.1)`, M0 (N·m) the best double couple's, `(|λmax| + |λmin|)/2` of the deviatoric tensor, as GCMT | Kanamori (1977), Hanks & Kanamori (1979) |
 //! | fewest stations | 5 ([`MIN_STATIONS`]) | H09 ("inversions with five stations above acceptable signal-to-noise ratios") |
+//! | centroid depth | the inversion depth at the hypocentre ± 50 km every 10 km (± 100 km every 20 km from 300 km down), 12–700 km (12 km standing in for the steps above it when no depth is left within half a step), extended by its half-width while the least misfit lies on its edge (at most 3 times) ([`depth_grid`]); at each depth the channels the hypocentre's inversion kept, with its own delay search; the least global misfit wins and the whole inversion runs again there | D12 §3.5 (the centroid grid search after the delay's); EOST W-phase package `wp_grid_search.py`, `wpinversion_gs.c` (`DDEP` 50 km round the initial depth, the grid extended at its edge, the delay held from its own search) |
 //!
-//! **What is not done** (phase 1): D12's noise screening (3 hours of
-//! pre-event noise against the NHNM — the misfit screening rejects noisy
-//! channels instead), the preliminary amplitude magnitude Mw-wprel (the
-//! caller's preliminary magnitude picks the first passband), and the
-//! centroid location and depth grid search (D12's OL3): the moment tensor
-//! is inverted at the catalogue epicentre and depth, the depth held at
-//! least [`MIN_CENTROID_DEPTH_KM`] (D12 §3.5's shallowest centroid), where
+//! **What is not done**: D12's noise screening (3 hours of pre-event
+//! noise against the NHNM — the misfit screening rejects noisy channels
+//! instead), the preliminary amplitude magnitude Mw-wprel (the caller's
+//! preliminary magnitude picks the first passband), and the centroid's
+//! horizontal position (D12's OL3): the moment tensor is inverted at the
+//! catalogue epicentre. Its depth is searched (above), never shallower
+//! than [`MIN_CENTROID_DEPTH_KM`] (D12 §3.5's shallowest centroid), where
 //! the shallow dip-slip elements `Mrθ`, `Mrφ` are still resolved.
 //!
 //! **Processing** (QuakeNeko's, in the frequency domain): the counts from
@@ -164,6 +165,22 @@ pub const TAU_MIN_SPAN_S: f64 = 20.0;
 pub const TAU_SPAN_PER_HC: f64 = 3.0;
 /// … to at most this, s.
 pub const TAU_MAX_S: f64 = 300.0;
+/// The centroid-depth grid ([`depth_grid`]): the inversion depth at the
+/// hypocentre ± this, km (the EOST W-phase package's `DDEP`, D12's
+/// implementation) …
+pub const DEPTH_SEARCH_HALF_KM: f64 = 50.0;
+/// … in steps of this, km (a coarse grid: the W phase's Mww and mechanism
+/// change little within 10 km at 100–1000 s; EOST samples its Green's
+/// function depths likewise, one in two) …
+pub const DEPTH_SEARCH_STEP_KM: f64 = 10.0;
+/// … both doubled from this depth down, km (an intermediate or deep focus,
+/// whose centroid the misfit pins less sharply) …
+pub const DEEP_FOCUS_KM: f64 = 300.0;
+/// … and extended by its half-width while the least misfit lies on its
+/// edge, at most this many times (EOST extends likewise) …
+pub const DEPTH_SEARCH_EXTENSIONS: usize = 3;
+/// … never deeper than this, km (Syngine's `prem_a_10s` deepest source).
+pub const MAX_CENTROID_DEPTH_KM: f64 = 700.0;
 
 /// dyne·cm per N·m.
 const DYNE_CM_PER_NM: f64 = 1e7;
@@ -263,6 +280,8 @@ pub struct WphaseConfig {
     pub clip_counts: f64,
     /// Fetch Green's functions with at most this many threads.
     pub fetch_threads: usize,
+    /// Search the centroid depth round the hypocentre's ([`depth_grid`]).
+    pub depth_search: bool,
 }
 
 impl Default for WphaseConfig {
@@ -278,6 +297,7 @@ impl Default for WphaseConfig {
             max_misfit: MAX_MISFIT,
             clip_counts: 8.0e6,
             fetch_threads: 4,
+            depth_search: true,
         }
     }
 }
@@ -488,13 +508,41 @@ pub struct WChannelFit {
     pub used: bool,
 }
 
+/// One depth of the centroid-depth search: the global misfit there of the
+/// channels the inversion at the hypocentre's depth used, at the best
+/// centroid delay there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WDepthTrial {
+    /// km.
+    pub depth_km: f64,
+    pub misfit: f64,
+    /// s.
+    pub tau_c_s: f64,
+}
+
+/// What [`invert_wphase_with`] is counting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WStage {
+    /// The Green's functions at the hypocentre's depth, one per station.
+    Greens,
+    /// Those of the centroid-depth search, one per station and depth; the
+    /// total grows when the grid is extended.
+    Centroid,
+}
+
 /// An Mww and its moment tensor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WphaseResult {
-    /// Epicentre (degrees) and inversion depth (km).
+    /// Epicentre (degrees) and the centroid depth, the inversion's (km).
     pub lat: f64,
     pub lon: f64,
     pub depth_km: f64,
+    /// The inversion depth at the hypocentre, round which the centroid
+    /// depth was searched, km.
+    pub hypo_depth_km: f64,
+    /// Every depth the search tried, shallowest first; empty without the
+    /// search.
+    pub depth_trials: Vec<WDepthTrial>,
     /// Deviatoric moment tensor, North–East–Down, N·m (as [`crate::cmt`]).
     pub mt: MomentTensor,
     /// The same as `[Mrr, Mtt, Mpp, Mrt, Mrp, Mtp]` (GCMT's order), N·m.
@@ -901,20 +949,23 @@ pub fn invert_wphase(
     greens: &dyn GreensProvider,
     cfg: &WphaseConfig,
 ) -> Result<WphaseResult, WphaseFailure> {
-    invert_wphase_with(stations, hypo, prelim_mw, greens, cfg, &|_, _| {})
+    invert_wphase_with(stations, hypo, prelim_mw, greens, cfg, &|_, _, _| {})
 }
 
-/// [`invert_wphase`], telling `progress` how many of the stations' Green's
-/// functions have come (`done`, `total`): `(0, total)` before the first
-/// is asked for, then once as each one comes (or fails). Nothing is told
-/// when the inversion stops before it needs them.
+/// [`invert_wphase`], telling `progress` how many of the Green's functions
+/// have come (`stage`, `done`, `total`): those of the stations at the
+/// hypocentre's depth ([`WStage::Greens`]), `(0, total)` before the first
+/// is asked for, then once as each one comes (or fails); then those of the
+/// centroid-depth search ([`WStage::Centroid`]), told alike, the total
+/// told again whenever the grid grows. Nothing is told when the inversion
+/// stops before it needs them.
 pub fn invert_wphase_with(
     stations: &[WStation],
     hypo: &Hypocenter,
     prelim_mw: f64,
     greens: &dyn GreensProvider,
     cfg: &WphaseConfig,
-    progress: &(dyn Fn(usize, usize) + Sync),
+    progress: &(dyn Fn(WStage, usize, usize) + Sync),
 ) -> Result<WphaseResult, WphaseFailure> {
     let dt = cfg.gf_dt_s;
     let mut skipped: Vec<WSkip> = Vec::new();
@@ -1076,24 +1127,11 @@ pub fn invert_wphase_with(
         .collect();
     let total = keys.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
-    progress(0, total);
-    let fetch = || -> Vec<(usize, Result<WGreens, String>)> {
-        keys.par_iter()
-            .map(|(i, k)| {
-                let gf = greens.greens(k);
-                let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                progress(n, total);
-                (*i, gf)
-            })
-            .collect()
-    };
-    let fetched = match rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.fetch_threads.max(1))
-        .build()
-    {
-        Ok(pool) => pool.install(fetch),
-        Err(_) => fetch(),
-    };
+    progress(WStage::Greens, 0, total);
+    let fetched = fetch_keys(&keys, greens, cfg.fetch_threads, &|| {
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        progress(WStage::Greens, n, total);
+    });
     let mut gfs: Vec<Option<WGreens>> = vec![None; stations.len()];
     let mut first_error: Option<String> = None;
     for (i, r) in fetched {
@@ -1131,8 +1169,8 @@ pub fn invert_wphase_with(
     let mut mw = prelim_mw;
     let mut band = passband(mw);
     let mut attempt = 0;
-    loop {
-        let r = invert_band(
+    let (r0, used0) = loop {
+        let (r, used) = invert_band(
             stations, hypo, &geometry, &gfs, &prepared, band, mw, cfg, &skipped,
         )?;
         let next = passband(r.mww);
@@ -1142,7 +1180,345 @@ pub fn invert_wphase_with(
             band = next;
             continue;
         }
-        return Ok(r);
+        break (r, used);
+    };
+    if !cfg.depth_search {
+        return Ok(r0);
+    }
+    Ok(centroid_depth(
+        &DepthSearch {
+            stations,
+            hypo,
+            geometry: &geometry,
+            prepared: &prepared,
+            greens,
+            cfg,
+            progress,
+            skipped: &skipped,
+        },
+        &gfs,
+        r0,
+        &used0,
+    ))
+}
+
+/// What stays the same through the centroid-depth search.
+struct DepthSearch<'a> {
+    stations: &'a [WStation],
+    hypo: &'a Hypocenter,
+    geometry: &'a [Option<Geometry>],
+    prepared: &'a [Prepared],
+    greens: &'a dyn GreensProvider,
+    cfg: &'a WphaseConfig,
+    progress: &'a (dyn Fn(WStage, usize, usize) + Sync),
+    skipped: &'a [WSkip],
+}
+
+impl DepthSearch<'_> {
+    /// The Green's functions of `sta` (station indices) at each of
+    /// `depths`, a few fetches at a time, ticked on `count` as they come
+    /// (the caller grew its total); per depth, per station, `None` where
+    /// they could not be had (or are too short for the station's windows).
+    fn fetch(
+        &self,
+        depths: &[f64],
+        sta: &BTreeSet<usize>,
+        count: &Counter,
+    ) -> Vec<Vec<Option<WGreens>>> {
+        let dt = self.cfg.gf_dt_s;
+        let asks: Vec<(usize, usize, GfKey)> = depths
+            .iter()
+            .enumerate()
+            .flat_map(|(di, &z)| {
+                sta.iter().filter_map(move |&si| {
+                    let g = self.geometry[si].as_ref()?;
+                    Some((di, si, GfKey::new(&self.cfg.gf_model, z, g.delta, dt)))
+                })
+            })
+            .collect();
+        let asks: Vec<((usize, usize), GfKey)> =
+            asks.into_iter().map(|(di, si, k)| ((di, si), k)).collect();
+        let got = fetch_keys(&asks, self.greens, self.cfg.fetch_threads, &|| {
+            count.tick(self.progress)
+        });
+        let mut out = vec![vec![None; self.stations.len()]; depths.len()];
+        for ((di, si), gf) in got {
+            let max_end = self
+                .prepared
+                .iter()
+                .filter(|p| p.station == si)
+                .map(|p| p.j0 + p.n)
+                .max()
+                .unwrap_or(0);
+            out[di][si] = gf
+                .ok()
+                .filter(|g| g.len() >= max_end && (g.key.dt_s() - dt).abs() < 1e-9);
+        }
+        out
+    }
+}
+
+/// The Green's functions of each `(item, key)` of `asks`, in the items'
+/// order: each distinct key asked of `greens` once, at most `threads` at a
+/// time; `tick` is called once per item as its key's answer comes.
+fn fetch_keys<T: Copy + Ord + Send + Sync>(
+    asks: &[(T, GfKey)],
+    greens: &dyn GreensProvider,
+    threads: usize,
+    tick: &(dyn Fn() + Sync),
+) -> Vec<(T, Result<WGreens, String>)> {
+    let mut by_key: std::collections::BTreeMap<&GfKey, Vec<T>> = Default::default();
+    for (item, key) in asks {
+        by_key.entry(key).or_default().push(*item);
+    }
+    let groups: Vec<(&GfKey, Vec<T>)> = by_key.into_iter().collect();
+    let fetch = || -> Vec<(T, Result<WGreens, String>)> {
+        groups
+            .par_iter()
+            .flat_map_iter(|(key, items)| {
+                let gf = greens.greens(key);
+                for _ in items {
+                    tick();
+                }
+                items.iter().map(move |i| (*i, gf.clone()))
+            })
+            .collect()
+    };
+    let mut got = match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build()
+    {
+        Ok(pool) => pool.install(fetch),
+        Err(_) => fetch(),
+    };
+    got.sort_by_key(|a| a.0);
+    got
+}
+
+/// The centroid-depth search's Green's-function count, `(done, total)`,
+/// told as [`WStage::Centroid`].
+#[derive(Default)]
+struct Counter {
+    done: std::sync::atomic::AtomicUsize,
+    total: std::sync::atomic::AtomicUsize,
+}
+
+impl Counter {
+    fn grow(&self, more: usize, progress: &(dyn Fn(WStage, usize, usize) + Sync)) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let total = self.total.fetch_add(more, SeqCst) + more;
+        progress(WStage::Centroid, self.done.load(SeqCst), total);
+    }
+
+    fn tick(&self, progress: &(dyn Fn(WStage, usize, usize) + Sync)) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let done = self.done.fetch_add(1, SeqCst) + 1;
+        progress(WStage::Centroid, done, self.total.load(SeqCst));
+    }
+}
+
+/// The half-width and step of the centroid-depth grid round an inversion
+/// depth `z0`, km.
+fn depth_steps(z0: f64) -> (f64, f64) {
+    if z0 >= DEEP_FOCUS_KM {
+        (2.0 * DEPTH_SEARCH_HALF_KM, 2.0 * DEPTH_SEARCH_STEP_KM)
+    } else {
+        (DEPTH_SEARCH_HALF_KM, DEPTH_SEARCH_STEP_KM)
+    }
+}
+
+/// The centroid depths first tried round an inversion depth `z0`, km:
+/// `z0` and every step from it within the half-width ([`DEPTH_SEARCH_HALF_KM`]
+/// and [`DEPTH_SEARCH_STEP_KM`], both doubled from [`DEEP_FOCUS_KM`] down),
+/// none deeper than [`MAX_CENTROID_DEPTH_KM`] nor shallower than `min_km`,
+/// which takes the place of the steps above it when the shallowest left
+/// is more than half a step deeper ([`floored`]); shallowest first.
+pub fn depth_grid(z0: f64, min_km: f64) -> Vec<f64> {
+    let (half, step) = depth_steps(z0);
+    let n = (half / step).round() as i32;
+    floored(
+        (-n..=n).map(|k| z0 + f64::from(k) * step),
+        f64::INFINITY,
+        min_km,
+        step,
+    )
+}
+
+/// `depths` without those deeper than [`MAX_CENTROID_DEPTH_KM`] or
+/// shallower than `min_km`, sorted; where some were shallower, `min_km`
+/// too unless a depth within half a `step` of it is left or is `tried`
+/// (the shallowest depth already tried).
+fn floored(depths: impl Iterator<Item = f64>, tried: f64, min_km: f64, step: f64) -> Vec<f64> {
+    let mut out: Vec<f64> = depths
+        .filter(|z| *z <= MAX_CENTROID_DEPTH_KM + 1e-9)
+        .collect();
+    let cut = out.iter().any(|z| *z < min_km - 1e-9);
+    out.retain(|z| *z >= min_km - 1e-9);
+    out.sort_by(f64::total_cmp);
+    let shallowest = out.first().copied().unwrap_or(f64::INFINITY).min(tried);
+    if cut && shallowest > min_km + 0.5 * step + 1e-9 {
+        out.insert(0, min_km);
+    }
+    out
+}
+
+/// The W phase's centroid depth (D12 §3.5; the EOST W-phase package's
+/// `grid_search_xyz`): the channels `used0` that the inversion `r0` at the
+/// hypocentre's depth kept, in its passband, inverted again at each depth
+/// of [`depth_grid`] with the centroid-delay search; the grid extended by
+/// its half-width while the least misfit lies on its edge (at most
+/// [`DEPTH_SEARCH_EXTENSIONS`] times); then the whole inversion
+/// (screening, delay) at the depth of least misfit. `r0` itself when that
+/// is the hypocentre's depth or when the inversion there fails. Every
+/// depth tried is in [`WphaseResult::depth_trials`].
+fn centroid_depth(
+    fx: &DepthSearch,
+    gfs0: &[Option<WGreens>],
+    r0: WphaseResult,
+    used0: &[usize],
+) -> WphaseResult {
+    let cfg = fx.cfg;
+    let dt = cfg.gf_dt_s;
+    let z0 = r0.depth_km;
+    let Some(op) = BandOp::new(r0.band, dt) else {
+        return r0;
+    };
+    let data: Vec<(usize, Vec<f64>)> = used0
+        .par_iter()
+        .filter_map(|&pi| Some((pi, w_data(&fx.prepared[pi], &op, fx.hypo, dt)?)))
+        .collect();
+    let used_sta: BTreeSet<usize> = used0.iter().map(|&pi| fx.prepared[pi].station).collect();
+    let hc0 = half_duration_s(r0.m0);
+    // The misfit of the channels used, with the stations' Green's
+    // functions `gfs`, at the best delay.
+    let trial = |z: f64, gfs: &[Option<WGreens>]| -> Option<WDepthTrial> {
+        let spectra = station_spectra(gfs, fx.geometry, &op, dt);
+        let ready = data
+            .iter()
+            .map(|(pi, d)| {
+                let p = &fx.prepared[*pi];
+                Some(make_ready(*pi, p, d.clone(), spectra[p.station].as_ref()?))
+            })
+            .collect::<Option<Vec<Ready>>>()?;
+        let set: Vec<usize> = (0..ready.len()).collect();
+        let (tau, misfit) = tau_search(&set, hc0, &ready, fx.prepared, dt)?;
+        misfit.is_finite().then_some(WDepthTrial {
+            depth_km: z,
+            misfit,
+            tau_c_s: tau,
+        })
+    };
+    let mut only_used: Vec<Option<WGreens>> = vec![None; gfs0.len()];
+    for &si in &used_sta {
+        only_used[si] = gfs0[si].clone();
+    }
+    let Some(first) = trial(z0, &only_used) else {
+        return r0;
+    };
+    // The depth of least misfit so far and its Green's functions (`None`:
+    // the hypocentre's); the hypocentre's depth unless another fits
+    // strictly better. One depth's Green's functions are fetched at a
+    // time, so that at most two depths' are held.
+    let (mut best, mut best_misfit) = (z0, first.misfit);
+    let mut best_gfs: Option<Vec<Option<WGreens>>> = None;
+    let mut trials = vec![first];
+    let count = Counter::default();
+    let (half, step) = depth_steps(z0);
+    let mut next: Vec<f64> = depth_grid(z0, cfg.min_depth_km)
+        .into_iter()
+        .filter(|z| (z - z0).abs() > 1e-9)
+        .collect();
+    let mut extensions = 0;
+    let (mut shallowest, mut deepest) = (z0, z0);
+    while !next.is_empty() {
+        count.grow(next.len() * used_sta.len(), fx.progress);
+        for &z in &next {
+            let gfs = fx.fetch(&[z], &used_sta, &count).swap_remove(0);
+            shallowest = shallowest.min(z);
+            deepest = deepest.max(z);
+            if let Some(t) = trial(z, &gfs) {
+                trials.push(t);
+                if t.misfit < best_misfit {
+                    (best, best_misfit) = (z, t.misfit);
+                    best_gfs = Some(gfs);
+                }
+            }
+        }
+        // Extended where the least misfit lies on the edge of the depths
+        // asked (not where those depths gave nothing).
+        next = Vec::new();
+        if extensions < DEPTH_SEARCH_EXTENSIONS {
+            let n = (half / step).round() as i32;
+            if best >= deepest - 1e-9 && deepest < MAX_CENTROID_DEPTH_KM - 1e-9 {
+                next = (1..=n)
+                    .map(|k| deepest + f64::from(k) * step)
+                    .filter(|z| *z <= MAX_CENTROID_DEPTH_KM + 1e-9)
+                    .collect();
+            } else if best <= shallowest + 1e-9 && shallowest > cfg.min_depth_km + 1e-9 {
+                next = floored(
+                    (1..=n).map(|k| shallowest - f64::from(k) * step),
+                    shallowest,
+                    cfg.min_depth_km,
+                    step,
+                );
+                next.reverse();
+            }
+            extensions += 1;
+        }
+    }
+    trials.sort_by(|a, b| a.depth_km.total_cmp(&b.depth_km));
+    let Some(mut gfs) = best_gfs else {
+        return WphaseResult {
+            depth_trials: trials,
+            ..r0
+        };
+    };
+    // The whole inversion at the best depth, every station with records.
+    let rest: BTreeSet<usize> = fx
+        .prepared
+        .iter()
+        .map(|p| p.station)
+        .filter(|si| !used_sta.contains(si) && gfs0[*si].is_some())
+        .collect();
+    if !rest.is_empty() {
+        count.grow(rest.len(), fx.progress);
+        let got = fx.fetch(&[best], &rest, &count);
+        for &si in &rest {
+            gfs[si] = got[0][si].clone();
+        }
+    }
+    let mut skipped = fx.skipped.to_vec();
+    for si in rest.iter().filter(|si| gfs[**si].is_none()) {
+        skipped.push(WSkip {
+            station: fx.stations[*si].station.clone(),
+            channel: None,
+            reason: WSkipReason::GreensFailed(format!("none at {best:.0} km")),
+        });
+    }
+    let at = Hypocenter {
+        depth_km: best,
+        ..*fx.hypo
+    };
+    match invert_band(
+        fx.stations,
+        &at,
+        fx.geometry,
+        &gfs,
+        fx.prepared,
+        r0.band,
+        r0.mww,
+        cfg,
+        &skipped,
+    ) {
+        Ok((r, _)) => WphaseResult {
+            hypo_depth_km: z0,
+            depth_trials: trials,
+            ..r
+        },
+        Err(_) => WphaseResult {
+            depth_trials: trials,
+            ..r0
+        },
     }
 }
 
@@ -1158,7 +1534,7 @@ fn invert_band(
     mw: f64,
     cfg: &WphaseConfig,
     skipped_before: &[WSkip],
-) -> Result<WphaseResult, WphaseFailure> {
+) -> Result<(WphaseResult, Vec<usize>), WphaseFailure> {
     let dt = cfg.gf_dt_s;
     let mut skipped = skipped_before.to_vec();
     let need = cfg.min_stations.max(1);
@@ -1168,70 +1544,15 @@ fn invert_band(
             skipped,
         });
     };
-    // Basis spectra per station: [element][Z, N, E] with the operator.
-    let station_spectra: Vec<Option<StationSpectra>> = gfs
-        .par_iter()
-        .zip(geometry.par_iter())
-        .map(|(g, geo)| {
-            let (g, geo) = (g.as_ref()?, geo.as_ref()?);
-            let six = g.basis(geo.az, geo.back_az);
-            let m = next_pow2(4 * g.len());
-            let df = 1.0 / (m as f64 * dt);
-            let opv: Vec<Complex64> = (0..=m / 2).map(|i| op.at(i as f64 * df)).collect();
-            // Deviatoric: Mpp = −Mrr − Mtt.
-            let dev = |k: usize, c: usize| -> Vec<f64> {
-                match k {
-                    0 => six[0][c]
-                        .iter()
-                        .zip(&six[2][c])
-                        .map(|(a, b)| a - b)
-                        .collect(),
-                    1 => six[1][c]
-                        .iter()
-                        .zip(&six[2][c])
-                        .map(|(a, b)| a - b)
-                        .collect(),
-                    _ => six[k + 1][c].clone(),
-                }
-            };
-            let spectra = std::array::from_fn(|k| {
-                std::array::from_fn(|c| {
-                    let mut s = rfft(&dev(k, c), m);
-                    for (v, h) in s.iter_mut().zip(&opv) {
-                        *v *= h;
-                    }
-                    s
-                })
-            });
-            Some((m, spectra))
-        })
-        .collect();
+    let station_spectra = station_spectra(gfs, geometry, &op, dt);
     // The data.
     let ready: Vec<Ready> = prepared
         .par_iter()
         .enumerate()
         .filter_map(|(pi, p)| {
-            let (m_gf, spec) = station_spectra[p.station].as_ref()?;
-            let (motion, response) = instrument(&p.response).ok()?;
-            let d = w_trace(
-                &p.counts, p.start, p.fs, &response, motion, p.baseline, &op, hypo.time, dt, p.j0,
-                p.n,
-            );
-            let spectra = std::array::from_fn(|k| {
-                (0..spec[k][0].len())
-                    .map(|i| {
-                        spec[k][0][i] * p.along[0]
-                            + spec[k][1][i] * p.along[1]
-                            + spec[k][2][i] * p.along[2]
-                    })
-                    .collect()
-            });
-            Some(Ready {
-                prep: pi,
-                d,
-                spectra,
-                m_gf: *m_gf,
-            })
+            let spec = station_spectra[p.station].as_ref()?;
+            let d = w_data(p, &op, hypo, dt)?;
+            Some(make_ready(pi, p, d, spec))
         })
         .collect();
 
@@ -1280,83 +1601,7 @@ fn invert_band(
         return Err(too_few(&screened, skipped));
     }
 
-    let solve = |set: &[usize], tau: f64| -> Option<(Solution, Vec<[Vec<f64>; 5]>)> {
-        let bases: Vec<[Vec<f64>; 5]> = set
-            .par_iter()
-            .map(|&i| ready[i].basis(&prepared[ready[i].prep], tau, dt))
-            .collect();
-        let mut a = [[0.0; 5]; 5];
-        let mut r = [0.0; 5];
-        for (b, &i) in bases.iter().zip(set) {
-            let d = &ready[i].d;
-            for k in 0..5 {
-                r[k] += b[k].iter().zip(d).map(|(x, y)| x * y).sum::<f64>();
-                for l in k..5 {
-                    a[k][l] += b[k].iter().zip(&b[l]).map(|(x, y)| x * y).sum::<f64>();
-                }
-            }
-        }
-        for k in 0..5 {
-            for l in 0..k {
-                a[k][l] = a[l][k];
-            }
-        }
-        let (vals, vecs) = jacobi(a);
-        let top = vals[4];
-        if !(top > 0.0 && top.is_finite()) {
-            return None;
-        }
-        let mut m = [0.0; 5];
-        for e in 0..5 {
-            if vals[e] <= top * 1e-12 {
-                continue;
-            }
-            let proj: f64 = (0..5).map(|k| vecs[k][e] * r[k]).sum::<f64>() / vals[e];
-            for (k, mk) in m.iter_mut().enumerate() {
-                *mk += proj * vecs[k][e];
-            }
-        }
-        let condition = if vals[0] > 0.0 {
-            top / vals[0]
-        } else {
-            f64::INFINITY
-        };
-        let (mut res_all, mut dd_all) = (0.0, 0.0);
-        let rho = bases
-            .iter()
-            .zip(set)
-            .map(|(b, &i)| {
-                let d = &ready[i].d;
-                let (mut res, mut ss) = (0.0, 0.0);
-                for j in 0..d.len() {
-                    let s: f64 = (0..5).map(|k| m[k] * b[k][j]).sum();
-                    res += (s - d[j]) * (s - d[j]);
-                    ss += s * s;
-                    dd_all += d[j] * d[j];
-                }
-                res_all += res;
-                if ss > 0.0 {
-                    (res / ss).sqrt()
-                } else {
-                    f64::INFINITY
-                }
-            })
-            .collect();
-        let misfit = if dd_all > 0.0 {
-            (res_all / dd_all).sqrt()
-        } else {
-            f64::INFINITY
-        };
-        Some((
-            Solution {
-                m,
-                misfit,
-                condition,
-                rho,
-            },
-            bases,
-        ))
-    };
+    let solve = |set: &[usize], tau: f64| solve_set(set, tau, &ready, prepared, dt);
 
     // Misfit screening at `tau`, from `set`: ρmax 3, 2, 1, inverting again
     // after each.
@@ -1398,29 +1643,7 @@ fn invert_band(
     let tau0 = (hc0 / TAU_STEP_S).round() * TAU_STEP_S;
     let mut scratch = Vec::new();
     let first = screen(&screened, tau0, &mut scratch);
-    // The delay grid.
-    let mut span = TAU_MIN_SPAN_S.max(TAU_SPAN_PER_HC * hc0).min(TAU_MAX_S);
-    let mut best: Option<(f64, f64)> = None;
-    let mut done = -TAU_STEP_S;
-    loop {
-        let mut tau = done + TAU_STEP_S;
-        while tau <= span + 1e-9 {
-            if let Some((sol, _)) = solve(&first, tau)
-                && best.is_none_or(|(_, m)| sol.misfit < m)
-            {
-                best = Some((tau, sol.misfit));
-            }
-            tau += TAU_STEP_S;
-        }
-        done = span;
-        match best {
-            Some((t, _)) if t >= span - TAU_STEP_S - 1e-9 && span < TAU_MAX_S => {
-                span = (2.0 * span).min(TAU_MAX_S);
-            }
-            _ => break,
-        }
-    }
-    let Some((tau, _)) = best else {
+    let Some((tau, _)) = tau_search(&first, hc0, &ready, prepared, dt) else {
         return Err(too_few(&first, skipped));
     };
     // Screening again at the delay, from the median-screened set.
@@ -1480,10 +1703,14 @@ fn invert_band(
         .iter()
         .map(|&i| prepared[ready[i].prep].window.1)
         .fold(f64::NEG_INFINITY, f64::max);
-    Ok(WphaseResult {
+    let used_prep = used.iter().map(|&i| ready[i].prep).collect();
+    let depth_km = cfg.inversion_depth_km(hypo.depth_km);
+    let result = WphaseResult {
         lat: hypo.lat,
         lon: hypo.lon,
-        depth_km: cfg.inversion_depth_km(hypo.depth_km),
+        depth_km,
+        hypo_depth_km: depth_km,
+        depth_trials: Vec::new(),
         mt,
         mt_rtp,
         m0,
@@ -1505,7 +1732,202 @@ fn invert_band(
         skipped,
         window_end,
         data_until: window_end + W_TAPER_S,
-    })
+    };
+    Ok((result, used_prep))
+}
+
+/// Each station's basis spectra (`[element][Z, N, E]`, the band operator
+/// applied) from its Green's functions, `None` without them.
+fn station_spectra(
+    gfs: &[Option<WGreens>],
+    geometry: &[Option<Geometry>],
+    op: &BandOp,
+    dt: f64,
+) -> Vec<Option<StationSpectra>> {
+    gfs.par_iter()
+        .zip(geometry.par_iter())
+        .map(|(g, geo)| {
+            let (g, geo) = (g.as_ref()?, geo.as_ref()?);
+            let six = g.basis(geo.az, geo.back_az);
+            let m = next_pow2(4 * g.len());
+            let df = 1.0 / (m as f64 * dt);
+            let opv: Vec<Complex64> = (0..=m / 2).map(|i| op.at(i as f64 * df)).collect();
+            // Deviatoric: Mpp = −Mrr − Mtt.
+            let dev = |k: usize, c: usize| -> Vec<f64> {
+                match k {
+                    0 => six[0][c]
+                        .iter()
+                        .zip(&six[2][c])
+                        .map(|(a, b)| a - b)
+                        .collect(),
+                    1 => six[1][c]
+                        .iter()
+                        .zip(&six[2][c])
+                        .map(|(a, b)| a - b)
+                        .collect(),
+                    _ => six[k + 1][c].clone(),
+                }
+            };
+            let spectra = std::array::from_fn(|k| {
+                std::array::from_fn(|c| {
+                    let mut s = rfft(&dev(k, c), m);
+                    for (v, h) in s.iter_mut().zip(&opv) {
+                        *v *= h;
+                    }
+                    s
+                })
+            });
+            Some((m, spectra))
+        })
+        .collect()
+}
+
+/// A channel's W phase in its window through the band operator, m.
+fn w_data(p: &Prepared, op: &BandOp, hypo: &Hypocenter, dt: f64) -> Option<Vec<f64>> {
+    let (motion, response) = instrument(&p.response).ok()?;
+    Some(w_trace(
+        &p.counts, p.start, p.fs, &response, motion, p.baseline, op, hypo.time, dt, p.j0, p.n,
+    ))
+}
+
+/// Channel `pi` (`p`) ready to invert: its data `d` and its station's
+/// basis spectra seen along its sensor.
+fn make_ready(pi: usize, p: &Prepared, d: Vec<f64>, spec: &StationSpectra) -> Ready {
+    let (m_gf, spec) = spec;
+    let spectra = std::array::from_fn(|k| {
+        (0..spec[k][0].len())
+            .map(|i| {
+                spec[k][0][i] * p.along[0] + spec[k][1][i] * p.along[1] + spec[k][2][i] * p.along[2]
+            })
+            .collect()
+    });
+    Ready {
+        prep: pi,
+        d,
+        spectra,
+        m_gf: *m_gf,
+    }
+}
+
+/// The deviatoric tensor fitting the channels `set` (indices into
+/// `ready`) at delay `tau` by least squares, with its misfit, and each
+/// channel's basis seismograms.
+fn solve_set(
+    set: &[usize],
+    tau: f64,
+    ready: &[Ready],
+    prepared: &[Prepared],
+    dt: f64,
+) -> Option<(Solution, Vec<[Vec<f64>; 5]>)> {
+    let bases: Vec<[Vec<f64>; 5]> = set
+        .par_iter()
+        .map(|&i| ready[i].basis(&prepared[ready[i].prep], tau, dt))
+        .collect();
+    let mut a = [[0.0; 5]; 5];
+    let mut r = [0.0; 5];
+    for (b, &i) in bases.iter().zip(set) {
+        let d = &ready[i].d;
+        for k in 0..5 {
+            r[k] += b[k].iter().zip(d).map(|(x, y)| x * y).sum::<f64>();
+            for l in k..5 {
+                a[k][l] += b[k].iter().zip(&b[l]).map(|(x, y)| x * y).sum::<f64>();
+            }
+        }
+    }
+    for k in 0..5 {
+        for l in 0..k {
+            a[k][l] = a[l][k];
+        }
+    }
+    let (vals, vecs) = jacobi(a);
+    let top = vals[4];
+    if !(top > 0.0 && top.is_finite()) {
+        return None;
+    }
+    let mut m = [0.0; 5];
+    for e in 0..5 {
+        if vals[e] <= top * 1e-12 {
+            continue;
+        }
+        let proj: f64 = (0..5).map(|k| vecs[k][e] * r[k]).sum::<f64>() / vals[e];
+        for (k, mk) in m.iter_mut().enumerate() {
+            *mk += proj * vecs[k][e];
+        }
+    }
+    let condition = if vals[0] > 0.0 {
+        top / vals[0]
+    } else {
+        f64::INFINITY
+    };
+    let (mut res_all, mut dd_all) = (0.0, 0.0);
+    let rho = bases
+        .iter()
+        .zip(set)
+        .map(|(b, &i)| {
+            let d = &ready[i].d;
+            let (mut res, mut ss) = (0.0, 0.0);
+            for j in 0..d.len() {
+                let s: f64 = (0..5).map(|k| m[k] * b[k][j]).sum();
+                res += (s - d[j]) * (s - d[j]);
+                ss += s * s;
+                dd_all += d[j] * d[j];
+            }
+            res_all += res;
+            if ss > 0.0 {
+                (res / ss).sqrt()
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
+    let misfit = if dd_all > 0.0 {
+        (res_all / dd_all).sqrt()
+    } else {
+        f64::INFINITY
+    };
+    Some((
+        Solution {
+            m,
+            misfit,
+            condition,
+            rho,
+        },
+        bases,
+    ))
+}
+
+/// The centroid delay of least misfit on `set` and that misfit: a grid of
+/// [`TAU_STEP_S`] from 0 to the larger of [`TAU_MIN_SPAN_S`] and
+/// [`TAU_SPAN_PER_HC`] × `hc0`, doubled while the best lies on its far
+/// edge, up to [`TAU_MAX_S`] (H09).
+fn tau_search(
+    set: &[usize],
+    hc0: f64,
+    ready: &[Ready],
+    prepared: &[Prepared],
+    dt: f64,
+) -> Option<(f64, f64)> {
+    let mut span = TAU_MIN_SPAN_S.max(TAU_SPAN_PER_HC * hc0).min(TAU_MAX_S);
+    let mut best: Option<(f64, f64)> = None;
+    let mut done = -TAU_STEP_S;
+    loop {
+        let mut tau = done + TAU_STEP_S;
+        while tau <= span + 1e-9 {
+            if let Some((sol, _)) = solve_set(set, tau, ready, prepared, dt)
+                && best.is_none_or(|(_, m)| sol.misfit < m)
+            {
+                best = Some((tau, sol.misfit));
+            }
+            tau += TAU_STEP_S;
+        }
+        done = span;
+        match best {
+            Some((t, _)) if t >= span - TAU_STEP_S - 1e-9 && span < TAU_MAX_S => {
+                span = (2.0 * span).min(TAU_MAX_S);
+            }
+            _ => return best,
+        }
+    }
 }
 
 /// ρ and the synthetics of tensor `m` on every channel of `set`.
@@ -1939,7 +2361,9 @@ mod tests {
     }
 
     /// The Green's functions are counted as they come: `(0, n)` first, then
-    /// up to `(n, n)`, one station each; nothing when the inversion stops
+    /// up to `(n, n)`, one station each; then the depth search's, one per
+    /// station and depth (six depths round 30 km: none to be had there,
+    /// and no edge to extend from); nothing when the inversion stops
     /// before it needs them.
     #[test]
     fn greens_progress_counts_the_stations() {
@@ -1948,17 +2372,221 @@ mod tests {
         let stations = ring_stations(6, mt, 8.0, 0.0);
         let c = cfg(WComponents::Vertical);
         let seen = std::sync::Mutex::new(Vec::new());
-        let note = |done: usize, total: usize| seen.lock().unwrap().push((done, total));
+        let note = |stage: WStage, done: usize, total: usize| {
+            seen.lock().unwrap().push((stage, done, total));
+        };
         let r = invert_wphase_with(&stations, &hypo(), 7.2, &Fixed(fixture()), &c, &note);
-        assert!(r.is_ok());
-        let mut got = seen.lock().unwrap().clone();
-        assert_eq!(got.first(), Some(&(0, 6)));
-        got.sort();
-        assert_eq!(got, (0..=6).map(|k| (k, 6)).collect::<Vec<_>>());
+        let r = r.expect("Mww");
+        assert_eq!(r.depth_km, 30.0);
+        assert_eq!(r.depth_trials.len(), 1, "only 30 km has Green's functions");
+        let got = seen.lock().unwrap().clone();
+        let stage = |s: WStage| -> Vec<(usize, usize)> {
+            got.iter()
+                .filter(|(g, _, _)| *g == s)
+                .map(|(_, d, t)| (*d, *t))
+                .collect()
+        };
+        let mut greens = stage(WStage::Greens);
+        assert_eq!(greens.first(), Some(&(0, 6)));
+        greens.sort();
+        assert_eq!(greens, (0..=6).map(|k| (k, 6)).collect::<Vec<_>>());
+        let mut centroid = stage(WStage::Centroid);
+        // Seven more depths (12, 20, 40, …, 80 km) for the six stations.
+        assert_eq!(centroid.first(), Some(&(0, 42)));
+        centroid.sort();
+        assert_eq!(centroid, (0..=42).map(|k| (k, 42)).collect::<Vec<_>>());
+        let last_greens = got.iter().rposition(|(s, _, _)| *s == WStage::Greens);
+        let first_centroid = got.iter().position(|(s, _, _)| *s == WStage::Centroid);
+        assert!(last_greens < first_centroid);
         seen.lock().unwrap().clear();
         let r = invert_wphase_with(&stations[..4], &hypo(), 7.2, &Fixed(fixture()), &c, &note);
         assert!(r.is_err());
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// The fixture (45°) as if its source were `true_km` deep: asked for
+    /// another depth, its dip-slip seismograms (ZDS, RDS, TDS) come one
+    /// sample (2 s) later per 10 km deeper, earlier per 10 km shallower.
+    /// Counts what it is asked.
+    struct Depthed {
+        gf: WGreens,
+        true_km: f64,
+        asked: std::sync::Mutex<Vec<f64>>,
+    }
+
+    impl Depthed {
+        fn new(true_km: f64) -> Self {
+            Self {
+                gf: fixture(),
+                true_km,
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl GreensProvider for Depthed {
+        fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
+            self.asked.lock().unwrap().push(key.depth_km());
+            let own = &self.gf.key;
+            if (key.model.as_str(), key.distance_cdeg, key.dt_ms)
+                != (own.model.as_str(), own.distance_cdeg, own.dt_ms)
+            {
+                return Err(format!("no {key:?}"));
+            }
+            let shift = ((key.depth_km() - self.true_km) / 10.0).round() as i64;
+            let mut g = self.gf.clone();
+            g.key = key.clone();
+            for k in [1, 5, 9] {
+                let old = g.g[k].clone();
+                for (i, v) in g.g[k].iter_mut().enumerate() {
+                    let j = i as i64 - shift;
+                    *v = if j >= 0 {
+                        old.get(j as usize).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            Ok(g)
+        }
+    }
+
+    /// The grid: the depth ± 50 km every 10 km, from 12 km and to 700 km;
+    /// ± 100 km every 20 km from 300 km down.
+    #[test]
+    fn depth_grids() {
+        assert_eq!(
+            depth_grid(33.0, 12.0),
+            vec![13.0, 23.0, 33.0, 43.0, 53.0, 63.0, 73.0, 83.0]
+        );
+        assert_eq!(
+            depth_grid(12.0, 12.0),
+            vec![12.0, 22.0, 32.0, 42.0, 52.0, 62.0]
+        );
+        // The shallowest depth stands in for the steps above it when none
+        // is left within half a step (21 − 10 = 11 < 12).
+        assert_eq!(
+            depth_grid(21.0, 12.0),
+            vec![12.0, 21.0, 31.0, 41.0, 51.0, 61.0, 71.0]
+        );
+        assert_eq!(depth_grid(16.0, 12.0)[0], 16.0);
+        assert_eq!(depth_grid(150.0, 12.0).len(), 11);
+        let deep = depth_grid(400.0, 12.0);
+        assert_eq!(
+            (deep[0], deep[deep.len() - 1], deep.len()),
+            (300.0, 500.0, 11)
+        );
+        assert_eq!(depth_grid(660.0, 12.0).last(), Some(&700.0));
+    }
+
+    /// A source 60 km deep located at 30 km: the search finds 60 km (the
+    /// least misfit there, near nothing), and the inversion there gives
+    /// the tensor back; held at 30 km it fits worse. Every depth of the
+    /// grid is asked once per station.
+    #[test]
+    fn finds_the_centroid_depth() {
+        let (plane, m0) = source();
+        let mt = ned_to_rtp(double_couple(plane, m0));
+        let stations = ring_stations(8, mt, 12.0, 0.0);
+        let c = cfg(WComponents::Vertical);
+        let gf = Depthed::new(60.0);
+        let r = invert_wphase(&stations, &hypo(), 7.2, &gf, &c)
+            .unwrap_or_else(|f| panic!("{:?} {:?}", f.reason, f.skipped));
+        assert_eq!((r.depth_km, r.hypo_depth_km), (60.0, 30.0));
+        let depths: Vec<f64> = r.depth_trials.iter().map(|t| t.depth_km).collect();
+        assert_eq!(depths, vec![12.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
+        let at = |z: f64| {
+            r.depth_trials
+                .iter()
+                .find(|t| t.depth_km == z)
+                .unwrap()
+                .misfit
+        };
+        assert!(at(60.0) < 0.01, "{:?}", r.depth_trials);
+        assert!(at(50.0) > 2.0 * at(60.0) && at(70.0) > 2.0 * at(60.0));
+        assert!(at(30.0) > at(50.0), "{:?}", r.depth_trials);
+        assert!((r.m0 / m0 - 1.0).abs() < 2e-3, "M0 ratio {}", r.m0 / m0);
+        assert!(plane_error(&r, plane) < 0.5);
+        assert_eq!(r.tau_c_s, 12.0);
+        assert_eq!(r.to_solution().depth_km, 60.0);
+        // The eight stations share one key per depth, asked once: 30 km
+        // (the hypocentre's), then the seven other depths, and 60 km is not
+        // asked again for the final inversion (every station was used).
+        let mut asked = gf.asked.lock().unwrap().clone();
+        asked.sort_by(f64::total_cmp);
+        assert_eq!(asked, depths);
+
+        let held = invert_wphase(
+            &stations,
+            &hypo(),
+            7.2,
+            &Depthed::new(60.0),
+            &WphaseConfig {
+                depth_search: false,
+                ..c
+            },
+        )
+        .expect("Mww at 30 km");
+        assert_eq!(held.depth_km, 30.0);
+        assert!(held.depth_trials.is_empty());
+        assert!(held.misfit > 3.0 * r.misfit, "{} {}", held.misfit, r.misfit);
+    }
+
+    /// The least misfit on the grid's deep edge: the grid is extended by
+    /// its half-width and finds a source 110 km deep; the search's
+    /// progress total grows with it.
+    #[test]
+    fn the_depth_grid_extends_at_its_edge() {
+        let (plane, m0) = source();
+        let mt = ned_to_rtp(double_couple(plane, m0));
+        let stations = ring_stations(6, mt, 12.0, 0.0);
+        let c = cfg(WComponents::Vertical);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let note = |stage: WStage, done: usize, total: usize| {
+            if stage == WStage::Centroid {
+                seen.lock().unwrap().push((done, total));
+            }
+        };
+        let r = invert_wphase_with(&stations, &hypo(), 7.2, &Depthed::new(110.0), &c, &note)
+            .unwrap_or_else(|f| panic!("{:?} {:?}", f.reason, f.skipped));
+        assert_eq!(r.depth_km, 110.0);
+        let deepest = r.depth_trials.last().map(|t| t.depth_km);
+        assert_eq!(deepest, Some(130.0));
+        assert!((r.m0 / m0 - 1.0).abs() < 2e-3);
+        let totals: BTreeSet<usize> = seen.lock().unwrap().iter().map(|(_, t)| *t).collect();
+        assert_eq!(totals, BTreeSet::from([7 * 6, 7 * 6 + 5 * 6]));
+    }
+
+    /// The least misfit on the grid's shallow edge, 21 km for a source
+    /// located at 71 km, and the next step (11 km) above the shallowest
+    /// centroid: the extension tries that (12 km) alone, and finds the
+    /// source there.
+    #[test]
+    fn the_shallowest_depth_ends_the_grid() {
+        let (plane, m0) = source();
+        let mt = ned_to_rtp(double_couple(plane, m0));
+        let stations = ring_stations(6, mt, 12.0, 0.0);
+        let c = cfg(WComponents::Vertical);
+        let at = Hypocenter {
+            depth_km: 71.0,
+            ..hypo()
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let note = |stage: WStage, done: usize, total: usize| {
+            if stage == WStage::Centroid {
+                seen.lock().unwrap().push((done, total));
+            }
+        };
+        let r = invert_wphase_with(&stations, &at, 7.2, &Depthed::new(12.0), &c, &note)
+            .unwrap_or_else(|f| panic!("{:?} {:?}", f.reason, f.skipped));
+        assert_eq!(r.depth_km, 12.0);
+        assert_eq!(r.hypo_depth_km, 71.0);
+        let depths: Vec<f64> = r.depth_trials.iter().map(|t| t.depth_km).collect();
+        assert_eq!(depths.first(), Some(&12.0));
+        assert_eq!(depths.get(1), Some(&21.0));
+        assert!((r.m0 / m0 - 1.0).abs() < 2e-3);
+        let totals: BTreeSet<usize> = seen.lock().unwrap().iter().map(|(_, t)| *t).collect();
+        assert_eq!(totals, BTreeSet::from([10 * 6, 10 * 6 + 6]));
     }
 
     /// The test kit's ring station and record: the W phase of a known

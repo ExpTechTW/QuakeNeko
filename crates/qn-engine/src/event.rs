@@ -716,9 +716,10 @@ pub struct CmtView {
 }
 
 /// The W-phase moment tensor as the page shows it: the solution
-/// ([`CmtView`]: `mw` is Mww, `shift_s` the centroid delay, `band_lo` and
-/// `band_hi` the W passband, `n_sta` the stations used) and its misfit (the
-/// RMS residual over the RMS data, 0–1), from the solution's `vr`.
+/// ([`CmtView`]: `mw` is Mww, `depth_km` the centroid depth its depth
+/// search chose, `shift_s` the centroid delay, `band_lo` and `band_hi` the
+/// W passband, `n_sta` the stations used) and its misfit (the RMS residual
+/// over the RMS data, 0–1), from the solution's `vr`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WphaseView {
     #[serde(flatten)]

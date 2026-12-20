@@ -8,7 +8,8 @@
 //! hypocentre with AK135's P (no picks), the first passband from the
 //! event's Mwpd as `magnitude_report` measures it on the same records, and
 //! the Green's functions from IRIS Syngine (`prem_a_10s`), kept in a
-//! [`GreensCache`]. Each event is inverted twice: verticals only (the
+//! [`GreensCache`], the centroid depth searched round the hypocentre's as
+//! the desk does. Each event is inverted twice: verticals only (the
 //! default, H09) and all components (D12).
 //!
 //! The references: GCMT's moment tensor and scalar moment of each event
@@ -26,39 +27,54 @@
 //! The result on 2026-12-20 (EarthScope FDSN, Syngine; Mwpd the first
 //! passband's magnitude; `sta` stations used, `ch` channels; Kagan the
 //! angle to GCMT's tensor; W ends: the latest window end of a channel used,
-//! after the origin — the record must reach 60 s further):
+//! after the origin — the record must reach 60 s further; centroid: the
+//! depth of least misfit the search found, verticals / all components;
+//! USGS centroid: the `derived-depth` of the USGS Mww moment-tensor
+//! product (ComCat, the same day); search keys: the Green's-function keys
+//! the centroid-depth search asks besides the hypocentre depth's, each one
+//! Syngine request when none is kept):
 //!
-//! | event | depth km | GCMT Mw | USGS Mww | Mwpd | Mww Z | Kagan Z | sta Z | Mww ZNE | Kagan ZNE | sta (ch) ZNE | W ends s |
-//! |---|---|---|---|---|---|---|---|---|---|---|---|
-//! | us10006g7d Accumoli | 4 | 6.20 | 6.19 | 6.26 | 6.14 | 30° | 20 | 6.13 | 22° | 25 (49) | 1738 |
-//! | us70006d0m Albania | 22 | 6.43 | 6.37 | 6.63 | 6.51 | 10° | 19 | 6.42 | 9° | 22 (42) | 2103 |
-//! | us6000d3zh Petrinja | 10 | 6.38 | 6.36 | 6.49 | 6.33 | 16° | 16 | 6.31 | 27° | 21 (40) | 2054 |
-//! | us7000i90q Chishang | 10 | 6.99 | 6.93 | 7.02 | 7.01 | 10° | 14 | 6.98 | 8° | 22 (46) | 1722 |
-//! | us7000c7y0 Samos | 21 | 6.99 | 7.01 | 7.05 | 6.92 | 20° | 24 | 6.90 | 17° | 25 (60) | 1761 |
-//! | us20005iis Kumamoto | 10 | 7.04 | 7.04 | 7.01 | 7.00 | 3° | 20 | 7.03 | 19° | 21 (49) | 1672 |
-//! | us6000dher Fukushima | 44 | 7.10 | 7.06 | 7.25 | 7.13 | 16° | 24 | 7.08 | 6° | 25 (46) | 1823 |
-//! | us7000m9g4 Hualien | 40 | 7.37 | 7.37 | 7.40 | 7.39 | 12° | 28 | 7.34 | 3° | 28 (60) | 1730 |
-//! | us6000m0xl Noto | 10 | 7.53 | 7.50 | 7.36 | 7.54 | 28° | 24 | 7.51 | 9° | 25 (57) | 1839 |
-//! | us1000h3p4 Palu | 20 | 7.57 | 7.53 | 7.36 | 7.54 | 17° | 22 | 7.50 | 18° | 24 (51) | 1957 |
-//! | us20002926 Gorkha | 8 | 7.88 | 7.81 | 7.59 | 7.84 | 9° | 23 | 7.84 | 1° | 25 (56) | 1742 |
-//! | ak0219neiszm Chignik | 35 | 8.25 | 8.18 | 8.18 | 8.12 | 12° | 25 | 8.15 | 4° | 26 (68) | 2000 |
-//! | us1000gcii Fiji | 600 | 8.20 | 8.20 | 8.19 | 8.21 | 3° | 19 | 8.20 | 2° | 22 (50) | 2023 |
-//! | us7000u727 Hokkaido | 80 | 7.14 | 7.10 | 7.11 | 7.06 | 12° | 22 | 7.07 | 12° | 22 (39) | 2090 |
-//! | us6000tgb9 Kumamoto 2026 | 8 | 6.77 | 6.76 | 6.72 | 6.76 | 9° | 20 | 6.75 | 12° | 21 (47) | 1683 |
+//! | event | depth km | GCMT Mw | USGS Mww | Mwpd | Mww Z | Kagan Z | sta Z | Mww ZNE | Kagan ZNE | sta (ch) ZNE | W ends s | centroid km | USGS centroid km | search keys |
+//! |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+//! | us10006g7d Accumoli | 4 | 6.20 | 6.19 | 6.26 | 6.14 | 30° | 20 | 6.13 | 22° | 25 (49) | 1738 | 12 / 12 | 11.5 | 125 |
+//! | us70006d0m Albania | 22 | 6.43 | 6.37 | 6.63 | 6.51 | 10° | 19 | 6.42 | 9° | 22 (42) | 2103 | 22 / 22 | 19.5 | 132 |
+//! | us6000d3zh Petrinja | 10 | 6.38 | 6.36 | 6.49 | 6.33 | 16° | 16 | 6.31 | 27° | 21 (40) | 2054 | 12 / 12 | 13.5 | 105 |
+//! | us7000i90q Chishang | 10 | 6.99 | 6.93 | 7.02 | 7.01 | 10° | 14 | 6.98 | 8° | 22 (46) | 1722 | 12 / 12 | 11.5 | 115 |
+//! | us7000c7y0 Samos | 21 | 6.99 | 7.01 | 7.05 | 6.92 | 19° | 24 | 6.90 | 17° | 25 (60) | 1761 | 12 / 12 | 11.5 | 152 |
+//! | us20005iis Kumamoto | 10 | 7.04 | 7.04 | 7.01 | 7.00 | 3° | 20 | 7.03 | 19° | 21 (49) | 1672 | 12 / 12 | 17.5 | 105 |
+//! | us6000dher Fukushima | 44 | 7.10 | 7.06 | 7.25 | 7.13 | 16° | 24 | 7.08 | 6° | 25 (46) | 1823 | 44 / 44 | 60.5 | 200 |
+//! | us7000m9g4 Hualien | 40 | 7.37 | 7.37 | 7.40 | 7.43 | 16° | 28 | 7.36 | 5° | 28 (60) | 1730 | 30 / 30 | 35.5 | 224 |
+//! | us6000m0xl Noto | 10 | 7.53 | 7.50 | 7.36 | 7.54 | 28° | 24 | 7.51 | 9° | 25 (57) | 1839 | 12 / 12 | 15.5 | 125 |
+//! | us1000h3p4 Palu | 20 | 7.57 | 7.53 | 7.36 | 7.55 | 17° | 22 | 7.50 | 19° | 24 (51) | 1957 | 12 / 12 | 13.5 | 146 |
+//! | us20002926 Gorkha | 8 | 7.88 | 7.81 | 7.59 | 7.84 | 9° | 23 | 7.84 | 1° | 25 (56) | 1742 | 12 / 12 | 23.5 | 125 |
+//! | ak0219neiszm Chignik | 35 | 8.25 | 8.18 | 8.18 | 8.20 | 13° | 25 | 8.25 | 1° | 25 (67) | 2000 | 15 / 15 | 35.5 | 182 |
+//! | us1000gcii Fiji | 600 | 8.20 | 8.20 | 8.19 | 8.20 | 4° | 20 | 8.20 | 2° | 22 (50) | 2023 | 560 / 580 | 580.5 | 222 |
+//! | us7000u727 Hokkaido | 80 | 7.14 | 7.10 | 7.11 | 7.10 | 9° | 22 | 7.11 | 7° | 21 (38) | 2090 | 60 / 60 | 80.5 | 223 |
+//! | us6000tgb9 Kumamoto 2026 | 8 | 6.77 | 6.76 | 6.72 | 6.76 | 9° | 20 | 6.75 | 12° | 21 (47) | 1683 | 12 / 12 | 11.5 | 110 |
 //!
 //! Over the 12 events of Mw ≥ 6.5, median |Mww − GCMT Mw| 0.03 for
-//! verticals only and for all components; median Kagan angle over all 15:
-//! 12° (verticals) and 9° (all components); median |Mww − USGS Mww| 0.04
-//! and 0.03. The horizontals change Mww little (at most 0.09, Albania) but
+//! verticals only and 0.02 for all components; median Kagan angle over
+//! all 15: 13° (verticals) and 9° (all components); median |Mww − USGS
+//! Mww| 0.04 and 0.03; median |centroid − USGS centroid| 3.5 km. The
+//! centroid-depth search moved six events off the hypocentre's depth
+//! (inverted there before it): Samos 21 → 12 km, Hualien 40 → 30, Palu
+//! 20 → 12, Chignik 35 → 15 (Mww 8.12 → 8.20, 8.15 → 8.25 with all
+//! components), Fiji 600 → 560 / 580, Hokkaido 80 → 60 (Mww 7.06 → 7.10,
+//! 7.07 → 7.11; its misfit varies by 2% from 50 to 80 km, a depth the W
+//! phase hardly resolves); before it the medians against GCMT were 0.03
+//! and 0.03. The search asks 105–224 more Green's functions an event than the
+//! hypocentre's depth alone (each station at 6–11 depths).
+//! The horizontals change Mww little (at most 0.09, Albania) but
 //! halve the condition number and bring several mechanisms closer
-//! (Noto 28° → 9°, Fukushima 16° → 6°, Hualien 12° → 3°) while moving a
+//! (Noto 28° → 9°, Fukushima 16° → 6°, Hualien 16° → 5°) while moving a
 //! few away (Kumamoto 2016 3° → 19°, Petrinja 16° → 27°); the misfit
 //! screening drops 15–33 horizontal channels an event (tilt noise at long
 //! periods). The windows of stations out to 90° end 28–35 minutes after
 //! the origin. With the stations out to 50° alone (`QN_WPHASE_MAX_DEG=50`:
-//! 5–16 of them) every window has ended 21.5 minutes after the origin
-//! (at most 1285 s) and the medians hold: |Mww − GCMT Mw| 0.02 (verticals)
-//! and 0.04 (all components), Kagan angle 11° and 13°.
+//! 5–16 of them; measured before the centroid-depth search) every window
+//! has ended 21.5 minutes after the origin (at most 1285 s) and the
+//! medians hold: |Mww − GCMT Mw| 0.02 (verticals) and 0.04 (all
+//! components), Kagan angle 11° and 13°.
 //!
 //! `#[ignore]`: it needs the network. Run with
 //! `cargo test -p qn-engine --release --test wphase_parity -- --ignored --nocapture wphase_against_gcmt`;
@@ -77,8 +93,9 @@ use qn_core::traveltime::{Receiver as TtReceiver, Source as TtSource};
 use qn_core::{Event, Hypocenter, Origin, Phase, Station, StationId, Trace};
 use qn_engine::global_stations;
 use qn_magnitude::wphase::{
-    GfKey, GreensCache, W_GF_LENGTH_S, WChannel, WGreens, WStation, WphaseConfig, WphaseResult,
-    geocentric_geometry, geographic_lat, invert_wphase, kagan_angle, required_span, rtp_to_ned,
+    GfKey, GreensCache, GreensProvider, W_GF_LENGTH_S, WChannel, WGreens, WStation, WphaseConfig,
+    WphaseResult, geocentric_geometry, geographic_lat, invert_wphase, kagan_angle, required_span,
+    rtp_to_ned,
 };
 use qn_magnitude::{ChannelResponse, MagnitudeConfig, median};
 use qn_net::{
@@ -364,6 +381,49 @@ const MAX_MEDIAN_KAGAN: f64 = 30.0;
 /// Syngine fetches are tried this many times.
 const GF_TRIES: usize = 3;
 
+/// The centroid depth (km) of each event's USGS Mww moment tensor (the
+/// `derived-depth` of its preferred `moment-tensor` product, ComCat
+/// `fdsnws/event`, retrieved 2026-12-20).
+const USGS_CENTROID_KM: [(&str, f64); 15] = [
+    ("us10006g7d", 11.5),
+    ("us70006d0m", 19.5),
+    ("us6000d3zh", 13.5),
+    ("us7000i90q", 11.5),
+    ("us7000c7y0", 11.5),
+    ("us20005iis", 17.5),
+    ("us6000dher", 60.5),
+    ("us7000m9g4", 35.5),
+    ("us6000m0xl", 15.5),
+    ("us1000h3p4", 13.5),
+    ("us20002926", 23.5),
+    ("ak0219neiszm", 35.5),
+    ("us1000gcii", 580.5),
+    ("us7000u727", 80.5),
+    ("us6000tgb9", 11.5),
+];
+
+fn usgs_centroid_km(id: &str) -> f64 {
+    USGS_CENTROID_KM
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map_or(f64::NAN, |(_, z)| *z)
+}
+
+/// The cache, keeping every key it is asked for.
+struct Asked<'a> {
+    gf: &'a GreensCache,
+    keys: std::sync::Mutex<BTreeSet<GfKey>>,
+}
+
+impl GreensProvider for Asked<'_> {
+    fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.insert(key.clone());
+        }
+        self.gf.greens(key)
+    }
+}
+
 fn cache_dir() -> Option<PathBuf> {
     std::env::var_os("QN_PARITY_CACHE").map(PathBuf::from)
 }
@@ -586,6 +646,8 @@ struct Row {
     n_sta: usize,
     n_ch: usize,
     latency_s: f64,
+    /// The centroid depth, km.
+    depth_km: Option<f64>,
     text: String,
 }
 
@@ -593,7 +655,7 @@ fn run(
     q: &Quake,
     stations: &[WStation],
     prelim: f64,
-    gf: &GreensCache,
+    gf: &dyn GreensProvider,
     cfg: &WphaseConfig,
     verbose: bool,
 ) -> Row {
@@ -601,9 +663,17 @@ fn run(
     match invert_wphase(stations, &q.hypo, prelim, gf, cfg) {
         Ok(r) => {
             let kagan = kagan_angle(r.mt, gcmt);
+            let trials: Vec<String> = r
+                .depth_trials
+                .iter()
+                .map(|t| format!("{:.0}:{:.3}", t.depth_km, t.misfit))
+                .collect();
             let text = format!(
-                "Mww {:.2} ({} sta, {} ch, misfit {:.2}, τc {:.0} s, {:.1}–{:.1} mHz, DC {:.0}%, {:.0}/{:.0}/{:.0}, gap {:.0}°, cond {:.0}) Kagan {:.0}°, W ends {:.0} s after the origin; skipped {:?}",
+                "Mww {:.2} (centroid {:.0} km, from {:.0} km; misfit by depth {}) ({} sta, {} ch, misfit {:.2}, τc {:.0} s, {:.1}–{:.1} mHz, DC {:.0}%, {:.0}/{:.0}/{:.0}, gap {:.0}°, cond {:.0}) Kagan {:.0}°, W ends {:.0} s after the origin; skipped {:?}",
                 r.mww,
+                r.depth_km,
+                r.hypo_depth_km,
+                trials.join(" "),
                 r.n_stations,
                 r.n_channels,
                 r.misfit,
@@ -629,6 +699,7 @@ fn run(
                 n_sta: r.n_stations,
                 n_ch: r.n_channels,
                 latency_s: r.window_end - q.hypo.time,
+                depth_km: Some(r.depth_km),
                 text,
             }
         }
@@ -638,6 +709,7 @@ fn run(
             n_sta: 0,
             n_ch: 0,
             latency_s: f64::NAN,
+            depth_km: None,
             text: format!(
                 "no Mww: {} ({}); skipped {:?}",
                 f.reason.code(),
@@ -655,6 +727,10 @@ struct Outcome {
     prelim: f64,
     z: Row,
     all: Row,
+    /// The Green's-function keys the centroid-depth search asked for
+    /// (both inversions), and the Syngine requests the event made.
+    search_keys: usize,
+    requests: usize,
 }
 
 fn fmt_opt(v: Option<f64>) -> String {
@@ -733,7 +809,16 @@ fn wphase_against_gcmt() {
     let temp_gf = std::env::temp_dir().join(format!("qn-wphase-parity-{}", std::process::id()));
     let gf_dir = cache_dir().map_or_else(|| temp_gf.clone(), |d| d.join("wphase-gf"));
     let syngine = SyngineClient::default();
-    let gf = GreensCache::new(&gf_dir).with_fetch(move |k| syngine_greens(&syngine, k));
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&requests);
+    let cache = GreensCache::new(&gf_dir).with_fetch(move |k| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        syngine_greens(&syngine, k)
+    });
+    let gf = Asked {
+        gf: &cache,
+        keys: std::sync::Mutex::new(BTreeSet::new()),
+    };
     let verbose = std::env::var_os("QN_PARITY_VERBOSE").is_some();
     let max_deg: Option<f64> = std::env::var("QN_WPHASE_MAX_DEG")
         .ok()
@@ -786,31 +871,52 @@ fn wphase_against_gcmt() {
             stations.len(),
             rec.traces.len()
         );
+        gf.keys.lock().unwrap().clear();
+        let before = requests.load(std::sync::atomic::Ordering::SeqCst);
         let z = run(q, &stations, prelim, &gf, &z_cfg, verbose);
         println!("  Z:   {}", z.text);
         let a = run(q, &stations, prelim, &gf, &all_cfg, verbose);
         println!("  ZNE: {}", a.text);
+        let hypo_key_m =
+            GfKey::new("", z_cfg.inversion_depth_km(q.hypo.depth_km), 0.0, 1.0).depth_m;
+        let search_keys = gf
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.depth_m != hypo_key_m)
+            .count();
+        let made = requests.load(std::sync::atomic::Ordering::SeqCst) - before;
+        println!(
+            "  centroid-depth search: {search_keys} Green's-function keys besides the hypocentre's; {made} Syngine requests this run; USGS Mww centroid {:.1} km",
+            usgs_centroid_km(q.id)
+        );
         rows.push(Outcome {
             q,
             prelim,
             z,
             all: a,
+            search_keys,
+            requests: made,
         });
     }
     println!();
     println!(
-        "| event | depth km | GCMT Mw | USGS Mww | Mwpd | Mww Z | Kagan Z | sta Z | Mww ZNE | Kagan ZNE | sta (ch) ZNE | W ends s |"
+        "| event | depth km | GCMT Mw | USGS Mww | Mwpd | Mww Z | Kagan Z | sta Z | Mww ZNE | Kagan ZNE | sta (ch) ZNE | W ends s | centroid Z / ZNE km | USGS centroid km | search keys (requests) |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    let depth = |d: Option<f64>| d.map_or("—".into(), |d| format!("{d:.0}"));
     for Outcome {
         q,
         prelim,
         z,
         all: a,
+        search_keys,
+        requests,
     } in &rows
     {
         println!(
-            "| {} {} | {:.0} | {:.2} | {:.2} | {:.2} | {} | {:.0}° | {} | {} | {:.0}° | {} ({}) | {:.0} |",
+            "| {} {} | {:.0} | {:.2} | {:.2} | {:.2} | {} | {:.0}° | {} | {} | {:.0}° | {} ({}) | {:.0} | {} / {} | {:.1} | {} ({}) |",
             q.id,
             q.place,
             q.hypo.depth_km,
@@ -824,9 +930,23 @@ fn wphase_against_gcmt() {
             a.kagan,
             a.n_sta,
             a.n_ch,
-            z.latency_s.max(a.latency_s)
+            z.latency_s.max(a.latency_s),
+            depth(z.depth_km),
+            depth(a.depth_km),
+            usgs_centroid_km(q.id),
+            search_keys,
+            requests
         );
     }
+    let offsets: Vec<f64> = rows
+        .iter()
+        .filter_map(|r| r.z.depth_km.map(|d| (d - usgs_centroid_km(r.q.id)).abs()))
+        .collect();
+    println!(
+        "median |centroid depth − USGS's| (verticals) over {}: {:.1} km",
+        offsets.len(),
+        median(&offsets)
+    );
     let mut failed = check("Z", &rows, |r| &r.z);
     failed.extend(check("ZNE", &rows, |r| &r.all));
     if cache_dir().is_none() {

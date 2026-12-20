@@ -19,6 +19,7 @@ use qn_core::{
     Epoch, Event, Hypocenter, Nslc, Origin, Phase, Pick, Station, StationId, Trace, geo,
 };
 use qn_locate::LocateConfig;
+use qn_magnitude::wphase::WStage;
 use qn_magnitude::{MagnitudeConfig, required_span};
 use qn_picker::{PhaseNet, PhaseNetConfig};
 use qn_pipeline::autopick::{AutoPickConfig, PickControl, auto_pick_with};
@@ -43,7 +44,7 @@ use crate::event::{
     settled_count,
 };
 use crate::frame::ArrivalMark;
-use crate::stations::{enrich_stations_from_response_db, fill_poles_zeros_from_response_db};
+use crate::stations::enrich_stations_from_response_db;
 use crate::store::{Coverage, VisibleWindow};
 use crate::workspace::Workspace;
 
@@ -1739,16 +1740,15 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         gf_store.as_deref(),
         |measured| {
             let setup = job.wphase.as_ref().filter(|_| !head.cancelled())?;
-            // The W phase needs poles and zeros: those of a channel whose
-            // response the store held already, and so was not fetched
-            // again, come from the store.
-            let mut stations = stations.clone();
-            if let Some(origin) = job.event.origin.as_ref() {
-                fill_poles_zeros_from_response_db(&mut stations, origin.hypo.time);
-            }
             let greens = SyngineGreens::new(setup, Arc::clone(&head.cancel));
-            let progress = |done: usize, total: usize| {
-                report(tx, head.id, "greens", as_u32(done), as_u32(total));
+            // The Green's functions at the hypocentre's depth, then the
+            // centroid-depth search's.
+            let progress = |stage: WStage, done: usize, total: usize| {
+                let stage = match stage {
+                    WStage::Greens => "greens",
+                    WStage::Centroid => "centroid",
+                };
+                report(tx, head.id, stage, as_u32(done), as_u32(total));
             };
             Some(measure_wphase(
                 &job.event,

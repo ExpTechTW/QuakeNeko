@@ -145,6 +145,7 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
       far_picking: true,
       far_repicking: true,
       greens: true,
+      centroid: true,
     }),
   },
   {

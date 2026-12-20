@@ -1483,7 +1483,10 @@ fn imported_desk_run(
 /// On 2026-12-20: 26 stations, 72 channel files; 26 global stations added
 /// (23°–68°, 4 without data), 15 read a P; relocated 1 km from USGS,
 /// 4.5 km deep. Mww 6.75 from 18 stations, misfit 0.35, DC 87%,
-/// NP1 118/78/−8, NP2 210/82/−168, the headline, both times.
+/// NP1 118/78/−8, NP2 210/82/−168, centroid 12 km (the shallowest depth
+/// searched; USGS 11.5 km), the headline, both times, and every other
+/// scale alike. The first desk fetched 114 Green's functions (the
+/// centroid-depth search among them), the second none.
 #[test]
 #[ignore = "needs the network: EarthScope FDSN station and dataselect, IRIS Syngine"]
 fn kumamoto_imported_desk_mww() {
@@ -1558,16 +1561,23 @@ fn kumamoto_imported_desk_mww() {
     // the stations as an earlier station query left them in the registry.
     shared.stations.record(&stations);
 
-    let runs = [
-        imported_desk_run(&shared, &dir, &paths, &stations, "an empty response store"),
-        imported_desk_run(
-            &shared,
-            &dir,
-            &paths,
-            &stations,
-            "the responses stored by the first desk",
-        ),
-    ];
+    // The Green's functions the desks kept: one file per key fetched.
+    let kept =
+        || std::fs::read_dir(dir.join("wphase-gf").join("prem_a_10s")).map_or(0, |d| d.count());
+    let first = imported_desk_run(&shared, &dir, &paths, &stations, "an empty response store");
+    let after_first = kept();
+    let second = imported_desk_run(
+        &shared,
+        &dir,
+        &paths,
+        &stations,
+        "the responses stored by the first desk",
+    );
+    println!(
+        "  Green's functions fetched: {after_first} by the first desk, {} more by the second",
+        kept() - after_first
+    );
+    let runs = [first, second];
     let _ = std::fs::remove_dir_all(&dir);
     let mut values = Vec::new();
     for view in &runs {
@@ -1586,11 +1596,72 @@ fn kumamoto_imported_desk_mww() {
         let value = mww.value.expect("Mww value");
         assert!((6.6..=6.95).contains(&value), "Mww {value}");
         assert!(mww.n_used >= 10, "Mww from {} stations", mww.n_used);
-        assert!(view.wphase.is_some(), "the W-phase solution");
+        let w = view.wphase.as_ref().expect("the W-phase solution");
+        // A crustal event: the centroid stays in the crust (USGS 11.5 km).
+        assert!(
+            w.solution.depth_km <= 30.0,
+            "centroid {} km",
+            w.solution.depth_km
+        );
         values.push((value, mww.n_used));
     }
     assert!(
         (values[0].0 - values[1].0).abs() < 0.01 && values[0].1 == values[1].1,
         "{values:?}"
     );
+    same_scales(&runs[0], &runs[1]);
+}
+
+/// Every scale of the first desk beside the second's (value, stations);
+/// panics unless each agrees (to 0.005) with the same stations, and the
+/// W-phase solutions with them (Mww, centroid depth).
+fn same_scales(first: &qn_engine::EventView, second: &qn_engine::EventView) {
+    let row = |v: &qn_engine::EventView, t: &str| {
+        v.magnitudes
+            .iter()
+            .find(|m| m.mag_type == t)
+            .map(|m| (m.value, m.n_used))
+    };
+    let types: BTreeSet<&str> = first
+        .magnitudes
+        .iter()
+        .chain(&second.magnitudes)
+        .map(|m| m.mag_type.as_str())
+        .collect();
+    let shown = |r: Option<(Option<f64>, usize)>| match r {
+        Some((Some(v), n)) => format!("{v:.3} ({n})"),
+        Some((None, n)) => format!("— ({n})"),
+        None => "—".into(),
+    };
+    println!("  scale  first desk      second desk");
+    let mut differ = Vec::new();
+    for t in types {
+        let (a, b) = (row(first, t), row(second, t));
+        println!("  {t:<6} {:<15} {}", shown(a), shown(b));
+        let agree = match (a, b) {
+            (Some((Some(x), n)), Some((Some(y), m))) => (x - y).abs() < 0.005 && n == m,
+            (Some((None, n)), Some((None, m))) => n == m,
+            _ => false,
+        };
+        if !agree {
+            differ.push(t.to_string());
+        }
+    }
+    let w = |v: &qn_engine::EventView| {
+        v.wphase
+            .as_ref()
+            .map(|w| (w.solution.mw, w.solution.depth_km, w.solution.n_sta))
+    };
+    println!(
+        "  W phase (Mww, centroid km, stations): {:?} {:?}",
+        w(first),
+        w(second)
+    );
+    let wa = w(first).zip(w(second)).is_some_and(|(a, b)| {
+        a.0.zip(b.0).is_some_and(|(x, y)| (x - y).abs() < 0.005) && a.1 == b.1 && a.2 == b.2
+    });
+    if !wa {
+        differ.push("W phase".into());
+    }
+    assert!(differ.is_empty(), "the desks differ in {differ:?}");
 }
