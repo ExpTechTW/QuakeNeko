@@ -14,7 +14,7 @@
 //! | levels | the times after P at which the envelope last fell to 90, 80, 50 and 20 % of its peak ([`T0_LEVELS`]); a rise back above a level forgets it and the ones below | Lomax & Michelini (2009a) App. B step 4; Early-est |
 //! | T0 | `(1 − w) T90 + w T20`, `w = [(T80 + T50)/2 − 20 s] / 40 s` within 0–1, at least [`T0_MIN_S`] | Lomax & Michelini (2009a) eq. B1; Early-est `MINIMUN_DURATION` |
 //! | end of the search | after [`T0_MIN_SEARCH_S`] once the envelope is below [`T0_END_SNR`] × its value at P or [`T0_END_PEAK_RATIO`] × its peak, or below 20 % and more than twice T0 (and 10 s) after P; at most [`T0_MAX_S`] | Early-est `MIN_MWPD_DUR`, `SIGNAL_TO_NOISE_RATIO_T0_END`, `SIGNAL_TO_PEAK_RATIO_T0_END`, `MAX_MWPD_DUR` |
-//! | HF signal-to-noise | the rms over [`T0_A_REF_S`] after P over the rms of the 10 s before, at least [`T0_HF_MIN_SNR`] | Early-est `TIME_DELAY_A_REF`, `SIGNAL_TO_NOISE_RATIO_HF_MIN` (its noise is the pick's) |
+//! | HF signal-to-noise | the rms over [`T0_A_REF_S`] after P over the rms of the 10 s before, at least [`T0_HF_MIN_SNR`] ([`p_onset_snr`]; every body-wave scale's P-visibility check, [`crate::teleseismic`]) | Early-est `TIME_DELAY_A_REF`, `SIGNAL_TO_NOISE_RATIO_HF_MIN` (its noise is the pick's) |
 //! | the station's T0 | T0 less the smoothing width when short: `T0 − 10 s · (1 − min(1, max(0, (T0 − 10 s)/20 s)))` | Early-est `calculate_duration_plot` |
 //! | the event's T0 | the median of the stations' T0 (Early-est: a weighted median after trimming; the paper a 20 % trimmed geometric mean) | Early-est `t0LevelStatistics` |
 //! | near S | within [`T0_S_MAX_DEG`], a T0 reaching past S by more than [`T0_S_FRACTION`] of S − P loses S − P | Early-est `USE_CLOSE_S_FOR_DURATION`, `SP_FRACTION_CUTOFF` |
@@ -30,7 +30,9 @@
 //! spreading function, better to use Tsuboi constant") and Mwp's distance
 //! correction for a focus at most 100 km deep. The paper cut the record
 //! 10 s before S and scaled the moment by T0/(S − P) beyond; Early-est stops
-//! at S.
+//! at S. The peak of |∫u dt| over the same stretch must reach `min_snr` (3)
+//! times the noise's, as Mwp's: the noise window ends 5 s before P and
+//! runs back 55 s, or as long as the integration when that is longer.
 //!
 //! **Corrections** (Early-est `calculate_corrected_Mwpd_Mag`), on each
 //! station value before the median:
@@ -64,7 +66,8 @@ use qn_dsp::{Band, butter, sosfilt_steady};
 use crate::config::TeleConfig;
 use crate::input::{Instrument3C, cut};
 use crate::mwp::{
-    MWP_HIGH_PASS_HZ, broadband_vertical, counts, ground_velocity, index, integral_peak, mwp_of,
+    MWP_HIGH_PASS_HZ, broadband_vertical, counts, equal_readings, ground_velocity, index,
+    integral_peak, mwp_of, record,
 };
 use crate::network::median;
 use crate::teleseismic::{SkipReason, TeleReading, TeleResult, TeleScale, TeleSite, windows};
@@ -203,14 +206,18 @@ pub fn displacement_areas(v: &[f64], dt: f64) -> (f64, f64) {
     (pos, neg)
 }
 
-/// Counts `x` (sampled at `fs`) through the causal [`T0_BAND_HZ`]
-/// band-pass, from the steady state of the first sample.
+/// The band of the high-frequency record at sampling rate `fs`, Hz:
+/// [`T0_BAND_HZ`], its top corner no higher than 0.4 `fs` (from
+/// [`T0_MIN_RATE_HZ`] up, the whole band).
+pub fn hf_band(fs: f64) -> (f64, f64) {
+    (T0_BAND_HZ.0, T0_BAND_HZ.1.min(0.4 * fs))
+}
+
+/// Counts `x` (sampled at `fs`) through the causal [`hf_band`] band-pass,
+/// from the steady state of the first sample.
 fn band_passed(x: &[f64], fs: f64) -> Result<Vec<f64>, qn_dsp::DspError> {
-    let sos = butter(
-        T0_FILTER_ORDER,
-        Band::Bandpass(T0_BAND_HZ.0, T0_BAND_HZ.1),
-        fs,
-    )?;
+    let (lo, hi) = hf_band(fs);
+    let sos = butter(T0_FILTER_ORDER, Band::Bandpass(lo, hi), fs)?;
     let mut y = x.to_vec();
     sosfilt_steady(&sos, &mut y);
     Ok(y)
@@ -318,18 +325,47 @@ pub fn duration_of_envelope(env: &[f64], fs: f64, ip: usize) -> Option<f64> {
     raw
 }
 
-/// The source duration of `trace` for P at `tp`: its counts from `from`
-/// (well before P) as far as they run unbroken and below `clip`, up to
-/// P + [`T0_MAX_S`]. The rate must be at least [`T0_MIN_RATE_HZ`] (checked
-/// by the caller).
-pub fn source_duration(
+/// The lowest sampling rate the P onset check reads, Hz: the top of its
+/// band ([`hf_band`]) is then 2 Hz, an octave above the bottom.
+pub const ONSET_MIN_RATE_HZ: f64 = 5.0;
+
+/// Why a record shows no P onset ([`p_onset_snr`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoOnset {
+    /// The onset's signal-to-noise ratio is below [`T0_HF_MIN_SNR`] (the
+    /// ratio).
+    LowSnr(f64),
+    /// The record holds no sample before P, or ends, breaks or clips before
+    /// P + [`T0_A_REF_S`].
+    Short,
+    /// Sampled below [`ONSET_MIN_RATE_HZ`] (the rate, Hz).
+    LowRate(f64),
+}
+
+/// The high-frequency record of a trace round P: the counts from a start
+/// well before P as far as they run unbroken and below the clip level
+/// (to the end asked for), through the causal [`hf_band`] band-pass; the
+/// samples of P and of P + [`T0_A_REF_S`].
+struct HfRecord {
+    y: Vec<f64>,
+    ip: usize,
+    a_ref_end: usize,
+}
+
+/// [`HfRecord`] of `trace` from `from` to `to`, P at `tp`, clipping at
+/// `clip` counts.
+fn hf_record(
     trace: &Trace,
     from: Epoch,
     tp: Epoch,
+    to: Epoch,
     clip: f64,
-) -> Result<SourceDuration, NoDuration> {
+) -> Result<HfRecord, NoOnset> {
     let fs = trace.rate;
-    let seg = cut(trace, from, tp + T0_MAX_S + 1.0 / fs);
+    if !(fs >= ONSET_MIN_RATE_HZ && fs.is_finite()) {
+        return Err(NoOnset::LowRate(fs));
+    }
+    let seg = cut(trace, from, to);
     let x: Vec<f64> = seg
         .data
         .iter()
@@ -339,18 +375,80 @@ pub fn source_duration(
     let ip = index(tp, seg.start, fs, x.len());
     let a_ref_end = index(tp + T0_A_REF_S, seg.start, fs, x.len());
     if ip == 0 || a_ref_end >= x.len() || a_ref_end <= ip {
-        return Err(NoDuration::Short);
+        return Err(NoOnset::Short);
     }
-    let y = band_passed(&x, fs).map_err(|_| NoDuration::Short)?;
-    let env = causal_mean(&y, envelope_width(fs));
-    // The rms over T0_A_REF_S after P against the envelope's 10 s before.
-    let after = &y[ip..a_ref_end];
+    let y = band_passed(&x, fs).map_err(|_| NoOnset::Short)?;
+    Ok(HfRecord { y, ip, a_ref_end })
+}
+
+/// The onset's signal-to-noise ratio of `rec` (amplitudes): the rms over
+/// [`T0_A_REF_S`] after P over the root of `env_at_p`, the envelope at P
+/// (the mean square of the 10 s before).
+fn onset_ratio(rec: &HfRecord, env_at_p: f64) -> f64 {
+    let after = &rec.y[rec.ip..rec.a_ref_end];
     let sig = after.iter().map(|v| v * v).sum::<f64>() / after.len() as f64;
-    let snr = (sig / env[ip]).sqrt();
+    (sig / env_at_p).sqrt()
+}
+
+/// The short-period P onset of `trace` at `tp`, Mwpd's high-frequency
+/// signal-to-noise check (see the module doc) and the P-visibility gate of
+/// every body-wave teleseismic reading ([`crate::teleseismic`]): the counts
+/// from `from` (well before P) through the causal 1–5 Hz band-pass
+/// ([`hf_band`]; from the steady state of the first sample), the rms over
+/// [`T0_A_REF_S`] after P over the rms of the 10 s before (the envelope at
+/// P). The ratio when it reaches [`T0_HF_MIN_SNR`]; else why not.
+pub fn p_onset_snr(trace: &Trace, from: Epoch, tp: Epoch, clip: f64) -> Result<f64, NoOnset> {
+    let fs = trace.rate;
+    let rec = hf_record(trace, from, tp, tp + T0_A_REF_S + 2.0 / fs, clip)?;
+    let env = causal_mean(&rec.y[..=rec.ip], envelope_width(fs));
+    let snr = onset_ratio(&rec, env[rec.ip]);
+    if snr.is_nan() || snr < T0_HF_MIN_SNR {
+        return Err(NoOnset::LowSnr(if snr.is_finite() { snr } else { 0.0 }));
+    }
+    Ok(snr)
+}
+
+/// [`p_onset_snr`] as a reading's skip reason: a P not seen is
+/// [`SkipReason::LowSnr`] (its ratio); a record too short for the check
+/// ends before `tp` + [`T0_A_REF_S`] ([`SkipReason::NoDataInWindow`]); a
+/// rate too low for it is not a channel the check reads
+/// ([`SkipReason::WrongBand`]).
+pub(crate) fn visible_p(
+    trace: &Trace,
+    from: Epoch,
+    tp: Epoch,
+    clip: f64,
+) -> Result<f64, SkipReason> {
+    p_onset_snr(trace, from, tp, clip).map_err(|e| match e {
+        NoOnset::LowSnr(r) => SkipReason::LowSnr(r),
+        NoOnset::Short => SkipReason::NoDataInWindow {
+            need: tp + T0_A_REF_S,
+        },
+        NoOnset::LowRate(fs) => SkipReason::WrongBand(format!(
+            "{fs} Hz: the P onset check needs {ONSET_MIN_RATE_HZ} Hz"
+        )),
+    })
+}
+
+/// The source duration of `trace` for P at `tp`: its counts from `from`
+/// (well before P) as far as they run unbroken and below `clip`, up to
+/// P + [`T0_MAX_S`], once their P onset passes [`p_onset_snr`]'s check. The
+/// rate must be at least [`T0_MIN_RATE_HZ`] (checked by the caller).
+pub fn source_duration(
+    trace: &Trace,
+    from: Epoch,
+    tp: Epoch,
+    clip: f64,
+) -> Result<SourceDuration, NoDuration> {
+    let fs = trace.rate;
+    let rec = hf_record(trace, from, tp, tp + T0_MAX_S + 1.0 / fs, clip)
+        .map_err(|_| NoDuration::Short)?;
+    let env = causal_mean(&rec.y, envelope_width(fs));
+    let snr = onset_ratio(&rec, env[rec.ip]);
     if snr.is_nan() || snr < T0_HF_MIN_SNR {
         return Err(NoDuration::LowSnr(if snr.is_finite() { snr } else { 0.0 }));
     }
-    let raw = duration_of_envelope(&env, fs, ip).ok_or(NoDuration::NoEnd)?;
+    let raw = duration_of_envelope(&env, fs, rec.ip).ok_or(NoDuration::NoEnd)?;
     Ok(SourceDuration {
         raw,
         t0: station_t0(raw),
@@ -385,7 +483,7 @@ pub(crate) fn mwpd_one(
     )?;
     let tp = site.tp.ok_or(SkipReason::NoPTime)?;
     let from = noise.0 - cfg.taper_s;
-    let (start, x) = counts(trace, from, signal.1 + cfg.taper_s, cfg.clip_counts)?;
+    counts(trace, from, signal.1 + cfg.taper_s, cfg.clip_counts)?;
     let duration = source_duration(trace, from, tp, cfg.clip_counts).map_err(|e| match e {
         NoDuration::LowSnr(r) => SkipReason::LowSnr(r),
         NoDuration::NoEnd => SkipReason::Failed(
@@ -394,6 +492,15 @@ pub(crate) fn mwpd_one(
         NoDuration::Short => SkipReason::Failed("no source duration: record too short".into()),
     })?;
     let end = (tp + s_corrected(duration.raw, tp, site.ts, site.delta_deg)).min(signal.1);
+    // The record from as far back as a noise window as long as the
+    // integration's needs (where it holds one).
+    let (start, x) = record(
+        trace,
+        (signal.0, end.max(signal.0)),
+        noise,
+        signal.1 + cfg.taper_s,
+        cfg,
+    )?;
     let dt = 1.0 / fs;
     let v = ground_velocity(
         &x,
@@ -406,11 +513,19 @@ pub(crate) fn mwpd_one(
     );
     let at = |t: Epoch| index(t, start, fs, v.len());
     let (s0, s1) = (at(signal.0), at(end).max(at(signal.0) + 1).min(v.len()));
-    let (n0, n1) = (at(noise.0), at(noise.1));
     let (pos, neg) = displacement_areas(&v[s0..s1], dt);
     let area = pos.max(neg);
-    let peak = integral_peak(&v[s0..s1], dt).map_or(0.0, |p| p.value);
-    let noise = integral_peak(&v[n0..n1.max(n0)], dt).map_or(0.0, |p| p.value);
+    let (peak, noise) = equal_readings(
+        &v,
+        dt,
+        (s0, s1),
+        (at(noise.0), at(noise.1)),
+        at(start + cfg.taper_s),
+    )
+    .map_or(
+        (integral_peak(&v[s0..s1], dt).map_or(0.0, |p| p.value), 0.0),
+        |(c, n)| (c.value, n.value),
+    );
     let snr = if noise > 0.0 {
         peak / noise
     } else {
@@ -678,6 +793,71 @@ mod tests {
             source_duration(&long, T0 + 20.0, tp, 8e6),
             Err(NoDuration::NoEnd)
         );
+    }
+
+    /// The P onset check by itself: a burst from P stands out, by the
+    /// source duration's own ratio; noise alone does not. A record ending
+    /// before P + 25 s, starting at P or clipping before then is too short;
+    /// one sampled at 4 Hz too slow; at 10 Hz the band stops at 4 Hz. As a
+    /// reading's skip reason: low SNR, a record ending before P + 25 s, a
+    /// band the check cannot read.
+    #[test]
+    fn the_p_onset_check() {
+        let tp = T0 + 100.0;
+        let trace = |fs: f64, burst: bool, secs: f64| {
+            let data: Vec<f32> = noise((secs * fs) as usize, 1.0)
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let t = T0 + i as f64 / fs;
+                    let b = if burst && t >= tp && t < tp + 30.0 {
+                        1000.0 * (2.0 * PI * 2.2 * (t - tp)).sin()
+                    } else {
+                        0.0
+                    };
+                    (n + b) as f32
+                })
+                .collect();
+            Trace::new(Nslc::new("XX", "A", "", "BHZ"), T0, fs, data)
+        };
+        let from = T0 + 20.0;
+        let loud = trace(20.0, true, 400.0);
+        let r = p_onset_snr(&loud, from, tp, 8e6).unwrap();
+        let d = source_duration(&loud, from, tp, 8e6).unwrap();
+        assert!(r > 100.0 && r == d.snr, "{r} {d:?}");
+        let quiet = trace(20.0, false, 400.0);
+        let q = p_onset_snr(&quiet, from, tp, 8e6);
+        assert!(
+            matches!(q, Err(NoOnset::LowSnr(x)) if (0.5..2.0).contains(&x)),
+            "{q:?}"
+        );
+        let short = trace(20.0, true, 120.0);
+        assert_eq!(p_onset_snr(&short, from, tp, 8e6), Err(NoOnset::Short));
+        assert_eq!(p_onset_snr(&loud, tp, tp, 8e6), Err(NoOnset::Short));
+        assert_eq!(p_onset_snr(&loud, from, tp, 500.0), Err(NoOnset::Short));
+        let slow = trace(4.0, true, 400.0);
+        assert_eq!(
+            p_onset_snr(&slow, from, tp, 8e6),
+            Err(NoOnset::LowRate(4.0))
+        );
+        assert_eq!(hf_band(10.0), (1.0, 4.0));
+        assert_eq!(hf_band(T0_MIN_RATE_HZ), T0_BAND_HZ);
+        assert!(p_onset_snr(&trace(10.0, true, 400.0), from, tp, 8e6).unwrap() > 100.0);
+        assert_eq!(visible_p(&loud, from, tp, 8e6), Ok(r));
+        assert!(matches!(
+            visible_p(&quiet, from, tp, 8e6),
+            Err(SkipReason::LowSnr(x)) if x < T0_HF_MIN_SNR
+        ));
+        assert_eq!(
+            visible_p(&short, from, tp, 8e6),
+            Err(SkipReason::NoDataInWindow {
+                need: tp + T0_A_REF_S
+            })
+        );
+        assert!(matches!(
+            visible_p(&slow, from, tp, 8e6),
+            Err(SkipReason::WrongBand(_))
+        ));
     }
 
     /// The whole station measurement: a 6 s rupture of Mw 6.5 at 50°, 30 km

@@ -733,7 +733,9 @@ mod tests {
         );
         measure(&mut second);
         assert_eq!(measured(&second), measured(&first));
-        // Read with the sensitivity alone, the other scales differ too.
+        // Read with the sensitivity alone, the other scales differ too. (Not
+        // Mwp: its P must show in the 1–5 Hz band, which these 1 Hz records
+        // cannot hold.)
         let value = |desk: &Desk, scale: &str| {
             desk.actor
                 .session
@@ -743,7 +745,7 @@ mod tests {
                 .find(|m| m.mag_type == scale)
                 .and_then(|m| m.value)
         };
-        for scale in ["Ms_20", "Ms_BB", "Mwp"] {
+        for scale in ["Ms_20", "Ms_BB"] {
             let (with, without) = (value(&first, scale), value(&bare, scale));
             assert!(
                 with.is_some() && without.is_some() && with != without,

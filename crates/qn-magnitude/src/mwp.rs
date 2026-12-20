@@ -58,10 +58,19 @@
 //! ending [`PP_GUARD_S`] before PP once that leaves at least
 //! [`MWP_MIN_WINDOW_S`] (PP follows P more closely than that out to about
 //! 25°, where the two cannot be told apart). The noise window, processed
-//! alike, is the body waves' ([`crate::teleseismic::NOISE_FROM_S`] to
-//! [`crate::teleseismic::NOISE_TO_S`] before P): the reading must reach
-//! `min_snr` (3, Early-est's `SIGNAL_TO_NOISE_RATIO_BRB_HP_INT_MIN`) times
-//! peak of |∫u dt| there (integrated from the noise window's start).
+//! alike, ends [`crate::teleseismic::NOISE_TO_S`] before P and is the body
+//! waves' ([`crate::teleseismic::NOISE_FROM_S`] before P on) or as long as
+//! the signal window when that is longer: the reading must reach `min_snr`
+//! (3, Early-est's `SIGNAL_TO_NOISE_RATIO_BRB_HP_INT_MIN`) times the peak
+//! of |∫u dt| there, each integrated from its own window's start. The
+//! |∫u dt| of noise grows at least in proportion to the window (the
+//! displacement's offset at its start, times t) and up to `t^1.5`, so the
+//! 121 s window against the 55 s one passed noise alone; where the record
+//! before P is shorter, the noise window starts at the taper's end and the
+//! reading it is compared with is the peak over as many seconds from the
+//! window's start ([`crate::teleseismic`] says more). And the P must be
+//! seen: its 1–5 Hz onset ([`crate::mwpd::p_onset_snr`]), else the station
+//! is skipped for low SNR.
 //!
 //! **Stations**: broadband verticals (band B, H, M or L; seismometers) 5° to
 //! 105° away, the range the task asked for and SeisComP's Mwp uses (Early-est
@@ -86,7 +95,10 @@ use qn_dsp::{GroundMotion, cos_band, irfft, next_pow2, rfft, taper_seconds};
 
 use crate::config::TeleConfig;
 use crate::input::{Component, Instrument3C, cut, finite_runs};
-use crate::teleseismic::{SkipReason, TeleReading, TeleScale, TeleSite, instrument, windows};
+use crate::mwpd::visible_p;
+use crate::teleseismic::{
+    SkipReason, TeleReading, TeleScale, TeleSite, instrument, record_from, windows,
+};
 
 /// ρ, the density along the path, kg/m³ (Tsuboi et al. 1995).
 pub const MWP_DENSITY_KG_M3: f64 = 3400.0;
@@ -359,6 +371,55 @@ pub(crate) fn counts(
     Ok((seg.start, x))
 }
 
+/// The counts of `trace` a reading over `signal` processes, to `to`, with
+/// `noise` the shortest noise window: checked from `noise.0 − taper` (the
+/// record covers it, without gaps, below the clip level: [`counts`]), then
+/// reaching back as far as a noise window as long as `signal` needs where
+/// the record holds it ([`record_from`]). The first sample's epoch and the
+/// counts.
+pub(crate) fn record(
+    trace: &Trace,
+    signal: (Epoch, Epoch),
+    noise: (Epoch, Epoch),
+    to: Epoch,
+    cfg: &TeleConfig,
+) -> Result<(Epoch, Vec<f64>), SkipReason> {
+    let need = noise.0 - cfg.taper_s;
+    let checked = counts(trace, need, to, cfg.clip_counts)?;
+    let from = record_from(trace, signal, noise, cfg.taper_s, cfg.clip_counts);
+    if from < need {
+        Ok(counts(trace, from, to, cfg.clip_counts).unwrap_or(checked))
+    } else {
+        Ok(checked)
+    }
+}
+
+/// The two peaks of `|∫u dt|` a signal-to-noise ratio compares, of velocity
+/// `v` (sampled every `dt` s), each integrated from its own window's start:
+/// the noise's over the samples ending at `n1` (exclusive) — as many as the
+/// signal window `s0..s1` holds when that is longer than the standard
+/// noise window `n0..n1`, else that window's —, none before `n_min` (the
+/// end of the record's taper); and the signal's over at most as many
+/// samples from `s0`: the whole window when the record before P holds a
+/// noise window as long. `None` when either is empty.
+pub(crate) fn equal_readings(
+    v: &[f64],
+    dt: f64,
+    (s0, s1): (usize, usize),
+    (n0, n1): (usize, usize),
+    n_min: usize,
+) -> Option<(IntegralPeak, IntegralPeak)> {
+    let s1 = s1.min(v.len());
+    let n_sig = s1.saturating_sub(s0);
+    let n1 = n1.min(s0).min(v.len());
+    let want = n_sig.max(n1.saturating_sub(n0));
+    let from = n1.saturating_sub(want).max(n_min.min(n1));
+    let len = (n1 - from).min(n_sig);
+    let compared = integral_peak(&v[s0..s0 + len], dt)?;
+    let noise = integral_peak(&v[from..n1], dt)?;
+    Some((compared, noise))
+}
+
 /// One instrument's Mwp at `site` ([`crate::teleseismic::measure_tele`]
 /// for [`TeleScale::Mwp`]). The reading's amplitude is the peak `|∫u dt|`
 /// in nm·s, its period the time from P to that peak, its time the peak's.
@@ -378,12 +439,10 @@ pub(crate) fn mwp_one(
         site.delta_km,
         hypo,
     )?;
-    let (start, x) = counts(
-        trace,
-        noise.0 - cfg.taper_s,
-        signal.1 + cfg.taper_s,
-        cfg.clip_counts,
-    )?;
+    let (start, x) = record(trace, signal, noise, signal.1 + cfg.taper_s, cfg)?;
+    // The P must be seen: its short-period onset ([`crate::mwpd::p_onset_snr`]).
+    let tp = site.tp.ok_or(SkipReason::NoPTime)?;
+    visible_p(trace, noise.0 - cfg.taper_s, tp, cfg.clip_counts)?;
     let v = ground_velocity(
         &x,
         fs,
@@ -399,11 +458,17 @@ pub(crate) fn mwp_one(
         at(signal.0),
         at(signal.1).max(at(signal.0) + 1).min(v.len()),
     );
-    let (n0, n1) = (at(noise.0), at(noise.1));
     let peak = integral_peak(&v[s0..s1.max(s0)], dt).ok_or(SkipReason::LowSnr(0.0))?;
-    let noise = integral_peak(&v[n0..n1.max(n0)], dt).map_or(0.0, |p| p.value);
+    let (compared, noise) = equal_readings(
+        &v,
+        dt,
+        (s0, s1),
+        (at(noise.0), at(noise.1)),
+        at(start + cfg.taper_s),
+    )
+    .map_or((peak.value, 0.0), |(c, n)| (c.value, n.value));
     let snr = if noise > 0.0 {
-        peak.value / noise
+        compared / noise
     } else {
         f64::INFINITY
     };
@@ -502,6 +567,26 @@ pub(crate) mod tests {
         assert!((p.value - 3.0).abs() < 1e-12 && p.index >= 39, "{p:?}");
         assert!(integral_peak(&[], dt).is_none());
         assert_eq!(integral_peak(&[0.0; 5], dt).unwrap().value, 0.0);
+    }
+
+    /// The two |∫u dt| peaks a signal-to-noise ratio compares, each from
+    /// its own window's start: as long as the signal window when that is
+    /// longer than the standard noise window; that window when the signal's
+    /// is shorter; from the taper's end when the record starts later, the
+    /// signal's then over as many samples.
+    #[test]
+    fn equal_readings_compare_equal_lengths() {
+        let dt = 0.5;
+        // Unit velocity: |∫u dt| over m samples peaks at dt² m(m + 1)/2.
+        let v = vec![1.0; 1000];
+        let peak = |m: usize| dt * dt * (m * (m + 1)) as f64 / 2.0;
+        let pair = |s: (usize, usize), n_min: usize| {
+            equal_readings(&v, dt, s, (450, 560), n_min).map(|(c, n)| (c.value, n.value))
+        };
+        assert_eq!(pair((600, 800), 40), Some((peak(200), peak(200))));
+        assert_eq!(pair((600, 800), 400), Some((peak(160), peak(160))));
+        assert_eq!(pair((600, 650), 40), Some((peak(50), peak(110))));
+        assert_eq!(pair((600, 600), 40), None);
     }
 
     /// The analogue high-pass: 0 at DC, −3 dB at the corner, 1 far above.

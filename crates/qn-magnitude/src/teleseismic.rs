@@ -43,16 +43,49 @@
 //! the latest [`S_GUARD_S`] before S; surface waves between the group
 //! velocities [`SURFACE_FAST_KM_S`] and [`SURFACE_SLOW_KM_S`] plus
 //! [`SURFACE_TAIL_S`], never before S. The noise window, processed alike,
-//! runs from [`NOISE_FROM_S`] to [`NOISE_TO_S`] before P (before the origin
-//! when there is no P time); the signal must reach `min_snr` (2) times it.
-//! The record must hold both windows plus the taper: a record ending
-//! earlier is reported with the time it would have to reach
+//! ends [`NOISE_TO_S`] before P (before the origin when there is no P time)
+//! and runs from [`NOISE_FROM_S`] before it, or back as long as the signal
+//! window when that is longer; the signal must reach `min_snr` (2) times
+//! it. The record must hold the shortest windows plus the taper: a record
+//! ending earlier is reported with the time it would have to reach
 //! ([`SkipReason::NoDataInWindow`]).
+//!
+//! **Why as long**: the largest deflection of stationary noise grows with
+//! the window it is sought in — a peak-to-trough amplitude slowly (about
+//! `√(2 ln n)` for n cycles), Mwp's and Mwpd's `|∫u dt|` at least in
+//! proportion (the displacement at the window's start, never quite zero,
+//! integrates as that offset times t) and as `t^1.5` where the displacement
+//! wanders like a random walk. Read against 55 s of noise, Mwp's 121 s
+//! window passes noise alone, `(121/55)^1.5 ≈ 3.3` above its `min_snr` of
+//! 3, and the surface waves' 600–4000 s windows pass the noise's largest
+//! swings: an Md 2 earthquake in Taiwan (2026-12-15) read Mwp 7.0 at seven
+//! of the stations 17°–71° away that way, and Ms_BB too, where nothing
+//! could be seen. A noise window never shorter than the signal's removes
+//! that bias. Where the record before P is too short for it (the noise
+//! window then starts at the taper's end), the signal is compared over as
+//! long a stretch from its own window's start — never a longer signal
+//! window against a shorter noise window; the value is still the whole
+//! window's. The record is processed from as far back as the longer noise
+//! window needs, where it runs unbroken and unclipped.
+//!
+//! **The P must be seen**: the body-wave scales (mb, mB_BB, Mwp, Mwpd) read
+//! a station only when its short-period P onset at the P time used stands
+//! out — Mwpd's high-frequency check ([`crate::mwpd::p_onset_snr`]): the
+//! rms of the 1–5 Hz band over the 25 s after P at least 3 times that of
+//! the 10 s before. Equal windows remove the bias, not the scatter: a noise
+//! window's `|∫u dt|` is mostly its starting offset times its length, so
+//! the ratio of two such readings is about that of two independent
+//! Gaussian values, beyond 3 one time in five (with equal windows, 24 % of
+//! Mwp's station readings at noise-only times on that day's records still
+//! passed), whereas stationary noise practically never triples its
+//! 1–5 Hz rms within 25 s (one of those 400 noise-time onsets did). A
+//! station that fails is skipped for low SNR, with the onset's ratio.
 //!
 //! **Channels**: vertical seismometers with a response; accelerometers
 //! (instrument code N, or acceleration units) are not used; the surface
 //! waves need a broadband or long-period band code (B, H, M, L), the body
-//! waves at least [`BODY_MIN_RATE_HZ`] samples per second, mB_BB from a
+//! waves at least [`BODY_MIN_RATE_HZ`] samples per second (Mwp
+//! [`crate::mwpd::ONSET_MIN_RATE_HZ`], for the P onset check), mB_BB from a
 //! short-period sensor (E, S) its poles and zeros. Every station with
 //! vertical records is a candidate, picked or not; the network magnitude
 //! combines the stations by the configured rule (median).
@@ -776,6 +809,72 @@ pub(crate) fn windows(
     Ok((signal, noise))
 }
 
+/// Where the record processed for a reading over `signal` starts: far
+/// enough back for a noise window as long as the signal window, ending at
+/// `noise.1` ([`NOISE_TO_S`] before P), plus `taper_s` — as far as `trace`
+/// runs unbroken and below `clip` counts before `noise.0 − taper_s`, the
+/// start the shortest noise window needs (which the caller checks: the
+/// record must reach it, unbroken and unclipped from there). Never later
+/// than that start; that start itself when the signal window is no longer
+/// than the shortest noise window or the record holds nothing usable
+/// before it. Each sample moved back is a sample of `trace` (the epoch
+/// [`cut`] starts at).
+pub(crate) fn record_from(
+    trace: &qn_core::Trace,
+    signal: Window,
+    noise: Window,
+    taper_s: f64,
+    clip: f64,
+) -> Epoch {
+    let need = noise.0 - taper_s;
+    let want = noise.1 - (signal.1 - signal.0) - taper_s;
+    let fs = trace.rate;
+    if !(want < need && fs > 0.0 && fs.is_finite()) {
+        return need;
+    }
+    // The first sample `cut` takes at an epoch.
+    let first = |t: Epoch| ((t - trace.start) * fs - 1e-3).ceil();
+    let (i_need, i_want) = (first(need), first(want).max(0.0));
+    if !(i_need > 0.0 && i_need <= trace.data.len() as f64 && i_want < i_need) {
+        return need;
+    }
+    let (mut i, floor) = (i_need as usize, i_want as usize);
+    while i > floor {
+        let v = f64::from(trace.data[i - 1]);
+        if !(v.is_finite() && v.abs() < clip) {
+            break;
+        }
+        i -= 1;
+    }
+    if i == i_need as usize {
+        need
+    } else {
+        trace.start + i as f64 / fs
+    }
+}
+
+/// The noise window a reading over `signal` is compared with: ending at
+/// `noise.1`, as long as `signal` when that is longer than `noise` (else
+/// `noise` itself), but starting no earlier than `taper_s` after the
+/// record's first sample at `start` (the taper never enters it). When it
+/// comes out shorter than `signal` (the record before P is short), the
+/// reading compared with it is the signal's own over the same length from
+/// `signal.0`, the second window returned; otherwise that is `signal`.
+/// Never a longer signal window against a shorter noise window.
+pub(crate) fn equal_windows(
+    signal: Window,
+    noise: Window,
+    start: Epoch,
+    taper_s: f64,
+) -> (Window, Window) {
+    let len = (signal.1 - signal.0).max(0.0);
+    let from = (noise.1 - len.max(noise.1 - noise.0))
+        .max(start + taper_s)
+        .min(noise.1);
+    let compared = (signal.0, signal.0 + (noise.1 - from).min(len));
+    ((from, noise.1), compared)
+}
+
 /// The record a station needs for the teleseismic scales ends at most this
 /// long after the origin, s: [`required_span`]'s cap. The surface waves at
 /// 160° (the standard's farthest) end 7236 s after the origin with their
@@ -945,14 +1044,27 @@ fn tele_one(
     if runs != 1 {
         return Err(SkipReason::Gaps(runs));
     }
-    let mut x = Vec::with_capacity(seg.len());
-    for &v in &seg.data {
-        let v = f64::from(v);
-        if v.abs() >= cfg.clip_counts {
-            return Err(SkipReason::Clipped);
-        }
-        x.push(v);
+    if seg
+        .data
+        .iter()
+        .any(|v| f64::from(*v).abs() >= cfg.clip_counts)
+    {
+        return Err(SkipReason::Clipped);
     }
+    // The body waves' P must be seen: its short-period onset.
+    if !scale.is_surface_wave() {
+        let tp = site.tp.ok_or(SkipReason::NoPTime)?;
+        crate::mwpd::visible_p(trace, need_start, tp, cfg.clip_counts)?;
+    }
+    // Back as far as the noise window as long as the signal's needs, where
+    // the record holds it (unbroken and unclipped, as `record_from` sees).
+    let from = record_from(trace, signal, noise, cfg.taper_s, cfg.clip_counts);
+    let seg = if from < need_start {
+        cut(trace, from, need_end)
+    } else {
+        seg
+    };
+    let x: Vec<f64> = seg.data.iter().map(|v| f64::from(*v)).collect();
     let sim = scale.simulation();
     let output = if sim.is_some() {
         GroundMotion::Displacement
@@ -995,10 +1107,21 @@ fn tele_one(
         largest_pair(&extremes, &crossings, signal.0, signal.1, any)
             .ok_or(SkipReason::LowSnr(0.0))?
     };
-    let noise_amp =
-        largest_pair(&extremes, &crossings, noise.0, noise.1, any).map_or(0.0, |p| p.amplitude);
+    // Noise over as long a window as the signal's; where the record before
+    // P is shorter, the signal's own reading over the same length.
+    let (noise_win, compared) = equal_windows(signal, noise, seg.start, cfg.taper_s);
+    let compared_amp = if compared.1 < signal.1 - 0.5 / fs {
+        largest_pair(&extremes, &crossings, compared.0, compared.1, |t| {
+            scale != TeleScale::Ms20 || scale.period_ok(t)
+        })
+        .map_or(0.0, |p| p.amplitude)
+    } else {
+        signal_pair.amplitude
+    };
+    let noise_amp = largest_pair(&extremes, &crossings, noise_win.0, noise_win.1, any)
+        .map_or(0.0, |p| p.amplitude);
     let snr = if noise_amp > 0.0 {
-        signal_pair.amplitude / noise_amp
+        compared_amp / noise_amp
     } else {
         f64::INFINITY
     };
@@ -1508,10 +1631,11 @@ mod tests {
     fn ms_20_recovers_the_ground_amplitude() {
         let fs = 1.0;
         let paz = bb_paz();
-        // 30°: the window runs 741–1394 s after the origin.
+        // 30°: the window runs 741–1394 s after the origin; the record
+        // holds a noise window as long before P − 5 s, and the taper.
         let u = burst(10e-6, 20.0, 12.0, T0 + 1000.0);
-        let start = T0 + 150.0;
-        let data = record(&u, start, 1400.0, fs, &paz);
+        let start = T0 - 400.0;
+        let data = record(&u, start, 1950.0, fs, &paz);
         let cfg = TeleConfig::standard(TeleScale::Ms20);
         for with_paz in [true, false] {
             let inst = [vertical(
@@ -1529,6 +1653,113 @@ mod tests {
             let want = ms_20_of(s.amplitude, s.period, 30.0);
             assert!((s.value - want).abs() < 1e-12);
         }
+    }
+
+    /// The noise window a reading is compared with: as long as the signal
+    /// window when that is longer, ending 5 s before P; the standard 55 s
+    /// when the signal's is shorter; from the taper's end when the record
+    /// starts later, the signal's reading then over as long a stretch from
+    /// its start.
+    #[test]
+    fn equal_noise_windows() {
+        let noise = (T0 + 310.0, T0 + 365.0);
+        // Ms at 30°: 653 s of surface waves, a record from long before.
+        let signal = (T0 + 741.0, T0 + 1394.0);
+        assert_eq!(
+            equal_windows(signal, noise, T0 - 400.0, 60.0),
+            ((T0 - 288.0, T0 + 365.0), signal)
+        );
+        // The record from T0 + 150 s: 195 s of noise after the taper, and
+        // the surface waves' first 195 s.
+        assert_eq!(
+            equal_windows(signal, noise, T0 + 150.0, 20.0),
+            ((T0 + 170.0, T0 + 365.0), (T0 + 741.0, T0 + 936.0))
+        );
+        // A 30 s window: the standard noise window and the whole signal.
+        let short = (T0 + 369.0, T0 + 399.0);
+        assert_eq!(
+            equal_windows(short, noise, T0 + 250.0, 20.0),
+            (noise, short)
+        );
+    }
+
+    /// How far back a reading's record reaches: a noise window as long as
+    /// the signal's plus the taper, on a sample; no further than the
+    /// record's start, a gap or a clipped sample; the shortest noise
+    /// window's start when the signal's is no longer, or the record starts
+    /// after that (which the caller reports).
+    #[test]
+    fn record_from_reaches_back() {
+        let fs = 20.0;
+        let trace = |start: f64, secs: f64| {
+            Trace::new(
+                Nslc::new("XX", "A", "", "BHZ"),
+                start,
+                fs,
+                vec![1.0; (secs * fs) as usize],
+            )
+        };
+        // Mwp: 121 s from P − 1 s, P at 400 s.
+        let (signal, noise) = ((T0 + 399.0, T0 + 520.0), (T0 + 340.0, T0 + 395.0));
+        let need = T0 + 320.0;
+        let long = trace(T0 + 100.0, 600.0);
+        let from = record_from(&long, signal, noise, 20.0, 8e6);
+        assert!((from - (T0 + 395.0 - 121.0 - 20.0)).abs() < 1e-9, "{from}");
+        let late = trace(T0 + 300.0, 400.0);
+        assert_eq!(record_from(&late, signal, noise, 20.0, 8e6), T0 + 300.0);
+        // A gap at 280 s, then a clipped sample there: from the next one.
+        let mut broken = long.clone();
+        let i = (180.0 * fs) as usize;
+        for bad in [f32::NAN, 9e6] {
+            broken.data[i] = bad;
+            let from = record_from(&broken, signal, noise, 20.0, 8e6);
+            assert!(
+                (from - (T0 + 280.0 + 1.0 / fs)).abs() < 1e-9,
+                "{bad}: {from}"
+            );
+        }
+        let short = (T0 + 399.0, T0 + 430.0);
+        assert_eq!(record_from(&long, short, noise, 20.0, 8e6), need);
+        let after = trace(T0 + 330.0, 400.0);
+        assert_eq!(record_from(&after, signal, noise, 20.0, 8e6), need);
+    }
+
+    /// A record holding less before P than the surface waves' window is
+    /// long: the noise window starts at its taper, and the signal compared
+    /// with it is the window's start, as long — a Rayleigh wave arriving
+    /// later is not read (low SNR); from long before P it is.
+    #[test]
+    fn a_short_record_before_p_compares_the_window_s_start() {
+        let fs = 1.0;
+        let paz = bb_paz();
+        // 30°: the window runs 741–1394 s; the wave 1080–1320 s.
+        let u = burst(10e-6, 20.0, 12.0, T0 + 1200.0);
+        let cfg = TeleConfig::standard(TeleScale::MsBb);
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut read = |start: f64| {
+            let data: Vec<f32> = record(&u, start, T0 + 1550.0 - start, fs, &paz)
+                .iter()
+                .map(|v| {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    v + (40.0 * ((seed >> 11) as f64 / (1u64 << 53) as f64) - 20.0) as f32
+                })
+                .collect();
+            let inst = [vertical("LHZ", start, fs, data, Some(paz.clone()))];
+            measure_tele(TeleScale::MsBb, &[site(&inst, 30.0)], &hypo(10.0), &cfg)
+        };
+        let long = read(T0 - 400.0);
+        assert_eq!(long.n, 1, "{:?} {:?}", long.skipped, long.notes);
+        assert!(long.stations[0].snr > 20.0, "{:?}", long.stations[0]);
+        // From T0 + 150 s: 195 s of noise against 741–936 s.
+        let short = read(T0 + 150.0);
+        assert_eq!(short.n, 0);
+        assert!(
+            matches!(short.skipped[0].reason, SkipReason::LowSnr(r) if r < 2.0),
+            "{:?}",
+            short.skipped
+        );
     }
 
     /// The broadband scales read the peak ground velocity: a 6 s P wave and
