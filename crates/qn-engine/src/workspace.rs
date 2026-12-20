@@ -55,6 +55,8 @@ pub struct WsEvent {
     /// ones only); [`Self::magnitude_flags`] adds what the values tell.
     pub magnitude_qualifiers: Vec<MagnitudeQualifier>,
     pub cmt: Option<CmtSolution>,
+    /// The W-phase moment tensor (Mww; [`Event::wphase`]).
+    pub wphase: Option<CmtSolution>,
     /// The automatic association's verdict, when auto-pick made it.
     pub detection: Option<Detection>,
     /// Predicted arrivals of the origin, for the wave rows.
@@ -237,6 +239,7 @@ impl Workspace {
             origin,
             magnitudes: event.magnitudes.clone(),
             cmt: event.cmt.clone(),
+            wphase: event.wphase.clone(),
             comment: event.comment.clone(),
             detection: event.detection.clone(),
         })

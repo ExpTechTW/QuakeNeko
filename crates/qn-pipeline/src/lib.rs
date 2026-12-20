@@ -13,6 +13,7 @@
 //! | locate an event; predicted arrivals; rescan stations | [`locate`] | gdms-eq `pipeline.associate` |
 //! | associate → locate → rescan → gate → absorb | [`workflow`] | gdms-eq `pipeline.associate` |
 //! | ML, Mw, Mpd, Md | [`magnitude`] | `qn_magnitude` (gdms-eq `measure`) |
+//! | Mww and its moment tensor from the W phase | [`wphase`] | `qn_magnitude::wphase` (Kanamori & Rivera 2008) |
 //! | SEED RESP files → sensitivities and poles/zeros | [`resp`] | gdms-eq `internal/resp` (parity-tested) |
 //! | event JSON, HYPO71 phase/summary cards, QuakeML 1.2 | [`event_json`], [`hypo71`], [`quakeml`] | HYPO71 (Lee & Lahr 1975), QuakeML BED 1.2 |
 //!
@@ -68,5 +69,6 @@ pub mod realtime;
 pub mod resp;
 pub mod stations;
 pub mod workflow;
+pub mod wphase;
 
 pub use error::{PipelineError, Result};

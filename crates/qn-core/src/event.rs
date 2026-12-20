@@ -129,6 +129,12 @@ pub enum MagType {
     /// duration, 5°–90°. The headline instead of Mwp when both reach
     /// [`MWPD_HEADLINE_FROM`] ([`headline_magnitude`]).
     Mwpd,
+    /// W-phase moment magnitude (Kanamori & Rivera 2008): the moment of a
+    /// deviatoric moment tensor inverted from the W phase (P to
+    /// P + 15 s/° × Δ) of broadband records 5°–90° away. The headline from
+    /// [`MWW_HEADLINE_FROM`] when there is no ML, ML*, Mw or Mw*, before
+    /// Mwp and Mwpd ([`headline_magnitude`]).
+    Mww,
 }
 
 impl MagType {
@@ -196,6 +202,15 @@ pub const MWP_HEADLINE_FROM: f64 = 6.5;
 /// (Bernardi et al. 2015, NHESS 15; Early-est prefers Mwpd from 7.2).
 pub const MWPD_HEADLINE_FROM: f64 = 7.2;
 
+/// Mww counts for the headline from this many stations (the inversion's
+/// own minimum).
+pub const MWW_HEADLINE_MIN_STATIONS: usize = 5;
+
+/// From this Mww up, the W-phase moment magnitude heads Mwp, Mwpd and the
+/// rest (after ML, ML*, Mw and Mw*): the W phase resolves the moment of
+/// large earthquakes without saturating (USGS reports Mww from about 6).
+pub const MWW_HEADLINE_FROM: f64 = 6.0;
+
 /// What the headline rule needs to know of a magnitude besides its type and
 /// value: whether it is only a lower bound (the method saturates), whether
 /// it was measured outside its calibration region, and whether it may be
@@ -221,26 +236,37 @@ fn moment_headline<'a>(find: impl Fn(MagType) -> Option<&'a Magnitude>) -> Optio
     Some(mwpd.unwrap_or(mwp))
 }
 
+/// The W-phase moment magnitude a headline takes, if any: Mww from at
+/// least [`MWW_HEADLINE_MIN_STATIONS`] stations and at least
+/// [`MWW_HEADLINE_FROM`]. `find` gives a type's finite magnitude.
+fn wphase_headline<'a>(find: impl Fn(MagType) -> Option<&'a Magnitude>) -> Option<&'a Magnitude> {
+    find(MagType::Mww)
+        .filter(|m| m.n_used() >= MWW_HEADLINE_MIN_STATIONS && m.value >= MWW_HEADLINE_FROM)
+}
+
 /// The headline (preferred) magnitude of `magnitudes` for a focus
 /// `depth_km` deep (`NaN`: unknown), finite values only, `flags` telling
 /// each one's lower bound and region:
 ///
 /// 1. ML, then ML*;
 /// 2. Mw, then Mw*;
-/// 3. the teleseismic moment magnitude: Mwp from at least
+/// 3. the W-phase moment magnitude: Mww from at least
+///    [`MWW_HEADLINE_MIN_STATIONS`] stations and [`MWW_HEADLINE_FROM`] up;
+/// 4. the teleseismic moment magnitude: Mwp from at least
 ///    [`MOMENT_HEADLINE_MIN_STATIONS`] stations and [`MWP_HEADLINE_FROM`] up,
 ///    or Mwpd (as many stations) when both reach [`MWPD_HEADLINE_FROM`];
-/// 4. Md, Mpd, Mj;
-/// 5. the teleseismic scales in [`teleseismic_preference`]'s order;
-/// 6. the first finite one.
+/// 5. Md, Mpd, Mj;
+/// 6. the teleseismic scales in [`teleseismic_preference`]'s order;
+/// 7. the first finite one.
 ///
 /// A lower bound or a possibly inaccurate value chosen by any step but 3
-/// gives way to the first of the moment magnitude of 3, Mj, then the
-/// teleseismic scales in that order, that is none of a lower bound, out of
-/// its region or possibly inaccurate. Without one, a lower bound still gives
-/// way to the first that is neither a lower bound nor out of its region
-/// (inaccurate or not), and an inaccurate value stays. The moment magnitude
-/// itself never gives way (a saturated Mwp stays, as a lower bound).
+/// and 4 gives way to the first of the Mww of 3, the moment magnitude of 4,
+/// Mj, then the teleseismic scales in that order, that is none of a lower
+/// bound, out of its region or possibly inaccurate. Without one, a lower
+/// bound still gives way to the first that is neither a lower bound nor out
+/// of its region (inaccurate or not), and an inaccurate value stays. The
+/// moment magnitudes of 3 and 4 themselves never give way (a saturated Mwp
+/// stays, as a lower bound).
 pub fn headline_magnitude(
     magnitudes: &[Magnitude],
     depth_km: f64,
@@ -252,10 +278,12 @@ pub fn headline_magnitude(
             .find(|m| m.mag_type == t && m.value.is_finite())
     };
     let tele = teleseismic_preference(|t| find(t).map(|m| m.value), depth_km);
+    let wphase = wphase_headline(find);
     let moment = moment_headline(find);
     let chosen = [MagType::ML, MagType::MlStar, MagType::Mw, MagType::MwStar]
         .into_iter()
         .find_map(find)
+        .or(wphase)
         .or(moment)
         .or_else(|| {
             [MagType::Md, MagType::Mpd, MagType::Mj]
@@ -264,13 +292,16 @@ pub fn headline_magnitude(
                 .find_map(find)
         })
         .or_else(|| magnitudes.iter().find(|m| m.value.is_finite()))?;
-    let is_moment = moment.is_some_and(|m| std::ptr::eq(m, chosen));
+    let is_moment = [wphase, moment]
+        .into_iter()
+        .flatten()
+        .any(|m| std::ptr::eq(m, chosen));
     let own = flags(chosen);
     if is_moment || !(own.lower_bound || own.inaccurate) {
         return Some(chosen);
     }
     let candidates = || {
-        moment.into_iter().chain(
+        wphase.into_iter().chain(moment).chain(
             std::iter::once(MagType::Mj)
                 .chain(tele.iter().copied())
                 .filter(|t| *t != chosen.mag_type)
@@ -310,6 +341,7 @@ impl fmt::Display for MagType {
             MagType::MsBb => "Ms_BB",
             MagType::Mwp => "Mwp",
             MagType::Mwpd => "Mwpd",
+            MagType::Mww => "Mww",
         };
         f.write_str(s)
     }
@@ -421,6 +453,11 @@ pub struct Event {
     pub magnitudes: Vec<Magnitude>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmt: Option<CmtSolution>,
+    /// The W-phase moment tensor (Mww), as a solution: `mw` is Mww,
+    /// `shift_s` the centroid delay, `vr` one less the squared misfit,
+    /// `band_lo`/`band_hi` the W passband.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wphase: Option<CmtSolution>,
     pub comment: String,
     /// Why the automatic association took it for an earthquake
     /// (`docs/ASSOCIATION.md`); `None` for manual and older events.
@@ -641,7 +678,11 @@ mod tests {
     /// headlined, while another magnitude exists.
     #[test]
     fn mwp_names_and_too_few_stations() {
-        for (t, name) in [(MagType::Mwp, "Mwp"), (MagType::Mwpd, "Mwpd")] {
+        for (t, name) in [
+            (MagType::Mwp, "Mwp"),
+            (MagType::Mwpd, "Mwpd"),
+            (MagType::Mww, "Mww"),
+        ] {
             assert_eq!(t.to_string(), name);
             assert_eq!(serde_json::to_string(&t).unwrap(), format!("\"{name}\""));
             assert_eq!(
@@ -870,6 +911,72 @@ mod tests {
             ..HeadlineFlags::default()
         });
         assert_eq!(outside.map(|m| m.mag_type), Some(MagType::ML));
+    }
+
+    /// Mww from five stations and 6.0 up heads Mwp, Mwpd and the regional
+    /// scales after ML, ML*, Mw and Mw*; below either it is only listed.
+    #[test]
+    fn headline_mww_before_mwp() {
+        use MagType::{ML, Mj, Mw, Mwp, Mwpd, Mww};
+        let mags = [
+            mag(Mj, 7.51),
+            mag_n(Mwp, 7.15, 30),
+            mag_n(Mwpd, 7.3, 30),
+            mag_n(Mww, 7.42, 25),
+        ];
+        assert_eq!(headline(&mags), Some((Mww, 7.42)));
+        // The local scales come first.
+        let local = [mag(ML, 6.4), mag_n(Mww, 6.5, 12)];
+        assert_eq!(headline(&local), Some((ML, 6.4)));
+        let local = [mag_n(Mw, 6.2, 9), mag_n(Mww, 6.5, 12)];
+        assert_eq!(headline(&local), Some((Mw, 6.2)));
+        // From exactly 6.0 and five stations.
+        let edge = [mag_n(Mww, 6.0, 5), mag(Mj, 6.3)];
+        assert_eq!(headline(&edge), Some((Mww, 6.0)));
+        let small = [mag_n(Mww, 5.9, 12), mag(Mj, 6.3)];
+        assert_eq!(headline(&small), Some((Mj, 6.3)));
+        let few = [mag_n(Mww, 6.8, 4), mag_n(Mwp, 6.7, 8)];
+        assert_eq!(headline(&few), Some((Mwp, 6.7)));
+    }
+
+    /// Kumamoto 2016 again: the local Mw 6.30 is flagged, and once the W
+    /// phase gives Mww 6.76 the headline is Mww, before the Mwp.
+    #[test]
+    fn headline_flagged_mw_gives_way_to_mww() {
+        use MagType::{MbBb, Mj, Mw, Mwp, Mwpd, Mww};
+        let flags = |m: &Magnitude| HeadlineFlags {
+            lower_bound: m.mag_type == Mw,
+            inaccurate: matches!(m.mag_type, Mw | Mj),
+            ..HeadlineFlags::default()
+        };
+        let mut kumamoto = vec![
+            mag_n(Mw, 6.30, 37),
+            mag(Mj, 6.82),
+            mag_n(Mwp, 6.65, 16),
+            mag_n(Mwpd, 6.71, 10),
+            mag(MbBb, 6.70),
+        ];
+        let of = |mags: &[Magnitude]| {
+            headline_magnitude(mags, 10.0, flags).map(|m| (m.mag_type, m.value))
+        };
+        assert_eq!(of(&kumamoto), Some((Mwp, 6.65)));
+        kumamoto.push(mag_n(Mww, 6.76, 21));
+        assert_eq!(of(&kumamoto), Some((Mww, 6.76)));
+        // A flagged Mww chosen as the headline stays.
+        let warned = |m: &Magnitude| HeadlineFlags {
+            inaccurate: m.mag_type == Mww,
+            ..HeadlineFlags::default()
+        };
+        let mww = [mag_n(Mww, 6.9, 8), mag(Mj, 7.0)];
+        let chosen = headline_magnitude(&mww, 10.0, warned).map(|m| m.mag_type);
+        assert_eq!(chosen, Some(Mww));
+        // Too few stations: the flagged Mw yields to the Mwp as before.
+        let few = [
+            mag_n(Mw, 6.30, 37),
+            mag_n(Mwp, 6.65, 16),
+            mag_n(Mww, 6.76, 4),
+        ];
+        assert_eq!(of(&few), Some((Mwp, 6.65)));
     }
 
     /// Below 6 the default order; from 6 (mB_BB or Ms_BB) Ms_BB first for a

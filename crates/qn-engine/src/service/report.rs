@@ -815,7 +815,8 @@ mod tests {
     }
 
     /// The headline of a rendered report is the event's (the view's
-    /// preferred row): the Mwp of a large distant event without a local Mw.
+    /// preferred row): the Mwp of a large distant event without a local Mw,
+    /// its Mww once there is one.
     #[test]
     fn the_report_takes_the_event_s_headline() {
         let mut actor = actor();
@@ -845,6 +846,28 @@ mod tests {
         let finite: Vec<_> = view.magnitudes.iter().collect();
         let i = preferred_magnitude(&finite).expect("a headline");
         assert_eq!(finite[i].mag_type, "Mwp");
+        // With Mww the report lists it, and headlines it.
+        actor.session.set_magnitudes(vec![
+            counted(MagType::Mj, 7.51, 20),
+            counted(MagType::Mwp, 7.15, 30),
+            counted(MagType::Mww, 7.32, 25),
+        ]);
+        let input = actor
+            .report_input(8 * 3600, "26w51a".into())
+            .expect("the input");
+        let chips: Vec<(&str, bool, Option<usize>)> = input
+            .magnitudes
+            .iter()
+            .map(|m| (m.label.as_str(), m.preferred, m.stations))
+            .collect();
+        assert_eq!(
+            chips,
+            [
+                ("Mj", false, Some(20)),
+                ("Mwp", false, Some(30)),
+                ("Mww", true, Some(25))
+            ]
+        );
     }
 
     #[test]

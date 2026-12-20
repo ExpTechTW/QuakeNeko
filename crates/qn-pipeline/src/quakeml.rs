@@ -11,10 +11,15 @@
 //! ([`quakeml_qualified`]) keeps its value and gets a comment saying so.
 //! `preferredMagnitudeID` names the headline magnitude
 //! ([`crate::magnitude::headline_magnitude`], with those flags).
+//!
+//! Moment tensors are `focalMechanism`s with a `momentTensor` each: the
+//! regional CMT (Mw*) and the W-phase solution (Mww), both automatic, their
+//! `momentMagnitudeID` naming their magnitude; the tensor in
+//! `[Mrr, Mtt, Mpp, Mrt, Mrp, Mtp]`, N·m.
 
 use std::fmt::Write as _;
 
-use qn_core::{Epoch, Event, MagType, Nslc, Onset, PickSource, Polarity, geo, time};
+use qn_core::{CmtSolution, Epoch, Event, MagType, Nslc, Onset, PickSource, Polarity, geo, time};
 use qn_magnitude::MagnitudeQualifier;
 
 /// `s` escaped for XML text and attributes (control characters other than
@@ -99,6 +104,7 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
         MagType::MsBb => "Ms_BB",
         MagType::Mwp => "Mwp",
         MagType::Mwpd => "Mwpd",
+        MagType::Mww => "Mww",
     }
 }
 
@@ -337,7 +343,124 @@ fn write_event(out: &mut String, e: &Event, n: usize, qualifiers: &[MagnitudeQua
             let _ = writeln!(out, "{i1}</stationMagnitude>");
         }
     }
+    let mechanisms = [
+        (e.cmt.as_ref(), "cmt", MagType::MwStar),
+        (e.wphase.as_ref(), "wphase", MagType::Mww),
+    ];
+    for (sol, name, kind) in mechanisms {
+        if let Some(sol) = sol {
+            let mag = e
+                .magnitudes
+                .iter()
+                .position(|m| m.mag_type == kind && m.value.is_finite());
+            write_mechanism(out, e, &base, name, sol, mag);
+        }
+    }
     let _ = writeln!(out, "  </event>");
+}
+
+/// A moment tensor `sol` as a `focalMechanism` named `name` (`cmt`, the
+/// regional CMT; `wphase`, the W-phase inversion), its `momentTensor`
+/// naming magnitude `mag` of the event.
+fn write_mechanism(
+    out: &mut String,
+    e: &Event,
+    base: &str,
+    name: &str,
+    sol: &CmtSolution,
+    mag: Option<usize>,
+) {
+    let (i1, i2, i3, i4) = ("    ", "      ", "        ", "          ");
+    let id = format!("{base}/focalmechanism/{name}");
+    let _ = writeln!(out, "{i1}<focalMechanism publicID=\"{id}\">");
+    if e.origin.is_some() {
+        simple(out, i2, "triggeringOriginID", format!("{base}/origin"));
+    }
+    let _ = writeln!(out, "{i2}<nodalPlanes>");
+    for (tag, p) in [("nodalPlane1", sol.plane1), ("nodalPlane2", sol.plane2)] {
+        let _ = writeln!(out, "{i3}<{tag}>");
+        quantity(out, i4, "strike", p.strike, None);
+        quantity(out, i4, "dip", p.dip, None);
+        quantity(out, i4, "rake", p.rake, None);
+        let _ = writeln!(out, "{i3}</{tag}>");
+    }
+    let _ = writeln!(out, "{i2}</nodalPlanes>");
+    if sol.gap_deg.is_finite() {
+        simple(out, i2, "azimuthalGap", sol.gap_deg);
+    }
+    let misfit = (1.0 - sol.vr).max(0.0).sqrt();
+    if misfit.is_finite() {
+        simple(out, i2, "misfit", misfit);
+    }
+    simple(
+        out,
+        i2,
+        "methodID",
+        format!("smi:local/quakeneko/method/{name}"),
+    );
+    simple(out, i2, "evaluationMode", "automatic");
+    let _ = writeln!(out, "{i2}<momentTensor publicID=\"{id}/momenttensor\">");
+    simple(out, i3, "derivedOriginID", format!("{base}/origin"));
+    if let Some(k) = mag {
+        simple(
+            out,
+            i3,
+            "momentMagnitudeID",
+            format!("{base}/magnitude/{k}"),
+        );
+    }
+    quantity(out, i3, "scalarMoment", sol.m0, None);
+    let rtp = qn_magnitude::wphase::ned_to_rtp(sol.mt);
+    let _ = writeln!(out, "{i3}<tensor>");
+    for (tag, v) in ["Mrr", "Mtt", "Mpp", "Mrt", "Mrp", "Mtp"].iter().zip(rtp) {
+        quantity(out, i4, tag, v, None);
+    }
+    let _ = writeln!(out, "{i3}</tensor>");
+    if sol.vr.is_finite() {
+        simple(out, i3, "varianceReduction", sol.vr);
+    }
+    if sol.dc.is_finite() {
+        simple(out, i3, "doubleCouple", sol.dc);
+    }
+    let _ = writeln!(out, "{i3}<dataUsed>");
+    simple(
+        out,
+        i4,
+        "waveType",
+        if name == "wphase" {
+            "body waves"
+        } else {
+            "combined"
+        },
+    );
+    simple(out, i4, "stationCount", sol.n_sta);
+    simple(out, i4, "componentCount", sol.n_comp);
+    if sol.band_hi.is_finite() && sol.band_hi > 0.0 {
+        simple(out, i4, "shortestPeriod", 1.0 / sol.band_hi);
+    }
+    if sol.band_lo.is_finite() && sol.band_lo > 0.0 {
+        simple(out, i4, "longestPeriod", 1.0 / sol.band_lo);
+    }
+    let _ = writeln!(out, "{i3}</dataUsed>");
+    simple(
+        out,
+        i3,
+        "methodID",
+        format!("smi:local/quakeneko/method/{name}"),
+    );
+    simple(
+        out,
+        i3,
+        "category",
+        if name == "wphase" {
+            "teleseismic"
+        } else {
+            "regional"
+        },
+    );
+    simple(out, i3, "inversionType", "zero trace");
+    let _ = writeln!(out, "{i2}</momentTensor>");
+    let _ = writeln!(out, "{i1}</focalMechanism>");
 }
 
 /// The events as a QuakeML 1.2 document.
@@ -469,6 +592,7 @@ mod tests {
                 }],
             }],
             cmt: None,
+            wphase: None,
             comment: "a & b".into(),
             detection: None,
         }
@@ -603,6 +727,7 @@ mod tests {
             (MagType::MsBb, "Ms_BB"),
             (MagType::Mwp, "Mwp"),
             (MagType::Mwpd, "Mwpd"),
+            (MagType::Mww, "Mww"),
         ] {
             assert_eq!(mag_type(t), name);
             assert_eq!(t.to_string(), name);
@@ -650,6 +775,126 @@ mod tests {
         );
         let x = quakeml_qualified(&[(&e, std::slice::from_ref(&corner))]);
         assert!(x.contains(&format!("{id}2</preferredMagnitudeID>")));
+    }
+
+    /// A solution of the shape the W-phase inversion and the CMT give.
+    fn solution(mw: f64) -> CmtSolution {
+        CmtSolution {
+            lat: 32.75,
+            lon: 130.76,
+            depth_km: 12.0,
+            shift_s: 9.0,
+            // [Mnn, Mee, Mdd, Mne, Mnd, Med]
+            mt: [1.0e18, -2.0e18, 1.0e18, 3.0e18, -4.0e18, 5.0e18],
+            m0: 1.9e19,
+            mw,
+            dc: 0.87,
+            plane1: qn_core::FocalPlane {
+                strike: 226.0,
+                dip: 84.0,
+                rake: -142.0,
+            },
+            plane2: qn_core::FocalPlane {
+                strike: 132.0,
+                dip: 52.0,
+                rake: -7.0,
+            },
+            vr: 0.91,
+            n_sta: 21,
+            n_comp: 21,
+            gap_deg: 48.0,
+            band_lo: 0.001,
+            band_hi: 0.005,
+            quality: 'A',
+            fits: Vec::new(),
+        }
+    }
+
+    /// The W-phase solution is a magnitude of type Mww and a focal
+    /// mechanism whose moment tensor names it, the tensor in Mrr … Mtp; the
+    /// CMT is one too, naming its Mw*. Mww heads Mj as the preferred
+    /// magnitude.
+    #[test]
+    fn moment_tensors_are_focal_mechanisms() {
+        let mut e = event();
+        let mww = Magnitude {
+            mag_type: MagType::Mww,
+            value: 6.76,
+            uncertainty: f64::NAN,
+            station_magnitudes: (0..21)
+                .map(|i| qn_core::StationMagnitude {
+                    station: qn_core::StationId::new("IU", &format!("S{i}")),
+                    channel: "BHZ".into(),
+                    mag_type: MagType::Mww,
+                    value: 6.76,
+                    amplitude: f64::NAN,
+                    period: None,
+                    distance_km: 5_000.0,
+                    used: true,
+                })
+                .collect(),
+        };
+        e.magnitudes = vec![
+            Magnitude {
+                mag_type: MagType::Mj,
+                value: 6.82,
+                uncertainty: f64::NAN,
+                station_magnitudes: Vec::new(),
+            },
+            mww,
+        ];
+        e.wphase = Some(solution(6.76));
+        let x = quakeml(std::slice::from_ref(&e));
+        let names = elements(&x);
+        assert_eq!(names.iter().filter(|n| *n == "focalMechanism").count(), 1);
+        let base = "smi:local/quakeneko/2026_09_28__x_";
+        assert!(x.contains("<type>Mww</type>"));
+        assert!(x.contains(&format!(
+            "<focalMechanism publicID=\"{base}/focalmechanism/wphase\">"
+        )));
+        assert!(x.contains(&format!(
+            "<momentMagnitudeID>{base}/magnitude/1</momentMagnitudeID>"
+        )));
+        // Mrr = Mdd, Mtt = Mnn, Mpp = Mee, Mrt = Mnd, Mrp = −Med, Mtp = −Mne.
+        for (tag, v) in [
+            ("Mrr", "1000000000000000000"),
+            ("Mtt", "1000000000000000000"),
+            ("Mpp", "-2000000000000000000"),
+            ("Mrt", "-4000000000000000000"),
+            ("Mrp", "-5000000000000000000"),
+            ("Mtp", "-3000000000000000000"),
+        ] {
+            assert!(
+                x.contains(&format!("<{tag}><value>{v}</value></{tag}>")),
+                "{tag}"
+            );
+        }
+        assert!(x.contains("<strike><value>226</value></strike>"));
+        assert!(x.contains("<varianceReduction>0.91</varianceReduction>"));
+        assert!(x.contains("<doubleCouple>0.87</doubleCouple>"));
+        assert!(x.contains("<stationCount>21</stationCount>"));
+        assert!(x.contains("<shortestPeriod>200</shortestPeriod>"));
+        assert!(x.contains("<longestPeriod>1000</longestPeriod>"));
+        assert!(x.contains("<category>teleseismic</category>"));
+        assert!(x.contains(&format!(
+            "<preferredMagnitudeID>{base}/magnitude/1</preferredMagnitudeID>"
+        )));
+        e.magnitudes.push(Magnitude {
+            mag_type: MagType::MwStar,
+            value: 6.2,
+            uncertainty: f64::NAN,
+            station_magnitudes: Vec::new(),
+        });
+        e.cmt = Some(solution(6.2));
+        let x = quakeml(std::slice::from_ref(&e));
+        assert_eq!(
+            elements(&x).iter().filter(|n| *n == "momentTensor").count(),
+            2
+        );
+        assert!(x.contains(&format!(
+            "<momentMagnitudeID>{base}/magnitude/2</momentMagnitudeID>"
+        )));
+        assert!(x.contains("<category>regional</category>"));
     }
 
     #[test]

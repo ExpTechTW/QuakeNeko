@@ -493,6 +493,8 @@ pub struct EventView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub magnitude_diagnostics: Vec<MagnitudeDiagnostic>,
     pub cmt: Option<CmtView>,
+    /// The W-phase moment tensor (Mww) of the current event.
+    pub wphase: Option<WphaseView>,
     pub prerequisites: PrerequisiteView,
     /// 加入全球測站 (`EngineCommand::AddGlobalStations`) for the current
     /// event.
@@ -711,6 +713,24 @@ pub struct CmtView {
     pub quality: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fits: Vec<CmtFitView>,
+}
+
+/// The W-phase moment tensor as the page shows it: the solution
+/// ([`CmtView`]: `mw` is Mww, `shift_s` the centroid delay, `band_lo` and
+/// `band_hi` the W passband, `n_sta` the stations used) and its misfit (the
+/// RMS residual over the RMS data, 0–1), from the solution's `vr`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WphaseView {
+    #[serde(flatten)]
+    pub solution: CmtView,
+    pub misfit: Option<f64>,
+}
+
+fn wphase_view(sol: &CmtSolution) -> WphaseView {
+    WphaseView {
+        solution: cmt_view(sol),
+        misfit: finite((1.0 - sol.vr).max(0.0).sqrt()),
+    }
 }
 
 fn cmt_view(cmt: &CmtSolution) -> CmtView {
@@ -1052,6 +1072,7 @@ impl EventSession {
             origin: event.origin,
             magnitudes: event.magnitudes,
             cmt: event.cmt,
+            wphase: event.wphase,
             detection: event.detection,
             path: Some(path),
             edited: true,
@@ -1083,6 +1104,7 @@ impl EventSession {
             origin: event.origin,
             magnitudes: event.magnitudes,
             cmt: event.cmt,
+            wphase: event.wphase,
             detection: event.detection,
             auto_id: Some(auto_id.to_owned()),
             source: Some(EventSource::auto(auto_id)),
@@ -1591,6 +1613,7 @@ impl EventSession {
             event.magnitude_diagnostics = outcome.diagnostics;
             event.magnitude_qualifiers = outcome.qualifiers;
             event.cmt = outcome.cmt;
+            event.wphase = outcome.wphase;
             event.magnitudes_stale = false;
         }
     }
@@ -1618,7 +1641,7 @@ impl EventSession {
     }
 
     /// Everything a magnitude job measured for event `target`: magnitudes,
-    /// diagnostics, flags and CMT. Clears its `magnitudes_stale`. The event
+    /// diagnostics, flags, CMT and W-phase tensor. Clears its `magnitudes_stale`. The event
     /// becomes dirty only when that changes what it held: the magnitudes
     /// are measured again whenever their inputs change, so an event opened
     /// and measured to the same values stays as saved.
@@ -1638,6 +1661,7 @@ impl EventSession {
             event.magnitude_diagnostics = outcome.diagnostics;
             event.magnitude_qualifiers = outcome.qualifiers;
             event.cmt = outcome.cmt;
+            event.wphase = outcome.wphase;
             event.magnitudes_stale = false;
             if changed {
                 event.dirty = true;
@@ -1728,6 +1752,7 @@ impl EventSession {
                 .collect(),
             magnitude_diagnostics: current.magnitude_diagnostics.clone(),
             cmt: current.cmt.as_ref().map(cmt_view),
+            wphase: current.wphase.as_ref().map(wphase_view),
             prerequisites,
             global_stations,
             pending: self.pending.clone().filter(|_| !self.measuring),
@@ -2098,20 +2123,22 @@ fn letter(quality: char) -> String {
 
 /// Channels named in a "no data" message, in order.
 /// Whether `outcome` is what `event` holds already: its magnitudes,
-/// diagnostics, flags and CMT. Compared as `Debug` text, so a NaN (an
-/// uncertainty not measured) equals itself.
+/// diagnostics, flags, CMT and W-phase tensor. Compared as `Debug` text, so
+/// a NaN (an uncertainty not measured) equals itself.
 fn same_measurement(event: &WsEvent, outcome: &MagnitudeOutcome) -> bool {
     let held = (
         &event.magnitudes,
         &event.magnitude_diagnostics,
         &event.magnitude_qualifiers,
         &event.cmt,
+        &event.wphase,
     );
     let measured = (
         &outcome.magnitudes,
         &outcome.diagnostics,
         &outcome.qualifiers,
         &outcome.cmt,
+        &outcome.wphase,
     );
     format!("{held:?}") == format!("{measured:?}")
 }
@@ -3577,6 +3604,7 @@ mod tests {
                 "scope",
                 "tables",
                 "unassociated",
+                "wphase",
             ]
         );
         assert_eq!(

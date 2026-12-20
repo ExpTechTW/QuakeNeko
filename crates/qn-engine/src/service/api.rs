@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qn_core::{Epoch, Nslc, Phase, Polarity, Station};
+use qn_magnitude::wphase::WphaseConfig;
 use qn_velocity::BuildParams;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,17 @@ pub struct EngineConfig {
     pub data_dir: Option<PathBuf>,
     /// Earthquake-catalogue base URL. `None` is the USGS FDSN service.
     pub catalog_url: Option<String>,
+    /// The FDSN base URL whose Syngine serves the W phase's Green's
+    /// functions (`<base>/irisws/syngine/1/query`). `None` is EarthScope's
+    /// (IRIS Syngine). Tests point it at a loopback service, or at a closed
+    /// port for no network.
+    pub syngine_url: Option<String>,
+    /// How a review desk's magnitude job inverts the W phase for Mww
+    /// (`service::wphase_job`): the product's defaults (`prem_a_10s`, 1 s,
+    /// 2400 s, four fetch threads). Tests use the committed Green's-function
+    /// fixture's interval and length.
+    #[doc(hidden)]
+    pub wphase: WphaseConfig,
     /// The event folder saved events go to. Created on the first save.
     /// `None` refuses saving and lists no saved events.
     pub events_dir: Option<PathBuf>,
@@ -122,6 +134,8 @@ impl Default for EngineConfig {
             problem_interval: Duration::from_secs(1),
             data_dir: None,
             catalog_url: None,
+            syngine_url: None,
+            wphase: WphaseConfig::default(),
             events_dir: None,
             offline: false,
             auto_build_tables3d: false,

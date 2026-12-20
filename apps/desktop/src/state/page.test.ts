@@ -276,6 +276,7 @@ const CHANGED: { [K in keyof EventView]-?: EventView[K] } = {
     { mag_type: "Mw", reason: "no_response", n_valid: 0, min_stations: 3 },
   ],
   cmt: null,
+  wphase: null,
   prerequisites: {
     locate: null,
     autopick: { key: "event.busy", args: {} },

@@ -590,6 +590,7 @@ mod tests {
             }),
             magnitudes: Vec::new(),
             cmt: None,
+            wphase: None,
             comment: String::new(),
             detection: None,
         }

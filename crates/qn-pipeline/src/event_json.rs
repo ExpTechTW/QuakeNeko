@@ -329,8 +329,8 @@ impl<'de> VariantAccess<'de> for NanDe<'_> {
 mod tests {
     use super::*;
     use qn_core::{
-        Arrival, Detection, Hypocenter, MagType, Magnitude, Nslc, Origin, Phase, Pick, PickSource,
-        Polarity, SilentStation, StationId, StationMagnitude,
+        Arrival, CmtSolution, Detection, FocalPlane, Hypocenter, MagType, Magnitude, Nslc, Origin,
+        Phase, Pick, PickSource, Polarity, SilentStation, StationId, StationMagnitude,
     };
 
     fn sample() -> Event {
@@ -403,6 +403,7 @@ mod tests {
                 }],
             }],
             cmt: None,
+            wphase: None,
             comment: "test \"quoted\" ünïcode".into(),
             detection: None,
         }
@@ -501,6 +502,57 @@ mod tests {
         assert!(v["events"][0].get("detection").is_none());
         v["events"][0]["comment"] = Value::String("written before the likelihood".into());
         assert_eq!(event_from_json(&v.to_string()).unwrap().detection, None);
+    }
+
+    /// The W-phase solution and its Mww round-trip; an event without one
+    /// writes no such field, and a file without it reads back with none.
+    #[test]
+    fn wphase_round_trips() {
+        let mut e = sample();
+        e.magnitudes.push(Magnitude {
+            mag_type: MagType::Mww,
+            value: 6.76,
+            uncertainty: 0.05,
+            station_magnitudes: Vec::new(),
+        });
+        e.wphase = Some(CmtSolution {
+            lat: 32.75,
+            lon: 130.76,
+            depth_km: 12.0,
+            shift_s: 9.5,
+            mt: [0.1e19, -0.3e19, 0.2e19, 1.1e19, -0.2e19, 0.4e19],
+            m0: 1.8e19,
+            mw: 6.76,
+            dc: 0.93,
+            plane1: FocalPlane {
+                strike: 226.0,
+                dip: 84.0,
+                rake: -142.0,
+            },
+            plane2: FocalPlane {
+                strike: 131.0,
+                dip: 52.0,
+                rake: -8.0,
+            },
+            vr: 0.9,
+            n_sta: 25,
+            n_comp: 25,
+            gap_deg: 60.0,
+            band_lo: 0.001,
+            band_hi: 0.005,
+            quality: 'A',
+            fits: Vec::new(),
+        });
+        let text = event_to_json(&e).unwrap();
+        assert!(text.contains("\"wphase\""));
+        assert!(text.contains("\"mag_type\": \"Mww\""));
+        let back = event_from_json(&text).unwrap();
+        assert_eq!(back.wphase, e.wphase);
+        same(&e, &back);
+        e.wphase = None;
+        let text = event_to_json(&e).unwrap();
+        assert!(!text.contains("\"wphase\""));
+        assert_eq!(event_from_json(&text).unwrap().wphase, None);
     }
 
     #[test]

@@ -41,6 +41,7 @@ mod streams;
 mod subscription_config;
 mod subscriptions;
 mod tables;
+mod wphase_job;
 
 pub use self::api::{
     CatalogItem, CatalogView, ChannelBufferInfo, ChannelDetailsReport, ChannelEventInfo,
@@ -1173,6 +1174,7 @@ mod tests {
         source!("service/subscription_config.rs"),
         source!("service/subscriptions.rs"),
         source!("service/tables.rs"),
+        source!("service/wphase_job.rs"),
     ];
 
     #[test]

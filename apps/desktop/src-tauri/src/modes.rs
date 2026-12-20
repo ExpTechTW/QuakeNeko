@@ -81,8 +81,9 @@ pub(crate) fn smoke_timeout() {
 
 /// A test-only setting for browser runs over the bridge (`--features bridge`
 /// with `QN_BRIDGE` set): `QN_CATALOG_URL` points the catalogue at another
-/// FDSN event service, `QN_NTP_SERVER` the clock at another NTP host. The
-/// windowed app never reads them.
+/// FDSN event service, `QN_SYNGINE_URL` the W phase's Green's functions at
+/// another Syngine (an FDSN base URL), `QN_NTP_SERVER` the clock at another
+/// NTP host. The windowed app never reads them.
 pub(crate) fn bridge_override(name: &str) -> Option<String> {
     if !cfg!(feature = "bridge") || std::env::var_os("QN_BRIDGE").is_none() {
         return None;

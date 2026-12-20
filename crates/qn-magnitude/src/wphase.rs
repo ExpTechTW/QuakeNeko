@@ -57,6 +57,8 @@
 //! as Syngine computes its synthetics ([`geocentric_geometry`]).
 
 pub mod greens;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 
 pub use greens::{
     GF_COMPONENTS, GfKey, GreensCache, GreensError, GreensFetch, GreensProvider, WGreens,
@@ -895,6 +897,21 @@ pub fn invert_wphase(
     greens: &dyn GreensProvider,
     cfg: &WphaseConfig,
 ) -> Result<WphaseResult, WphaseFailure> {
+    invert_wphase_with(stations, hypo, prelim_mw, greens, cfg, &|_, _| {})
+}
+
+/// [`invert_wphase`], telling `progress` how many of the stations' Green's
+/// functions have come (`done`, `total`): `(0, total)` before the first
+/// is asked for, then once as each one comes (or fails). Nothing is told
+/// when the inversion stops before it needs them.
+pub fn invert_wphase_with(
+    stations: &[WStation],
+    hypo: &Hypocenter,
+    prelim_mw: f64,
+    greens: &dyn GreensProvider,
+    cfg: &WphaseConfig,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<WphaseResult, WphaseFailure> {
     let dt = cfg.gf_dt_s;
     let mut skipped: Vec<WSkip> = Vec::new();
     let skip_station = |skipped: &mut Vec<WSkip>, s: &WStation, reason: WSkipReason| {
@@ -1053,9 +1070,17 @@ pub fn invert_wphase(
         .enumerate()
         .filter_map(|(i, g)| g.as_ref().map(|g| (i, g.key.clone())))
         .collect();
+    let total = keys.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    progress(0, total);
     let fetch = || -> Vec<(usize, Result<WGreens, String>)> {
         keys.par_iter()
-            .map(|(i, k)| (*i, greens.greens(k)))
+            .map(|(i, k)| {
+                let gf = greens.greens(k);
+                let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                progress(n, total);
+                (*i, gf)
+            })
             .collect()
     };
     let fetched = match rayon::ThreadPoolBuilder::new()
@@ -1907,6 +1932,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Green's functions are counted as they come: `(0, n)` first, then
+    /// up to `(n, n)`, one station each; nothing when the inversion stops
+    /// before it needs them.
+    #[test]
+    fn greens_progress_counts_the_stations() {
+        let (plane, m0) = source();
+        let mt = ned_to_rtp(double_couple(plane, m0));
+        let stations = ring_stations(6, mt, 8.0, 0.0);
+        let c = cfg(WComponents::Vertical);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let note = |done: usize, total: usize| seen.lock().unwrap().push((done, total));
+        let r = invert_wphase_with(&stations, &hypo(), 7.2, &Fixed(fixture()), &c, &note);
+        assert!(r.is_ok());
+        let mut got = seen.lock().unwrap().clone();
+        assert_eq!(got.first(), Some(&(0, 6)));
+        got.sort();
+        assert_eq!(got, (0..=6).map(|k| (k, 6)).collect::<Vec<_>>());
+        seen.lock().unwrap().clear();
+        let r = invert_wphase_with(&stations[..4], &hypo(), 7.2, &Fixed(fixture()), &c, &note);
+        assert!(r.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// The test kit's ring station and record: the W phase of a known
+    /// tensor at 1 Hz, vertical only, inverted back.
+    #[test]
+    fn testkit_records_invert_back() {
+        use testkit::{broadband_paz, ring_point, vertical_counts};
+        let (plane, m0) = source();
+        let mt = ned_to_rtp(double_couple(plane, m0));
+        let gf = fixture();
+        let paz = broadband_paz();
+        let stations: Vec<WStation> = (0..8)
+            .map(|i| {
+                let az = 20.0 + 45.0 * i as f64;
+                let (lat, lon) = ring_point(45.0, az);
+                let (_, a, back_az) = geocentric_geometry(0.0, 0.0, lat, lon);
+                let x = vertical_counts(&gf, mt, 12.0, a, back_az, 1.0, 1298.0, &paz, 1e-7);
+                WStation {
+                    station: StationId::new("XX", &format!("R{i}")),
+                    lat,
+                    lon,
+                    tp: Some(T0 + TP_S),
+                    channels: vec![WChannel {
+                        trace: Trace::new(
+                            Nslc::new("XX", &format!("R{i}"), "00", "LHZ"),
+                            T0,
+                            1.0,
+                            x,
+                        ),
+                        response: Some(response(&paz)),
+                        azimuth_deg: 0.0,
+                        dip_deg: -90.0,
+                    }],
+                }
+            })
+            .collect();
+        let r = invert_wphase(
+            &stations,
+            &hypo(),
+            7.0,
+            &Fixed(gf),
+            &cfg(WComponents::Vertical),
+        )
+        .unwrap_or_else(|f| panic!("{:?} {:?}", f.reason, f.skipped));
+        assert!((r.mww - mw_of_moment(m0)).abs() < 0.05, "{}", r.mww);
+        assert!(kagan_angle(r.mt, double_couple(plane, m0)) < 10.0);
+        assert_eq!(r.n_stations, 8);
     }
 
     /// A first passband from a wrong preliminary magnitude is replaced by

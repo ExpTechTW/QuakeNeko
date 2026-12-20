@@ -863,6 +863,7 @@ fn auto_event(id: &str, origin: f64, status: EventStatus, stations: &[&str]) -> 
                 station_magnitudes: Vec::new(),
             }],
             cmt: None,
+            wphase: None,
             comment: String::new(),
             detection: None,
         },

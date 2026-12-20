@@ -28,12 +28,13 @@ use qn_pipeline::locate::{
     theoretical_arrivals,
 };
 use qn_pipeline::magnitude::{
-    MagnitudeOutcome, MagnitudeTravelTimes, compute_magnitudes_full, located_globally,
-    located_regionally,
+    MagnitudeOutcome, MagnitudeTravelTimes, compute_magnitudes_full, compute_magnitudes_full_with,
+    located_globally, located_regionally,
 };
 use qn_pipeline::models::{ModelChoice, ResolvedModel};
 use qn_pipeline::stations::StationIndex;
 use qn_pipeline::workflow::AutoLocateConfig;
+use qn_pipeline::wphase::measure_wphase;
 use qn_velocity::{BundledModel, Role, TravelTimeModel};
 
 use crate::auto::{AutoContext, AutoWindow, integrate};
@@ -47,6 +48,7 @@ use crate::store::{Coverage, VisibleWindow};
 use crate::workspace::Workspace;
 
 use super::far_picks::{FarPickJob, FarState, run_far_pick_job};
+use super::wphase_job::{SyngineGreens, WphaseSetup};
 use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
 
 /// The viewer of the windows a waiting magnitude job has the store load
@@ -162,6 +164,8 @@ pub(super) struct MagnitudeJob {
     /// table ([`MagnitudeTravelTimes`]).
     global: Option<Box<ResolvedModel>>,
     data_dir: Option<PathBuf>,
+    /// The W-phase Mww ([`super::wphase_job`]): a review desk's job only.
+    wphase: Option<WphaseSetup>,
 }
 
 #[cfg(test)]
@@ -215,7 +219,8 @@ pub(super) enum AnalysisResult {
     Cancelled,
     Pick(Result<AutoOutcome, MessageView>),
     Locate(Result<Box<Located>, MessageView>),
-    Magnitudes(MagnitudeOutcome),
+    /// Boxed: the outcome, its moment tensors with it, is the largest.
+    Magnitudes(Box<MagnitudeOutcome>),
     /// The distant stations' picks ([`super::far_picks`]).
     FarPick(Vec<Pick>),
 }
@@ -363,7 +368,7 @@ impl Actor {
         } else {
             self.desk_span_service().is_some() && !self.desk_pieces(&spans).is_empty()
         };
-        if unloaded {
+        if unloaded || self.wphase_owed() {
             self.magnitude_note = self.session.message().cloned();
             self.measure_with(spans);
         }
@@ -523,7 +528,8 @@ impl Actor {
                     .map(|t| hypo.time + t.time)
                     .filter(|t| t.is_finite())
             });
-            if let Some(span) = required_span(&hypo, deg, km, tp, &cfg) {
+            let span = required_span(&hypo, deg, km, tp, &cfg);
+            if let Some(span) = self.with_wphase_span(span, &hypo, station.lat, station.lon, tp) {
                 spans.insert(nslc.clone(), span);
             }
         }
@@ -902,6 +908,10 @@ impl Actor {
                 self.session.apply_auto(outcome, &missing);
                 if measured.iter().any(|id| id == self.session.current_id()) {
                     self.magnitudes_measured();
+                    if self.wphase_owed() {
+                        // Its magnitudes have no Mww: the job measures it.
+                        self.restore_magnitude_due(Some(Instant::now()));
+                    }
                 }
                 self.viewports.note_event();
                 self.emit_event();
@@ -946,7 +956,8 @@ impl Actor {
                     self.emit_event();
                     return;
                 }
-                self.session.set_magnitudes_and_cmt_for(&target, outcome);
+                self.note_wphase_rerun(&target, outcome.wphase_rerun_at);
+                self.session.set_magnitudes_and_cmt_for(&target, *outcome);
                 if !missing.is_empty() {
                     self.session.note(missing_message(&missing));
                 } else if let Some(note) = note
@@ -1293,6 +1304,7 @@ impl Actor {
             model: resolved,
             global,
             data_dir: self.cfg.data_dir.clone(),
+            wphase: self.wphase_setup(),
         });
         self.launch(missing, job);
     }
@@ -1717,7 +1729,7 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
             .map(|m| m as &dyn qn_velocity::TravelTimeModel),
         job.event.origin.as_ref().is_some_and(located_globally),
     );
-    let outcome = compute_magnitudes_full(
+    let outcome = compute_magnitudes_full_with(
         &job.event,
         &stations,
         &job.traces,
@@ -1725,11 +1737,29 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
         &[],
         &MagnitudeConfig::default(),
         gf_store.as_deref(),
+        |measured| {
+            let setup = job.wphase.as_ref().filter(|_| !head.cancelled())?;
+            let greens = SyngineGreens::new(setup, Arc::clone(&head.cancel));
+            let progress = |done: usize, total: usize| {
+                report(tx, head.id, "greens", as_u32(done), as_u32(total));
+            };
+            Some(measure_wphase(
+                &job.event,
+                &stations,
+                &job.traces,
+                Some(&tt),
+                measured,
+                &greens,
+                &setup.cfg,
+                setup.now,
+                &progress,
+            ))
+        },
     );
     if stopped(tx, head) {
         return;
     }
-    finish(tx, head.id, AnalysisResult::Magnitudes(outcome));
+    finish(tx, head.id, AnalysisResult::Magnitudes(Box::new(outcome)));
 }
 
 fn as_u32(n: usize) -> u32 {
@@ -1891,7 +1921,7 @@ mod tests {
         assert_eq!(stage(&actor), Some(("locating".into(), 1, 2)), "cancelled");
         actor.on_analysis_row(7, "TW.NACB", RowUpdate::Started);
         assert!(!actor.progress_dirty, "a cancelled job's row");
-        actor.on_analysis_done(7, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
+        actor.on_analysis_done(7, AnalysisResult::Magnitudes(Box::default()));
         assert!(actor.active.is_none());
         assert_eq!(stage(&actor), None);
         assert_eq!(message(&actor).as_deref(), Some("event.cancelled"));
@@ -1967,6 +1997,7 @@ mod tests {
                 model: model(),
                 global: None,
                 data_dir: None,
+                wphase: None,
             },
             &tx,
         );
@@ -2294,6 +2325,7 @@ mod tests {
                 model: model(),
                 global: None,
                 data_dir: None,
+                wphase: None,
             },
             &tx,
         );
@@ -2760,7 +2792,7 @@ mod tests {
         let job = magnitude_job(&jobs);
         let (_, t1, _) = read_of(&job.traces, &nacb()).unwrap();
         assert!(t1 <= WINDOW.1 + 1e-6, "the window alone: {t1}");
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::default()));
         let view = actor.session.view();
         let note = view.message.unwrap();
         assert_eq!(note.key, "event.no_data");
@@ -2903,17 +2935,17 @@ mod tests {
             .arg("model", "AK135")
             .arg("misfit", "0.84");
         let (mut actor, id, _jobs) = auto_started(Some(note.clone()));
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::new(measured())));
         assert_eq!(actor.session.message(), Some(&note));
         assert!(!actor.session.is_busy());
 
         let (mut actor, id, _jobs) = auto_started(Some(note));
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::default()));
         assert_eq!(message(&actor).as_deref(), Some("event.no_magnitude"));
 
         // Without a note the success clears the message, as before.
         let (mut actor, id, _jobs) = auto_started(None);
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::new(measured())));
         assert_eq!(actor.session.message(), None);
     }
 
@@ -2930,7 +2962,7 @@ mod tests {
         let job = actor.active.as_ref().expect("the job runs");
         assert_eq!(job.note.as_ref(), Some(&opened));
         let id = job.id;
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::new(measured())));
         assert_eq!(actor.session.message(), Some(&opened));
 
         for last in ["event.no_magnitude", "event.cancelled"] {
@@ -2941,7 +2973,7 @@ mod tests {
             let job = actor.active.as_ref().expect("the job runs");
             assert!(job.note.is_none(), "{last}");
             let id = job.id;
-            actor.on_analysis_done(id, AnalysisResult::Magnitudes(measured()));
+            actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::new(measured())));
             assert_eq!(actor.session.message(), None, "{last}");
         }
     }

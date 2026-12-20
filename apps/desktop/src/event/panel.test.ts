@@ -553,6 +553,48 @@ describe("magnitude table", () => {
     }
   })
 
+  it("says why Mww was not determined, the data's time in the display zone", () => {
+    // 2016-04-15T16:58:20Z; the detail is the epoch the data will exist.
+    const until = "1460739500"
+    expect(
+      magnitudeDiagnosticText(diag("Mww", "record_too_short", until), tw)
+    ).toBe("資料到 16:58:20 才足夠")
+    expect(
+      magnitudeDiagnosticText(
+        diag("Mww", "record_too_short", until),
+        tw,
+        8 * 3600
+      )
+    ).toBe("資料到 00:58:20 才足夠")
+    expect(
+      magnitudeDiagnosticText(
+        diag("Mww", "record_too_short", until),
+        en,
+        9 * 3600
+      )
+    ).toBe("Enough data at 01:58:20")
+    for (const detail of [null, "soon"]) {
+      expect(
+        magnitudeDiagnosticText(diag("Mww", "record_too_short", detail), tw)
+      ).toBe(tw("event.mag_reason_insufficient_waveform"))
+    }
+    expect(
+      magnitudeDiagnosticText(
+        diag("Mww", "greens_failed", "transport: refused"),
+        tw
+      )
+    ).toBe("無法取得格林函數（IRIS Syngine）")
+    expect(magnitudeDiagnosticText(diag("Mww", "poor_fit", "0.93"), tw)).toBe(
+      "W 相位擬合不佳（誤差 0.93）"
+    )
+    expect(magnitudeDiagnosticText(diag("Mww", "poor_fit"), en)).toBe(
+      en("event.mag_reason_quality_failed")
+    )
+    expect(magnitudeDiagnosticText(diag("Mww", "too_few_stations"), tw)).toBe(
+      "合格站不足（0/2）"
+    )
+  })
+
   it("keeps the other reasons, and says not computed without a diagnostic", () => {
     expect(magnitudeDiagnosticText(undefined, tw)).toBe("未計算")
     expect(magnitudeDiagnosticText(diag("ML", "no_response"), tw)).toBe(

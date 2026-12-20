@@ -47,12 +47,16 @@
 //! while the current event has no origin does nothing, and cancelling a job
 //! drops what was due until the next change.
 //!
+//! A fresh event's W-phase Mww is measured again once, when the records of
+//! its farther stations exist ([`super::wphase_job`]): its time on the data
+//! clock makes the run due, as a change does.
+//!
 //! A streaming engine does not follow: its events come from the monitor,
 //! whose real-time pipeline measures their magnitudes.
 
 use std::time::{Duration, Instant};
 
-use qn_core::{Nslc, Phase, Station};
+use qn_core::{Epoch, Nslc, Phase, Station};
 
 use crate::event::MessageView;
 
@@ -62,7 +66,7 @@ use super::Actor;
 #[derive(Default)]
 pub(super) struct MagnitudeDue {
     /// When the latest change came, while a run is due.
-    since: Option<Instant>,
+    pub(super) since: Option<Instant>,
     /// The session revision [`Self::seen`] was read at.
     revision: Option<u64>,
     /// The current event's inputs as last read.
@@ -72,6 +76,11 @@ pub(super) struct MagnitudeDue {
     generation: u64,
     /// What the running magnitude run read.
     running: Option<Snapshot>,
+    /// The W-phase rerun of an event: when its records for Mww exist
+    /// ([`Actor::note_wphase_rerun`]).
+    pub(super) wphase_rerun: Option<(String, Epoch)>,
+    /// The last W-phase rerun made due: its event and time.
+    pub(super) wphase_rerun_done: Option<(String, Epoch)>,
 }
 
 /// The current event as its magnitudes read it: which event, its
@@ -225,8 +234,17 @@ impl Actor {
     /// When the due run may start, if one is due and nothing runs: the main
     /// loop wakes then.
     pub(super) fn magnitude_wake(&self) -> Option<Instant> {
-        let since = self.magnitude_due.since?;
-        (!self.magnitude_job_blocked()).then(|| since + self.magnitude_settle())
+        if self.magnitude_job_blocked() {
+            return None;
+        }
+        let settled = self
+            .magnitude_due
+            .since
+            .map(|since| since + self.magnitude_settle());
+        match (settled, self.wphase_rerun_wake()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The scope's stations, as the magnitudes read them (each one's
@@ -321,6 +339,7 @@ impl Actor {
     /// Starts the due run once nothing runs and the inputs have settled.
     /// Without an origin nothing is due any more.
     fn run_due_magnitudes(&mut self) {
+        self.take_due_wphase_rerun();
         let Some(since) = self.magnitude_due.since else {
             return;
         };
@@ -390,7 +409,7 @@ mod tests {
     /// The running job ends with no magnitudes measured.
     fn finish(actor: &mut Actor) {
         let id = actor.active.as_ref().expect("a job runs").id();
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(MagnitudeOutcome::default()));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::default()));
     }
 
     fn finish_any(actor: &mut Actor) {
@@ -410,7 +429,7 @@ mod tests {
             }],
             ..MagnitudeOutcome::default()
         };
-        actor.on_analysis_done(id, AnalysisResult::Magnitudes(outcome));
+        actor.on_analysis_done(id, AnalysisResult::Magnitudes(Box::new(outcome)));
     }
 
     fn running(actor: &Actor) -> u64 {

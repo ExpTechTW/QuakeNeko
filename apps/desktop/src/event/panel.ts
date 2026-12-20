@@ -8,6 +8,7 @@ import type {
   VelocityModelView,
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
+import { clockLabel } from "@/lib/chartAxis.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import { toNslc, windowEdges } from "@/state/workspace.ts"
 import {
@@ -473,11 +474,15 @@ export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
  * the peak for Mj). The teleseismic scales: `too_deep` names the depth
  * limit, `period_out_of_range` the period range, `no_data_in_window` how
  * many minutes after the origin the records must reach (the engine's
- * seconds, rounded up).
+ * seconds, rounded up). Mww: `record_too_short` says when enough records
+ * will exist, `HH:MM:SS` in the display zone `offsetSeconds` east of UTC;
+ * `greens_failed` that the Green's functions could not be had; `poor_fit`
+ * the misfit.
  */
 export function magnitudeDiagnosticText(
   diag: MagnitudeDiagnosticView | undefined,
-  t: Translate
+  t: Translate,
+  offsetSeconds = 0
 ): string {
   if (!diag) {
     return t("event.mag_reason_unavailable")
@@ -575,6 +580,20 @@ export function magnitudeDiagnosticText(
           })
         : t("event.mag_reason_no_data_in_window")
     }
+    case "record_too_short": {
+      const until = Number(diag.detail)
+      return diag.detail && Number.isFinite(until)
+        ? fill(t("event.mag_reason_record_too_short"), {
+            time: clockLabel(until, offsetSeconds, 1),
+          })
+        : t("event.mag_reason_insufficient_waveform")
+    }
+    case "greens_failed":
+      return t("event.mag_reason_greens_failed")
+    case "poor_fit":
+      return diag.detail
+        ? fill(t("event.mag_reason_poor_fit"), { misfit: diag.detail })
+        : t("event.mag_reason_quality_failed")
     case "no_waveforms":
       return t("event.mag_reason_no_waveforms")
     case "too_few_stations":

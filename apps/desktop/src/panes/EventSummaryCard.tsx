@@ -246,6 +246,7 @@ export function EventSummaryCard({
 /** The read-only cards under `▸ 詳情`, in one scroll region. */
 function EventDetails({ event }: { event: EventView }) {
   const { t } = useLocale()
+  const { offsetSeconds } = useTimeZone()
   const events = useEventActions()
   // Read-only: nothing here edits, but the shared cards take a sender.
   const send = (_section: Section, cmd: EventCommand) => {
@@ -265,7 +266,7 @@ function EventDetails({ event }: { event: EventView }) {
           <OriginHeroCard event={event} t={t} readOnly />
         ) : null}
         <div data-event-overview className="flex flex-col gap-2 p-2">
-          <MagnitudeCard event={event} t={t} />
+          <MagnitudeCard event={event} t={t} offsetSeconds={offsetSeconds} />
           <FocalMechanismCard event={event} t={t} />
           <WaveformFitCard event={event} t={t} />
           <LocateDetailsCard

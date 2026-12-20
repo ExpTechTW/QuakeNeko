@@ -175,8 +175,10 @@ fn monitor_cycles_are_bit_identical_to_the_snapshot() {
     // with `mj: None` the hash is the one before, 0x1770_1e75_d494_81d6.
     // Then automatic picks carry the neutral picker name `Ml("auto")`; with
     // the old name in its place the hash is the one before,
-    // 0xdd79_56f2_d5fa_8ad9.
-    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0xdd25_8d46_17bb_1ecf)];
+    // 0xdd79_56f2_d5fa_8ad9. Then events carry the W-phase tensor
+    // (`Event::wphase`, Mww); with its four `, wphase: None` fields cut
+    // from the text the hash is the one before, 0xdd25_8d46_17bb_1ecf.
+    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0x7885_917d_5114_deef)];
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("realtime_bits");
     let _ = std::fs::create_dir_all(&dir);
     let mut bad = Vec::new();

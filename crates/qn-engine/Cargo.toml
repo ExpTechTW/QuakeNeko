@@ -35,4 +35,5 @@ toml.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+qn-magnitude = { workspace = true, features = ["testkit"] }
 toml.workspace = true

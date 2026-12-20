@@ -10,6 +10,7 @@ import {
   XIcon,
 } from "lucide-react"
 
+import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
@@ -566,6 +567,7 @@ function LocateBody({
  * the run locks nothing, so no control waits for it.
  */
 function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
+  const { offsetSeconds } = useTimeZone()
   const hasOrigin = event.origin !== null
   return (
     <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
@@ -580,7 +582,7 @@ function MagnitudeBody({ event, t }: { event: EventView; t: Translate }) {
           {t("event.locate_first")}
         </p>
       ) : null}
-      <MagnitudeCard event={event} t={t} />
+      <MagnitudeCard event={event} t={t} offsetSeconds={offsetSeconds} />
       <FocalMechanismCard event={event} t={t} />
       <WaveformFitCard event={event} t={t} />
     </div>

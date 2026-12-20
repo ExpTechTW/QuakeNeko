@@ -1,7 +1,9 @@
 import type {
   CmtFitView,
+  CmtView,
   EventView,
   MagnitudeDiagnosticView,
+  WphaseView,
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { cn } from "cn"
@@ -44,6 +46,7 @@ const CANONICAL_MAG_TYPES = [
   "mB_BB",
   "Ms_20",
   "Ms_BB",
+  "Mww",
   "Mwp",
   "Mwpd",
 ] as const
@@ -56,9 +59,13 @@ const MAG_NOTE_KEY: Partial<Record<string, string>> = {
   mB_BB: "event.mag_mb_bb_note",
   Ms_20: "event.mag_ms_20_note",
   Ms_BB: "event.mag_ms_bb_note",
+  Mww: "event.mag_mww_note",
   Mwp: "event.mag_mwp_note",
   Mwpd: "event.mag_mwpd_note",
 }
+
+/** The W-phase moment magnitude's name, as the engine's rows call it. */
+const MWW = "Mww"
 const CMT_COMP_LABELS = ["N", "E", "Z"] as const
 
 function cmtUnavailableReason(event: EventView, t: Translate): string {
@@ -76,16 +83,20 @@ function cmtUnavailableReason(event: EventView, t: Translate): string {
 
 /**
  * Magnitudes table (ML, ML*, Mw, Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB,
- * Mwp, Mwpd)
+ * Mww, Mwp, Mwpd)
  * rendered inside the Overview sub-tab once located. Lists every canonical
- * magnitude scale and explains why uncomputed scales were skipped.
+ * magnitude scale and explains why uncomputed scales were skipped; a time
+ * in a reason (Mww's records too short) is in the display zone
+ * `offsetSeconds` east of UTC (UTC when not given).
  */
 export function MagnitudeCard({
   event,
   t,
+  offsetSeconds = 0,
 }: {
   event: EventView
   t: Translate
+  offsetSeconds?: number
 }) {
   const stale = staleBanners(event).magnitudes
   const preferred = preferredMagnitude(event.magnitudes)
@@ -180,7 +191,11 @@ export function MagnitudeCard({
                 </tr>
               )
             }
-            const reason = magnitudeDiagnosticText(diagByType.get(magType), t)
+            const reason = magnitudeDiagnosticText(
+              diagByType.get(magType),
+              t,
+              offsetSeconds
+            )
             return (
               <tr
                 key={magType}
@@ -313,8 +328,10 @@ function MagnitudeValue({
 }
 
 /**
- * Always-visible Focal Mechanism (CMT beachball & nodal planes) card.
- * When CMT did not produce a solution, explicitly displays the reason.
+ * Always-visible Focal Mechanism card: the regional CMT (beachball, nodal
+ * planes, P and T axes), and the W-phase solution (Mww) under it, or in its
+ * place when there is no CMT. Without either it says why the CMT is
+ * missing.
  */
 export function FocalMechanismCard({
   event,
@@ -325,6 +342,7 @@ export function FocalMechanismCard({
 }) {
   const stale = staleBanners(event).magnitudes
   const cmt = event.cmt ?? null
+  const wphase = event.wphase ?? null
 
   return (
     <section
@@ -373,14 +391,7 @@ export function FocalMechanismCard({
               VR {cmt.vr !== null ? `${Math.round(cmt.vr * 100)}%` : "—"} · DC{" "}
               {Math.round(cmt.dc * 100)}%
             </div>
-            <div className="mt-1 text-micro text-foreground/90">
-              NP1 {Math.round(cmt.plane1.strike)}° /{" "}
-              {Math.round(cmt.plane1.dip)}° / {Math.round(cmt.plane1.rake)}°
-            </div>
-            <div className="text-micro text-foreground/90">
-              NP2 {Math.round(cmt.plane2.strike)}° /{" "}
-              {Math.round(cmt.plane2.dip)}° / {Math.round(cmt.plane2.rake)}°
-            </div>
+            <NodalPlanes cmt={cmt} />
             <PtAxesLine mt={cmt.mt} t={t} />
             <div className="mt-0.5 text-micro text-muted-foreground">
               {cmt.n_sta} {t("event.col_stations")} · {cmt.n_comp}{" "}
@@ -388,7 +399,9 @@ export function FocalMechanismCard({
             </div>
           </div>
         </div>
-      ) : (
+      ) : null}
+      {wphase ? <WphaseSolution wphase={wphase} stale={stale} t={t} /> : null}
+      {!cmt && !wphase ? (
         <div
           data-cmt-empty
           className="flex items-center gap-2.5 rounded-[4px] border border-dashed border-border/70 bg-raised/25 px-2.5 py-2"
@@ -426,8 +439,92 @@ export function FocalMechanismCard({
             </p>
           </div>
         </div>
-      )}
+      ) : null}
     </section>
+  )
+}
+
+/** A solution's two nodal planes, strike / dip / rake. */
+function NodalPlanes({ cmt }: { cmt: CmtView }) {
+  return (
+    <>
+      <div className="mt-1 text-micro text-foreground/90">
+        NP1 {Math.round(cmt.plane1.strike)}° / {Math.round(cmt.plane1.dip)}° /{" "}
+        {Math.round(cmt.plane1.rake)}°
+      </div>
+      <div className="text-micro text-foreground/90">
+        NP2 {Math.round(cmt.plane2.strike)}° / {Math.round(cmt.plane2.dip)}° /{" "}
+        {Math.round(cmt.plane2.rake)}°
+      </div>
+    </>
+  )
+}
+
+/**
+ * The W-phase solution, labelled W 相位: beachball, Mww, depth and
+ * centroid delay, misfit and double-couple share, nodal planes, the
+ * stations used and the W passband (mHz).
+ */
+function WphaseSolution({
+  wphase,
+  stale,
+  t,
+}: {
+  wphase: WphaseView
+  stale: boolean
+  t: Translate
+}) {
+  const mhz = (hz: number) => String(Math.round(hz * 10_000) / 10)
+  return (
+    <div
+      data-wphase-card
+      className={cn(
+        "flex items-center gap-2.5 rounded-[4px] border bg-raised/50 p-2",
+        stale && "opacity-60"
+      )}
+    >
+      <Beachball
+        mt={wphase.mt}
+        plane1={wphase.plane1}
+        plane2={wphase.plane2}
+        size={72}
+        className="shrink-0"
+        label={fill(t("eventpanel.beachball_label"), {
+          strike: String(Math.round(wphase.plane1.strike)),
+          dip: String(Math.round(wphase.plane1.dip)),
+          rake: String(Math.round(wphase.plane1.rake)),
+        })}
+      />
+      <div className="min-w-0 flex-1 font-mono text-ui-sm leading-tight tabular-nums">
+        <div className="flex items-center justify-between gap-1">
+          <span className="font-semibold text-foreground">
+            {MWW} {fixed(wphase.mw, 2)}
+          </span>
+          <span
+            data-wphase-label
+            className="rounded-[2px] border px-1 font-sans text-micro text-muted-foreground"
+          >
+            {t("event.wphase_label")}
+          </span>
+        </div>
+        <div className="mt-0.5 text-micro text-muted-foreground">
+          {wphase.depth_km.toFixed(0)} km · {wphase.shift_s >= 0 ? "+" : ""}
+          {wphase.shift_s.toFixed(1)} s
+        </div>
+        <div
+          data-wphase-misfit
+          className="mt-0.5 text-micro text-muted-foreground"
+        >
+          {t("event.wphase_misfit")} {fixed(wphase.misfit, 2)} · DC{" "}
+          {Math.round(wphase.dc * 100)}%
+        </div>
+        <NodalPlanes cmt={wphase} />
+        <div className="mt-0.5 text-micro text-muted-foreground">
+          {wphase.n_sta} {t("event.col_stations")} · {mhz(wphase.band_lo)}–
+          {mhz(wphase.band_hi)} mHz
+        </div>
+      </div>
+    </div>
   )
 }
 

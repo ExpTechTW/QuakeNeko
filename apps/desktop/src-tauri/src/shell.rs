@@ -120,6 +120,9 @@ impl Shell {
         if let Some(url) = bridge_override("QN_CATALOG_URL") {
             config.catalog_url = Some(url);
         }
+        if let Some(url) = bridge_override("QN_SYNGINE_URL") {
+            config.syngine_url = Some(url);
+        }
         let engine = Engine::spawn(config, clock);
         // Headless CLI modes connect the default Taiwan feed immediately: the
         // first built-in source, EarthScope with Taiwan discovery (never the

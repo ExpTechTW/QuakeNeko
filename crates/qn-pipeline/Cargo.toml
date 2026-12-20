@@ -25,4 +25,5 @@ num-complex.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+qn-magnitude = { workspace = true, features = ["testkit"] }
 qn-mseed.workspace = true

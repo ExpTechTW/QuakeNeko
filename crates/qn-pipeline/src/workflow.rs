@@ -514,6 +514,7 @@ pub fn associate_and_judge(
             origin: Some(o),
             magnitudes: Vec::new(),
             cmt: None,
+            wphase: None,
             comment: String::new(),
             detection: Some(detection),
         });

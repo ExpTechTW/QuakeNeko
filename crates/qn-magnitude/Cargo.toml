@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Synthetic W-phase records for other crates' tests (`wphase::testkit`).
+testkit = []
+
 [dependencies]
 num-complex.workspace = true
 parking_lot.workspace = true

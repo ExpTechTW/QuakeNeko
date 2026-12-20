@@ -357,7 +357,10 @@ export interface MagnitudeDiagnosticView {
    * `period_out_of_range` (detail: the range, `18–22 s`) and
    * `no_data_in_window` (detail: how many seconds after the origin the
    * records would have to reach, `1455`); their `out_of_range` detail is in
-   * degrees (`20°–100°`).
+   * degrees (`20°–100°`). Mww (the W phase) adds `record_too_short` (detail:
+   * the epoch second by which enough records will exist, `1800001215`),
+   * `greens_failed` (detail: the error) and `poor_fit` (detail: the misfit,
+   * `0.84`); its `out_of_range` detail is `5°–90°`.
    */
   reason: string
   detail?: string | null
@@ -551,6 +554,16 @@ export interface CmtView {
 }
 
 /**
+ * Mirrors `WphaseView`: the W-phase moment tensor (Mww) as a `CmtView` —
+ * `mw` is Mww, `shift_s` the centroid delay, `band_lo` / `band_hi` the W
+ * passband (Hz), `n_sta` the stations used — and its misfit (the RMS
+ * residual over the RMS data, 0–1).
+ */
+export interface WphaseView extends CmtView {
+  misfit: number | null
+}
+
+/**
  * The stages of an event job (`EventSession::set_progress` in qn-engine);
  * each has its label `job.<stage>`.
  */
@@ -565,6 +578,7 @@ export type JobStage =
   | "global_adding"
   | "far_picking"
   | "far_repicking"
+  | "greens"
 
 /** Mirrors `ProgressView`. `total` 0 means the bar is indeterminate. */
 export interface ProgressView {
@@ -702,7 +716,7 @@ export interface EventView {
     warnings?: MessageView[]
     /**
      * The event's headline magnitude, by the engine's one rule (ML, ML*,
-     * Mw, Mw*, the teleseismic moment magnitude, Md, Mpd, Mj, the
+     * Mw, Mw*, Mww, the teleseismic moment magnitude, Md, Mpd, Mj, the
      * teleseismic scales; a lower bound gives way): exactly one row has it
      * when any value is finite. Always sent by the engine; absent in older
      * payloads. Read it through `preferredMagnitude`.
@@ -712,6 +726,8 @@ export interface EventView {
   /** Diagnostics explaining why uncomputed magnitudes could not be determined. */
   magnitude_diagnostics?: MagnitudeDiagnosticView[]
   cmt?: CmtView | null
+  /** The W-phase moment tensor (Mww); absent in older payloads. */
+  wphase?: WphaseView | null
   prerequisites: {
     locate: MessageView | null
     autopick: MessageView | null
@@ -727,7 +743,8 @@ export interface EventView {
   progress: ProgressView | null
   /**
    * The magnitude run, while it waits for its data (`loading`) or measures
-   * (`magnitudes`). It locks nothing: the engine drops its result when the
+   * (`magnitudes`; `greens` while the W phase's Green's functions come,
+   * counted). It locks nothing: the engine drops its result when the
    * event changed meanwhile and measures again.
    */
   measuring?: ProgressView | null

@@ -2236,6 +2236,7 @@ mod tests {
                 }),
                 magnitudes: vec![magnitude(MagType::Mw, 3.9), magnitude(MagType::ML, 3.4)],
                 cmt: None,
+                wphase: None,
                 comment: String::new(),
                 detection: None,
             },

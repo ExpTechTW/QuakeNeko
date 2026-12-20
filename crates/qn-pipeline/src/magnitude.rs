@@ -168,6 +168,13 @@ pub struct MagnitudeOutcome {
     pub qualifiers: Vec<MagnitudeQualifier>,
     /// The CMT solution, when `Mw*` succeeded.
     pub cmt: Option<CmtSolution>,
+    /// The W-phase moment tensor, when Mww succeeded
+    /// ([`crate::wphase::WphaseRun::solution`]).
+    pub wphase: Option<CmtSolution>,
+    /// When records that would change Mww will exist
+    /// ([`crate::wphase::WphaseRun::rerun_at`]): for the caller to measure
+    /// again then. Not part of the measurement.
+    pub wphase_rerun_at: Option<qn_core::Epoch>,
 }
 
 /// The farthest epicentral distance, km, at which the magnitude windows use
@@ -402,6 +409,36 @@ pub fn compute_magnitudes_full(
     cfg: &MagnitudeConfig,
     gf_store: Option<&GfStore>,
 ) -> MagnitudeOutcome {
+    compute_magnitudes_full_with(
+        event,
+        stations,
+        traces,
+        model,
+        others,
+        cfg,
+        gf_store,
+        |_| None,
+    )
+}
+
+/// [`compute_magnitudes_full`] with the W-phase Mww: `wphase` is given the
+/// magnitudes measured (its preliminary magnitude,
+/// [`crate::wphase::preliminary_mw`]) and returns its run
+/// ([`crate::wphase::measure_wphase`]), or `None` when it is not measured.
+/// Its Mww joins the magnitudes (last) before their flags and warnings are
+/// found, so it is compared with the other moment magnitudes; its
+/// diagnostic joins the diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_magnitudes_full_with(
+    event: &Event,
+    stations: &[Station],
+    traces: &[Trace],
+    model: Option<&dyn TravelTimeModel>,
+    others: &[Hypocenter],
+    cfg: &MagnitudeConfig,
+    gf_store: Option<&GfStore>,
+    wphase: impl FnOnce(&[Magnitude]) -> Option<crate::wphase::WphaseRun>,
+) -> MagnitudeOutcome {
     let clean = qc_clean_traces(traces);
     let input = MagnitudeInput {
         event,
@@ -411,12 +448,15 @@ pub fn compute_magnitudes_full(
         later_events: others,
     };
     let report = qn_magnitude::compute_report_with_cmt(&input, cfg, gf_store);
-    let diagnostics = report.diagnostics(cfg, gf_store.is_some(), !clean.is_empty());
+    let mut diagnostics = report.diagnostics(cfg, gf_store.is_some(), !clean.is_empty());
     let in_region = event
         .origin
         .as_ref()
         .is_none_or(|o| in_calibration_region(o.hypo.lat, o.hypo.lon));
-    let magnitudes = report.magnitudes();
+    let mut magnitudes = report.magnitudes();
+    let run = wphase(&magnitudes).unwrap_or_default();
+    magnitudes.extend(run.magnitude);
+    diagnostics.extend(run.diagnostic);
     let mut qualifiers = report.qualifiers(cfg, in_region);
     add_warnings(
         &magnitudes,
@@ -429,6 +469,8 @@ pub fn compute_magnitudes_full(
         diagnostics,
         qualifiers,
         cmt: report.cmt_solution(),
+        wphase: run.solution,
+        wphase_rerun_at: run.rerun_at,
     }
 }
 

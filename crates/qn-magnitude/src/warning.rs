@@ -63,7 +63,13 @@ pub const RLD_A: f64 = -2.44;
 pub const RLD_B: f64 = 0.59;
 
 /// The moment magnitudes rule 2 compares.
-pub const MOMENT_TYPES: [MagType; 4] = [MagType::Mw, MagType::MwStar, MagType::Mwp, MagType::Mwpd];
+pub const MOMENT_TYPES: [MagType; 5] = [
+    MagType::Mw,
+    MagType::MwStar,
+    MagType::Mwp,
+    MagType::Mwpd,
+    MagType::Mww,
+];
 /// The scales rule 3 checks (their distance terms assume a point source).
 pub const NEAR_RUPTURE_TYPES: [MagType; 4] =
     [MagType::ML, MagType::MlStar, MagType::Mj, MagType::Md];

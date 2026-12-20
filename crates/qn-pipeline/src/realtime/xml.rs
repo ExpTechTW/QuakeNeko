@@ -121,6 +121,7 @@ fn parse_mag_type(s: &str) -> Option<MagType> {
         "Ms_BB" => Some(MagType::MsBb),
         "Mwp" => Some(MagType::Mwp),
         "Mwpd" => Some(MagType::Mwpd),
+        "Mww" => Some(MagType::Mww),
         _ => None,
     }
 }
@@ -1990,6 +1991,7 @@ impl Parser {
                 origin,
                 magnitudes,
                 cmt: None,
+                wphase: None,
                 comment,
                 // Only the plane wave of the verdict is written.
                 detection: plane_wave.map(|plane| Detection {
@@ -2204,6 +2206,7 @@ mod tests {
                 origin: Some(orig2.clone()),
                 magnitudes: vec![mag2.clone()],
                 cmt: None,
+                wphase: None,
                 comment: "auto monitor & <test>".into(),
                 detection: None,
             },
@@ -2255,6 +2258,7 @@ mod tests {
             MagType::MsBb,
             MagType::Mwp,
             MagType::Mwpd,
+            MagType::Mww,
         ] {
             assert_eq!(parse_mag_type(&t.to_string()), Some(t));
         }
@@ -2463,6 +2467,9 @@ mod tests {
     /// 2026-12-19: the sample picks carry the neutral picker name `auto`;
     /// with the old `PhaseNet` in its place the hashes are the ones before
     /// (0x6a6c_bff2…, 0xd16b_9315…, 0x2438_0be8…, 0x1902_0c7a… for the XML).
+    /// Then events carry the W-phase tensor (`Event::wphase`): the XML is
+    /// the same, the result's text gains `wphase: None` (before:
+    /// 0xc268_0fd9…, 0x09d5_a218…, 0xc198_8ce8…, 0xc268_0fd9…).
     #[test]
     fn writer_and_reader_are_pinned() {
         let mut got = Vec::new();
@@ -2478,10 +2485,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                (0x02f7_8047_6819_5ae8, 0xc268_0fd9_b06f_e4cd),
-                (0xca48_7eda_e04c_5a63, 0x09d5_a218_3106_3e1f),
-                (0xd314_c691_1c73_5101, 0xc198_8ce8_2e23_a69e),
-                (0x6a76_7287_28e5_d92f, 0xc268_0fd9_b06f_e4cd),
+                (0x02f7_8047_6819_5ae8, 0xd0c4_709a_cb3c_4ee1),
+                (0xca48_7eda_e04c_5a63, 0x5888_5fe3_65cf_6fe3),
+                (0xd314_c691_1c73_5101, 0xa46c_6f1b_59af_a50a),
+                (0x6a76_7287_28e5_d92f, 0xd0c4_709a_cb3c_4ee1),
             ],
             "{}",
             hex.join(", ")
