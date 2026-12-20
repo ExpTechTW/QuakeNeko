@@ -17,6 +17,19 @@
 //!   50 s, an oscillating (not ramping) 2-second baseline. Measured on the
 //!   2026-12-18 M7.1 east of Hokkaido at the Taiwan broadbands (≈30°) against
 //!   real drift on CWA and JMA channels (`tests/fixtures/qc/`).
+//!
+//! **Detection and label.** The rules judge the whole record: that verdict
+//! is the calibrated detector, and the metrics are the whole record's. The
+//! classifier telling drift from teleseismic waves was calibrated on
+//! [`DRIFT_WINDOW_S`] (180 s) windows, and its features depend on the
+//! length judged — the ULP band reaches down to one cycle per record, and
+//! the crossings and the trend R² are counted over the whole of it. So a
+//! flagged record longer than twice that is labelled by its windows of
+//! about that length, each judged as a record of its own: teleseismic when
+//! teleseismic windows outnumber drift windows, drift otherwise, its own
+//! label when no window is flagged (a drift episode no window holds whole).
+//! A record the whole-record rules do not flag is never flagged by a
+//! window.
 
 use std::collections::BTreeMap;
 
@@ -144,8 +157,47 @@ pub struct QcMetrics {
     pub block_median_trend_r2: Option<f64>,
 }
 
+/// The drift rules and their teleseismic classifier were calibrated on
+/// windows this long, s (the live QC's window): a longer record the rules
+/// flag is classified per window of about this length
+/// ([`inspect_trace_qc`]).
+pub const DRIFT_WINDOW_S: f64 = 180.0;
+
+/// The windows a record of `duration_s` seconds is classified in: one up
+/// to twice [`DRIFT_WINDOW_S`], else `⌊duration / DRIFT_WINDOW_S⌋` equal
+/// consecutive windows, each 180–360 s long.
+fn drift_window_count(duration_s: f64) -> usize {
+    if duration_s.is_finite() && duration_s > 2.0 * DRIFT_WINDOW_S {
+        (duration_s / DRIFT_WINDOW_S).floor() as usize
+    } else {
+        1
+    }
+}
+
 /// Computes full quantitative QC diagnostics and verdict for a single trace.
+///
+/// Every rule judges the whole record, and its metrics are the whole
+/// record's. The drift rules detect; when they flag a record longer than
+/// twice [`DRIFT_WINDOW_S`], its windows (`⌊duration / DRIFT_WINDOW_S⌋`
+/// equal consecutive ones over the finite samples, each 180–360 s long)
+/// decide the label alone: each is judged by the same rules
+/// as a record of its own, and the record is
+/// [`QcIssue::TeleseismicInterference`] when more windows are teleseismic
+/// than drift, [`QcIssue::BaselineDrift`] when drift windows are at least
+/// as many (and some window is flagged), and the whole record's own label
+/// when no window is flagged. The classifier's features (the ULP band down
+/// to one cycle per record, the median crossings, the trend R²) depend on
+/// the length judged, and were calibrated on [`DRIFT_WINDOW_S`] windows: on
+/// a long record a distant earthquake's surface waves read as drift
+/// (IU.KEV for the 2021 M8.2 Chignik earthquake, its 3261 s record for the
+/// teleseismic magnitudes; its 180 s windows are teleseismic five to three).
 pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
+    inspect(trace, true)
+}
+
+/// [`inspect_trace_qc`]; with `windowed` false a flagged record keeps the
+/// whole record's label whatever its length, as before 2026-12-20.
+fn inspect(trace: &Trace, windowed: bool) -> QcMetrics {
     let mut out = QcMetrics {
         sample_count: trace.data.len(),
         sample_rate: if trace.rate.is_finite() && trace.rate > 0.0 {
@@ -220,11 +272,86 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
 
     // Block-level baseline wander & background AC statistics (computed whenever
     // >= 15 two-second blocks exist, even if an earlier dead/clipped check fired).
-    let block_len = (fs * 2.0).round().max(10.0) as usize;
-    let n_blocks = n / block_len;
-    // The block medians in time order, for the teleseismic test.
-    let mut block_meds_in_time: Vec<f64> = Vec::new();
-    if n_blocks >= 15 {
+    let blocks = Blocks::of(&finite, fs);
+    if let Some(b) = &blocks {
+        b.fill(&mut out);
+    }
+
+    let min_samples = (fs * 5.0).round().max(20.0) as usize;
+    if n < min_samples {
+        return out;
+    }
+
+    let fault = whole_record_fault(
+        &out,
+        trace,
+        n,
+        same_diff,
+        range,
+        blocks.as_ref().map(|b| b.local_ac),
+    );
+    out.issue = match (fault, &blocks) {
+        (Some(issue), _) => Some(issue),
+        (None, Some(b)) => drift_rules(&mut out, &finite, mean, range, b),
+        (None, None) => None,
+    };
+    if fault.is_none() && out.issue.is_some() && windowed {
+        let windows = drift_window_count(out.duration_s);
+        if windows > 1 {
+            out.issue = window_label(&finite, fs, windows).or(out.issue);
+        }
+    }
+    out
+}
+
+/// The label of a flagged record `finite` (samples at `fs` Hz) from its
+/// `windows` equal consecutive windows, each judged by the drift rules as a
+/// record of its own: teleseismic when more windows are teleseismic than
+/// drift, drift when drift windows are at least as many and some window is
+/// flagged, `None` when none is.
+fn window_label(finite: &[f64], fs: f64, windows: usize) -> Option<QcIssue> {
+    let n = finite.len();
+    let (mut drift, mut tele) = (0usize, 0usize);
+    for k in 0..windows {
+        match drift_window(&finite[k * n / windows..(k + 1) * n / windows], fs) {
+            Some(QcIssue::BaselineDrift) => drift += 1,
+            Some(QcIssue::TeleseismicInterference) => tele += 1,
+            _ => {}
+        }
+    }
+    if tele > drift {
+        Some(QcIssue::TeleseismicInterference)
+    } else if drift > 0 {
+        Some(QcIssue::BaselineDrift)
+    } else {
+        None
+    }
+}
+
+/// The 2-second and 10-second block statistics the drift rules read.
+struct Blocks {
+    /// Median 2-second block p90–p10 swing.
+    local_ac: f64,
+    /// p75–p25 of the 2-second block medians.
+    med_iqr: f64,
+    /// p95–p05 of the 2-second block medians.
+    med_p95: f64,
+    /// p95–p05 of the 10-second block medians, with at least six blocks.
+    med10_p95: Option<f64>,
+    /// The 2-second block medians in time order, for the teleseismic test.
+    meds_in_time: Vec<f64>,
+}
+
+impl Blocks {
+    /// The statistics of `finite` (samples at `fs` Hz): `None` with fewer
+    /// than 15 two-second blocks.
+    fn of(finite: &[f64], fs: f64) -> Option<Self> {
+        let n = finite.len();
+        let block_len = (fs * 2.0).round().max(10.0) as usize;
+        let n_blocks = n / block_len;
+        if n_blocks < 15 {
+            return None;
+        }
         let mut block_meds = Vec::with_capacity(n_blocks);
         let mut block_spans = Vec::with_capacity(n_blocks);
         let mut scratch = Vec::with_capacity(block_len);
@@ -235,23 +362,16 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
             block_meds.push(m);
             block_spans.push(p90 - p10);
         }
-        block_meds_in_time.clone_from(&block_meds);
+        let meds_in_time = block_meds.clone();
         block_meds.sort_by(f64::total_cmp);
         block_spans.sort_by(f64::total_cmp);
         let med_iqr = quantile_sorted(&block_meds, 0.75) - quantile_sorted(&block_meds, 0.25);
-        let med_p95_p05 = quantile_sorted(&block_meds, 0.95) - quantile_sorted(&block_meds, 0.05);
+        let med_p95 = quantile_sorted(&block_meds, 0.95) - quantile_sorted(&block_meds, 0.05);
         let local_ac = quantile_sorted(&block_spans, 0.5);
-        out.local_ac_2s = Some(local_ac);
-        out.baseline_iqr_2s = Some(med_iqr);
-        out.baseline_p95_2s = Some(med_p95_p05);
-        if local_ac > 1e-9 {
-            out.drift_iqr_ratio = Some(med_iqr / local_ac);
-            out.drift_p95_ratio = Some(med_p95_p05 / local_ac);
-        }
 
         let block10_len = (fs * 10.0).round().max(20.0) as usize;
         let n_blocks10 = n / block10_len;
-        if n_blocks10 >= 6 {
+        let med10_p95 = (n_blocks10 >= 6).then(|| {
             let mut meds10 = Vec::with_capacity(n_blocks10);
             let mut scratch10 = Vec::with_capacity(block10_len);
             for b in 0..n_blocks10 {
@@ -261,27 +381,53 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
                 meds10.push(*scratch10.select_nth_unstable_by(mid, f64::total_cmp).1);
             }
             meds10.sort_by(f64::total_cmp);
-            let med10_p95_p05 = quantile_sorted(&meds10, 0.95) - quantile_sorted(&meds10, 0.05);
-            out.baseline_p95_10s = Some(med10_p95_p05);
-            if local_ac > 1e-9 {
-                out.drift_10s_ratio = Some(med10_p95_p05 / local_ac);
+            quantile_sorted(&meds10, 0.95) - quantile_sorted(&meds10, 0.05)
+        });
+        Some(Self {
+            local_ac,
+            med_iqr,
+            med_p95,
+            med10_p95,
+            meds_in_time,
+        })
+    }
+
+    /// Writes them, and their ratios to the local swing, into `out`.
+    fn fill(&self, out: &mut QcMetrics) {
+        out.local_ac_2s = Some(self.local_ac);
+        out.baseline_iqr_2s = Some(self.med_iqr);
+        out.baseline_p95_2s = Some(self.med_p95);
+        if self.local_ac > 1e-9 {
+            out.drift_iqr_ratio = Some(self.med_iqr / self.local_ac);
+            out.drift_p95_ratio = Some(self.med_p95 / self.local_ac);
+        }
+        if let Some(med10) = self.med10_p95 {
+            out.baseline_p95_10s = Some(med10);
+            if self.local_ac > 1e-9 {
+                out.drift_10s_ratio = Some(med10 / self.local_ac);
             }
         }
     }
+}
 
-    let min_samples = (fs * 5.0).round().max(20.0) as usize;
-    if n < min_samples {
-        return out;
-    }
-
+/// The faults judged on the whole record (`out` holding its statistics, `n`
+/// finite samples of which `same_diff` repeat the one before, `range` their
+/// peak-to-peak, `local_ac` the median 2-second swing when there are
+/// blocks): a dead channel or rail clipping, else `None`.
+fn whole_record_fault(
+    out: &QcMetrics,
+    trace: &Trace,
+    n: usize,
+    same_diff: usize,
+    range: f64,
+    local_ac: Option<f64>,
+) -> Option<QcIssue> {
     if !range.is_finite() || range <= 1e-9 {
-        out.issue = Some(QcIssue::DeadChannel);
-        return out;
+        return Some(QcIssue::DeadChannel);
     }
     // Stuck / frozen digitizer: >= 98% of consecutive samples identical.
     if n >= 100 && same_diff * 100 >= (n - 1) * 98 {
-        out.issue = Some(QcIssue::DeadChannel);
-        return out;
+        return Some(QcIssue::DeadChannel);
     }
 
     let is_low_gain = matches!(
@@ -294,75 +440,85 @@ pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
     // never triggers on floating-point pre-calibrated traces (e.g. JMA gal CSV)
     // or quiet low-gain/strong-motion accelerometers (HN*/HL*/EN*/EL* routinely
     // sit within ±2–5 counts during quiet ambient background).
-    if all_integer && !is_low_gain && duration_s >= 30.0 && range <= 20.0 {
-        out.issue = Some(QcIssue::DeadChannel);
-        return out;
+    if out.all_integer && !is_low_gain && duration_s >= 30.0 && range <= 20.0 {
+        return Some(QcIssue::DeadChannel);
     }
 
     // Rail clipping: > 25% of samples pinned at the extreme max or min rail
     // over a >= 10 s trace (excluding tiny integer quantization already checked).
     if duration_s >= 10.0 && range > 100.0 && out.clipped_pct > 25.0 {
-        out.issue = Some(QcIssue::Clipped);
-        return out;
+        return Some(QcIssue::Clipped);
     }
 
-    if let (Some(local_ac), Some(med_iqr), Some(med_p95_p05)) =
-        (out.local_ac_2s, out.baseline_iqr_2s, out.baseline_p95_2s)
+    // Dead integer-quantized high-gain ADC whose background 2-s swing is
+    // <= 12 counts and overall RMS stays tiny (catches dead broadband /
+    // short-period sensors with occasional spikes or small DC steps like
+    // WSL/NDXH/EHYH, while keeping quiet healthy sites, float CSVs, and
+    // low-gain/strong-motion accelerometers like HL*/HN* safe).
+    if let Some(local_ac) = local_ac
+        && out.all_integer
+        && !is_low_gain
+        && local_ac <= 12.0
+        && out.rms.is_some_and(|r| r <= 15.0)
+        && range <= 250.0
     {
-        // Dead integer-quantized high-gain ADC whose background 2-s swing is
-        // <= 12 counts and overall RMS stays tiny (catches dead broadband /
-        // short-period sensors with occasional spikes or small DC steps like
-        // WSL/NDXH/EHYH, while keeping quiet healthy sites, float CSVs, and
-        // low-gain/strong-motion accelerometers like HL*/HN* safe).
-        if all_integer
-            && !is_low_gain
-            && local_ac <= 12.0
-            && out.rms.is_some_and(|r| r <= 15.0)
-            && range <= 250.0
-        {
-            out.issue = Some(QcIssue::DeadChannel);
-            return out;
-        }
+        return Some(QcIssue::DeadChannel);
+    }
+    None
+}
 
-        let local_ac_safe = local_ac.max(1e-9);
-        // Severe drift over >= 30 s (mass recentering, huge steps).
-        if med_p95_p05 > 500.0
-            && med_iqr > 8.0 * local_ac_safe
-            && med_p95_p05 > 15.0 * local_ac_safe
-        {
-            out.issue = Some(drift_or_teleseismic(
-                &mut out,
-                &finite,
-                mean,
-                &block_meds_in_time,
-            ));
-            return out;
-        }
-
-        // Persistent multi-10-second baseline wander (e.g. WHY: meandering baseline
-        // with small local seismic swing). Requiring 10-second persistence
-        // (`med10 >= 0.70 * med2`) and substantial share of peak-to-peak
-        // (`med10 >= 0.25 * range`) rejects oscillating near-field / surface-wave
-        // earthquake records (e.g. M5.0 on SHUL/ECB) while catching true drift.
-        if let Some(med10_p95_p05) = out.baseline_p95_10s
-            && med10_p95_p05 > 500.0
-            && med_iqr > 2.2 * local_ac_safe
-            && med_p95_p05 > 5.5 * local_ac_safe
-            && med10_p95_p05 > 5.0 * local_ac_safe
-            && med10_p95_p05 >= 0.70 * med_p95_p05
-            && med10_p95_p05 >= 0.25 * range
-        {
-            out.issue = Some(drift_or_teleseismic(
-                &mut out,
-                &finite,
-                mean,
-                &block_meds_in_time,
-            ));
-            return out;
-        }
+/// The drift rules on a record or window `finite` (mean `mean`, peak-to-peak
+/// `range`, block statistics `b`): [`QcIssue::BaselineDrift`] or
+/// [`QcIssue::TeleseismicInterference`] when one fires (the teleseismic
+/// features then filled in `out`, [`drift_or_teleseismic`]), else `None`.
+fn drift_rules(
+    out: &mut QcMetrics,
+    finite: &[f64],
+    mean: f64,
+    range: f64,
+    b: &Blocks,
+) -> Option<QcIssue> {
+    let local_ac_safe = b.local_ac.max(1e-9);
+    // Severe drift over >= 30 s (mass recentering, huge steps).
+    if b.med_p95 > 500.0 && b.med_iqr > 8.0 * local_ac_safe && b.med_p95 > 15.0 * local_ac_safe {
+        return Some(drift_or_teleseismic(out, finite, mean, &b.meds_in_time));
     }
 
-    out
+    // Persistent multi-10-second baseline wander (e.g. WHY: meandering baseline
+    // with small local seismic swing). Requiring 10-second persistence
+    // (`med10 >= 0.70 * med2`) and substantial share of peak-to-peak
+    // (`med10 >= 0.25 * range`) rejects oscillating near-field / surface-wave
+    // earthquake records (e.g. M5.0 on SHUL/ECB) while catching true drift.
+    if let Some(med10) = b.med10_p95
+        && med10 > 500.0
+        && b.med_iqr > 2.2 * local_ac_safe
+        && b.med_p95 > 5.5 * local_ac_safe
+        && med10 > 5.0 * local_ac_safe
+        && med10 >= 0.70 * b.med_p95
+        && med10 >= 0.25 * range
+    {
+        return Some(drift_or_teleseismic(out, finite, mean, &b.meds_in_time));
+    }
+    None
+}
+
+/// The drift rules' verdict on one window `finite` (samples at `fs` Hz)
+/// judged as a record of its own: `None` when they do not fire or the
+/// window has too few samples for them.
+fn drift_window(finite: &[f64], fs: f64) -> Option<QcIssue> {
+    let b = Blocks::of(finite, fs)?;
+    let (mut lo, mut hi, mut sum) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+    for &v in finite {
+        lo = lo.min(v);
+        hi = hi.max(v);
+        sum += v;
+    }
+    let mean = sum / finite.len() as f64;
+    let mut scratch = QcMetrics {
+        sample_rate: fs,
+        ..QcMetrics::default()
+    };
+    drift_rules(&mut scratch, finite, mean, hi - lo, &b)
 }
 
 /// [`QcIssue::TeleseismicInterference`] instead of [`QcIssue::BaselineDrift`]
@@ -1210,6 +1366,279 @@ mod tests {
             faults.stations.keys().cloned().collect::<Vec<_>>(),
             [sid("DEAD")]
         );
+    }
+
+    /// Uniform noise in [-0.5, 0.5), the same for a seed.
+    fn lcg(seed: u64) -> impl FnMut() -> f64 {
+        let mut s = seed;
+        move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as f64 / (1u64 << 31) as f64 - 0.5
+        }
+    }
+
+    /// The verdict of each of a record's drift windows.
+    fn window_verdicts(tr: &Trace) -> Vec<Option<QcIssue>> {
+        let finite: Vec<f64> = tr.data.iter().map(|&v| f64::from(v)).collect();
+        let n = finite.len();
+        let nw = drift_window_count(n as f64 / tr.rate);
+        (0..nw)
+            .map(|k| drift_window(&finite[k * n / nw..(k + 1) * n / nw], tr.rate))
+            .collect()
+    }
+
+    /// Every field of `m` to the bit, the teleseismic features included.
+    fn all_bits(m: &QcMetrics) -> String {
+        let ob = |v: Option<f64>| v.map(f64::to_bits);
+        format!(
+            "{} {:?} {:?} {:?} {:?}",
+            metrics_bits(m),
+            ob(m.lp_hf_db),
+            ob(m.ulp_lp_db),
+            m.block_median_crossings,
+            ob(m.block_median_trend_r2)
+        )
+    }
+
+    /// `m` with another issue.
+    fn relabelled(m: &QcMetrics, issue: Option<QcIssue>) -> QcMetrics {
+        QcMetrics { issue, ..m.clone() }
+    }
+
+    /// Thirty minutes at 20 Hz of a distant large earthquake's vertical:
+    /// background noise, the P coda's short-period burst from 200 s to
+    /// 500 s, then from 600 s to the end 40 s Rayleigh waves (a 60 s
+    /// ramp in).
+    fn long_teleseismic() -> Trace {
+        let rate = 20.0;
+        let mut rnd = lcg(11);
+        let data: Vec<f32> = (0..(1800.0 * rate) as usize)
+            .map(|i| {
+                let t = i as f64 / rate;
+                let mut v = 100.0 * rnd();
+                if (200.0..500.0).contains(&t) {
+                    v += 20_000.0 * rnd();
+                }
+                if t >= 600.0 {
+                    let ramp = ((t - 600.0) / 60.0).min(1.0);
+                    v += 20_000.0 * ramp * (std::f64::consts::TAU * t / 40.0).sin();
+                }
+                v as f32
+            })
+            .collect();
+        make_trace("TELE", rate, data)
+    }
+
+    /// A long record of a distant earthquake's surface waves the drift
+    /// rules flag: the whole record's classifier reads drift (its 1–8 Hz
+    /// power holds the P coda's), its 180 s windows read teleseismic waves,
+    /// and the windows label it. The metrics stay the whole record's.
+    #[test]
+    fn a_long_teleseismic_record_is_labelled_by_its_windows() {
+        let tr = long_teleseismic();
+        let whole = inspect(&tr, false);
+        assert_eq!(whole.issue, Some(QcIssue::BaselineDrift), "{whole:?}");
+        let verdicts = window_verdicts(&tr);
+        let count = |want| verdicts.iter().filter(|v| **v == Some(want)).count();
+        let (drift, tele) = (
+            count(QcIssue::BaselineDrift),
+            count(QcIssue::TeleseismicInterference),
+        );
+        assert!(tele > drift, "{verdicts:?}");
+        let m = inspect_trace_qc(&tr);
+        assert_eq!(m.issue, Some(QcIssue::TeleseismicInterference));
+        assert_eq!(all_bits(&m), all_bits(&relabelled(&whole, m.issue)));
+    }
+
+    /// A drift that lasts the whole half hour (WHY's meander at 20 Hz):
+    /// flagged whole, every window drift, baseline drift.
+    #[test]
+    fn a_long_drifting_record_stays_drift() {
+        let rate = 20.0;
+        let data: Vec<f32> = (0..(1800.0 * rate) as usize)
+            .map(|i| {
+                let t = i as f64 / rate;
+                let drift = 1200.0 * (std::f64::consts::TAU * t / 110.0).sin()
+                    + 400.0 * (std::f64::consts::TAU * t / 47.0).cos();
+                (drift + 100.0 * (i as f64 * 0.41).sin()) as f32
+            })
+            .collect();
+        let tr = make_trace("WHY", rate, data);
+        assert_eq!(inspect(&tr, false).issue, Some(QcIssue::BaselineDrift));
+        let verdicts = window_verdicts(&tr);
+        assert_eq!(verdicts.len(), 10);
+        assert!(
+            verdicts.iter().all(|v| *v == Some(QcIssue::BaselineDrift)),
+            "{verdicts:?}"
+        );
+        assert_eq!(check_trace_qc(&tr), Some(QcIssue::BaselineDrift));
+    }
+
+    /// A step no window holds (at a window boundary, like ECB's offset in
+    /// its hour): the whole record is flagged, no window is, and the record
+    /// keeps the whole record's label.
+    #[test]
+    fn a_flagged_record_without_flagged_windows_keeps_its_label() {
+        let rate = 20.0;
+        let mut rnd = lcg(5);
+        let data: Vec<f32> = (0..(1800.0 * rate) as usize)
+            .map(|i| {
+                let step = if i >= (900.0 * rate) as usize {
+                    5000.0
+                } else {
+                    0.0
+                };
+                (step + 100.0 * rnd()) as f32
+            })
+            .collect();
+        let tr = make_trace("STEP", rate, data);
+        let whole = inspect(&tr, false);
+        assert_eq!(whole.issue, Some(QcIssue::BaselineDrift));
+        let verdicts = window_verdicts(&tr);
+        assert_eq!(verdicts.len(), 10);
+        assert!(verdicts.iter().all(Option::is_none), "{verdicts:?}");
+        let m = inspect_trace_qc(&tr);
+        assert_eq!(all_bits(&m), all_bits(&whole));
+    }
+
+    /// A record up to twice the drift window is one window, the whole
+    /// record: its verdict and every metric are the same bits as before the
+    /// windows, flagged or not (the edge traces, the QC fixtures, and a
+    /// step and the teleseismic record cut to exactly 360 s).
+    #[test]
+    fn records_up_to_twice_the_window_are_judged_whole() {
+        assert_eq!(drift_window_count(360.0), 1);
+        assert_eq!(drift_window_count(360.05), 2);
+        assert_eq!(drift_window_count(539.95), 2);
+        assert_eq!(drift_window_count(540.0), 3);
+        assert_eq!(drift_window_count(f64::NAN), 1);
+        let mut traces = edge_traces();
+        for name in [
+            "tw_yulb_bhz_teleseismic",
+            "jp_jka_bhe_drift",
+            "tw_eld_hhe_drift",
+            "tw_ecb_hle_drift",
+        ] {
+            traces.push(qc_fixture(name));
+        }
+        let cut = |tr: &Trace, from_s: f64| Trace {
+            data: tr.data[(from_s * tr.rate) as usize..((from_s + 360.0) * tr.rate) as usize]
+                .to_vec(),
+            ..tr.clone()
+        };
+        let tele = long_teleseismic();
+        traces.push(cut(&tele, 840.0));
+        let step: Vec<f32> = (0..7200)
+            .map(|i| if i < 2400 { 0.0 } else { 5000.0 } + (i % 7) as f32)
+            .collect();
+        traces.push(make_trace("STEP", 20.0, step));
+        let mut flagged = 0;
+        for tr in &traces {
+            let (now, before) = (inspect_trace_qc(tr), inspect(tr, false));
+            assert!(now.duration_s <= 360.0, "{}", tr.nslc);
+            assert_eq!(all_bits(&now), all_bits(&before), "{}", tr.nslc);
+            flagged += usize::from(matches!(
+                now.issue,
+                Some(QcIssue::BaselineDrift | QcIssue::TeleseismicInterference)
+            ));
+        }
+        assert!(flagged >= 5, "{flagged}");
+    }
+
+    /// Diagnosis, not a test of behaviour: each channel's record in the
+    /// miniSEED files of `QN_QC_RECORDS` (comma-separated; its longest
+    /// trace, cut to `QN_QC_CUT` = `t0,t1` epochs when set, only the NSLCs
+    /// of `QN_QC_NSLC` when set): its verdict labelled as before the
+    /// windows (with the whole record's teleseismic features) and now, and
+    /// each window's verdict (`.` none, `D` drift, `T` teleseismic). With
+    /// `QN_QC_CHANGES` only the channels and stations whose verdict changed.
+    #[test]
+    #[ignore = "diagnosis: needs QN_QC_RECORDS"]
+    fn drift_windows_of_records() {
+        let Some(paths) = std::env::var_os("QN_QC_RECORDS") else {
+            return;
+        };
+        let cut = std::env::var("QN_QC_CUT").ok().map(|c| {
+            let v: Vec<f64> = c.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            (v[0], v[1])
+        });
+        let only: Option<Vec<String>> = std::env::var("QN_QC_NSLC")
+            .ok()
+            .map(|s| s.split(',').map(str::to_string).collect());
+        let changes = std::env::var_os("QN_QC_CHANGES").is_some();
+        let mut traces = Vec::new();
+        for path in paths.to_string_lossy().split(',') {
+            traces.extend(qn_mseed::read_traces(&std::fs::read(path).unwrap()).unwrap());
+        }
+        let traces: Vec<Trace> = traces
+            .into_iter()
+            .filter(|t| {
+                only.as_ref()
+                    .is_none_or(|o| o.contains(&t.nslc.to_string()))
+            })
+            .filter_map(|t| match cut {
+                Some((a, b)) => t.slice(a, b),
+                None => Some(t),
+            })
+            .collect();
+        let best = longest_per_channel(&traces);
+        let feats = |m: &QcMetrics| {
+            format!(
+                "lp_hf {:.1} ulp_lp {:.1} cross {:?} r2 {:.3}",
+                m.lp_hf_db.unwrap_or(f64::NAN),
+                m.ulp_lp_db.unwrap_or(f64::NAN),
+                m.block_median_crossings,
+                m.block_median_trend_r2.unwrap_or(f64::NAN)
+            )
+        };
+        for (nslc, tr) in &best {
+            let before = inspect(tr, false);
+            let after = inspect(tr, true);
+            if changes && before.issue == after.issue {
+                continue;
+            }
+            let n = after.finite_count;
+            let nw = drift_window_count(after.duration_s);
+            let finite: Vec<f64> = tr
+                .data
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| f64::from(v))
+                .collect();
+            let pattern: String = (0..nw)
+                .map(
+                    |k| match drift_window(&finite[k * n / nw..(k + 1) * n / nw], tr.rate) {
+                        None => '.',
+                        Some(QcIssue::BaselineDrift) => 'D',
+                        Some(_) => 'T',
+                    },
+                )
+                .collect();
+            println!(
+                "{nslc} {:.0} s: whole {:?} [{}] -> {:?}; {nw} windows, D {} T {}: {pattern}",
+                after.duration_s,
+                before.issue,
+                feats(&before),
+                after.issue,
+                pattern.matches('D').count(),
+                pattern.matches('T').count()
+            );
+        }
+        let stations_before = station_issues(&best, |_, tr| inspect(tr, false).issue);
+        let stations_after = station_issues(&best, |_, tr| inspect(tr, true).issue);
+        let ids: std::collections::BTreeSet<&StationId> = stations_before
+            .keys()
+            .chain(stations_after.keys())
+            .collect();
+        for id in ids {
+            let (b, a) = (stations_before.get(id), stations_after.get(id));
+            if !changes || b != a {
+                println!("station {id}: {b:?} -> {a:?}");
+            }
+        }
+        println!("{} channels", best.len());
     }
 
     #[test]
