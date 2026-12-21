@@ -6,7 +6,7 @@
 
 **跨平台即時地震波形檢視、時頻分析、自動震相挑選、地震定位與 CMT 規模分析桌面工具。**
 
-**繁體中文** • [English](README.en.md) • [日本語](README.ja.md)
+**繁體中文** • [English](README.en.md) • [日本語](README.ja.md) • [한국어](README.ko.md)
 
 [![Releases](https://img.shields.io/github/v/tag/ExpTechTW/QuakeNeko?sort=date&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=orange)](https://github.com/ExpTechTW/QuakeNeko/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ExpTechTW/QuakeNeko/ci.yml?branch=main&label=CI)](https://github.com/ExpTechTW/QuakeNeko/actions/workflows/ci.yml)
@@ -37,7 +37,7 @@
 | **全自動監測與定位** | 整合深度學習 (ONNX) 自動挑選與 STA/LTA 觸發喚醒，每 30 秒掃描 5 分鐘視窗並持續修正；支援台灣 3-D `TW-PS-H14` 與 1-D 走時模型、`gdms-eq` 定位圓、互動式地圖與連續記錄圖（Helicorder） |
 | **完整 `gdms-eq` 規模與 CMT** | 支援 **ML**（Shin 1993）、**ML\***（Guan 2020）、**Mw**（Brune ω² 頻譜）、**Mw\***（CMT 矩心張量反演＋SVG 海灘球）、**Mpd**（P 波初期位移）、**Md**（持續時間規模）、**Mj**（日本氣象廳位移規模，坪井 1954）與 IASPEI（2013）遠震規模 **mb**、**mB_BB**、**Ms_20**、**Ms_BB**，並內建台灣區域格林函數庫 |
 | **專業報告輸出與管理** | 自動事件以詳細 QuakeML / XML 格式存檔（含初報、更正報、最終報、撤銷報與 `<qn:cmt>` 矩張量），支援單筆刪除與一鍵開啟資料夾 |
-| **日誌滾轉與 OTA 更新** | 每日或單檔達 10 MB 自動日誌滾轉（保留 14 天／上限 30 檔，收錄前後端錯誤與 panic）、NTP 網路校時、四語系介面（繁中 / 簡中 / 英文 / 日文）、背景下載 OTA 自動更新 |
+| **日誌滾轉與 OTA 更新** | 每日或單檔達 10 MB 自動日誌滾轉（保留 14 天／上限 30 檔，收錄前後端錯誤與 panic）、NTP 網路校時、五語系介面（繁中 / 簡中 / 英文 / 日文 / 韓文）、背景下載 OTA 自動更新 |
 
 ---
 

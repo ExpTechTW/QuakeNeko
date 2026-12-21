@@ -6,7 +6,7 @@
 
 **リアルタイム地震波形表示・スペクトログラム解析・自動検測・震源決定・CMT モーメントテンソル解析を行うクロスプラットフォームデスクトップアプリ。**
 
-[繁體中文](README.md) • [English](README.en.md) • **日本語**
+[繁體中文](README.md) • [English](README.en.md) • **日本語** • [한국어](README.ko.md)
 
 [![Releases](https://img.shields.io/github/v/tag/ExpTechTW/QuakeNeko?sort=date&label=%E6%9C%80%E6%96%B0%E7%89%88&color=orange)](https://github.com/ExpTechTW/QuakeNeko/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ExpTechTW/QuakeNeko/ci.yml?branch=main&label=CI)](https://github.com/ExpTechTW/QuakeNeko/actions/workflows/ci.yml)
@@ -37,7 +37,7 @@
 | **自動監視・震源決定** | 深層学習 (ONNX) 自動検測＋STA/LTA トリガーにより 5 分窓を 30 秒周期で自動解析・更新。台湾 3-D `TW-PS-H14` / 1-D 速度構造モデル、`gdms-eq` 到達円、インタラクティブ地図、連続記録図（ヘリコーダー）に対応 |
 | **`gdms-eq` 全マグニチュード＆CMT** | **ML**（Shin 1993）、**ML\***（Guan 2020）、**Mw**（Brune ω² S 波スペクトル）、**Mw\***（台湾地域グリーン関数同梱による CMT 解析＋SVG 発震機構解ビーチボール）、**Mpd**（P 波初期変位）、**Md**（継続時間マグニチュード）、**Mj**（気象庁変位マグニチュード、坪井 1954）、IASPEI（2013）遠地マグニチュード **mb**、**mB_BB**、**Ms_20**、**Ms_BB** |
 | **詳細な XML 出力** | 自動イベントを初報・改訂報・最終報・取消報と `<qn:cmt>` 情報を含む QuakeML / XML で自動保存 |
-| **ログローテーション＆OTA 更新** | 毎日または 10 MB ごとの自動ログローテーション（14 日／最大 30 ファイル保持、panic・フロントエンドエラー記録）、NTP 時刻同期、4 言語 UI（繁中 / 簡中 / 英語 / 日本語）、署名検証付きバックグラウンド OTA 更新 |
+| **ログローテーション＆OTA 更新** | 毎日または 10 MB ごとの自動ログローテーション（14 日／最大 30 ファイル保持、panic・フロントエンドエラー記録）、NTP 時刻同期、5 言語 UI（繁中 / 簡中 / 英語 / 日本語 / 韓国語）、署名検証付きバックグラウンド OTA 更新 |
 
 ---
 

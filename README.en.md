@@ -6,7 +6,7 @@
 
 **Cross-platform desktop application for real-time seismic waveform viewing, spectrogram analysis, automatic phase picking, earthquake location, and CMT moment-tensor inversion.**
 
-[繁體中文](README.md) • **English** • [日本語](README.ja.md)
+[繁體中文](README.md) • **English** • [日本語](README.ja.md) • [한국어](README.ko.md)
 
 [![Releases](https://img.shields.io/github/v/tag/ExpTechTW/QuakeNeko?sort=date&label=Latest&color=orange)](https://github.com/ExpTechTW/QuakeNeko/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/ExpTechTW/QuakeNeko/ci.yml?branch=main&label=CI)](https://github.com/ExpTechTW/QuakeNeko/actions/workflows/ci.yml)
@@ -37,7 +37,7 @@ All DSP, filtering, FFTs, neural-network phase picking, 3-D travel-time location
 | **Automatic Monitoring & Location** | Deep-learning (ONNX) automatic picker + STA/LTA wake trigger scanning a rolling 5-minute window every 30 s, Taiwan 3-D `TW-PS-H14` & 1-D velocity models, `gdms-eq` arrival circles, interactive map, and helicorder |
 | **Full `gdms-eq` Magnitudes & CMT** | **ML** (Shin 1993), **ML\*** (Guan 2020), **Mw** (Brune ω² S-wave spectra), **Mw\*** (CMT inversion with bundled Taiwan Green's functions + SVG beachball), **Mpd** (P-wave initial displacement), **Md** (duration magnitude), **Mj** (JMA displacement magnitude, Tsuboi 1954), and the IASPEI (2013) teleseismic **mb**, **mB_BB**, **Ms_20** and **Ms_BB** |
 | **Structured XML Bulletins** | Automatic events are saved as detailed QuakeML / XML with revision history (initial, revised, final, withdrawn) and `<qn:cmt>` moment-tensor blocks |
-| **Log Rotation & OTA Updates** | Daily + 10 MB rotating file logs (14-day / 30-file retention with panic & frontend error capture), NTP clock sync, 4 UI locales (zh-TW / zh-CN / en / ja), and background signed OTA updates |
+| **Log Rotation & OTA Updates** | Daily + 10 MB rotating file logs (14-day / 30-file retention with panic & frontend error capture), NTP clock sync, 5 UI locales (zh-TW / zh-CN / en / ja / ko), and background signed OTA updates |
 
 ---
 
