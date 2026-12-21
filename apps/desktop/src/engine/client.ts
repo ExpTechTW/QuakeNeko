@@ -4,6 +4,17 @@ import { civilFromDays, preferredMagnitude } from "../event/format.ts"
 import type { KeyCombo } from "../state/keybindings.ts"
 import type { SpectroDbRange, SpectroPalette } from "../wave/spectro.ts"
 import type { Frame } from "./frame.ts"
+import {
+  checkDiscordSettings,
+  defaultDiscordLimits,
+  defaultDiscordSettings,
+  maskWebhookUrl,
+  parseWebhookUrl,
+  WEBHOOK_URL_RULE,
+  type DiscordLimits,
+  type DiscordSettings,
+  type DiscordTarget,
+} from "./discord.ts"
 import { nslcKey, normLoc, stationKey, toNslc } from "./nslc.ts"
 import { historySourcesOf } from "./sources.ts"
 import type {
@@ -20,6 +31,14 @@ export type {
   SourceStatusView,
   SourceTestResult,
 } from "./sources.ts"
+export type {
+  DiscordLimits,
+  DiscordSettings,
+  DiscordTarget,
+  ImageTheme,
+  UpdateMode,
+  WebhookConfig,
+} from "./discord.ts"
 
 export interface HistorySourceCatalog {
   id: string
@@ -914,6 +933,8 @@ export type SectionName =
   | "workspace"
   | "window"
   | "responses"
+  /** Stored and shown in the view, never in an archive (format section 4). */
+  | "discord"
 
 /**
  * The code a refused compare-and-set (`set` with `base_revision`) starts
@@ -937,6 +958,7 @@ export type SetSection =
   | "map"
   | "keybindings"
   | "workspace"
+  | "discord"
 
 /** App-wide appearance and shell behaviour (format 4.1). */
 export interface GeneralSettings {
@@ -1051,10 +1073,15 @@ export interface ConfigView {
   channel_prefs: Record<string, ChannelPrefs>
   map: MapSettings
   keybindings: { overrides: Record<string, KeyCombo> }
+  /**
+   * The Discord webhooks, URLs in full: the settings page edits them.
+   * Nothing else may show a URL unmasked.
+   */
+  discord: DiscordSettings
   /** Only in the reply to `get` with `include: ["workspace"]`. */
   workspace?: Record<string, unknown>
   /** The ranges the engine accepts. */
-  limits: { monitor: MonitorLimits }
+  limits: { monitor: MonitorLimits; discord: DiscordLimits }
 }
 
 /**
@@ -1124,6 +1151,13 @@ export type ConfigCommand =
   | { type: "source_refresh_fdsn"; id: string }
   /** Empties the caches; the settings stay. */
   | { type: "clear_caches" }
+  /**
+   * Runtime only: the live engine posts a test message to the stored
+   * webhook at `index`, or to `url` (which need not be saved), and replies
+   * once Discord answered, which can take up to 90 s (it queues behind the
+   * reports being sent). The error is the text for the user, URL masked.
+   */
+  | ({ type: "discord_test" } & DiscordTarget)
 
 /** How a section of a settings archive is imported (format section 5). */
 export type ImportMode = "overwrite" | "merge" | "skip"
@@ -1435,6 +1469,7 @@ const SET_SECTIONS: ReadonlySet<string> = new Set<SetSection>([
   "map",
   "keybindings",
   "workspace",
+  "discord",
 ])
 
 /**
@@ -1486,12 +1521,14 @@ export function defaultConfigView(): ConfigView {
       intensity_scale: "cwa",
     },
     keybindings: { overrides: {} },
+    discord: defaultDiscordSettings(),
     limits: {
       monitor: {
         step_s: [1, 600],
         window_s: [30, 3600],
         notify_magnitude: [-5, 10],
       },
+      discord: defaultDiscordLimits(),
     },
   }
 }
@@ -1851,6 +1888,9 @@ function backupSummary(
         stations: stations.size,
       }
     }
+    // Never in an archive: its webhook URLs are secrets (format section 4).
+    case "discord":
+      return { kind: "empty" }
   }
 }
 
@@ -3005,6 +3045,12 @@ export class MockEngine implements EngineClient {
   manual = false
   /** Refuse `set{time}` while set, as for an invalid host. */
   rejectNtp = false
+  /**
+   * How long a `discord_test` takes to answer, ms: long enough for a page to
+   * show it is busy. The mock never contacts Discord: a URL whose token is
+   * `ok` succeeds, any other valid URL fails as a wrong token does.
+   */
+  discordTestDelayMs = 400
   /** True while the mock runs at least one source. */
   connected = false
   quitRequested = false
@@ -3068,7 +3114,8 @@ export class MockEngine implements EngineClient {
   /**
    * The settings store in memory. A change bumps the revision and is
    * echoed as a `config` notice, except one to the workspace only, as the
-   * engine does. Values are not validated.
+   * engine does. Values are not validated, except the `discord` section,
+   * which is checked with the engine's rules and error text.
    */
   config(cmd: ConfigCommand): Promise<ConfigView> {
     this.configCommands.push(cmd)
@@ -3109,6 +3156,24 @@ export class MockEngine implements EngineClient {
         }
         if (cmd.section === "time" && this.rejectNtp) {
           return Promise.reject(new Error("invalid settings: time.ntp_server"))
+        }
+        if (cmd.section === "discord") {
+          // Validated as the engine does, with its error text.
+          const checked = checkDiscordSettings(
+            { ...view.discord, ...cmd.patch },
+            view.limits.discord
+          )
+          if ("issues" in checked) {
+            const problems = checked.issues
+              .map((issue) => `${cmd.section}.${issue.path}: ${issue.message}`)
+              .join("; ")
+            return Promise.reject(new Error(`invalid settings: ${problems}`))
+          }
+          return Promise.resolve(
+            this.commitConfig({ ...view, discord: checked.settings }, [
+              "discord",
+            ])
+          )
         }
         const next: ConfigView = {
           ...view,
@@ -3217,7 +3282,47 @@ export class MockEngine implements EngineClient {
         return Promise.resolve(view)
       case "source_refresh_fdsn":
         return Promise.resolve(view)
+      case "discord_test":
+        return this.discordTest(cmd)
     }
+  }
+
+  /** `discord_test`, answered after `discordTestDelayMs` with the engine's texts. */
+  private discordTest(target: DiscordTarget): Promise<ConfigView> {
+    const answer = (): ConfigView => {
+      let url: string
+      if ("url" in target) {
+        url = target.url.trim()
+      } else {
+        const hooks = this.configView.discord.webhooks
+        const hook = hooks[target.index]
+        if (!hook) {
+          throw new Error(
+            `there is no webhook ${target.index}; ${hooks.length} webhook(s) are saved`
+          )
+        }
+        url = hook.url.trim()
+      }
+      const parts = parseWebhookUrl(url)
+      if (!parts) {
+        throw new Error(`the webhook URL ${WEBHOOK_URL_RULE}`)
+      }
+      if (parts.token !== "ok") {
+        throw new Error(
+          `Discord answered 401 Invalid Webhook Token for webhook ${maskWebhookUrl(url)}: it does not exist or the URL is wrong`
+        )
+      }
+      return this.configView
+    }
+    return new Promise((resolve, reject) => {
+      setTimeout(() => {
+        try {
+          resolve(answer())
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      }, this.discordTestDelayMs)
+    })
   }
 
   /**

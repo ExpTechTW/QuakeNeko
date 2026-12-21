@@ -853,9 +853,11 @@ clock (hidden when the zone is UTC), the UTC clock and the NTP LED.
 
 - **Settings** (`⚙`, `⌘,`; `?` opens it on 快捷鍵): about 960 × 720, at most 94vw × 90vh
   (`xl` in `components/ui/dialog.tsx`), tabs 一般, 資料來源, 儀器響應, 顯示與波形, 自動監測,
-  時間與網路, 快捷鍵, 備份, 關於與更新. Form tabs stop at 640 px; lists and tables (資料來源,
-  儀器響應, 快捷鍵, 備份) use the pane's width. 儀器響應 is the instrument-response database
-  (`src/shell/ResponsesSettings.tsx`).
+  Discord 通知, 時間與網路, 快捷鍵, 備份, 關於與更新. Form tabs stop at 640 px; lists and tables
+  (資料來源, 儀器響應, 快捷鍵, 備份) use the pane's width. 儀器響應 is the instrument-response
+  database (`src/shell/ResponsesSettings.tsx`). Discord 通知 edits the `discord` section
+  (`src/shell/DiscordSettings.tsx`): up to five webhooks (name, URL masked with a reveal
+  toggle, enabled, threshold, 測試, delete), the update mode and the report image's theme.
 - **Confirm discard**: `事件 #n 有未儲存的變更。` with `儲存後繼續` (accent), `捨棄`, `取消`. Used
   by `remove_event` on a `dirty` event and by `clear_workspace` when any event is `dirty`.
 - **Confirm auto-pick** (when manual picks exist), **delete an automatic event**, **share

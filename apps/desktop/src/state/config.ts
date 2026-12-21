@@ -5,6 +5,7 @@ import {
   type ConfigCommand,
   type ConfigSource,
   type ConfigView,
+  type DiscordTarget,
   type DisplaySettings,
   type EngineClient,
   type EngineNotice,
@@ -79,6 +80,7 @@ const PART_SECTION: Partial<Record<keyof ConfigView, ViewSection>> = {
   channel_prefs: "channel_prefs",
   map: "map",
   keybindings: "keybindings",
+  discord: "discord",
 }
 
 function sameJson(a: unknown, b: unknown): boolean {
@@ -597,6 +599,12 @@ export interface ConfigActions {
   connectAllSources(): Promise<ConfigView>
   disconnectAllSources(): Promise<ConfigView>
   refreshSourceFdsn(id: string): Promise<ConfigView>
+  /**
+   * Posts a Discord test message to a stored webhook (`index`) or a typed
+   * URL, and resolves once Discord answered: up to 90 s. A rejection is the
+   * text for the user, the URL masked.
+   */
+  discordTest(target: DiscordTarget): Promise<ConfigView>
 }
 
 export function configActions(
@@ -630,5 +638,6 @@ export function configActions(
     connectAllSources: () => run({ type: "sources_connect_all" }),
     disconnectAllSources: () => run({ type: "sources_disconnect_all" }),
     refreshSourceFdsn: (id) => run({ type: "source_refresh_fdsn", id }),
+    discordTest: (target) => run({ type: "discord_test", ...target }),
   }
 }

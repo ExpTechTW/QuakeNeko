@@ -9,6 +9,7 @@ import {
   PaletteIcon,
   ServerIcon,
   SlidersHorizontalIcon,
+  WebhookIcon,
 } from "lucide-react"
 
 import { useTheme } from "@/components/theme-provider.tsx"
@@ -30,6 +31,7 @@ import { getHardwareAcceleration } from "@/monitor/alert.ts"
 import { cn } from "cn"
 import { AboutSettingsSection } from "./AboutSettings.tsx"
 import { BackupSettingsSection } from "./BackupSettings.tsx"
+import { DiscordSettingsSection } from "./DiscordSettings.tsx"
 import { DisplaySettingsSection } from "./DisplaySettings.tsx"
 import { GeneralSettingsSection } from "./GeneralSettings.tsx"
 import { ModalShell } from "./ModalShell.tsx"
@@ -49,6 +51,7 @@ const SETTINGS_TABS: {
   { id: "responses", label: "settings.responses_tab", icon: DatabaseIcon },
   { id: "display", label: "settings.cat_display", icon: PaletteIcon },
   { id: "monitor", label: "settings.cat_monitor", icon: ActivityIcon },
+  { id: "discord", label: "settings.cat_discord", icon: WebhookIcon },
   { id: "time", label: "settings.cat_time", icon: ClockIcon },
   { id: "shortcuts", label: "top.shortcuts", icon: KeyboardIcon },
   { id: "backup", label: "settings.cat_backup", icon: ArchiveRestoreIcon },
@@ -200,6 +203,8 @@ export function SettingsModal({
               />
             ) : tab === "monitor" ? (
               <MonitorSettingsSection embedded />
+            ) : tab === "discord" ? (
+              <DiscordSettingsSection />
             ) : tab === "time" ? (
               <TimeSettingsSection
                 zone={zone}

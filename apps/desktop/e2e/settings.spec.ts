@@ -37,7 +37,7 @@ import { openWave } from "./helpers-wave.ts"
 
 // Settings (docs/DESIGN.md "Modals", "Keyboard"): one dialog, about 960 × 720
 // and at most 94vw × 90vh, with a tab per category (一般, 資料來源, 儀器響應,
-// 顯示, 自動監測, 時間與網路, 快捷鍵, 備份, 關於). ⚙ and ⌘, open it on 一般;
+// 顯示, 自動監測, Discord 通知, 時間與網路, 快捷鍵, 備份, 關於). ⚙ and ⌘, open it on 一般;
 // `?` opens it on 快捷鍵, the editable shortcut sheet.
 
 const shots = `${SHOTS}/shots-settings-v2`
@@ -51,6 +51,7 @@ const SETTINGS_TABS = [
   "responses",
   "display",
   "monitor",
+  "discord",
   "time",
   "shortcuts",
   "backup",

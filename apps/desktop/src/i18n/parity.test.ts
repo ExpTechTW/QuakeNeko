@@ -188,8 +188,9 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
     }),
   },
   {
+    // `discord` is never in an archive (its webhook URLs are secrets).
     prefix: "backup.section.",
-    values: members<SectionName>({
+    values: members<Exclude<SectionName, "discord">>({
       general: true,
       time: true,
       sources: true,

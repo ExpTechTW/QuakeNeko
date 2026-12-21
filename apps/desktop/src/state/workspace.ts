@@ -71,6 +71,7 @@ export type SettingsTab =
   | "responses"
   | "display"
   | "monitor"
+  | "discord"
   | "time"
   | "shortcuts"
   | "backup"
