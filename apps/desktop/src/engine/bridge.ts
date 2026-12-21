@@ -18,6 +18,7 @@ import type {
   HistoryRegionProbeParams,
   HistorySourceCatalog,
   IntensityMapView,
+  IntensityScaleId,
   ManualWindowOptions,
   MonitorCommand,
   ReportTheme,
@@ -214,6 +215,42 @@ export class BridgeEngine implements EngineClient {
     const value = await this.request("save_report_png", {
       theme,
       tzOffsetSecs,
+      defaultName: defaultName ?? null,
+    })
+    return typeof value === "string" ? value : null
+  }
+
+  async renderIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number
+  ): Promise<string> {
+    const value = await this.request("render_intensity_png", {
+      theme,
+      tzOffsetSecs,
+      scale,
+      t0,
+      t1,
+    })
+    return typeof value === "string" ? value : ""
+  }
+
+  async saveIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number,
+    defaultName?: string
+  ): Promise<string | null> {
+    const value = await this.request("save_intensity_png", {
+      theme,
+      tzOffsetSecs,
+      scale,
+      t0,
+      t1,
       defaultName: defaultName ?? null,
     })
     return typeof value === "string" ? value : null

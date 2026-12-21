@@ -1,3 +1,4 @@
+import { ShareIntensityModal } from "@/map/ShareIntensityModal.tsx"
 import { useActions, useWorkspace } from "@/state/provider.tsx"
 import { ChannelDetailsModal } from "@/wave/ChannelDetailsModal.tsx"
 import {
@@ -29,6 +30,10 @@ export function Modals() {
       return <ConfirmDeleteAuto event={modal.event} />
     case "share_report":
       return <ShareReportModal waitAutoId={modal.waitAutoId} />
+    case "share_intensity":
+      return (
+        <ShareIntensityModal scale={modal.scale} t0={modal.t0} t1={modal.t1} />
+      )
     case "channel_details":
       return (
         <ChannelDetailsModal

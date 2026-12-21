@@ -1,0 +1,300 @@
+import { useEffect, useRef, useState } from "react"
+import {
+  CheckIcon,
+  CopyIcon,
+  DownloadIcon,
+  MoonIcon,
+  SunIcon,
+} from "lucide-react"
+
+import { useTheme } from "@/components/theme-provider.tsx"
+import { useTimeZone } from "@/components/timezone-provider.tsx"
+import { Button } from "@/components/ui/button.tsx"
+import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
+import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
+import { Spinner } from "@/components/ui/spinner.tsx"
+import type { ReportTheme } from "@/engine/client.ts"
+import { useActions, useLocale } from "@/state/provider.tsx"
+import { cn } from "cn"
+
+/** The image starts light only when the app is set to light; else dark. */
+function resolveInitialReportTheme(
+  appTheme: "dark" | "light" | "system"
+): ReportTheme {
+  return appTheme === "light" ? "light" : "dark"
+}
+
+function base64ToPngBlob(b64: string): Blob {
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  return new Blob([bytes], { type: "image/png" })
+}
+
+export interface ShareImageModalProps {
+  /** The dialog's `data-modal`. */
+  kind: string
+  title: string
+  /** The footer's line until an action reports. */
+  hint: string
+  /** Shown over the preview while the engine draws. */
+  rendering: string
+  copiedNotice: string
+  savedNotice: string
+  /** False while the image's inputs are not there yet: it waits, drawing nothing. */
+  ready?: boolean
+  /** Changes whenever the image must be drawn again. */
+  drawKey: string
+  /** The engine's PNG (base64) in `theme`, times in the display zone. */
+  render: (theme: ReportTheme, tzOffsetSecs: number) => Promise<string>
+  /** Saves the image through the engine's dialog; the path, or null when cancelled. */
+  save: (theme: ReportTheme, tzOffsetSecs: number) => Promise<string | null>
+}
+
+/**
+ * The share dialog of an image the engine draws headless in Rust (the
+ * location report, the 震度 map): toggle Dark / Light, inspect the
+ * 1920×1080 PNG, copy it straight to the clipboard, or save it through the
+ * native dialog.
+ */
+export function ShareImageModal({
+  kind,
+  title,
+  hint,
+  rendering,
+  copiedNotice,
+  savedNotice,
+  ready = true,
+  drawKey,
+  render,
+  save,
+}: ShareImageModalProps) {
+  const { t } = useLocale()
+  const actions = useActions()
+  const { theme: appTheme } = useTheme()
+  const { offsetSeconds } = useTimeZone()
+  // The draw follows `drawKey`, not each render's new closure.
+  const renderRef = useRef(render)
+  renderRef.current = render
+
+  const [reportTheme, setReportTheme] = useState<ReportTheme>(() =>
+    resolveInitialReportTheme(appTheme)
+  )
+  const [pngBase64, setPngBase64] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [status, setStatus] = useState<string | null>(null)
+  const copyTimer = useRef(0)
+
+  useEffect(() => () => window.clearTimeout(copyTimer.current), [])
+
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError(null)
+    setStatus(null)
+    if (!ready) {
+      return () => {
+        active = false
+      }
+    }
+    void renderRef
+      .current(reportTheme, offsetSeconds)
+      .then((b64) => {
+        if (!active) {
+          return
+        }
+        setPngBase64(b64)
+        setLoading(false)
+      })
+      .catch((err: unknown) => {
+        if (!active) {
+          return
+        }
+        setPngBase64(null)
+        setError(err instanceof Error ? err.message : String(err))
+        setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [reportTheme, offsetSeconds, ready, drawKey])
+
+  const copyImage = async () => {
+    if (!pngBase64) {
+      return
+    }
+    try {
+      const blob = base64ToPngBlob(pngBase64)
+      if (
+        typeof ClipboardItem !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.write === "function"
+      ) {
+        await navigator.clipboard.write([
+          new ClipboardItem({ "image/png": blob }),
+        ])
+        setCopied(true)
+        setStatus(copiedNotice)
+        window.clearTimeout(copyTimer.current)
+        copyTimer.current = window.setTimeout(() => setCopied(false), 1800)
+      } else {
+        setStatus(t("share.copy_unsupported"))
+      }
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : t("share.copy_failed"))
+    }
+  }
+
+  const saveImage = async () => {
+    setSaving(true)
+    setStatus(null)
+    try {
+      const saved = await save(reportTheme, offsetSeconds)
+      if (saved) {
+        setStatus(savedNotice)
+      }
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog
+      onOpenChange={(open) => {
+        if (!open) {
+          actions.closeModal()
+        }
+      }}
+      size="lg"
+      data-modal={kind}
+      className="flex flex-col p-0 text-xs"
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
+        <div className="flex items-center gap-2">
+          <DialogTitle className="text-ui-lg font-semibold">
+            {title}
+          </DialogTitle>
+          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground">
+            1920 × 1080 PNG
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Segmented<ReportTheme>
+            aria-label={t("share.theme")}
+            value={reportTheme}
+            className="inline-flex items-center rounded border bg-background p-0.5"
+          >
+            {(
+              [
+                { id: "dark", label: t("share.theme_dark"), Icon: MoonIcon },
+                { id: "light", label: t("share.theme_light"), Icon: SunIcon },
+              ] as const
+            ).map(({ id, label, Icon }) => (
+              <SegmentedItem
+                key={id}
+                value={id}
+                plain
+                data-share-theme={id}
+                onClick={() => setReportTheme(id)}
+                className={(pressed) =>
+                  cn(
+                    "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[3px] px-2 text-ui-sm font-medium transition-colors",
+                    pressed
+                      ? "bg-[var(--accent)] text-black"
+                      : "text-muted-foreground hover:text-foreground"
+                  )
+                }
+              >
+                <Icon className="size-3" />
+                {label}
+              </SegmentedItem>
+            ))}
+          </Segmented>
+          <DialogClose
+            data-ui="control"
+            className="rounded px-1.5 py-0.5 text-ui-sm text-muted-foreground hover:bg-raised hover:text-foreground"
+          >
+            {t("action.close")}
+          </DialogClose>
+        </div>
+      </div>
+
+      {/* 16:9 Live Preview */}
+      <div className="p-3.5">
+        <div className="relative aspect-video w-full overflow-hidden rounded border bg-background/80">
+          {pngBase64 ? (
+            <img
+              data-share-preview
+              src={`data:image/png;base64,${pngBase64}`}
+              alt={title}
+              className={cn(
+                "size-full object-contain transition-opacity duration-150",
+                loading ? "opacity-50" : "opacity-100"
+              )}
+            />
+          ) : null}
+          {loading ? (
+            <div className="absolute inset-0 flex items-center justify-center gap-2 bg-background/40 text-muted-foreground">
+              <Spinner className="size-4" />
+              <span>{rendering}</span>
+            </div>
+          ) : null}
+          {error && !loading ? (
+            <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-destructive">
+              {error}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Footer actions */}
+      <div className="flex items-center justify-between gap-3 border-t px-3.5 py-2.5">
+        <span
+          data-share-status
+          className="min-w-0 truncate text-ui-sm text-muted-foreground"
+        >
+          {status ?? hint}
+        </span>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            data-ui="control"
+            data-share-copy
+            size="sm"
+            variant="outline"
+            disabled={loading || !pngBase64}
+            onClick={() => void copyImage()}
+          >
+            {copied ? (
+              <CheckIcon className="size-3.5 text-ok" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+            <span>{copied ? t("share.copied") : t("share.copy")}</span>
+          </Button>
+          <Button
+            data-ui="control"
+            data-share-save
+            size="sm"
+            disabled={loading || saving || !pngBase64}
+            onClick={() => void saveImage()}
+          >
+            {saving ? (
+              <Spinner className="size-3.5" />
+            ) : (
+              <DownloadIcon className="size-3.5" />
+            )}
+            <span>{t("share.save")}</span>
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}

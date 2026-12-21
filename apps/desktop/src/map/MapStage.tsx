@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
+import { Share2Icon } from "lucide-react"
 import {
   GeoJSONSource,
   Map as MaplibreMap,
@@ -55,6 +56,7 @@ import {
 } from "./intensity.ts"
 import { IntensityLegend } from "./IntensityLegend.tsx"
 import { IntensityMarkers } from "./intensityMarkers.ts"
+import { intensityShareState } from "./intensityShare.ts"
 import { MapLegend } from "./MapLegend.tsx"
 import { addHealthBadges, addStar, isMarkImage } from "./marks.ts"
 import { useIntensityMap } from "./useIntensityMap.ts"
@@ -618,6 +620,18 @@ export function MapStage({
     () => intensityPoints(intensityView, scale),
     [intensityView, scale]
   )
+  // 分享震度圖: the map the caption shows, once it measured a station.
+  const share = intensityShareState(
+    intensity.view,
+    intensity.pending,
+    intensity.error
+  )
+  const shareTip =
+    share === "ready"
+      ? t("map.share_intensity_tip")
+      : share === "reading"
+        ? t("map.share_intensity_reading")
+        : t("map.share_intensity_empty")
   const intensityByCode = useMemo(
     () =>
       new Map<string, StationIntensity>(
@@ -1194,7 +1208,31 @@ export function MapStage({
             {t("map.fit_event")}
           </Button>
         </span>
-        {intensityMode ? null : (
+        {intensityMode ? (
+          <span title={shareTip}>
+            <Button
+              data-ui="control"
+              data-map-share-intensity={share}
+              size="xs"
+              variant="ghost"
+              disabled={share !== "ready"}
+              onClick={() => {
+                const view = intensity.view
+                if (view && share === "ready") {
+                  actions.openModal({
+                    kind: "share_intensity",
+                    scale,
+                    t0: view.t0,
+                    t1: view.t1,
+                  })
+                }
+              }}
+            >
+              <Share2Icon className="size-3" />
+              {t("map.share_intensity")}
+            </Button>
+          </span>
+        ) : (
           <>
             <Toggle
               data="circles"

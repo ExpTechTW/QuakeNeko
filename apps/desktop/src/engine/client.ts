@@ -2528,6 +2528,25 @@ export const INTENSITY_WINDOW_TOO_LONG = "window_too_long"
 
 export type ReportTheme = "dark" | "light"
 
+/** One intensity image the mock engine was asked to draw or save. */
+export interface IntensityPngRequest {
+  op: "render" | "save"
+  theme: ReportTheme
+  tzOffsetSecs: number
+  scale: IntensityScaleId
+  t0: number
+  t1: number
+  /** The file name offered to the save dialog; null for a render. */
+  defaultName: string | null
+}
+
+/** The mock engine's 1×1 intensity images, one per theme. */
+const MOCK_INTENSITY_PNG: Record<ReportTheme, string> = {
+  dark: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOQkJAGAACXAEzkaN5pAAAAAElFTkSuQmCC",
+  light:
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP48uUrAAW9At66TBCZAAAAAElFTkSuQmCC",
+}
+
 /** One station advertised by connected SeedLink servers (`INFO STREAMS`). */
 export interface AvailableServerStation {
   net: string
@@ -2596,6 +2615,30 @@ export interface EngineClient {
   saveReportPng(
     theme: ReportTheme,
     tzOffsetSecs: number,
+    defaultName?: string
+  ): Promise<string | null>
+  /**
+   * The 震度 map of `[t0, t1]` on `scale`, drawn by the engine as a
+   * 1920×1080 PNG (base64), as {@link renderReportPng} draws the report.
+   */
+  renderIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number
+  ): Promise<string>
+  /**
+   * Draws the 震度 map as {@link renderIntensityPng} and asks where to save
+   * it, offering `defaultName` as the file name; the path written, or null
+   * when cancelled.
+   */
+  saveIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number,
     defaultName?: string
   ): Promise<string | null>
   savePngBytes(pngBase64: string, defaultName?: string): Promise<string | null>
@@ -2775,6 +2818,40 @@ export class TauriEngine implements EngineClient {
     return invoke("save_report_png", {
       theme,
       tzOffsetSecs,
+      defaultName: defaultName ?? null,
+    })
+  }
+
+  renderIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number
+  ): Promise<string> {
+    return invoke("render_intensity_png", {
+      theme,
+      tzOffsetSecs,
+      scale,
+      t0,
+      t1,
+    })
+  }
+
+  saveIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number,
+    defaultName?: string
+  ): Promise<string | null> {
+    return invoke("save_intensity_png", {
+      theme,
+      tzOffsetSecs,
+      scale,
+      t0,
+      t1,
       defaultName: defaultName ?? null,
     })
   }
@@ -3947,6 +4024,49 @@ export class MockEngine implements EngineClient {
     defaultName?: string
   ): Promise<string | null> {
     return Promise.resolve(defaultName ?? "quakeneko-report.png")
+  }
+
+  /** Every intensity image the page asked for, drawn or saved, in order. */
+  readonly intensityPngRequests: IntensityPngRequest[] = []
+
+  renderIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number
+  ): Promise<string> {
+    this.intensityPngRequests.push({
+      op: "render",
+      theme,
+      tzOffsetSecs,
+      scale,
+      t0,
+      t1,
+      defaultName: null,
+    })
+    // A 1×1 placeholder per theme, so a theme change shows another image.
+    return Promise.resolve(MOCK_INTENSITY_PNG[theme])
+  }
+
+  saveIntensityPng(
+    theme: ReportTheme,
+    tzOffsetSecs: number,
+    scale: IntensityScaleId,
+    t0: number,
+    t1: number,
+    defaultName?: string
+  ): Promise<string | null> {
+    this.intensityPngRequests.push({
+      op: "save",
+      theme,
+      tzOffsetSecs,
+      scale,
+      t0,
+      t1,
+      defaultName: defaultName ?? null,
+    })
+    return Promise.resolve(defaultName ?? "quakeneko-intensity.png")
   }
 
   savePngBytes(

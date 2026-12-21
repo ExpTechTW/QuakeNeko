@@ -89,6 +89,8 @@ export type Modal =
     }
   | { kind: "delete_auto"; event: AutoEventItem }
   | { kind: "share_report"; waitAutoId?: string }
+  /** The 震度 map as an image: the scale and window the map showed. */
+  | { kind: "share_intensity"; scale: IntensityScaleId; t0: number; t1: number }
   /** A wave row's details over the time range it showed (`t0`..`t1`). */
   | { kind: "channel_details"; nslc: string; t0?: number; t1?: number }
   /** Response files dropped on the review desk: use them for now or save them. */
