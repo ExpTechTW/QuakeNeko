@@ -40,6 +40,7 @@ impl Actor {
     pub(super) fn fail(&mut self, message: MessageView) {
         self.drop_measuring();
         self.far = None;
+        self.depth.drop_run();
         self.session.fail(message);
         self.emit_event();
     }

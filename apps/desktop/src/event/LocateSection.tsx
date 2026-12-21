@@ -384,7 +384,12 @@ export function OriginHeroCard({
       >
         <MetricTile
           label={t("inspector.depth")}
-          title={depthHint(origin.depth_fixed, origin.depth_source, t)}
+          title={depthHint(
+            origin.depth_fixed,
+            origin.depth_source,
+            t,
+            origin.depth_phases
+          )}
           value={depthKm(origin.depth_km, origin.depth_fixed, 1)}
           sub={depthTileSub(origin, t)}
         />
@@ -524,7 +529,12 @@ export function LocateDetailsCard({
           label: "ERZ",
           title:
             (origin.depth_fixed
-              ? depthHint(origin.depth_fixed, origin.depth_source, t)
+              ? depthHint(
+                  origin.depth_fixed,
+                  origin.depth_source,
+                  t,
+                  origin.depth_phases
+                )
               : undefined) ?? t("inspector.erz"),
           value: origin.depth_fixed
             ? t("eventpanel.depth_fixed_short")

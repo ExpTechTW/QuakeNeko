@@ -286,6 +286,17 @@ export type DepthSource =
   | "conventional"
   | "user"
 
+/**
+ * Mirrors `DepthPhasesView`: what the teleseismic depth-phase step found
+ * for an origin whose depth the arrival times could not resolve. Measured:
+ * the stations stacked, the depth (km) and its reported error (km, the
+ * stack's uncertainty and a 10 km systematic term combined, as `erz_km`).
+ * Not measured: the step's message, `深度相位：無法判定（…）`.
+ */
+export type DepthPhasesSummary =
+  | { n_stations: number; depth_km: number; uncertainty_km: number }
+  | { reason: MessageView }
+
 /** One event of the workspace, for the event list and the map. */
 export interface WorkspaceEvent {
   id: string
@@ -616,6 +627,7 @@ export type JobStage =
   | "global_adding"
   | "far_picking"
   | "far_repicking"
+  | "depth_phases"
   | "greens"
   | "centroid"
 
@@ -728,6 +740,11 @@ export interface EventView {
       /** gdms-eq arrival location circle radius (`dist_km + residual / dtdd`), km. */
       radius_km?: number | null
     }[]
+    /**
+     * What the depth-phase step found for this origin; absent when it did
+     * not run (the depth was resolved, or no distant station had a P).
+     */
+    depth_phases?: DepthPhasesSummary
   } | null
   magnitudes: {
     mag_type: string

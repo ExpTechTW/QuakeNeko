@@ -13,8 +13,8 @@ use qn_core::geo::{self, KM_PER_DEG};
 use qn_core::{Nslc, Trace};
 use qn_dsp::{Band, butter, sosfiltfilt};
 use qn_pipeline::depth_phase::{
-    DepthPhaseConfig, DepthPhaseError, DepthPhaseInput, DepthPhaseOutcome, Unresolved,
-    check_station, measure_depth,
+    DepthPhaseConfig, DepthPhaseError, DepthPhaseInput, DepthPhaseOutcome, MAX_DELAY_S, Unresolved,
+    check_station, max_delay_s, measure_depth, record_span,
 };
 use qn_velocity::{DepthPhase, DepthPhaseTable};
 
@@ -444,4 +444,50 @@ fn an_invalid_configuration_is_reported() {
     let depths = DepthPhaseConfig::default().depths_km();
     assert_eq!(depths.len(), 701);
     assert_eq!((depths[0], depths[700]), (0.0, 700.0));
+}
+
+#[test]
+fn the_longest_delay_is_sp_from_700_km_at_95_degrees() {
+    let table = table();
+    let cfg = DepthPhaseConfig::default();
+    let longest = max_delay_s(&table, &cfg).expect("a delay");
+    // sP − P from 700 km at 95°, read off the table's nodes.
+    let at = table.time(DepthPhase::sP, 95.0, 700.0).unwrap()
+        - table.time(DepthPhase::P, 95.0, 700.0).unwrap();
+    assert!((longest - at).abs() < 1e-9, "{longest} {at}");
+    assert!((longest - 214.83).abs() < 0.01, "{longest}");
+    // The constant covers it, by less than a tenth of a second.
+    assert!(MAX_DELAY_S >= longest && MAX_DELAY_S - longest < 0.1);
+    // A narrower range asks for less.
+    let near = DepthPhaseConfig {
+        delta_deg: (25.0, 60.0),
+        max_depth_km: 300.0,
+        ..DepthPhaseConfig::default()
+    };
+    assert!(max_delay_s(&table, &near).expect("a delay") < longest);
+    // The span: 30 s before P to the longest delay and 10 s after it.
+    assert_eq!(
+        record_span(T0, MAX_DELAY_S, &cfg),
+        (T0 - 30.0, T0 + MAX_DELAY_S + 10.0)
+    );
+}
+
+#[test]
+fn a_record_over_the_planned_span_is_enough_at_every_distance() {
+    // A station whose record is exactly the planned span is used at both
+    // ends of the distances and from every depth: nothing is short.
+    let table = table();
+    let cfg = DepthPhaseConfig::default();
+    for (delta, h0) in [(25.5, 600.0), (94.5, 650.0), (60.0, 120.0)] {
+        let mut s = station(&table, "EDGE", delta, 30.0, h0, Coda::DepthPhases(h0), 4);
+        let (from, to) = record_span(s.p_time, MAX_DELAY_S, &cfg);
+        let a = ((from - s.trace.start) * RATE).floor() as usize;
+        let b = ((to - s.trace.start) * RATE).ceil() as usize;
+        s.trace.data = s.trace.data[a..=b].to_vec();
+        s.trace.start += a as f64 / RATE;
+        assert!(
+            check_station(EPICENTRE, &s, &table, &cfg).is_ok(),
+            "{delta}° {h0} km"
+        );
+    }
 }

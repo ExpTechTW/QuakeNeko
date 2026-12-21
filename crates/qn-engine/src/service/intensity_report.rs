@@ -45,7 +45,13 @@ impl Actor {
             let _ = reply.send(Err(format!("未知的震度分級：{scale}")));
             return;
         };
-        let plan = match plan_intensity(&self.store, &self.stations, t0, t1) {
+        let plan = match plan_intensity(
+            &self.store,
+            &self.stations,
+            t0,
+            t1,
+            self.intensity.responses_revision(),
+        ) {
             Ok(plan) => plan,
             Err(err) => {
                 let _ = reply.send(Err(err));
@@ -317,7 +323,7 @@ mod tests {
         let (jobs, _jobs_rx) = unbounded();
         let (analysis_tx, _) = unbounded();
         let analysis = std::thread::spawn(|| {});
-        let actor = Actor::new(
+        let mut actor = Actor::new(
             EngineConfig::default(),
             Arc::new(ManualClock::new(NOW)),
             events,
@@ -326,6 +332,10 @@ mod tests {
             analysis_tx,
             analysis,
         );
+        // The response stores the process installs are shared with the
+        // tests running beside this one, which write them: a revision
+        // that never moves keeps the readings' cache keys this test's own.
+        actor.intensity = IntensityRunner::default().with_revision(|| 0);
         (actor, rx)
     }
 
@@ -416,7 +426,8 @@ mod tests {
     fn the_image_draws_the_mode_s_view_or_reads_it_once() {
         let (mut actor, _events) = actor();
         let calls = Arc::new(AtomicUsize::new(0));
-        actor.intensity = IntensityRunner::with_reader(counting(Arc::clone(&calls)));
+        actor.intensity =
+            IntensityRunner::with_reader(counting(Arc::clone(&calls))).with_revision(|| 0);
         let (dir, t0, t1) = loaded(&mut actor, "cache");
 
         let read = render(&mut actor, qn_report::Theme::Dark, "cwa", (t0, t1)).expect("a PNG");

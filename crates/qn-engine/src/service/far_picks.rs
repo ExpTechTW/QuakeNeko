@@ -37,6 +37,14 @@
 //! the second pass read; else they are computed after the first location.
 //! There is never a third pass.
 //!
+//! After the last location, when the event's depth is one the arrival
+//! times could not resolve and some distant station has a P, the
+//! depth-phase step runs before the magnitudes
+//! ([`super::depth_phases`]): the note shows while it runs, and when it
+//! stacks, its own message (a measured depth, the event located once more
+//! holding it, or why none was measured) is the magnitudes' note instead.
+//! Too few distant stations to stack leave the note as it is.
+//!
 //! Two paths start it: 加入全球測站, after its stations join the scope
 //! ([`Actor::on_global_fetch`]), and 自動挑選 on an event with an origin,
 //! after its own result ([`Actor::far_after_autopick`]).
@@ -63,6 +71,7 @@ use super::analysis::{
     AnalysisJob, AnalysisResult, JobHeader, ModelNames, Spans, finish, load_picker, report,
     stopped, stopped_in_delay, teleseismic_vertical,
 };
+use super::depth_phases::Then;
 use super::global_stations::{added_note, relocated_note};
 use super::{Actor, Msg};
 
@@ -400,7 +409,7 @@ impl Actor {
                 Pass::First => self.no_far_onsets(cause),
                 Pass::Second { first, models } if current => {
                     let note = cause.located_note(first, 0, &models);
-                    self.compute_magnitudes_noting(note);
+                    self.far_finish(note);
                 }
                 Pass::Second { .. } => self.emit_event(),
             }
@@ -481,8 +490,23 @@ impl Actor {
             Pass::Second { first, .. } => (first, picked),
         };
         let note = cause.located_note(first + again, again, models);
-        self.compute_magnitudes_noting(note);
+        self.far_finish(note);
         true
+    }
+
+    /// The chain is located for the last time, `note` saying how: the
+    /// depth-phase step when it is due ([`super::depth_phases`]; `note`
+    /// shows while it runs, and the magnitudes follow it with its message,
+    /// or with `note` when it stacked nothing), else the magnitudes noting
+    /// `note`.
+    fn far_finish(&mut self, note: MessageView) {
+        if self.depth_step_due() {
+            self.session.note(note.clone());
+            self.emit_event();
+            self.start_depth_phases(Then::Magnitudes(note));
+        } else {
+            self.compute_magnitudes_noting(note);
+        }
     }
 
     /// After 自動挑選 on an event with an origin: its scope stations at
@@ -1103,12 +1127,32 @@ mod tests {
         let locate = analysis.try_recv().expect("the second location");
         assert!(matches!(locate, AnalysisJob::Locate(_)));
         analyse(&mut actor, locate);
-        // The magnitudes start at once (their records are held), with
-        // the note.
+        // The note says how many P the second pass read.
         let note = message(&actor).expect("the note");
         assert_eq!(note.key, "event.far_picks_relocated_again");
         assert_eq!(note.args["picked"], (first + again).to_string());
         assert_eq!(note.args["again"], again.to_string());
+        // The depth is held: with the 14 distant P and TW.NACB's, 15
+        // stations, the depth-phase step stacks their records (held
+        // already) before the magnitudes, which start with its message.
+        assert_eq!(
+            actor.session.view().pending.as_deref(),
+            Some("depth_phases")
+        );
+        let stack = analysis.try_recv().expect("the depth-phase stack");
+        let AnalysisJob::DepthPhases(depth) = &stack else {
+            panic!("not the depth-phase stack");
+        };
+        assert_eq!(depth.inputs().len(), 15);
+        analyse(&mut actor, stack);
+        // Few of the records pass the stack's checks (a record over the
+        // whole span at a rate it can use, a P above the noise): too few
+        // stations.
+        let note = message(&actor).expect("the depth-phase note");
+        assert_eq!(note.key, "event.depth_phases_too_few", "{note:?}");
+        assert_eq!(note.args["min"], "15");
+        let usable: usize = note.args["count"].parse().expect("a count");
+        assert!(usable < 15, "{usable}");
         drain(&mut actor, &jobs);
         assert!(matches!(
             analysis.try_recv(),
@@ -1116,6 +1160,7 @@ mod tests {
         ));
         let shown = stages(&events);
         assert!(shown.iter().any(|s| s == STAGE_AGAIN), "{shown:?}");
+        assert!(shown.iter().any(|s| s == "depth_phases"), "{shown:?}");
     }
 
     /// Cancelled during the second pass: nothing is added or relocated, no

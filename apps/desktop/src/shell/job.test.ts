@@ -22,6 +22,7 @@ const en: Record<string, string> = {
   "job.global_adding": "Adding global stations",
   "job.far_picking": "Picking distant stations",
   "job.far_repicking": "Picking distant stations again",
+  "job.depth_phases": "Stacking depth phases",
   "job.stations": "{done} / {total} stations",
   "job.channels": "{done} / {total} channels",
   "history.loading": "Fetching historical waveforms from FDSN…",
@@ -112,6 +113,7 @@ it("is indeterminate when the engine has no total", () => {
     "global_adding",
     "far_picking",
     "far_repicking",
+    "depth_phases",
   ]) {
     expect(jobText({ stage, done: 0, total: 0 }, t)).toEqual({
       stage: en[`job.${stage}`],

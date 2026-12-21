@@ -550,6 +550,47 @@ impl DepthPhaseConfig {
     }
 }
 
+/// The longest delay after P of a depth phase [`measure_depth`] searches
+/// with the default settings, s: sP − P from a source 700 km deep at 95° in
+/// the bundled AK135 table, 214.83 s, rounded up. [`max_delay_s`] computes
+/// it from a table; a test pins the two together. A planner that has no
+/// table at hand (a fetch planned on the engine's thread) asks for
+/// [`record_span`] with it.
+pub const MAX_DELAY_S: f64 = 214.9;
+
+/// The longest delay after P of a depth phase `table` predicts over
+/// `cfg`'s distances and candidate depths, s: how long after P the record
+/// of the farthest station must reach for the deepest candidate. `None`
+/// when the table predicts none there. The table interpolates bilinearly,
+/// so its distance nodes within the range and the range's two ends cover
+/// every maximum.
+pub fn max_delay_s(table: &DepthPhaseTable, cfg: &DepthPhaseConfig) -> Option<f64> {
+    let (d0, d1) = cfg.delta_deg;
+    let mut deltas: Vec<f64> = table
+        .distances_deg()
+        .into_iter()
+        .filter(|d| *d > d0 && *d < d1)
+        .collect();
+    deltas.extend([d0, d1]);
+    let depths = cfg.depths_km();
+    deltas
+        .iter()
+        .flat_map(|&delta| depths.iter().map(move |&h| (delta, h)))
+        .flat_map(|(delta, h)| predicted_delays(table, delta, h))
+        .flatten()
+        .filter(|d| d.is_finite())
+        .reduce(f64::max)
+}
+
+/// The record a station needs for [`measure_depth`] round its P at
+/// `p_time` (module docs, step 1): from [`DepthPhaseConfig::pre_p_s`]
+/// before P to `max_delay_s` (the longest predicted delay:
+/// [`max_delay_s`], or [`MAX_DELAY_S`] with the default settings) and
+/// [`DepthPhaseConfig::post_s`] after it.
+pub fn record_span(p_time: Epoch, max_delay_s: f64, cfg: &DepthPhaseConfig) -> (Epoch, Epoch) {
+    (p_time - cfg.pre_p_s, p_time + max_delay_s + cfg.post_s)
+}
+
 /// One station's input: its vertical record and observed P onset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DepthPhaseInput {

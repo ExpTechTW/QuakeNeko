@@ -1,5 +1,6 @@
-//! Analysis jobs: auto-pick, locate, magnitudes and the distant stations'
-//! P ([`super::far_picks`]) on the analysis thread.
+//! Analysis jobs: auto-pick, locate, magnitudes, the distant stations' P
+//! ([`super::far_picks`]) and the depth-phase stack
+//! ([`super::depth_phases`]) on the analysis thread.
 //!
 //! Auto-pick and magnitudes first wait for the scope's data. A magnitude job
 //! for a distant event also waits for the record each scope vertical needs
@@ -48,6 +49,10 @@ use crate::stations::enrich_stations_from_response_db;
 use crate::store::{Coverage, VisibleWindow};
 use crate::workspace::Workspace;
 
+use super::depth_phases::{
+    DepthPhaseJob, DepthState, Measured, Then, depth_phase_span, depth_unresolvable,
+    run_depth_phase_job,
+};
 use super::far_picks::{FarPickJob, FarState, run_far_pick_job};
 use super::wphase_job::{SyngineGreens, WphaseSetup};
 use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
@@ -87,6 +92,9 @@ pub(super) enum AnalysisJob {
     /// The distant stations' P round their predicted times
     /// ([`super::far_picks`]).
     FarPick(FarPickJob),
+    /// The depth-phase stack of an event whose depth the arrival times
+    /// could not resolve ([`super::depth_phases`]).
+    DepthPhases(DepthPhaseJob),
 }
 
 impl AnalysisJob {
@@ -96,6 +104,7 @@ impl AnalysisJob {
             Self::Locate(job) => &job.head,
             Self::Magnitudes(job) => &job.head,
             Self::FarPick(job) => &job.head,
+            Self::DepthPhases(job) => &job.head,
         }
     }
 }
@@ -149,6 +158,21 @@ pub(super) struct LocateJob {
     data_dir: Option<PathBuf>,
     start: Option<Hypocenter>,
     fallback_1d: bool,
+    /// The depth held at the one the depth-phase step measured
+    /// ([`super::depth_phases`]); `None`: the locator decides.
+    held: Option<HeldDepth>,
+}
+
+/// A depth the depth-phase step measured, held by a location: the origin
+/// then says [`qn_core::DepthSource::DepthPhases`], is not marked held, and
+/// reports `erz_km` as its depth error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HeldDepth {
+    /// The depth, km.
+    pub(super) depth_km: f64,
+    /// Its reported error, km
+    /// ([`super::depth_phases::reported_error_km`]).
+    pub(super) erz_km: f64,
 }
 
 pub(super) struct MagnitudeJob {
@@ -224,6 +248,8 @@ pub(super) enum AnalysisResult {
     Magnitudes(Box<MagnitudeOutcome>),
     /// The distant stations' picks ([`super::far_picks`]).
     FarPick(Vec<Pick>),
+    /// What the depth-phase stack found ([`super::depth_phases`]).
+    DepthPhases(Measured),
 }
 
 pub(super) struct Located {
@@ -361,17 +387,25 @@ impl Actor {
             return;
         }
         let spans = self.teleseismic_spans();
-        let unloaded = if self.fetches_archive() {
+        if self.spans_unloaded(&spans) || self.wphase_owed() {
+            self.magnitude_note = self.session.message().cloned();
+            self.measure_with(spans);
+        }
+    }
+
+    /// Whether some of `spans` is not loaded yet: where the session fetches
+    /// from an archive, the store would still fetch part of it
+    /// ([`crate::store::ChannelStore::would_fetch`]); in a review desk with
+    /// a history service, its records lack part of it
+    /// ([`Self::desk_pieces`]). Nothing to fetch from: loaded.
+    pub(super) fn spans_unloaded(&self, spans: &Spans) -> bool {
+        if self.fetches_archive() {
             let now = self.effective_now();
             spans
                 .iter()
                 .any(|(nslc, &(t0, t1))| self.store.would_fetch(nslc, t0, t1, now))
         } else {
-            self.desk_span_service().is_some() && !self.desk_pieces(&spans).is_empty()
-        };
-        if unloaded || self.wphase_owed() {
-            self.magnitude_note = self.session.message().cloned();
-            self.measure_with(spans);
+            self.desk_span_service().is_some() && !self.desk_pieces(spans).is_empty()
         }
     }
 
@@ -404,6 +438,10 @@ impl Actor {
         self.reset_progress_gate();
         let spans = std::mem::take(&mut self.magnitude_spans);
         self.refresh_viewports(now);
+        if let Some(DepthState::Waiting(run)) = self.depth.state.take() {
+            self.depth_ready(run);
+            return;
+        }
         match self.far.take() {
             Some(FarState::Waiting {
                 targets,
@@ -465,8 +503,12 @@ impl Actor {
     /// ([`MagnitudeTravelTimes`]: the regional 1-D model
     /// ([`Self::magnitude_1d`]) out to 1000 km and the desk's global table
     /// beyond, or that table for every station when the origin was located
-    /// in it). Nearer stations, stations without coordinates and an event
-    /// without an origin have none.
+    /// in it). When the origin's depth is one the arrival times could not
+    /// resolve ([`depth_unresolvable`]), a station at the depth-phase
+    /// step's distances also holds the record that step reads round its P
+    /// ([`depth_phase_span`]): the span is the union of both. Nearer
+    /// stations, stations without coordinates and an event without an
+    /// origin have none.
     pub(super) fn spans_for<'a>(
         &self,
         receivers: impl IntoIterator<Item = (&'a Nslc, &'a Station)>,
@@ -516,6 +558,7 @@ impl Actor {
             depth_km: hypo.depth_km,
         };
         let cfg = MagnitudeConfig::default();
+        let depth_phases = depth_unresolvable(origin.depth_source);
         for (nslc, station) in receivers {
             let id = nslc.station_id();
             let deg = geo::distance_deg(hypo.lat, hypo.lon, station.lat, station.lon);
@@ -532,7 +575,15 @@ impl Actor {
                     .filter(|t| t.is_finite())
             });
             let w_delta = self.wphase_delta(&hypo, station.lat, station.lon, tp);
-            if let Some(span) = fetch_span(&hypo, deg, km, tp, &cfg, w_delta) {
+            let span = fetch_span(&hypo, deg, km, tp, &cfg, w_delta);
+            let depth = tp
+                .filter(|_| depth_phases)
+                .and_then(|tp| depth_phase_span(deg, tp));
+            let span = match (span, depth) {
+                (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+                (a, b) => a.or(b),
+            };
+            if let Some(span) = span {
                 spans.insert(nslc.clone(), span);
             }
         }
@@ -572,6 +623,7 @@ impl Actor {
     pub(super) fn end_magnitude_wait(&mut self) {
         self.magnitude_note = None;
         self.far = None;
+        self.depth.drop_wait();
         self.desk_spans.drop_run();
         if self.magnitude_spans.is_empty() {
             return;
@@ -825,6 +877,7 @@ impl Actor {
         self.session.stop_running();
         self.global_stations.drop_run();
         self.end_magnitude_wait();
+        self.depth.drop_run();
         self.reset_progress_gate();
     }
 
@@ -896,6 +949,7 @@ impl Actor {
         self.reset_progress_gate();
         if cancelled {
             self.far = None;
+            self.depth.drop_run();
             self.session.finish_cancelled();
             self.emit_event();
             return;
@@ -903,6 +957,7 @@ impl Actor {
         match result {
             AnalysisResult::Cancelled => {
                 self.far = None;
+                self.depth.drop_run();
                 self.session.finish_cancelled();
                 self.emit_event();
             }
@@ -942,7 +997,13 @@ impl Actor {
                 self.emit_frames();
                 if target != self.session.current_id() {
                     self.far = None;
-                } else if !self.far_located(&located.models) {
+                    self.depth.drop_run();
+                } else if self.depth_located() {
+                    // The depth the step measured, held: what follows the
+                    // step followed.
+                } else if !self.far_located(&located.models)
+                    && !self.start_depth_phases(Then::AfterLocate)
+                {
                     self.magnitudes_after_locate();
                 }
             }
@@ -973,6 +1034,9 @@ impl Actor {
             AnalysisResult::FarPick(picks) => {
                 self.on_far_picks(&target, picks);
             }
+            AnalysisResult::DepthPhases(measured) => {
+                self.on_depth_phases(&target, measured);
+            }
         }
     }
 
@@ -994,9 +1058,10 @@ impl Actor {
     pub(super) fn launch(&mut self, missing: Vec<Nslc>, job: AnalysisJob) {
         let target = match &job {
             AnalysisJob::Pick(_) => None,
-            AnalysisJob::Locate(_) | AnalysisJob::Magnitudes(_) | AnalysisJob::FarPick(_) => {
-                Some(self.session.current_id().to_string())
-            }
+            AnalysisJob::Locate(_)
+            | AnalysisJob::Magnitudes(_)
+            | AnalysisJob::FarPick(_)
+            | AnalysisJob::DepthPhases(_) => Some(self.session.current_id().to_string()),
         };
         let note = self
             .magnitude_note
@@ -1108,6 +1173,29 @@ impl Actor {
         station_terms: bool,
         start: Option<Hypocenter>,
     ) {
+        self.locate_holding(model, station_terms, start, None);
+    }
+
+    /// [`Self::locate_from`] with the depth held at the one the depth-phase
+    /// step measured ([`HeldDepth`]).
+    pub(super) fn locate_held(
+        &mut self,
+        model: String,
+        station_terms: bool,
+        start: Option<Hypocenter>,
+        held: HeldDepth,
+    ) {
+        self.locate_holding(model, station_terms, start, Some(held));
+    }
+
+    /// [`Self::locate_from`], the depth held at `held` when given.
+    fn locate_holding(
+        &mut self,
+        model: String,
+        station_terms: bool,
+        start: Option<Hypocenter>,
+        held: Option<HeldDepth>,
+    ) {
         if let Some(why) = self.session.locate_block() {
             self.say(why);
             return;
@@ -1183,6 +1271,7 @@ impl Actor {
             data_dir,
             start,
             fallback_1d,
+            held,
         });
         self.launch(Vec::new(), job);
         match self.active.as_mut() {
@@ -1320,6 +1409,7 @@ pub(super) fn analysis_worker(rx: Receiver<AnalysisJob>, tx: Sender<Msg>) {
             AnalysisJob::Locate(job) => run_locate_job(job, &tx),
             AnalysisJob::Magnitudes(job) => run_magnitude_job(job, &tx),
             AnalysisJob::FarPick(job) => run_far_pick_job(job, &tx),
+            AnalysisJob::DepthPhases(job) => run_depth_phase_job(job, &tx),
         }
     }
 }
@@ -1517,7 +1607,10 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
         return;
     }
     let stations = StationIndex::new(job.stations.clone());
-    let cfg = LocateConfig::default();
+    let cfg = LocateConfig {
+        fixed_depth: job.held.map(|h| h.depth_km),
+        ..LocateConfig::default()
+    };
     // The chosen model (where its validity holds the event), other regions'
     // models and the global one, the solution the picks fit clearly better
     // kept; the chosen model alone when the global table is missing.
@@ -1576,7 +1669,17 @@ fn run_locate_job(job: LocateJob, tx: &Sender<Msg>) {
                 Some(tt) => tt,
                 None => kept,
             };
-            let origin = desk.origin;
+            let origin = match job.held {
+                // The locator reports a depth it was given as the user's,
+                // held: this one was measured, with its own error.
+                Some(held) => Origin {
+                    depth_source: qn_core::DepthSource::DepthPhases,
+                    depth_fixed: false,
+                    erz_km: held.erz_km,
+                    ..desk.origin
+                },
+                None => desk.origin,
+            };
             let arrivals = theoretical_arrivals(marks, &origin.hypo, &stations)
                 .into_iter()
                 .map(|arrival| {
@@ -1903,6 +2006,7 @@ mod tests {
                         }
                         AnalysisResult::Magnitudes(_) => "magnitudes".into(),
                         AnalysisResult::FarPick(picks) => format!("far picks {}", picks.len()),
+                        AnalysisResult::DepthPhases(_) => "depth phases".into(),
                     };
                     (kind, id)
                 }
@@ -1990,6 +2094,7 @@ mod tests {
                 data_dir: None,
                 start: None,
                 fallback_1d: false,
+                held: None,
             },
             &tx,
         );
@@ -2073,6 +2178,7 @@ mod tests {
                 data_dir: None,
                 start: None,
                 fallback_1d: false,
+                held: None,
             },
             &tx,
         );

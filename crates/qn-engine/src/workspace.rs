@@ -83,6 +83,11 @@ pub struct WsEvent {
     pub edited: bool,
     /// Where the next location starts.
     pub start: Option<Hypocenter>,
+    /// The teleseismic depth-phase step's outcome for `origin`
+    /// ([`crate::event::DepthPhasesView`]); `None` when it did not run for
+    /// it. Not saved: it is found again from the origin, the picks and the
+    /// records.
+    pub depth_phases: Option<crate::event::DepthPhasesView>,
     /// Creation order (the number in the id).
     pub seq: u64,
 }

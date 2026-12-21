@@ -14,6 +14,7 @@ mod autolocate;
 mod catalog;
 mod channel_info;
 mod clock;
+mod depth_phases;
 mod desk_spans;
 mod discord_glue;
 mod discovery;
@@ -306,6 +307,9 @@ struct Actor {
     /// The distant stations' P picked for the current event, its
     /// relocation and magnitudes, step by step ([`far_picks::FarState`]).
     far: Option<far_picks::FarState>,
+    /// The teleseismic depth-phase step: the run under way and the
+    /// outcomes remembered ([`depth_phases::DepthPhases`]).
+    depth: depth_phases::DepthPhases,
     /// The model the desk's 定位 last located in (its name and station
     /// terms): the far picks relocate in it ([`Actor::chain_model`]).
     last_locate: Option<(String, bool)>,
@@ -455,6 +459,7 @@ impl Actor {
             magnitude_note: None,
             global_stations: global_stations::GlobalStations::default(),
             far: None,
+            depth: depth_phases::DepthPhases::default(),
             last_locate: None,
             desk_spans: desk_spans::DeskSpans::default(),
             magnitude_due: magnitude_due::MagnitudeDue::default(),
@@ -595,6 +600,7 @@ impl Actor {
                 self.reap_host_link(&host_key);
             }
             self.flush_due_host_restarts();
+            self.follow_depth_phases();
             self.follow_magnitude_inputs();
             if Instant::now() >= next_tick {
                 self.on_tick();
@@ -1180,6 +1186,7 @@ mod tests {
         source!("service/catalog.rs"),
         source!("service/channel_info.rs"),
         source!("service/clock.rs"),
+        source!("service/depth_phases.rs"),
         source!("service/desk_spans.rs"),
         source!("service/discord_glue.rs"),
         source!("service/discovery.rs"),

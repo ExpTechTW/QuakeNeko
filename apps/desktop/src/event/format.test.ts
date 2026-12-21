@@ -239,6 +239,33 @@ it("says where every depth came from", () => {
   expect(depthHint(true, "conventional", tw)).toBe(
     "測站離震央太遠，無法解出深度，已固定深度"
   )
+  // With the depth-phase step's summary: how many stations measured it and
+  // its error; why a held depth could not be measured, on a second line.
+  expect(
+    depthHint(false, "depth_phases", tw, {
+      n_stations: 20,
+      depth_km: 151.2,
+      uncertainty_km: 11.4,
+    })
+  ).toBe("由 20 站遠地測站的 pP、sP 深度相位測得，±11 km")
+  const noPeak = { reason: { key: "event.depth_phases_no_peak", args: {} } }
+  expect(depthHint(true, "seismicity_prior", tw, noPeak)).toBe(
+    "測站離震央太遠，到時無法解出深度；採用此處歷史地震的深度中位數（ISC 預設深度法）\n深度相位：無法判定（沒有清楚的峰值）"
+  )
+  const tooFew = {
+    reason: {
+      key: "event.depth_phases_too_few",
+      args: { count: "7", min: "15" },
+    },
+  }
+  expect(depthHint(true, "conventional", tw, tooFew)).toBe(
+    "測站離震央太遠，無法解出深度，已固定深度\n深度相位：無法判定（可用測站不足（7/15））"
+  )
+  // A depth held by hand, or a solved one, takes no summary.
+  expect(depthHint(true, "user", tw, tooFew)).toBe(
+    tw("eventpanel.depth_user_hint")
+  )
+  expect(depthHint(false, "free", tw, tooFew)).toBeUndefined()
   expect(tw(depthMark(true, "user")?.short ?? "")).toBe("手動固定")
   const en = (key: string) => translate("en", key)
   expect(depthText(48.6, true, "seismicity_prior", 1, en)).toBe(

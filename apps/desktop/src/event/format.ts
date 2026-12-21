@@ -1,4 +1,4 @@
-import type { DepthSource } from "@/engine/client.ts"
+import type { DepthPhasesSummary, DepthSource } from "@/engine/client.ts"
 import { fill } from "@/i18n/fill.ts"
 
 // `stationKey` lives in `engine/nslc.ts`; re-exported for existing importers.
@@ -131,15 +131,39 @@ export function markDepth(
 
 /**
  * The tooltip that explains a marked depth ({@link depthMark}), or
- * undefined for a solved one.
+ * undefined for a solved one. With the depth-phase step's `summary`
+ * (`origin.depth_phases`): a depth from depth phases says how many
+ * stations measured it and its error (`由 20 站遠地測站的 pP、sP 深度相位測得，±11 km`);
+ * a held depth the step could not measure adds why on a second line
+ * (`深度相位：無法判定（沒有清楚的峰值）`).
  */
 export function depthHint(
   depthFixed: boolean,
   source: DepthSource | undefined,
-  t: (key: string) => string
+  t: (key: string) => string,
+  summary?: DepthPhasesSummary
 ): string | undefined {
   const mark = depthMark(depthFixed, source)
-  return mark === null ? undefined : t(mark.hint)
+  if (mark === null) {
+    return undefined
+  }
+  if (summary === undefined) {
+    return t(mark.hint)
+  }
+  if (source === "depth_phases" && "n_stations" in summary) {
+    return fill(t("eventpanel.depth_phases_measured_hint"), {
+      count: String(summary.n_stations),
+      error: summary.uncertainty_km.toFixed(0),
+    })
+  }
+  if (
+    depthFixed &&
+    (source === "seismicity_prior" || source === "conventional") &&
+    "reason" in summary
+  ) {
+    return `${t(mark.hint)}\n${fill(t(summary.reason.key), summary.reason.args)}`
+  }
+  return t(mark.hint)
 }
 
 /**

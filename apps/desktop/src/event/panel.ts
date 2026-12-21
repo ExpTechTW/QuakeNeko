@@ -200,6 +200,7 @@ export function runningSection(pending: string | null): Section | null {
     case "far_repicking":
       return "picks"
     case "locating":
+    case "depth_phases":
       return "locate"
     default:
       return null

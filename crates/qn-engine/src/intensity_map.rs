@@ -262,13 +262,16 @@ pub(crate) struct IntensityPlan {
     stations: Vec<(StationId, Vec<InstrumentChannels>)>,
 }
 
-/// Plans a request for `[t0, t1]` over what `store` holds. Cheap: no samples
-/// are copied. Fails with [`INVALID_WINDOW`] or [`WINDOW_TOO_LONG`].
+/// Plans a request for `[t0, t1]` over what `store` holds, `responses` the
+/// response stores' revision ([`IntensityRunner::responses_revision`]),
+/// part of the key. Cheap: no samples are copied. Fails with
+/// [`INVALID_WINDOW`] or [`WINDOW_TOO_LONG`].
 pub(crate) fn plan_intensity(
     store: &ChannelStore,
     stations: &[Station],
     t0: Epoch,
     t1: Epoch,
+    responses: u64,
 ) -> Result<IntensityPlan, String> {
     if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
         return Err(INVALID_WINDOW.into());
@@ -289,7 +292,7 @@ pub(crate) fn plan_intensity(
     let mut hasher = DefaultHasher::new();
     t0.to_bits().hash(&mut hasher);
     t1.to_bits().hash(&mut hasher);
-    responses_revision().hash(&mut hasher);
+    responses.hash(&mut hasher);
     let grouped = group_instruments(&channels);
     let mut planned = Vec::with_capacity(grouped.len());
     for (sid, mut instruments) in grouped {
@@ -597,6 +600,9 @@ pub(crate) struct IntensityRunner {
     cache: Cache,
     threads: Vec<JoinHandle<()>>,
     read: ReadStation,
+    /// The response stores' revision: the process's installed stores
+    /// ([`responses_revision`]) in the app.
+    revision: fn() -> u64,
 }
 
 impl Default for IntensityRunner {
@@ -619,7 +625,22 @@ impl IntensityRunner {
             cache: Arc::new(Mutex::new(VecDeque::new())),
             threads: Vec::new(),
             read,
+            revision: responses_revision,
         }
+    }
+
+    /// Reads the response stores' revision from `revision` instead of the
+    /// process's installed stores, which tests running beside each other
+    /// share and write.
+    #[cfg(test)]
+    pub fn with_revision(self, revision: fn() -> u64) -> Self {
+        Self { revision, ..self }
+    }
+
+    /// The response stores' revision, which a reading's cache key holds
+    /// ([`plan_intensity`]): it grows with every write to them.
+    pub fn responses_revision(&self) -> u64 {
+        (self.revision)()
     }
 
     /// Answers a request for `key`: from the cache at once, else by reading

@@ -145,6 +145,13 @@ impl Actor {
         }
     }
 
+    /// How many times the scope's responses or data changed
+    /// ([`Self::magnitudes_changed`]): the depth-phase step follows the
+    /// data the same way ([`Self::follow_depth_phases`]).
+    pub(super) fn data_generation(&self) -> u64 {
+        self.magnitude_due.generation
+    }
+
     /// A job reads the inputs now (a magnitude job, or a location that
     /// measures them): what was due is taken, and returned.
     pub(super) fn take_magnitude_due(&mut self) -> Option<Instant> {
@@ -322,6 +329,7 @@ impl Actor {
             || self.session.autopick
             || self.session.magnitudes_waiting
             || self.far.is_some()
+            || self.depth.state.is_some()
     }
 
     /// How long the inputs stay unchanged before the run: longer while the

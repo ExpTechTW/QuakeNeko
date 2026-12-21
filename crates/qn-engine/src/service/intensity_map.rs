@@ -18,7 +18,13 @@ impl Actor {
         t1: Epoch,
         reply: Sender<Result<IntensityMapView, String>>,
     ) {
-        let plan = match plan_intensity(&self.store, &self.stations, t0, t1) {
+        let plan = match plan_intensity(
+            &self.store,
+            &self.stations,
+            t0,
+            t1,
+            self.intensity.responses_revision(),
+        ) {
             Ok(plan) => plan,
             Err(err) => {
                 let _ = reply.send(Err(err));
@@ -51,7 +57,7 @@ mod tests {
     use qn_core::Nslc;
 
     use super::*;
-    use crate::intensity_map::{IntensityStatus, SUPERSEDED, WINDOW_TOO_LONG};
+    use crate::intensity_map::{IntensityRunner, IntensityStatus, SUPERSEDED, WINDOW_TOO_LONG};
     use crate::service::{EngineConfig, EngineEvent, ManualClock};
 
     const NOW: Epoch = 1_800_000_000.0;
@@ -62,7 +68,7 @@ mod tests {
         let (jobs, _jobs_rx) = unbounded();
         let (analysis_tx, _) = unbounded();
         let analysis = std::thread::spawn(|| {});
-        let actor = Actor::new(
+        let mut actor = Actor::new(
             EngineConfig::default(),
             Arc::new(ManualClock::new(NOW)),
             events,
@@ -71,6 +77,10 @@ mod tests {
             analysis_tx,
             analysis,
         );
+        // The response stores the process installs are shared with the
+        // tests running beside this one, which write them: a revision
+        // that never moves keeps the readings' cache keys this test's own.
+        actor.intensity = IntensityRunner::default().with_revision(|| 0);
         (actor, rx)
     }
 

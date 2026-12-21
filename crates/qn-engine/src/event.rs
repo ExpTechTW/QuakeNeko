@@ -625,6 +625,34 @@ pub struct OriginView {
     pub velocity_model: String,
     pub unreliable: bool,
     pub arrivals: Vec<ArrivalView>,
+    /// What the teleseismic depth-phase step found for this origin
+    /// ([`DepthPhasesView`]); absent when it did not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_phases: Option<DepthPhasesView>,
+}
+
+/// The teleseismic depth-phase step's outcome for an origin whose depth
+/// the arrival times could not resolve (`crate::service`'s depth-phase
+/// step, [`qn_pipeline::depth_phase`]). Mirrors `DepthPhasesSummary` in
+/// `client.ts`: `{n_stations, depth_km, uncertainty_km}` or `{reason}`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum DepthPhasesView {
+    /// A depth was measured, and the origin relocated holding it.
+    Resolved {
+        /// The stations stacked.
+        n_stations: usize,
+        /// The measured depth, km.
+        depth_km: f64,
+        /// The depth's reported error, km: the stack's uncertainty and the
+        /// systematic term combined, as the origin's `erz_km`.
+        uncertainty_km: f64,
+    },
+    /// No depth was measured: the step's message, `深度相位：無法判定（…）`.
+    Unresolved {
+        /// Why, as the step said it.
+        reason: MessageView,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1590,6 +1618,8 @@ impl EventSession {
             event.fallback_1d = fallback_1d;
             event.arrivals = arrivals;
             event.origin = Some(origin);
+            // The depth-phase step's outcome described the origin replaced.
+            event.depth_phases = None;
             event.origin_stale = false;
             if !event.magnitudes.is_empty() {
                 event.magnitudes_stale = true;
@@ -1623,6 +1653,20 @@ impl EventSession {
             event.cmt = outcome.cmt;
             event.wphase = outcome.wphase;
             event.magnitudes_stale = false;
+        }
+    }
+
+    /// The depth-phase step's outcome for event `target`'s origin
+    /// ([`DepthPhasesView`]); `None` when the step did not run for it. The
+    /// origin is not changed, nor the event made dirty: the outcome follows
+    /// from the origin, the picks and the records.
+    pub fn set_depth_phases_for(&mut self, target: &str, outcome: Option<DepthPhasesView>) {
+        let Some(event) = self.ws.event_mut(target) else {
+            return;
+        };
+        if event.depth_phases != outcome {
+            event.depth_phases = outcome;
+            self.touch();
         }
     }
 
@@ -1727,7 +1771,10 @@ impl EventSession {
                 .collect(),
             current_id: current_id.to_string(),
             unassociated: ws.unassociated(),
-            origin: current.origin.as_ref().map(origin_view),
+            origin: current
+                .origin
+                .as_ref()
+                .map(|origin| origin_view(origin, current.depth_phases.as_ref())),
             magnitudes: magnitude_views(current),
             magnitude_diagnostics: current.magnitude_diagnostics.clone(),
             cmt: current.cmt.as_ref().map(cmt_view),
@@ -2057,7 +2104,7 @@ pub fn detached_view(event: &Event) -> DetachedView {
         ..WsEvent::default()
     };
     DetachedView {
-        origin: ws_event.origin.as_ref().map(origin_view),
+        origin: ws_event.origin.as_ref().map(|o| origin_view(o, None)),
         picks: event
             .picks
             .iter()
@@ -2129,7 +2176,7 @@ pub fn file_safe_id(raw: &str) -> String {
     cleaned.trim_matches('_').to_string()
 }
 
-fn origin_view(origin: &Origin) -> OriginView {
+fn origin_view(origin: &Origin, depth_phases: Option<&DepthPhasesView>) -> OriginView {
     OriginView {
         time: finite(origin.hypo.time),
         lat: finite(origin.hypo.lat),
@@ -2164,6 +2211,7 @@ fn origin_view(origin: &Origin) -> OriginView {
                 radius_km: None,
             })
             .collect(),
+        depth_phases: depth_phases.cloned(),
     }
 }
 
