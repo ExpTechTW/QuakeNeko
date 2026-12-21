@@ -1653,3 +1653,213 @@ fn general_reads_the_stored_section() {
     assert!(!g.run_in_background && !g.hardware_acceleration);
     assert_eq!(cs.view().expect("view").general, g);
 }
+
+// ---------------------------------------------------------------- discord
+
+const DISCORD_TOKEN: &str = "Zx9-SECRET_token";
+
+fn webhook_url(id: u64) -> String {
+    format!("https://discord.com/api/webhooks/{id}/{DISCORD_TOKEN}")
+}
+
+/// The `discord` section: up to five webhooks with valid Discord URLs, a
+/// label, a threshold in range; `update_mode` and `image_theme`. Every
+/// refusal names its path, and none repeats a URL's token.
+#[test]
+fn discord_settings_are_validated_without_echoing_the_token() {
+    let cs = store();
+    let view = cs.view().expect("view");
+    assert!(view.discord.webhooks.is_empty());
+    assert_eq!(view.limits.discord.max_webhooks, 5);
+    let hook = |id: u64| json!({ "label": "主頻道", "url": webhook_url(id), "min_magnitude": 3.5 });
+    let refused = |patch: Value| -> Vec<(ProblemCode, Option<String>, String)> {
+        match set(&cs, "discord", patch) {
+            Err(ConfigError::Invalid(problems)) => problems
+                .into_iter()
+                .map(|p| (p.code, p.path, p.message))
+                .collect(),
+            other => panic!("not refused: {other:?}"),
+        }
+    };
+    let cases: Vec<(Value, ProblemCode, &str)> = vec![
+        (
+            json!({ "webhooks": [{ "url": format!("https://evil.example/api/webhooks/1/{DISCORD_TOKEN}") }] }),
+            ProblemCode::InvalidValue,
+            "webhooks[0].url",
+        ),
+        (
+            json!({ "webhooks": [{ "url": format!("http://discord.com/api/webhooks/1/{DISCORD_TOKEN}") }] }),
+            ProblemCode::InvalidValue,
+            "webhooks[0].url",
+        ),
+        (
+            json!({ "webhooks": [hook(1), hook(2), hook(3), hook(4), hook(5), hook(6)] }),
+            ProblemCode::InvalidValue,
+            "webhooks",
+        ),
+        (
+            json!({ "webhooks": [{ "url": webhook_url(1), "min_magnitude": 11.0 }] }),
+            ProblemCode::InvalidValue,
+            "webhooks[0].min_magnitude",
+        ),
+        (
+            json!({ "webhooks": [hook(7), hook(7)] }),
+            ProblemCode::DuplicateKey,
+            "webhooks[1].url",
+        ),
+        (
+            json!({ "webhooks": [{ "url": webhook_url(1), "label": "x".repeat(101) }] }),
+            ProblemCode::InvalidValue,
+            "webhooks[0].label",
+        ),
+        (
+            json!({ "webhooks": [{ "url": webhook_url(1), "min_magnitude": webhook_url(1) }] }),
+            ProblemCode::InvalidValue,
+            "webhooks[0].min_magnitude",
+        ),
+        (
+            json!({ "webhooks": [{ "url": 5 }] }),
+            ProblemCode::InvalidValue,
+            "webhooks[0].url",
+        ),
+        (
+            json!({ "webhooks": webhook_url(1) }),
+            ProblemCode::InvalidValue,
+            "webhooks",
+        ),
+        (
+            json!({ "update_mode": webhook_url(1) }),
+            ProblemCode::InvalidValue,
+            "update_mode",
+        ),
+        (
+            json!({ "image_theme": "sepia" }),
+            ProblemCode::InvalidValue,
+            "image_theme",
+        ),
+    ];
+    for (patch, code, path) in cases {
+        let problems = refused(patch.clone());
+        assert!(
+            problems
+                .iter()
+                .any(|(c, p, _)| *c == code && p.as_deref() == Some(path)),
+            "{path}: {problems:?}"
+        );
+        for (_, _, message) in &problems {
+            assert!(!message.contains(DISCORD_TOKEN), "{path}: {message}");
+        }
+        let text = set(&cs, "discord", patch).expect_err("refused").to_string();
+        assert!(!text.contains(DISCORD_TOKEN), "{path}: {text}");
+    }
+    assert_eq!(stored(&cs, "discord"), Value::Null, "nothing was written");
+}
+
+/// A valid `discord` section is stored trimmed, comes back in the view
+/// with its URLs in full (the settings page edits them), and stays across
+/// a reopened store. It is never written to a settings archive.
+#[test]
+fn discord_settings_persist_and_never_reach_an_archive() {
+    let dir = std::env::temp_dir().join(format!(
+        "qn-config-discord-{}-{}",
+        std::process::id(),
+        qn_core::time::now().to_bits()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("quakeneko.db");
+    let options = || StoreOptions {
+        watch_interval: None,
+        ..StoreOptions::default()
+    };
+    {
+        let cs = ConfigStore::new(Store::open_with(&path, options()).expect("store"));
+        let view = set(
+            &cs,
+            "discord",
+            json!({
+                "webhooks": [
+                    { "label": "  主頻道 ", "url": format!(" {} ", webhook_url(11)) },
+                    { "label": "大地震", "url": webhook_url(12), "enabled": false, "min_magnitude": 5 },
+                ],
+                "update_mode": "edit",
+                "image_theme": "light",
+            }),
+        )
+        .expect("set");
+        let d = &view.discord;
+        assert_eq!(d.webhooks.len(), 2);
+        assert_eq!(d.webhooks[0].label, "主頻道");
+        assert_eq!(d.webhooks[0].url, webhook_url(11));
+        assert!(d.webhooks[0].enabled);
+        assert_eq!(d.webhooks[0].min_magnitude, 3.0);
+        assert!(!d.webhooks[1].enabled);
+        assert_eq!(d.webhooks[1].min_magnitude, 5.0);
+        assert_eq!(d.update_mode, qn_engine::UpdateMode::Edit);
+        assert_eq!(d.image_theme, qn_engine::ImageTheme::Light);
+        assert!(view.section_revisions.contains_key("discord"));
+        assert_eq!(cs.discord().expect("discord"), view.discord);
+        // A shallow patch keeps the rest.
+        let view = set(&cs, "discord", json!({ "update_mode": "new" })).expect("patch");
+        assert_eq!(view.discord.webhooks.len(), 2);
+        assert_eq!(view.discord.update_mode, qn_engine::UpdateMode::New);
+        // Not in the backup registry: no archive carries it.
+        assert!(codecs().iter().all(|c| c.name() != "discord"));
+        assert!(
+            config::backup_codecs()
+                .iter()
+                .all(|c| c.name() != "discord")
+        );
+        assert!(!default_sections().contains_key("discord"));
+        let out =
+            export(cs.store(), &codecs(), None, &ArchiveOptions::new("t", 0)).expect("export");
+        let a = read_archive(&out.bytes).expect("read");
+        assert!(a.section("discord").is_none());
+        let text = String::from_utf8_lossy(&out.bytes).to_string();
+        assert!(!text.contains(DISCORD_TOKEN));
+        assert!(
+            export(
+                cs.store(),
+                &codecs(),
+                Some(&["discord"]),
+                &ArchiveOptions::new("t", 0)
+            )
+            .is_err()
+        );
+    }
+    let cs = ConfigStore::new(Store::open_with(&path, options()).expect("reopened"));
+    let d = cs.discord().expect("discord");
+    assert_eq!(d.webhooks[1].url, webhook_url(12));
+    assert_eq!(d.webhooks[0].label, "主頻道");
+    assert_eq!(d.update_mode, qn_engine::UpdateMode::New);
+    assert_eq!(d.image_theme, qn_engine::ImageTheme::Light);
+    drop(cs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `discord_test` is a runtime command: the store refuses it, and its JSON
+/// takes `index` or `url`.
+#[test]
+fn discord_test_is_a_runtime_command() {
+    for text in [
+        r#"{"type":"discord_test","index":2}"#,
+        r#"{"type":"discord_test","url":"https://discord.com/api/webhooks/1/abc"}"#,
+    ] {
+        let cmd: ConfigCommand = serde_json::from_str(text).expect(text);
+        let back: ConfigCommand =
+            serde_json::from_value(serde_json::to_value(&cmd).expect("json")).expect("round trip");
+        assert_eq!(back, cmd, "{text}");
+        assert!(matches!(
+            store().apply(cmd),
+            Err(ConfigError::Runtime("discord_test"))
+        ));
+    }
+    let cmd: ConfigCommand =
+        serde_json::from_str(r#"{"type":"discord_test","index":0}"#).expect("index");
+    assert_eq!(
+        cmd,
+        ConfigCommand::DiscordTest {
+            index: Some(0),
+            url: None
+        }
+    );
+}

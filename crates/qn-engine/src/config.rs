@@ -40,6 +40,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::backup::SectionSummary;
+use crate::discord::{
+    DISCORD_MAGNITUDE_RANGE, DISCORD_SECTION, DiscordSettings, MAX_LABEL_CHARS, MAX_WEBHOOKS,
+};
 use crate::monitor::MonitorSettings;
 use crate::sources::{
     BUILTIN_SOURCE_IDS, DataSourceConfig, HistorySourceOption, active_signature, builtin_sources,
@@ -1374,6 +1377,92 @@ impl ConfigSection for MonitorSection {
     }
 }
 
+// ----------------------------------------------------------------- discord
+
+/// Type checks of the `discord` section with paths. Their messages never
+/// repeat a value: a misplaced webhook URL must not come back in an error.
+fn discord_raw_rules(data: &Map<String, Value>) -> Vec<Problem> {
+    type Check = fn(&Value) -> bool;
+    const FIELDS: [(&str, Check, &str); 4] = [
+        ("label", Value::is_string, "must be a string"),
+        ("url", Value::is_string, "must be a string"),
+        ("enabled", Value::is_boolean, "must be true or false"),
+        ("min_magnitude", Value::is_number, "must be a number"),
+    ];
+    let mut out = Vec::new();
+    match data.get("webhooks") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for (i, item) in list.iter().enumerate() {
+                let Value::Object(hook) = item else {
+                    out.push(invalid(format!("webhooks[{i}]"), "must be an object"));
+                    continue;
+                };
+                for (field, ok, message) in FIELDS {
+                    if hook.get(field).is_some_and(|v| !ok(v)) {
+                        out.push(invalid(format!("webhooks[{i}].{field}"), message));
+                    }
+                }
+            }
+        }
+        Some(_) => out.push(invalid("webhooks", "must be a list")),
+    }
+    for (field, allowed) in [
+        ("update_mode", ["new", "edit"]),
+        ("image_theme", ["dark", "light"]),
+    ] {
+        if data
+            .get(field)
+            .is_some_and(|v| !v.as_str().is_some_and(|s| allowed.contains(&s)))
+        {
+            out.push(invalid(
+                field,
+                format!("must be \"{}\" or \"{}\"", allowed[0], allowed[1]),
+            ));
+        }
+    }
+    out
+}
+
+/// The `discord` section: the webhooks the live monitor's reports go to.
+/// Its URLs are secrets (a webhook token posts to the user's channel): the
+/// section is stored and shown in the view, which the settings page edits,
+/// but it is never written to a settings archive, so it is not in
+/// [`codecs`].
+impl JsonDocument for DiscordSettings {
+    const NAME: &'static str = DISCORD_SECTION;
+    const SCHEMA: u32 = 1;
+    const DEFAULT_EXPORT: bool = false;
+}
+
+impl ConfigSection for DiscordSettings {
+    fn backup_summary(&self) -> SectionSummary {
+        SectionSummary::Empty
+    }
+
+    fn check_raw(data: &Map<String, Value>) -> Vec<Problem> {
+        discord_raw_rules(data)
+    }
+
+    fn rules(&self) -> Vec<Problem> {
+        self.issues()
+            .into_iter()
+            .map(|issue| {
+                let code = if issue.duplicate {
+                    ProblemCode::DuplicateKey
+                } else {
+                    ProblemCode::InvalidValue
+                };
+                Problem::new(code, issue.message).at(issue.path)
+            })
+            .collect()
+    }
+
+    fn normalize(&mut self) {
+        DiscordSettings::normalize(self);
+    }
+}
+
 // ------------------------------------------------------------------ locate
 
 /// Location choices (format 4.7).
@@ -2162,10 +2251,19 @@ pub struct MonitorLimits {
     pub notify_magnitude: [f64; 2],
 }
 
+/// The `discord` limits.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DiscordLimits {
+    pub max_webhooks: usize,
+    pub min_magnitude: [f64; 2],
+    pub max_label_chars: usize,
+}
+
 /// `ConfigView.limits`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ConfigLimits {
     pub monitor: MonitorLimits,
+    pub discord: DiscordLimits,
 }
 
 impl Default for ConfigLimits {
@@ -2175,6 +2273,11 @@ impl Default for ConfigLimits {
                 step_s: [MONITOR_STEP_RANGE.0, MONITOR_STEP_RANGE.1],
                 window_s: [MONITOR_WINDOW_RANGE.0, MONITOR_WINDOW_RANGE.1],
                 notify_magnitude: [MONITOR_MAGNITUDE_RANGE.0, MONITOR_MAGNITUDE_RANGE.1],
+            },
+            discord: DiscordLimits {
+                max_webhooks: MAX_WEBHOOKS,
+                min_magnitude: [DISCORD_MAGNITUDE_RANGE.0, DISCORD_MAGNITUDE_RANGE.1],
+                max_label_chars: MAX_LABEL_CHARS,
             },
         }
     }
@@ -2208,6 +2311,9 @@ pub struct ConfigView {
     pub channel_prefs: BTreeMap<String, ChannelPrefs>,
     pub map: MapSettings,
     pub keybindings: KeybindingsSettings,
+    /// The Discord webhooks, URLs in full: the settings page edits them.
+    /// Nothing else may show a URL unmasked.
+    pub discord: DiscordSettings,
     /// Only with `get{include: ["workspace"]}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Value>,
@@ -2289,6 +2395,14 @@ pub enum ConfigCommand {
         id: String,
     },
     ClearCaches,
+    /// Post a test message to one webhook: the stored one at `index`, or
+    /// `url` (which need not be saved). Runtime: handled by the live engine.
+    DiscordTest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
 }
 
 /// `Some(None)` for an explicit `null`, `None` for a missing field.
@@ -2430,6 +2544,7 @@ impl ConfigStore {
             ConfigCommand::SourceRefreshFdsn { .. } => {
                 Err(ConfigError::Runtime("source_refresh_fdsn"))
             }
+            ConfigCommand::DiscordTest { .. } => Err(ConfigError::Runtime("discord_test")),
         }
     }
 
@@ -2453,6 +2568,7 @@ impl ConfigStore {
             "map" => self.set_typed::<MapSettings>(patch, base),
             "keybindings" => self.set_typed::<KeybindingsSettings>(patch, base),
             "workspace" => self.set_typed::<WorkspaceDoc>(patch, base),
+            DISCORD_SECTION => self.set_typed::<DiscordSettings>(patch, base),
             "sources" | "subscriptions" | "monitor" | "channel_prefs" | "window" | "responses" => {
                 Err(ConfigError::NotSettable {
                     section: section.to_owned(),
@@ -2623,6 +2739,12 @@ impl ConfigStore {
             .read(|conn| Ok(Stored::<GeneralSettings>::load(conn)?.value))
     }
 
+    /// The `discord` section alone: the live engine follows it.
+    pub fn discord(&self) -> Result<DiscordSettings, StoreError> {
+        self.store
+            .read(|conn| Ok(Stored::<DiscordSettings>::load(conn)?.value))
+    }
+
     /// The `window` section: the window geometry the desktop shell restores
     /// (format 4.13, P17). It is left out of the view.
     pub fn window(&self) -> Result<WindowSettings, StoreError> {
@@ -2739,6 +2861,7 @@ fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreErr
         get::<ChannelPrefsSettings>(conn, &mut section_revisions, &mut read_only)?.channels;
     let map = get::<MapSettings>(conn, &mut section_revisions, &mut read_only)?;
     let keybindings = get::<KeybindingsSettings>(conn, &mut section_revisions, &mut read_only)?;
+    let discord = get::<DiscordSettings>(conn, &mut section_revisions, &mut read_only)?;
     let workspace_doc = get::<WorkspaceDoc>(conn, &mut section_revisions, &mut read_only)?;
     let workspace = if workspace {
         Some(serde_json::to_value(workspace_doc)?)
@@ -2767,6 +2890,7 @@ fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreErr
         channel_prefs,
         map,
         keybindings,
+        discord,
         workspace,
         limits: ConfigLimits::default(),
     })

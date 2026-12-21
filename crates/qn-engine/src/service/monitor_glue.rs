@@ -259,8 +259,9 @@ impl Actor {
         self.emit_monitor_view(false);
     }
 
-    /// Writes the live (or replay) monitor's `changes`, sends their alerts,
-    /// and sends `auto_events` when the list shown changed.
+    /// Writes the live (or replay) monitor's `changes`, sends their alerts
+    /// (and the live monitor's reports to Discord), and sends `auto_events`
+    /// when the list shown changed.
     pub(super) fn monitor_changes(
         &mut self,
         replay: bool,
@@ -282,6 +283,9 @@ impl Actor {
         }
         for alert in alerts {
             self.emit(EngineEvent::MonitorAlert(alert));
+        }
+        if !replay {
+            self.discord_reports(changes);
         }
         if replay == self.monitor.replay.is_some() && !changes.is_empty() {
             self.emit_auto_events();

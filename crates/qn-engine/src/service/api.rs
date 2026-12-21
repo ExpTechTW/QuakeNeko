@@ -114,6 +114,11 @@ pub struct EngineConfig {
     /// `false` (the default) never runs them; neither does an offline engine
     /// or one without `shared`.
     pub startup_steps: bool,
+    /// Replaces `https://discord.com` (or the other Discord host) of every
+    /// webhook URL the Discord notifications post to. `None` in the
+    /// product; tests point it at a loopback mock and never reach Discord.
+    #[doc(hidden)]
+    pub discord_api_base: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -146,6 +151,7 @@ impl Default for EngineConfig {
             magnitude_relocate_settle: Duration::from_secs(7),
             shared: None,
             startup_steps: false,
+            discord_api_base: None,
         }
     }
 }

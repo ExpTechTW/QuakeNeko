@@ -87,9 +87,6 @@ impl Actor {
     /// magnitudes are the report's snapshot ([`RevisionRecord`]); what it
     /// does not keep (the arrivals, picks and CMT) is the event's. Reads
     /// the stations and the store, never the desk's session.
-    // For the delivery of issued reports (Discord), which is not wired in
-    // yet: drop the attribute once it calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn auto_report_input(
         &self,
         auto: &AutoEvent,

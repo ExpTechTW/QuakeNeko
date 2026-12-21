@@ -8,6 +8,7 @@ mod auto;
 pub mod backup;
 pub mod channel_analysis;
 pub mod config;
+pub mod discord;
 mod event;
 mod frame;
 pub mod global_stations;
@@ -43,6 +44,7 @@ pub use channel_analysis::{
     analyze_channel_from_store,
 };
 pub use config::{ConfigCommand, ConfigError, ConfigStore, ConfigView};
+pub use discord::{DiscordSettings, DiscordTarget, ImageTheme, UpdateMode, WebhookConfig};
 pub use event::{
     AutoOutcome, AutoSummary, ChannelFill, CmtFitView, CmtView, EditResult, EventMagnitude,
     EventSession, EventSource, EventView, FocalPlaneView, GlobalStationsView, MessageView,

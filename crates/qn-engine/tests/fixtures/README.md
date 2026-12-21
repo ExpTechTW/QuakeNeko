@@ -35,3 +35,8 @@ synthetic samples.
   - also read by `crates/qn-picker/tests/phasenet.rs`
 - `station.txt` — FDSN station service, `format=text`, `level=channel`, `net=TW,IU`, `sta=NACB,SSLB,YULB,TPUB,TATO` (the `sta=TATO` query also returns `TW.TATO`)
 - `event_20261108_1350/` — a local earthquake near 13:50:40 UTC; see its README.
+
+## Discord embeds
+
+`discord/` holds the golden webhook payloads of the Discord notifications
+(initial, update, final, withdrawn); see its README.

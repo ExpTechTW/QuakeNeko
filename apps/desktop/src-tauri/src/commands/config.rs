@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use qn_engine::{ConfigCommand, ConfigView, EngineCommand};
+use qn_engine::{ConfigCommand, ConfigView, DiscordTarget, EngineCommand};
 
 use super::blocking;
 use crate::hub::ShellHub;
@@ -26,6 +26,9 @@ pub(crate) const MAIN_WINDOW: &str = "main";
 /// - The runtime source commands go to the live engine, whichever window
 ///   sends them (docs/STATE.md D1, P9). They do not change the settings,
 ///   except `sources_apply`, which records the applied sources.
+/// - `discord_test{index}` or `discord_test{url}` posts a Discord test
+///   message from the live engine and waits for Discord's answer: the
+///   error is the text for the user (the URL masked).
 pub(crate) fn run(live: &Shell, caller: &str, cmd: ConfigCommand) -> Result<ConfigView, String> {
     let runtime = match cmd {
         ConfigCommand::Set { ref section, .. }
@@ -48,6 +51,15 @@ pub(crate) fn run(live: &Shell, caller: &str, cmd: ConfigCommand) -> Result<Conf
         ConfigCommand::SourcesConnectAll => EngineCommand::ConnectAllSources,
         ConfigCommand::SourcesDisconnectAll => EngineCommand::Disconnect,
         ConfigCommand::SourceRefreshFdsn { id } => EngineCommand::RefreshSourceFdsn(id),
+        ConfigCommand::DiscordTest { index, url } => {
+            let target = match (url, index) {
+                (Some(url), _) => DiscordTarget::Url(url),
+                (None, Some(index)) => DiscordTarget::Index(index),
+                (None, None) => return Err("discord_test needs index or url".to_owned()),
+            };
+            live.engine.discord_test(target)?;
+            return live.shared.config.view().map_err(|err| err.to_string());
+        }
         cmd @ (ConfigCommand::Get { .. }
         | ConfigCommand::Set { .. }
         | ConfigCommand::ChannelPrefsSet { .. }

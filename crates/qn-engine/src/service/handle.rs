@@ -89,6 +89,9 @@ impl Engine {
 /// How long a round trip waits for the engine's reply, unless it says
 /// otherwise.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a Discord test message may take: it waits behind the reports
+/// the Discord worker is delivering (and their retries).
+const DISCORD_TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long an intensity map request may read: every station of a long
 /// window, deconvolved.
 const INTENSITY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -171,6 +174,17 @@ impl EngineHandle {
             },
             REPLY_TIMEOUT,
             "report rendering timed out",
+        )?
+    }
+
+    /// Posts a Discord test message to `target` (a saved webhook by index,
+    /// or a URL) and waits for Discord's answer. The error is the text for
+    /// the user, the URL masked. Only the live engine sends.
+    pub fn discord_test(&self, target: crate::discord::DiscordTarget) -> Result<(), String> {
+        self.ask_text(
+            |reply| Msg::DiscordTest { target, reply },
+            DISCORD_TEST_TIMEOUT,
+            "the Discord test message timed out",
         )?
     }
 

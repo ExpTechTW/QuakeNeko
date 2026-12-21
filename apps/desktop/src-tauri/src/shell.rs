@@ -116,9 +116,14 @@ impl Shell {
             // Smoke stays offline. Record and eventcheck read waveforms from
             // EarthScope and do not call the USGS catalogue. Manual keeps USGS catalogue enabled.
             config.catalog_url = Some("http://127.0.0.1:1".into());
+            // Nor do they post to Discord.
+            config.discord_api_base = Some("http://127.0.0.1:1".into());
         }
         if let Some(url) = bridge_override("QN_CATALOG_URL") {
             config.catalog_url = Some(url);
+        }
+        if let Some(url) = bridge_override("QN_DISCORD_API_BASE") {
+            config.discord_api_base = Some(url);
         }
         if let Some(url) = bridge_override("QN_SYNGINE_URL") {
             config.syngine_url = Some(url);

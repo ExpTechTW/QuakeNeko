@@ -1,0 +1,71 @@
+{
+  "allowed_mentions": {
+    "parse": []
+  },
+  "embeds": [
+    {
+      "color": 15381256,
+      "description": "QuakeNeko 自動定位結果，未經人工審閱。",
+      "fields": [
+        {
+          "inline": false,
+          "name": "發震時間",
+          "value": "2026-12-21 14:03:05 (UTC+8)\n<t:1797832985:F>（<t:1797832985:R>）"
+        },
+        {
+          "inline": true,
+          "name": "震央",
+          "value": "花蓮縣秀林鄉\n24.01°N 121.63°E"
+        },
+        {
+          "inline": true,
+          "name": "深度",
+          "value": "23.5 km ± 1.2 km"
+        },
+        {
+          "inline": true,
+          "name": "規模",
+          "value": "ML 4.3 ± 0.2 · 12 站"
+        },
+        {
+          "inline": true,
+          "name": "其他規模",
+          "value": "Mpd ≥4.1 · 8 站\n⚠ Mw 4.1 ± 0.2 · 5 站"
+        },
+        {
+          "inline": true,
+          "name": "定位品質",
+          "value": "B · RMS 0.24 s · GAP 66°"
+        },
+        {
+          "inline": true,
+          "name": "使用資料",
+          "value": "12 P / 17 S · 22 站"
+        },
+        {
+          "inline": true,
+          "name": "速度模型",
+          "value": "TW-H14 1-D"
+        },
+        {
+          "inline": true,
+          "name": "報別",
+          "value": "第 3 報\n2026-12-21 14:04:55 (UTC+8)"
+        },
+        {
+          "inline": true,
+          "name": "事件 ID",
+          "value": "`20261221060305.00`"
+        }
+      ],
+      "footer": {
+        "text": "QuakeNeko 26w50a · 自動定位"
+      },
+      "image": {
+        "url": "attachment://report.png"
+      },
+      "timestamp": "2026-12-21T06:04:55.000Z",
+      "title": "第 3 報｜M 4.3 花蓮縣秀林鄉"
+    }
+  ]
+}

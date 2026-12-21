@@ -15,6 +15,7 @@ mod catalog;
 mod channel_info;
 mod clock;
 mod desk_spans;
+mod discord_glue;
 mod discovery;
 mod event_ops;
 mod far_picks;
@@ -168,6 +169,11 @@ enum Msg {
         t0: Epoch,
         t1: Epoch,
         reply: Sender<Result<crate::intensity_map::IntensityMapView, String>>,
+    },
+    /// A Discord test message (`discord_glue`).
+    DiscordTest {
+        target: crate::discord::DiscordTarget,
+        reply: Sender<Result<(), String>>,
     },
 }
 
@@ -390,6 +396,8 @@ struct Actor {
     last_qc_scan_now: Option<Epoch>,
     /// The intensity map's worker and cache.
     intensity: crate::intensity_map::IntensityRunner,
+    /// The live monitor's Discord notifications.
+    discord: discord_glue::DiscordRuntime,
 }
 
 impl Actor {
@@ -490,6 +498,7 @@ impl Actor {
             last_channel_qc: Vec::new(),
             last_qc_scan_now: None,
             intensity: crate::intensity_map::IntensityRunner::default(),
+            discord: discord_glue::DiscordRuntime::default(),
         }
     }
 
@@ -512,6 +521,7 @@ impl Actor {
         self.emit_saved_events();
         if !self.cfg.offline {
             self.monitor_startup();
+            self.discord_startup();
         }
         if self.runs_startup_steps() {
             // From the store's values, before any command: the pins first,
@@ -699,6 +709,7 @@ impl Actor {
                 let _ = reply.send(self.inspect_channel_details(&nslc, t0, t1));
             }
             Msg::IntensityMap { t0, t1, reply } => self.intensity_map(t0, t1, reply),
+            Msg::DiscordTest { target, reply } => self.discord_test(target, reply),
         }
     }
 
@@ -1082,6 +1093,7 @@ impl Actor {
     fn shutdown_threads(mut self, done_rx: Receiver<JobOut>) {
         self.stop_all_links();
         self.intensity.shutdown();
+        self.discord_shutdown();
         if let Some(job) = self.active.take() {
             job.cancel.store(true, Ordering::SeqCst);
         }
@@ -1148,6 +1160,7 @@ mod tests {
         source!("service/channel_info.rs"),
         source!("service/clock.rs"),
         source!("service/desk_spans.rs"),
+        source!("service/discord_glue.rs"),
         source!("service/discovery.rs"),
         source!("service/event_ops.rs"),
         source!("service/far_picks.rs"),

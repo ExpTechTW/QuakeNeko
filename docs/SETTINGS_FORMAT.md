@@ -121,6 +121,13 @@ removed is never reused for something else.
 | `window` | 1 | engine | **no** (specific to one machine's screens) | overwrite, skip |
 | `responses` | 1 | engine | **no** (can be tens of MB; the UI shows the size) | **merge** (default), overwrite, skip |
 
+**Not in archives:** the `discord` section (the Discord webhooks of the live monitor's
+reports: `webhooks[]` with `label`, `url`, `enabled`, `min_magnitude`; `update_mode`
+`new`/`edit`; `image_theme` `dark`/`light`) is stored and validated like an engine section
+and shown in the settings view, but it has no codec: no archive carries it, and a file that
+has one gets an `unknown_section` warning. Each webhook URL holds a token that can post to
+the user's channel (section 6).
+
 ### 4.1 `general`
 
 App-wide appearance and shell behaviour.
@@ -459,14 +466,18 @@ the file's epochs. A file without `fdsn` rows therefore keeps the local download
 
 ## 6. Secrets and privacy
 
-- **No secret is stored or exported.** Today no setting holds a password, token or key
-  (checked against `DataSourceConfig` on 2026-12-15).
+- **No secret is exported.** No archive holds a password, token or key (checked against
+  `DataSourceConfig` on 2026-12-15). The one secret the database stores is the token in
+  each Discord webhook URL (the `discord` section, 2026-12-21): it is never written to an
+  archive, and the engine shows it only masked (`…/webhooks/{id}/****`) in logs, problems,
+  messages and events. Only the settings view carries the URLs, because the settings page
+  edits them.
 - **Credentials in URLs are removed.** Writers MUST remove the userinfo of every URL in
   `sources[].endpoint` and `sources[].fdsn` (`https://user:pass@host/` → `https://host/`).
   The export reply MUST list each source that was changed, so the user can see it.
-- **Future secrets** belong in the operating-system keychain. Neither the database nor
-  this format will ever hold them. If a section ever needs a reference, it holds a key name
-  only.
+- **Future secrets** belong in the operating-system keychain. This format will never hold
+  them, and the database should not (the Discord webhook URLs are the exception above). If
+  a section ever needs a reference, it holds a key name only.
 - **No machine identity.** Writers MUST NOT add a host name, user name or file system paths.
   The only path-like value, `responses.epochs[].source_file`, is the base name the user
   imported, not a full path.
@@ -612,3 +623,4 @@ gunzip -c quakeneko-20261215-1036.json.gz | jq '.sections.sources.data.sources[]
 | 1 | 2026-12-15 | first version. All sections at schema 1 |
 | 1 | 2026-12-16 | `workspace` gets `left_width_px` and `right_width_px`, with defaults (still schema 1, section 7.1) |
 | 1 | 2026-12-16 | `display` gets `density`, default `compact` (still schema 1, section 7.1) |
+| 1 | 2026-12-21 | the `discord` settings section, never in an archive (section 4) |

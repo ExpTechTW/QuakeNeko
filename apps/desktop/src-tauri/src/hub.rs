@@ -970,6 +970,46 @@ mod tests {
         hub.shutdown_all();
     }
 
+    /// `config_command` edits the Discord webhooks like any section, and
+    /// `discord_test` answers with text for the user, the URL masked. The
+    /// smoke engine posts to a closed port: nothing reaches Discord.
+    #[test]
+    fn discord_settings_and_test_messages_go_through_config_command() {
+        const TOKEN: &str = "DeskT0ken-secret_value";
+        let hub = smoke_hub();
+        let url = format!("https://discord.com/api/webhooks/31/{TOKEN}");
+        let view = run(
+            &hub.live,
+            "main",
+            set(
+                "discord",
+                json!({ "webhooks": [{ "label": "主頻道", "url": url }], "update_mode": "edit" }),
+            ),
+        )
+        .expect("set discord");
+        assert_eq!(view.discord.webhooks[0].url, url);
+        assert_eq!(view.discord.update_mode, qn_engine::UpdateMode::Edit);
+        let test = |index: Option<usize>, url: Option<String>| {
+            run(&hub.live, "main", ConfigCommand::DiscordTest { index, url })
+        };
+        let mut errors = Vec::new();
+        for (index, url, wants) in [
+            (None, None, "index or url"),
+            (Some(4), None, "no webhook 4"),
+            (
+                None,
+                Some(format!("https://example.com/api/webhooks/1/{TOKEN}")),
+                "Discord webhook URL",
+            ),
+            (Some(0), None, "…/webhooks/31/****"),
+        ] {
+            let err = test(index, url).expect_err("refused");
+            assert!(err.contains(wants), "{err}");
+            errors.push(err);
+        }
+        assert!(errors.iter().all(|e| !e.contains(TOKEN)), "{errors:?}");
+    }
+
     #[test]
     fn manual_shell_reports_the_shared_ntp_server() {
         let first = NtpProbe::spawn();
