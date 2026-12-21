@@ -14,7 +14,10 @@
 //!   stations, phases, model);
 //! - vertical waveforms on one time axis (seconds after origin) with picked
 //!   and theoretical P/S, peak amplitudes and the filter;
-//! - the arrivals table (distance, azimuth, residual, weight).
+//! - the arrivals table (distance, azimuth, residual, weight);
+//! - for an automatic event's report, its state ([`ReportStamp`]): the
+//!   last report's badge filled in the accent, a withdrawn one greyed under
+//!   a veil with a rotated `已撤銷` stamp.
 
 pub mod basemap;
 pub mod beachball;
@@ -24,6 +27,6 @@ pub mod text;
 pub use basemap::Basemap;
 pub use render::{
     ArrivalRowInput, CmtInput, FocalPlaneInput, HEIGHT, LocationReportInput, MagnitudeInput,
-    StationPinInput, Theme, WIDTH, WaveformStripInput, render_location_report,
+    ReportStamp, StationPinInput, Theme, WIDTH, WaveformStripInput, render_location_report,
 };
 pub use text::{Align, Fonts, Style, Weight};

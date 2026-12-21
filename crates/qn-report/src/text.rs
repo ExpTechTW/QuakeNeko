@@ -244,6 +244,32 @@ impl Fonts {
         width
     }
 
+    /// The outline of `text` placed as [`Self::draw_mid`] places it, for a
+    /// caller that fills or strokes it under a transform of its own (a
+    /// rotated stamp), and its width. `None` when nothing has an outline.
+    pub fn outline_mid(
+        &self,
+        text: &str,
+        x: f32,
+        mid_y: f32,
+        align: Align,
+        style: &Style,
+    ) -> Option<(Path, f32)> {
+        let faces = self.parse_faces();
+        let chain = self.chain(style.weight);
+        let cap = cap_height_of(&faces, chain, style);
+        let width = walk(&faces, chain, text, 0.0, 0.0, style, None);
+        let path = outline_at(
+            &faces,
+            chain,
+            text,
+            anchor_x(x, width, align),
+            mid_y + cap * 0.5,
+            style,
+        )?;
+        Some((path, width))
+    }
+
     /// Draws text with a crisp halo stroke underneath (great for map station labels).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_halo(
@@ -494,6 +520,26 @@ mod tests {
         );
         assert!(Fonts::new(vec![b"not a font".to_vec()]).is_err());
         assert!(Fonts::with_weights(Vec::new(), Vec::new()).is_err());
+    }
+
+    /// `outline_mid` lays text out as `draw_mid` does: the same width, a box
+    /// round the middle line, and nothing for blank text.
+    #[test]
+    fn outline_mid_places_text_as_draw_mid_does() {
+        let fonts = Fonts::new(vec![font("mplus-2p-bold.ttf")]).expect("fonts");
+        let st = Style::new(40.0, Color::BLACK);
+        let (path, width) = fonts
+            .outline_mid("ABC", 100.0, 50.0, Align::Center, &st)
+            .expect("an outline");
+        assert_eq!(width, fonts.measure("ABC", &st));
+        let b = path.bounds();
+        assert!((b.left() + b.width() * 0.5 - 100.0).abs() < 4.0, "{b:?}");
+        assert!(b.top() < 50.0 && b.bottom() > 50.0, "{b:?}");
+        assert!(
+            fonts
+                .outline_mid("  ", 0.0, 0.0, Align::Left, &st)
+                .is_none()
+        );
     }
 
     /// `fit_text` keeps text that fits and cuts the rest with `…`.

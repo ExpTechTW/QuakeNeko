@@ -12,6 +12,10 @@
 //!   beachball, the other magnitudes, the hypocentre parameters, vertical
 //!   waveforms on one time axis with picked and theoretical P/S, and the
 //!   arrivals table.
+//! - An automatic event's report state ([`ReportStamp`]): the last report's
+//!   revision badge filled in `--accent`; a withdrawn report under a grey
+//!   veil, its epicentre greyed, with a rotated `已撤銷` stamp across the
+//!   centre.
 //!
 //! Colours copy the app's CSS tokens ([`TOKENS`]); text is zh-TW and every
 //! literal lives in [`words`].
@@ -131,6 +135,9 @@ mod words {
     pub const NOT_USED: &str = "未使用／無殘差";
     pub const NORTH: &str = "N";
 
+    /// The stamp across a withdrawn report.
+    pub const WITHDRAWN_STAMP: &str = "已撤銷";
+
     pub const KM: &str = "km";
     pub const SECONDS: &str = "s";
     pub const NONE: &str = "—";
@@ -177,9 +184,17 @@ mod words {
     /// The source badge texts the engine sends (`service/report.rs`).
     #[cfg(test)]
     pub const SOURCES: [&str; 5] = ["自動定位", "自動撿拾", "手動撿拾", "人工修正", "參考解"];
-    /// The revision badge texts the engine sends.
+    /// The revision badge texts the engine sends: the desk's, and an
+    /// automatic event's reports.
     #[cfg(test)]
-    pub const REVISIONS: [&str; 2] = ["待更新", "更正報 #2"];
+    pub const REVISIONS: [&str; 6] = [
+        "待更新",
+        "更正報 #2",
+        "第 1 報",
+        "第 12 報",
+        "最終報",
+        "已撤銷",
+    ];
 
     /// Every fixed literal above, for the font-coverage test.
     #[cfg(test)]
@@ -253,6 +268,7 @@ mod words {
         STATION_RESIDUAL,
         NOT_USED,
         NORTH,
+        WITHDRAWN_STAMP,
         "站筆共顯示另未列出深度反演（）≤≥±−–°·↑…",
     ];
 }
@@ -265,7 +281,8 @@ mod words {
 /// `--` is the CSS token of `apps/desktop/src/index.css` it copies (the
 /// `--chart-*` tokens as docs/CHARTS.md §1.1 lists them); a `map.*` name
 /// copies `PALETTE` (basemap) and the label `halo` / `text` colours of
-/// `apps/desktop/src/map/style.ts`.
+/// `apps/desktop/src/map/style.ts`; a `report.*` name is the image's own
+/// (the app has no counterpart).
 const TOKENS: &[(&str, u32, u32)] = &[
     ("--background", 0x0a0c0e, 0xf6f7f8),
     ("--panel", 0x0f1215, 0xedeff1),
@@ -275,6 +292,7 @@ const TOKENS: &[(&str, u32, u32)] = &[
     ("--muted-foreground", 0x7c8792, 0x56606a),
     ("--dim", 0x525c66, 0x8a939c),
     ("--accent", 0xe5a23a, 0x8a5806),
+    ("--accent-foreground", 0x0a0c0e, 0xffffff),
     ("--ok", 0x3ecf7e, 0x157a45),
     ("--warn", 0xe3c64a, 0x7a6000),
     ("--danger", 0xf0564a, 0xb42318),
@@ -291,6 +309,9 @@ const TOKENS: &[(&str, u32, u32)] = &[
     ("map.townOutline", 0x6a6b72, 0x9a9a9a),
     ("map.halo", 0x212837, 0xf2f3f5),
     ("map.text", 0xe8ecf2, 0x25282e),
+    // The veil over a withdrawn report: a neutral grey (no hue), drawn
+    // translucent, that washes the image out towards the theme's middle.
+    ("report.veil", 0x3a3a3a, 0x9a9a9a),
 ];
 
 /// `name` of [`TOKENS`] in `theme`.
@@ -321,6 +342,8 @@ struct Palette {
     muted: Color,
     dim: Color,
     accent: Color,
+    /// Ink on an `accent` fill.
+    accent_fg: Color,
     ok: Color,
     warn: Color,
     danger: Color,
@@ -337,6 +360,8 @@ struct Palette {
     town: Color,
     halo: Color,
     map_text: Color,
+    /// The veil over a withdrawn report ([`VEIL_ALPHA`]).
+    veil: Color,
 }
 
 impl Palette {
@@ -351,6 +376,7 @@ impl Palette {
             muted: t("--muted-foreground"),
             dim: t("--dim"),
             accent: t("--accent"),
+            accent_fg: t("--accent-foreground"),
             ok: t("--ok"),
             warn: t("--warn"),
             danger: t("--danger"),
@@ -367,6 +393,7 @@ impl Palette {
             town: t("map.townOutline"),
             halo: t("map.halo"),
             map_text: t("map.text"),
+            veil: t("report.veil"),
         }
     }
 
@@ -511,12 +538,30 @@ pub struct WaveformStripInput {
     pub bandpass_hz: Option<[f64; 2]>,
 }
 
+/// Where an issued report of an automatic event stands, when the image
+/// shows it: the revision badge and what is drawn over the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportStamp {
+    /// The event's last report (最終報): the revision badge filled in
+    /// `--accent`.
+    Final,
+    /// The event was withdrawn (撤銷報): the image under a grey veil, the
+    /// epicentre greyed, and a large rotated `已撤銷` stamp in `--danger`
+    /// across the centre.
+    Withdrawn,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocationReportInput {
     /// Source badge label, e.g. `"自動定位"` or `"手動撿拾"`.
     pub source_label: String,
-    /// Optional revision badge, e.g. `"更正報 #2"`.
+    /// Optional revision badge, e.g. `"更正報 #2"` or an automatic event's
+    /// `"第 2 報"`.
     pub revision_label: Option<String>,
+    /// The report's state (`None`: the desk's report, drawn as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<ReportStamp>,
     /// Optional place override (used if outside embedded Taiwan basemap polygons).
     pub place_override: Option<String>,
     /// Origin time formatted for display, e.g. `"2026-12-13 17:39:06.87 (UTC+8)"`.
@@ -567,10 +612,12 @@ pub struct LocationReportInput {
     pub app_version: String,
 }
 
-/// Drawing context: the palette and the fonts.
+/// Drawing context: the palette, the fonts and the epicentre's ink.
 struct Ctx<'a> {
     pal: &'a Palette,
     fonts: &'a Fonts,
+    /// The epicentre `×`: `--accent`, greyed on a withdrawn report.
+    epicentre: Color,
 }
 
 /// Renders a 1920×1080 PNG report image completely headlessly in pure Rust.
@@ -581,7 +628,11 @@ pub fn render_location_report(
 ) -> Result<Vec<u8>, String> {
     let basemap = Basemap::embedded()?;
     let pal = Palette::new(theme);
-    let cx = Ctx { pal: &pal, fonts };
+    let cx = Ctx {
+        pal: &pal,
+        fonts,
+        epicentre: epicentre_ink(&pal, input.stamp),
+    };
     let mut pixmap =
         Pixmap::new(WIDTH, HEIGHT).ok_or_else(|| "failed to allocate pixmap".to_string())?;
     pixmap.fill(pal.sea);
@@ -603,9 +654,23 @@ pub fn render_location_report(
     draw_legend_band(&mut pixmap, &cx, &legend_entries(&plan), &view);
     draw_panel(&mut pixmap, &cx, input, basemap);
 
+    // 3. A withdrawn report's veil and stamp, over everything.
+    if input.stamp == Some(ReportStamp::Withdrawn) {
+        draw_withdrawn(&mut pixmap, &cx);
+    }
+
     pixmap
         .encode_png()
         .map_err(|e| format!("failed to encode PNG: {e}"))
+}
+
+/// The epicentre's ink: `--accent`, `--muted-foreground` (grey) on a
+/// withdrawn report.
+fn epicentre_ink(pal: &Palette, stamp: Option<ReportStamp>) -> Color {
+    match stamp {
+        Some(ReportStamp::Withdrawn) => pal.muted,
+        Some(ReportStamp::Final) | None => pal.accent,
+    }
 }
 
 // =============================================================================
@@ -1297,7 +1362,7 @@ fn draw_map_marks(pixmap: &mut Pixmap, cx: &Ctx, plan: &MapPlan) {
     }
 
     // 5. Epicentre, and a small error circle's outline over it.
-    draw_epicentre(pixmap, ex, ey, 12.0, pal);
+    draw_epicentre(pixmap, ex, ey, 12.0, pal, cx.epicentre);
     if let Some((r, _)) = plan.error_circle.filter(|(r, _)| *r < 16.0) {
         draw_error_circle(pixmap, ex, ey, r, pal, false);
     }
@@ -1388,9 +1453,9 @@ fn draw_triangle(pixmap: &mut Pixmap, cx: f32, cy: f32, style: &TriangleStyle, p
     }
 }
 
-/// The epicentre `×` in `--accent` (the app's current-event colour) with a
-/// surface-coloured outline.
-fn draw_epicentre(pixmap: &mut Pixmap, cx: f32, cy: f32, arm: f32, pal: &Palette) {
+/// The epicentre `×` in `ink` (`--accent`, the app's current-event colour)
+/// with a surface-coloured outline.
+fn draw_epicentre(pixmap: &mut Pixmap, cx: f32, cy: f32, arm: f32, pal: &Palette, ink: Color) {
     let mut pb = PathBuilder::new();
     pb.move_to(cx - arm, cy - arm);
     pb.line_to(cx + arm, cy + arm);
@@ -1398,7 +1463,7 @@ fn draw_epicentre(pixmap: &mut Pixmap, cx: f32, cy: f32, arm: f32, pal: &Palette
     pb.line_to(cx - arm, cy + arm);
     if let Some(path) = pb.finish() {
         let width = (arm * 0.42).max(2.6);
-        for (color, w) in [(pal.panel, width + 4.0), (pal.accent, width)] {
+        for (color, w) in [(pal.panel, width + 4.0), (ink, width)] {
             pixmap.stroke_path(
                 &path,
                 &paint(color),
@@ -1497,7 +1562,7 @@ fn draw_legend_band(pixmap: &mut Pixmap, cx: &Ctx, entries: &[LegendEntry], view
         let y = rows[row];
         let kx = cursors[row] + 12.0;
         match e.mark {
-            Mark::Epicentre => draw_epicentre(pixmap, kx, y, 6.0, pal),
+            Mark::Epicentre => draw_epicentre(pixmap, kx, y, 6.0, pal, cx.epicentre),
             Mark::ErrorCircle => draw_error_circle(pixmap, kx, y, 9.0, pal, true),
             Mark::Raypath => {
                 draw_line(pixmap, kx - 11.0, y, kx + 11.0, y, raypath_color(pal), 1.5);
@@ -1621,13 +1686,20 @@ fn draw_panel(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, basema
 
 fn draw_header(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, basemap: &Basemap) {
     let pal = cx.pal;
-    // Badges: where the location comes from, and its revision.
+    // Badges: where the location comes from, and its revision (filled on
+    // an event's last report).
     let mut x = CONTENT_X;
-    for label in std::iter::once(input.source_label.as_str())
-        .chain(input.revision_label.as_deref())
-        .filter(|s| !s.trim().is_empty())
+    let final_report = input.stamp == Some(ReportStamp::Final);
+    for (label, revision) in std::iter::once((input.source_label.as_str(), false))
+        .chain(input.revision_label.as_deref().map(|label| (label, true)))
+        .filter(|(s, _)| !s.trim().is_empty())
     {
-        x += draw_badge(pixmap, cx, x, 22.0, 28.0, label) + 8.0;
+        let w = if revision && final_report {
+            draw_accent_badge(pixmap, cx, x, 22.0, 28.0, label)
+        } else {
+            draw_badge(pixmap, cx, x, 22.0, 28.0, label)
+        };
+        x += w + 8.0;
     }
 
     // Brand.
@@ -1702,6 +1774,81 @@ fn draw_badge(pixmap: &mut Pixmap, cx: &Ctx, x: f32, y: f32, h: f32, text: &str)
     cx.fonts
         .draw_mid(pixmap, text, x + w * 0.5, y + h * 0.5, Align::Center, &st);
     w
+}
+
+/// A badge filled in `--accent` with bold `--accent-foreground` ink (an
+/// event's last report): its width.
+fn draw_accent_badge(pixmap: &mut Pixmap, cx: &Ctx, x: f32, y: f32, h: f32, text: &str) -> f32 {
+    let st = Style::new(14.0, cx.pal.accent_fg).bold();
+    let w = cx.fonts.measure(text, &st) + 22.0;
+    fill_rounded_rect(pixmap, x, y, w, h, 4.0, cx.pal.accent);
+    cx.fonts
+        .draw_mid(pixmap, text, x + w * 0.5, y + h * 0.5, Align::Center, &st);
+    w
+}
+
+/// The opacity of the veil over a withdrawn report.
+const VEIL_ALPHA: f32 = 0.55;
+/// The withdrawn stamp's text size, letter spacing and tilt (degrees,
+/// clockwise on the image: negative rises to the right).
+const STAMP_PX: f32 = 168.0;
+const STAMP_TRACKING: f32 = 36.0;
+const STAMP_ANGLE_DEG: f32 = -12.0;
+
+/// A withdrawn report: the whole image under a translucent grey veil, and
+/// across its centre a rubber stamp `已撤銷` in `--danger` (the alert red)
+/// — a double frame round bold letters, on a plate of the theme's
+/// background so it reads over the map and the panel in either theme.
+fn draw_withdrawn(pixmap: &mut Pixmap, cx: &Ctx) {
+    let pal = cx.pal;
+    fill_rect(pixmap, 0.0, 0.0, W, H, alpha(pal.veil, VEIL_ALPHA));
+
+    let st = Style::new(STAMP_PX, pal.danger)
+        .bold()
+        .tracking(STAMP_TRACKING);
+    let Some((letters, text_w)) =
+        cx.fonts
+            .outline_mid(words::WITHDRAWN_STAMP, 0.0, 0.0, Align::Center, &st)
+    else {
+        return;
+    };
+    let (pad_x, pad_y) = (STAMP_PX * 0.36, STAMP_PX * 0.26);
+    let (w, h) = (text_w + 2.0 * pad_x, STAMP_PX + 2.0 * pad_y);
+    let at = Transform::from_rotate(STAMP_ANGLE_DEG).post_translate(W * 0.5, H * 0.5);
+    let frame = |inset: f32| {
+        rounded_rect_path(
+            -w * 0.5 + inset,
+            -h * 0.5 + inset,
+            w - 2.0 * inset,
+            h - 2.0 * inset,
+            18.0 - inset * 0.5,
+        )
+    };
+    if let Some(plate) = frame(0.0) {
+        pixmap.fill_path(
+            &plate,
+            &paint(alpha(pal.background, 0.62)),
+            FillRule::Winding,
+            at,
+            None,
+        );
+    }
+    for (inset, width) in [(7.0, 10.0), (22.0, 3.0)] {
+        if let Some(path) = frame(inset) {
+            pixmap.stroke_path(
+                &path,
+                &paint(pal.danger),
+                &Stroke {
+                    width,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                },
+                at,
+                None,
+            );
+        }
+    }
+    pixmap.fill_path(&letters, &paint(pal.danger), FillRule::Winding, at, None);
 }
 
 /// The headline row: magnitude, depth and (when solved) the CMT.
@@ -3582,6 +3729,7 @@ mod tests {
         LocationReportInput {
             source_label: "自動定位".into(),
             revision_label: Some("更正報 #2".into()),
+            stamp: None,
             place_override: None,
             origin_time_str: "2026-12-13 17:39:06.87 (UTC+8)".into(),
             lat: 23.8557,
@@ -3733,6 +3881,190 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create the dump directory");
         for (theme, name) in [(Theme::Light, "light.png"), (Theme::Dark, "dark.png")] {
             let png = render_location_report(&report, theme, &fonts).expect("render png");
+            assert!(is_png_1920x1080(&png));
+            std::fs::write(dir.join(name), &png).expect("write the PNG");
+        }
+    }
+
+    /// The sample event as an automatic event's report: its badge and state.
+    fn stamped(label: &str, stamp: Option<ReportStamp>) -> LocationReportInput {
+        LocationReportInput {
+            revision_label: Some(label.into()),
+            stamp,
+            ..sample_report()
+        }
+    }
+
+    /// The pixels of `png`, which must be the report's size.
+    fn decode(png: &[u8]) -> Pixmap {
+        let pixmap = Pixmap::decode_png(png).expect("the PNG decodes");
+        assert_eq!((pixmap.width(), pixmap.height()), (WIDTH, HEIGHT));
+        pixmap
+    }
+
+    /// Whether `a` and `b` differ anywhere in `x0..x1 × y0..y1`.
+    fn region_differs(a: &Pixmap, b: &Pixmap, [x0, y0, x1, y1]: [u32; 4]) -> bool {
+        (y0..y1).any(|y| (x0..x1).any(|x| a.pixel(x, y) != b.pixel(x, y)))
+    }
+
+    /// Whether `p` has a pixel of exactly `color` in `x0..x1 × y0..y1`.
+    fn region_holds(p: &Pixmap, color: Color, [x0, y0, x1, y1]: [u32; 4]) -> bool {
+        let want = color.premultiply().to_color_u8();
+        (y0..y1).any(|y| (x0..x1).any(|x| p.pixel(x, y) == Some(want)))
+    }
+
+    /// The mean HSV saturation of `p`'s pixels outside `x0..x1 × y0..y1`.
+    fn mean_saturation_outside(p: &Pixmap, [x0, y0, x1, y1]: [u32; 4]) -> f64 {
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for y in 0..p.height() {
+            for x in (0..p.width()).filter(|&x| !((x0..x1).contains(&x) && (y0..y1).contains(&y))) {
+                let c = p.pixel(x, y).expect("in the image").demultiply();
+                let max = c.red().max(c.green()).max(c.blue());
+                let min = c.red().min(c.green()).min(c.blue());
+                if max > 0 {
+                    sum += f64::from(max - min) / f64::from(max);
+                }
+                n += 1;
+            }
+        }
+        sum / n as f64
+    }
+
+    /// The stamp's middle: a box round the image's centre.
+    const STAMP_BOX: [u32; 4] = [760, 470, 1160, 610];
+    /// A box holding the whole tilted stamp (about `597..1325 × 345..735`).
+    const STAMP_BOUNDS: [u32; 4] = [560, 320, 1360, 760];
+
+    /// Every report state renders a PNG of the desk report's size.
+    #[test]
+    fn every_report_state_renders_at_the_desk_report_s_size() {
+        let fonts = test_fonts();
+        let desk =
+            decode(&render_location_report(&sample_report(), Theme::Dark, &fonts).expect("render"));
+        for (label, stamp) in [
+            ("第 1 報", None),
+            ("第 2 報", None),
+            ("最終報", Some(ReportStamp::Final)),
+            ("已撤銷", Some(ReportStamp::Withdrawn)),
+        ] {
+            for theme in [Theme::Dark, Theme::Light] {
+                let png =
+                    render_location_report(&stamped(label, stamp), theme, &fonts).expect("render");
+                let state = decode(&png);
+                assert_eq!(
+                    (state.width(), state.height()),
+                    (desk.width(), desk.height()),
+                    "{label} {theme:?}"
+                );
+            }
+        }
+    }
+
+    /// A withdrawn report differs from the unstamped one where the stamp
+    /// is, holds the alert red there, and is greyer overall: everywhere but
+    /// the red stamp itself in either theme, and in the dark theme with the
+    /// stamp too (the light theme's surfaces are near-neutral already, so
+    /// there the stamp's red outweighs what the veil takes away).
+    #[test]
+    fn a_withdrawn_report_is_veiled_and_stamped() {
+        let fonts = test_fonts();
+        for theme in [Theme::Dark, Theme::Light] {
+            let render = |stamp| {
+                decode(
+                    &render_location_report(&stamped("已撤銷", stamp), theme, &fonts)
+                        .expect("render"),
+                )
+            };
+            let plain = render(None);
+            let withdrawn = render(Some(ReportStamp::Withdrawn));
+            assert!(region_differs(&plain, &withdrawn, STAMP_BOX), "{theme:?}");
+            let pal = Palette::new(theme);
+            assert!(region_holds(&withdrawn, pal.danger, STAMP_BOX), "{theme:?}");
+            assert!(!region_holds(&plain, pal.danger, STAMP_BOX), "{theme:?}");
+            let saturation = |p: &Pixmap, out: [u32; 4]| mean_saturation_outside(p, out);
+            let (before, after) = (
+                saturation(&plain, STAMP_BOUNDS),
+                saturation(&withdrawn, STAMP_BOUNDS),
+            );
+            assert!(after < before * 0.8, "{theme:?}: {before} → {after}");
+            if theme == Theme::Dark {
+                let whole = [0, 0, 0, 0];
+                let (before, after) = (saturation(&plain, whole), saturation(&withdrawn, whole));
+                assert!(after < before * 0.8, "whole image: {before} → {after}");
+            }
+        }
+    }
+
+    /// The epicentre is `--accent`, greyed only on a withdrawn report.
+    #[test]
+    fn a_withdrawn_report_greys_the_epicentre() {
+        let pal = Palette::new(Theme::Dark);
+        assert_eq!(epicentre_ink(&pal, None), pal.accent);
+        assert_eq!(epicentre_ink(&pal, Some(ReportStamp::Final)), pal.accent);
+        assert_eq!(epicentre_ink(&pal, Some(ReportStamp::Withdrawn)), pal.muted);
+    }
+
+    /// A final report's badge is filled in `--accent`: it differs from an
+    /// update's badge and from the same text unstamped, and nothing else
+    /// in the image changes.
+    #[test]
+    fn a_final_report_s_badge_is_filled_in_the_accent() {
+        let fonts = test_fonts();
+        let theme = Theme::Dark;
+        let pal = Palette::new(theme);
+        let render = |label: &str, stamp| {
+            decode(&render_location_report(&stamped(label, stamp), theme, &fonts).expect("render"))
+        };
+        let update = render("第 2 報", None);
+        let plain = render("最終報", None);
+        let last = render("最終報", Some(ReportStamp::Final));
+        // The revision badge follows the source badge (`draw_header`).
+        let source_w = fonts.measure("自動定位", &Style::new(14.0, pal.fg)) + 22.0;
+        let x = (CONTENT_X + source_w + 8.0).ceil() as u32;
+        let badge = [x, 22, x + 140, 50];
+        assert!(region_differs(&update, &last, badge));
+        assert!(region_differs(&plain, &last, badge));
+        assert!(!region_differs(&plain, &last, [0, 60, WIDTH, HEIGHT]));
+        let inside = |p: &Pixmap| p.pixel(x + 3, 36).expect("in the image");
+        assert_eq!(inside(&last), pal.accent.premultiply().to_color_u8());
+        assert_eq!(inside(&plain), pal.raised.premultiply().to_color_u8());
+    }
+
+    /// PNGs of the sample event as an automatic event's reports (first,
+    /// second, final, withdrawn), written to `QN_REPORT_DUMP_DIR` (or the
+    /// temporary directory) for a look.
+    #[test]
+    fn writes_pngs_of_each_report_state() {
+        let fonts = test_fonts();
+        let dir = std::env::var_os("QN_REPORT_DUMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("qn-report"));
+        std::fs::create_dir_all(&dir).expect("create the dump directory");
+        for (label, stamp, theme, name) in [
+            ("第 1 報", None, Theme::Dark, "auto_1_dark.png"),
+            ("第 2 報", None, Theme::Dark, "auto_2_dark.png"),
+            (
+                "最終報",
+                Some(ReportStamp::Final),
+                Theme::Dark,
+                "auto_final_dark.png",
+            ),
+            (
+                "已撤銷",
+                Some(ReportStamp::Withdrawn),
+                Theme::Dark,
+                "auto_withdrawn_dark.png",
+            ),
+            (
+                "已撤銷",
+                Some(ReportStamp::Withdrawn),
+                Theme::Light,
+                "auto_withdrawn_light.png",
+            ),
+        ] {
+            let png =
+                render_location_report(&stamped(label, stamp), theme, &fonts).expect("render");
             assert!(is_png_1920x1080(&png));
             std::fs::write(dir.join(name), &png).expect("write the PNG");
         }

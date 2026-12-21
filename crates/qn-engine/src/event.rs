@@ -1681,7 +1681,6 @@ impl EventSession {
         let ws = &self.ws;
         let current = ws.current();
         let current_id = current.id.as_str();
-        let headline = current.summary_magnitude();
         let by_event = ws.picks_by_event();
         let picks_of = |id: &str| by_event.get(id).map_or(&[][..], Vec::as_slice);
         let current_picks = picks_of(current_id);
@@ -1722,35 +1721,7 @@ impl EventSession {
             current_id: current_id.to_string(),
             unassociated: ws.unassociated(),
             origin: current.origin.as_ref().map(origin_view),
-            magnitudes: current
-                .magnitudes
-                .iter()
-                .map(|mag| {
-                    let preferred = headline.is_some_and(|h| std::ptr::eq(h, mag));
-                    let mut stations: Vec<String> = mag
-                        .station_magnitudes
-                        .iter()
-                        .filter(|sm| sm.used)
-                        .map(|sm| sm.station.to_string())
-                        .collect();
-                    stations.sort();
-                    stations.dedup();
-                    let flags = current.magnitude_flags(mag);
-                    MagnitudeView {
-                        mag_type: mag.mag_type.to_string(),
-                        value: finite(mag.value),
-                        uncertainty: finite(mag.uncertainty),
-                        n_used: mag.n_used(),
-                        stations,
-                        lower_bound: flags.lower_bound,
-                        out_of_region: flags.out_of_region,
-                        deep_source: flags.deep_source,
-                        bound_reason: flags.bound_reason.map(|r| r.code().to_string()),
-                        warnings: warning_messages(&flags),
-                        preferred,
-                    }
-                })
-                .collect(),
+            magnitudes: magnitude_views(current),
             magnitude_diagnostics: current.magnitude_diagnostics.clone(),
             cmt: current.cmt.as_ref().map(cmt_view),
             wphase: current.wphase.as_ref().map(wphase_view),
@@ -1999,10 +1970,14 @@ fn auto_message(summary: &AutoSummary, missing: &[Nslc]) -> MessageView {
 }
 
 fn pick_item(entry: &WsPick) -> PickItem {
-    let pick = &entry.pick;
+    pick_view(entry.id.clone(), entry.event_id.clone(), &entry.pick)
+}
+
+/// `pick` as the page shows it, with its id and event.
+fn pick_view(id: String, event_id: Option<String>, pick: &Pick) -> PickItem {
     PickItem {
-        id: entry.id.clone(),
-        event_id: entry.event_id.clone(),
+        id,
+        event_id,
         nslc: pick.nslc.to_string(),
         phase: pick.phase.to_string(),
         time: pick.time,
@@ -2015,6 +1990,75 @@ fn pick_item(entry: &WsPick) -> PickItem {
             .probability
             .map(f64::from)
             .filter(|value| value.is_finite()),
+    }
+}
+
+/// The magnitude rows of `event`, its headline marked
+/// ([`WsEvent::summary_magnitude`]), each with its flags.
+fn magnitude_views(event: &WsEvent) -> Vec<MagnitudeView> {
+    let headline = event.summary_magnitude();
+    event
+        .magnitudes
+        .iter()
+        .map(|mag| {
+            let preferred = headline.is_some_and(|h| std::ptr::eq(h, mag));
+            let mut stations: Vec<String> = mag
+                .station_magnitudes
+                .iter()
+                .filter(|sm| sm.used)
+                .map(|sm| sm.station.to_string())
+                .collect();
+            stations.sort();
+            stations.dedup();
+            let flags = event.magnitude_flags(mag);
+            MagnitudeView {
+                mag_type: mag.mag_type.to_string(),
+                value: finite(mag.value),
+                uncertainty: finite(mag.uncertainty),
+                n_used: mag.n_used(),
+                stations,
+                lower_bound: flags.lower_bound,
+                out_of_region: flags.out_of_region,
+                deep_source: flags.deep_source,
+                bound_reason: flags.bound_reason.map(|r| r.code().to_string()),
+                warnings: warning_messages(&flags),
+                preferred,
+            }
+        })
+        .collect()
+}
+
+/// The parts of an [`EventView`] that describe one event, for an event
+/// outside the workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetachedView {
+    pub origin: Option<OriginView>,
+    /// Its picks, ids `p1`, `p2`, … in the event's order.
+    pub picks: Vec<PickItem>,
+    pub magnitudes: Vec<MagnitudeView>,
+    pub cmt: Option<CmtView>,
+}
+
+/// `event` (an automatic event, …) as the desk's view would show it once
+/// opened ([`EventSession::add_auto`]: no measured qualifiers, so the flags
+/// and the headline follow from the values and the hypocentre), without
+/// adding it to any workspace.
+pub fn detached_view(event: &Event) -> DetachedView {
+    let ws_event = WsEvent {
+        origin: event.origin.clone(),
+        magnitudes: event.magnitudes.clone(),
+        ..WsEvent::default()
+    };
+    DetachedView {
+        origin: ws_event.origin.as_ref().map(origin_view),
+        picks: event
+            .picks
+            .iter()
+            .enumerate()
+            .map(|(i, pick)| pick_view(format!("p{}", i + 1), Some(event.id.clone()), pick))
+            .collect(),
+        magnitudes: magnitude_views(&ws_event),
+        cmt: event.cmt.as_ref().map(cmt_view),
     }
 }
 
@@ -2891,6 +2935,63 @@ mod tests {
         // Each add is one undo step.
         assert!(session.undo());
         assert!(session.workspace().event(&automatic_event).is_none());
+    }
+
+    /// An event's detached view is what the desk shows once it is opened
+    /// from the monitor: the same origin, magnitude rows (headline and
+    /// flags), CMT and picks; and no workspace is touched to make it.
+    #[test]
+    fn a_detached_view_is_the_opened_event_s() {
+        let mut origin = located(0.2);
+        origin.hypo.lat = 23.9;
+        origin.hypo.lon = 121.6;
+        origin.hypo.depth_km = 12.0;
+        origin.arrivals = vec![qn_core::Arrival {
+            nslc: nslc("NACB"),
+            phase: Some(Phase::P),
+            distance_km: 30.0,
+            residual: 0.1,
+            used: true,
+            ..qn_core::Arrival::default()
+        }];
+        let mut mw = magnitude(4.4);
+        mw.mag_type = MagType::Mw;
+        let event = Event {
+            id: "auto_1".into(),
+            picks: vec![
+                Pick::manual(nslc("NACB"), Phase::P, 6.0),
+                Pick::manual(nslc("NACB"), Phase::S, 11.0),
+            ],
+            origin: Some(origin),
+            magnitudes: vec![magnitude(4.2), mw],
+            ..Event::default()
+        };
+        let detached = detached_view(&event);
+        let mut session = EventSession::default();
+        session.add_auto("auto.1", event);
+        let view = session.view();
+        assert_eq!(detached.origin, view.origin);
+        assert_eq!(detached.magnitudes, view.magnitudes);
+        assert_eq!(
+            detached.magnitudes.iter().filter(|m| m.preferred).count(),
+            1
+        );
+        assert_eq!(detached.cmt, view.cmt);
+        let picks = |items: &[PickItem]| -> Vec<(String, String, f64)> {
+            items
+                .iter()
+                .map(|p| (p.nslc.clone(), p.phase.clone(), p.time))
+                .collect()
+        };
+        assert_eq!(picks(&detached.picks), picks(&view.picks));
+        assert_eq!(
+            detached
+                .picks
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["p1", "p2"]
+        );
     }
 
     #[test]

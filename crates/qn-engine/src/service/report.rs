@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crossbeam_channel::{Sender, bounded};
 use qn_core::Nslc;
+use qn_pipeline::realtime::{AutoEvent, ReportKind, RevisionRecord};
 
 use super::Actor;
 
@@ -48,11 +49,6 @@ impl Actor {
             .origin
             .as_ref()
             .ok_or_else(|| "目前事件尚未定位，無法產生定位報告圖片".to_string())?;
-        let (Some(origin_t), Some(lat), Some(lon), Some(depth_km)) =
-            (origin.time, origin.lat, origin.lon, origin.depth_km)
-        else {
-            return Err("定位參數不完整，無法產生報告圖片".into());
-        };
 
         let cur_ws = view.events.iter().find(|e| e.id == view.current_id);
         let (source_label, source_note) = classify_report_source(cur_ws, &view.picks);
@@ -64,7 +60,87 @@ impl Actor {
             source_note
         };
 
-        let finite_mags: Vec<_> = view
+        let event = ReportEvent {
+            origin,
+            picks: &view.picks,
+            magnitudes: &view.magnitudes,
+            cmt: view.cmt.as_ref(),
+            predicted: &self.session.frame_overlay().arrivals,
+            place: self
+                .session
+                .reference()
+                .map(|r| r.place.clone())
+                .filter(|s| !s.trim().is_empty()),
+        };
+        let badges = ReportBadges {
+            source_label,
+            revision_label,
+            stamp: None,
+        };
+        self.build_report_input(&event, badges, tz_offset_secs, version)
+    }
+
+    /// The report's input for the automatic event `auto` at its issued
+    /// report `report` (an index into [`AutoEvent::revisions`]): badged
+    /// `自動定位` and by the report's kind (`第 N 報`, N its place among the
+    /// event's reports; `最終報`; `已撤銷`, stamped). The hypocentre and the
+    /// magnitudes are the report's snapshot ([`RevisionRecord`]); what it
+    /// does not keep (the arrivals, picks and CMT) is the event's. Reads
+    /// the stations and the store, never the desk's session.
+    // For the delivery of issued reports (Discord), which is not wired in
+    // yet: drop the attribute once it calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn auto_report_input(
+        &self,
+        auto: &AutoEvent,
+        report: usize,
+        tz_offset_secs: i32,
+        version: String,
+    ) -> Result<qn_report::LocationReportInput, String> {
+        let record = auto.revisions.get(report).ok_or_else(|| {
+            format!(
+                "自動事件 {} 沒有第 {} 筆報告（共 {} 筆）",
+                auto.id,
+                report + 1,
+                auto.revisions.len()
+            )
+        })?;
+        let event = event_at_report(&auto.event, record);
+        let view = crate::event::detached_view(&event);
+        let origin = view
+            .origin
+            .as_ref()
+            .ok_or_else(|| format!("自動事件 {} 尚未定位，無法產生定位報告圖片", auto.id))?;
+        let report_event = ReportEvent {
+            origin,
+            picks: &view.picks,
+            magnitudes: &view.magnitudes,
+            cmt: view.cmt.as_ref(),
+            predicted: &[],
+            place: None,
+        };
+        let badges = auto_report_badges(record.kind, report + 1);
+        self.build_report_input(&report_event, badges, tz_offset_secs, version)
+    }
+
+    /// The report's input for `event`, badged `badges`: an error when its
+    /// location is incomplete. The stations are the engine's, the strips
+    /// from the store round the origin.
+    fn build_report_input(
+        &self,
+        event: &ReportEvent<'_>,
+        badges: ReportBadges,
+        tz_offset_secs: i32,
+        version: String,
+    ) -> Result<qn_report::LocationReportInput, String> {
+        let origin = event.origin;
+        let (Some(origin_t), Some(lat), Some(lon), Some(depth_km)) =
+            (origin.time, origin.lat, origin.lon, origin.depth_km)
+        else {
+            return Err("定位參數不完整，無法產生報告圖片".into());
+        };
+
+        let finite_mags: Vec<_> = event
             .magnitudes
             .iter()
             .filter(|m| m.value.is_some_and(f64::is_finite))
@@ -87,7 +163,7 @@ impl Actor {
                 })
                 .collect();
 
-        let cmt = view.cmt.as_ref().and_then(|c| {
+        let cmt = event.cmt.and_then(|c| {
             let mw = c.mw?;
             Some(qn_report::CmtInput {
                 mw,
@@ -146,18 +222,18 @@ impl Actor {
         }
 
         // The arrivals table, used and rejected, by epicentral distance.
+        let picks = event.picks;
         let mut arrivals: Vec<qn_report::ArrivalRowInput> = origin
             .arrivals
             .iter()
             .map(|a| {
                 let sta_code = a.nslc.split('.').nth(1).unwrap_or(&a.nslc).to_string();
                 let phase = a.phase.clone().unwrap_or_else(|| "P".into());
-                let pick_time = view
-                    .picks
+                let pick_time = picks
                     .iter()
                     .find(|p| p.nslc == a.nslc && p.phase == phase)
                     .or_else(|| {
-                        view.picks.iter().find(|p| {
+                        picks.iter().find(|p| {
                             p.nslc.split('.').nth(1) == Some(sta_code.as_str()) && p.phase == phase
                         })
                     })
@@ -183,25 +259,17 @@ impl Actor {
                 .then_with(|| a.phase.cmp(&b.phase))
         });
 
-        let waveforms = self.build_report_waveforms(
-            origin_t,
-            &arrivals,
-            &view.picks,
-            &self.session.frame_overlay().arrivals,
-        );
+        let waveforms = self.build_report_waveforms(origin_t, &arrivals, picks, event.predicted);
         let model_scope = qn_velocity::Catalog::bundled()
             .find(&origin.velocity_model)
             .map(|m| m.scope.to_string())
             .unwrap_or_default();
 
         let input = qn_report::LocationReportInput {
-            source_label,
-            revision_label,
-            place_override: self
-                .session
-                .reference()
-                .map(|r| r.place.clone())
-                .filter(|s| !s.trim().is_empty()),
+            source_label: badges.source_label,
+            revision_label: badges.revision_label,
+            stamp: badges.stamp,
+            place_override: event.place.clone(),
             origin_time_str: format_epoch_tz(origin_t, tz_offset_secs),
             lat,
             lon,
@@ -355,6 +423,65 @@ impl Actor {
     }
 }
 
+/// The event a report draws, in the desk view's terms: the desk's current
+/// event, or an automatic event at one of its reports.
+struct ReportEvent<'a> {
+    origin: &'a crate::event::OriginView,
+    picks: &'a [crate::PickItem],
+    magnitudes: &'a [crate::event::MagnitudeView],
+    cmt: Option<&'a crate::event::CmtView>,
+    /// Theoretical arrivals of the location, keyed `NET.STA`.
+    predicted: &'a [(String, crate::frame::ArrivalMark)],
+    /// The place to print when the basemap names none.
+    place: Option<String>,
+}
+
+/// What the report's badges say, and its state.
+struct ReportBadges {
+    source_label: String,
+    revision_label: Option<String>,
+    stamp: Option<qn_report::ReportStamp>,
+}
+
+/// The badges of an automatic event's issued report of `kind`, the
+/// `ordinal`-th (from 1) of its reports: `第 1 報` for the first,
+/// `第 N 報` for an update, `最終報` (stamped final) and `已撤銷` (stamped
+/// withdrawn).
+fn auto_report_badges(kind: ReportKind, ordinal: usize) -> ReportBadges {
+    let (revision_label, stamp) = match kind {
+        ReportKind::Initial => ("第 1 報".to_string(), None),
+        ReportKind::Update => (format!("第 {ordinal} 報"), None),
+        ReportKind::Final => ("最終報".to_string(), Some(qn_report::ReportStamp::Final)),
+        ReportKind::Withdrawn => (
+            "已撤銷".to_string(),
+            Some(qn_report::ReportStamp::Withdrawn),
+        ),
+    };
+    ReportBadges {
+        source_label: "自動定位".into(),
+        revision_label: Some(revision_label),
+        stamp,
+    }
+}
+
+/// `event` as its report `record` issued it: the snapshot's origin (with
+/// the event's arrivals, which the snapshot drops) and magnitudes; the
+/// event's own origin when the snapshot has none.
+fn event_at_report(event: &qn_core::Event, record: &RevisionRecord) -> qn_core::Event {
+    let mut at = event.clone();
+    if let Some(snapshot) = &record.origin {
+        let mut origin = snapshot.clone();
+        if origin.arrivals.is_empty()
+            && let Some(current) = &event.origin
+        {
+            origin.arrivals = current.arrivals.clone();
+        }
+        at.origin = Some(origin);
+    }
+    at.magnitudes = record.magnitudes.clone();
+    at
+}
+
 /// A report input waiting to be rasterised and sent.
 struct ReportJob {
     input: qn_report::LocationReportInput,
@@ -394,7 +521,9 @@ impl ReportJob {
 }
 
 /// The PNG of `input`, with the report fonts found from `data_dir`.
-fn render_report_png(
+/// Rasterising takes a while: callers run it on a thread of their own
+/// ([`ReportJob`]), never on the engine's.
+pub(super) fn render_report_png(
     input: &qn_report::LocationReportInput,
     theme: qn_report::Theme,
     data_dir: Option<&Path>,
@@ -612,7 +741,9 @@ mod tests {
     use std::time::Duration;
 
     use crossbeam_channel::{bounded, unbounded};
-    use qn_core::{Arrival, Epoch, MagType, Magnitude, Origin, Phase, Station, Trace};
+    use qn_core::{Arrival, Epoch, MagType, Magnitude, Origin, Phase, Pick, Station, Trace};
+    use qn_pipeline::realtime::EventStatus;
+    use qn_report::ReportStamp;
 
     use crate::event::Reference;
     use crate::frame::ArrivalMark;
@@ -1000,6 +1131,188 @@ mod tests {
             nacb.samples.iter().any(|v| v.abs() == 1.0),
             "normalised by the peak"
         );
+    }
+
+    /// ML `value`, measured at no station.
+    fn ml(value: f64) -> Magnitude {
+        Magnitude {
+            mag_type: MagType::ML,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: Vec::new(),
+        }
+    }
+
+    /// An automatic event at [`origin`] (12.3 km, ML 4.2) with the picks of
+    /// [`located_actor`], whose issued reports are `kinds`: the `k`-th
+    /// snapshot at `10 + 0.5 k` km with ML `4.0 + 0.1 k`, its arrivals
+    /// dropped as the monitor drops them.
+    fn auto_event(id: &str, kinds: &[ReportKind]) -> AutoEvent {
+        let t = origin_time();
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let yulb = Nslc::new("TW", "YULB", "", "BHZ");
+        let sslb = Nslc::new("TW", "SSLB", "", "HHZ");
+        let event = qn_core::Event {
+            id: id.into(),
+            picks: vec![
+                Pick::manual(nacb.clone(), Phase::P, t + 6.3),
+                Pick::manual(nacb, Phase::S, t + 11.1),
+                Pick::manual(yulb, Phase::P, t + 9.5),
+                Pick::manual(sslb, Phase::P, t + 10.4),
+            ],
+            origin: Some(origin()),
+            magnitudes: vec![ml(4.2)],
+            ..qn_core::Event::default()
+        };
+        let status = |kind: ReportKind| match kind {
+            ReportKind::Final => EventStatus::Final,
+            ReportKind::Withdrawn => EventStatus::Withdrawn,
+            ReportKind::Initial | ReportKind::Update => EventStatus::Open,
+        };
+        let revisions: Vec<RevisionRecord> = kinds
+            .iter()
+            .enumerate()
+            .map(|(k, &kind)| {
+                let mut snapshot = origin();
+                snapshot.arrivals.clear();
+                snapshot.hypo.depth_km = 10.0 + 0.5 * k as f64;
+                RevisionRecord {
+                    revision: k as u32 + 1,
+                    status: status(kind),
+                    kind,
+                    reported_at: t + 30.0 * (k + 1) as f64,
+                    origin: Some(snapshot),
+                    magnitudes: vec![ml(4.0 + 0.1 * k as f64)],
+                    n_picks: 4,
+                }
+            })
+            .collect();
+        AutoEvent {
+            id: id.into(),
+            status: kinds.last().map_or(EventStatus::Open, |&k| status(k)),
+            revision: kinds.len() as u32,
+            created_at: t + 30.0,
+            updated_at: t + 30.0 * kinds.len() as f64,
+            event,
+            revisions,
+        }
+    }
+
+    /// Each issued report of an automatic event is badged by its kind and
+    /// place (第 1 報, 第 2 報, 最終報, 已撤銷) with its stamp, draws its
+    /// snapshot's hypocentre and magnitudes with the event's arrivals and
+    /// the store's strips, renders, and leaves the desk alone.
+    #[test]
+    fn an_automatic_event_s_reports_are_badged_by_kind() {
+        let actor = located_actor();
+        let desk = actor.session.view();
+        let finalised = auto_event(
+            "20261213093906",
+            &[ReportKind::Initial, ReportKind::Update, ReportKind::Final],
+        );
+        let withdrawn = auto_event(
+            "20261213093906-2",
+            &[ReportKind::Initial, ReportKind::Withdrawn],
+        );
+        let input = |auto: &AutoEvent, report: usize| {
+            actor
+                .auto_report_input(auto, report, 8 * 3600, "26w51a".into())
+                .expect("the input")
+        };
+        let badges = |auto: &AutoEvent| -> Vec<(String, Option<String>, Option<ReportStamp>)> {
+            (0..auto.revisions.len())
+                .map(|k| input(auto, k))
+                .map(|i| (i.source_label, i.revision_label, i.stamp))
+                .collect()
+        };
+        let badge = |label: &str, stamp| ("自動定位".to_string(), Some(label.to_string()), stamp);
+        assert_eq!(
+            badges(&finalised),
+            [
+                badge("第 1 報", None),
+                badge("第 2 報", None),
+                badge("最終報", Some(ReportStamp::Final)),
+            ]
+        );
+        assert_eq!(
+            badges(&withdrawn),
+            [
+                badge("第 1 報", None),
+                badge("已撤銷", Some(ReportStamp::Withdrawn)),
+            ]
+        );
+
+        // The snapshot's hypocentre and magnitudes; the event's arrivals,
+        // and the strips round the origin from the store.
+        let second = input(&finalised, 1);
+        assert_eq!(second.depth_km, 10.5);
+        assert_eq!(
+            (
+                second.preferred_mag_label.as_deref(),
+                second.preferred_mag_value
+            ),
+            (Some("ML"), Some(4.1))
+        );
+        assert_eq!(second.arrivals.len(), 5);
+        assert!(second.stations.iter().any(|s| s.code == "NACB" && s.used));
+        assert!(second.waveforms.iter().any(|w| w.station == "NACB"));
+        assert_eq!(second.place_override, None);
+        // A snapshot without an origin falls back on the event's.
+        let mut bare = finalised.clone();
+        bare.revisions[1].origin = None;
+        let fallback = input(&bare, 1);
+        assert_eq!(fallback.depth_km, 12.3);
+        assert_eq!(fallback.preferred_mag_value, Some(4.1));
+
+        // No such report, or no location: an error.
+        assert!(
+            actor
+                .auto_report_input(&withdrawn, 2, 0, String::new())
+                .is_err()
+        );
+        let mut unlocated = withdrawn.clone();
+        unlocated.event.origin = None;
+        unlocated.revisions[0].origin = None;
+        assert!(
+            actor
+                .auto_report_input(&unlocated, 0, 0, String::new())
+                .is_err()
+        );
+
+        // Every report renders, at the desk report's size.
+        let dump = std::env::var_os("QN_REPORT_DUMP_DIR").map(std::path::PathBuf::from);
+        for (auto, report, theme, name) in [
+            (&finalised, 0, qn_report::Theme::Dark, "engine_auto_1_dark"),
+            (&finalised, 1, qn_report::Theme::Dark, "engine_auto_2_dark"),
+            (
+                &finalised,
+                2,
+                qn_report::Theme::Dark,
+                "engine_auto_final_dark",
+            ),
+            (
+                &withdrawn,
+                1,
+                qn_report::Theme::Dark,
+                "engine_auto_withdrawn_dark",
+            ),
+            (
+                &withdrawn,
+                1,
+                qn_report::Theme::Light,
+                "engine_auto_withdrawn_light",
+            ),
+        ] {
+            let png = render_report_png(&input(auto, report), theme, None).expect("a PNG");
+            assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            let w = u32::from_be_bytes(png[16..20].try_into().expect("width"));
+            let h = u32::from_be_bytes(png[20..24].try_into().expect("height"));
+            assert_eq!((w, h), (qn_report::WIDTH, qn_report::HEIGHT), "{name}");
+            if let Some(dir) = &dump {
+                std::fs::write(dir.join(format!("{name}.png")), &png).expect("dump the PNG");
+            }
+        }
+        assert_eq!(actor.session.view(), desk, "the desk is untouched");
     }
 
     #[test]
