@@ -319,7 +319,19 @@ fn dispatch(
                 base64::engine::general_purpose::STANDARD.encode(png),
             ))
         }
-        "save_report_png" | "save_png_bytes" => {
+        "render_intensity_png" => {
+            use base64::Engine as _;
+            let theme: String = optional(args, "theme")?.unwrap_or_else(|| "dark".to_string());
+            let tz_offset_secs: i32 = optional(args, "tzOffsetSecs")?.unwrap_or(0);
+            let scale: String = argument(args, "scale")?;
+            let t0: f64 = argument(args, "t0")?;
+            let t1: f64 = argument(args, "t1")?;
+            let png = shell.render_intensity_png(&theme, tz_offset_secs, scale, t0, t1)?;
+            Ok(Value::String(
+                base64::engine::general_purpose::STANDARD.encode(png),
+            ))
+        }
+        "save_report_png" | "save_intensity_png" | "save_png_bytes" => {
             Err("PNG save dialog is only available in the desktop app".into())
         }
         "log_dir" => Ok(crate::logging::active_dir()
@@ -702,6 +714,47 @@ mod tests {
             Err(qn_engine::WINDOW_TOO_LONG.to_string())
         );
         assert!(call(json!({"t0": 1.7e9})).is_err());
+        shell.shutdown();
+    }
+
+    /// `render_intensity_png` reaches the engine with the frontend's
+    /// camelCase arguments: an empty store measured nothing, an unknown
+    /// scale and a refused window come back as the error text; saving is
+    /// the desktop app's alone, as `save_report_png` is.
+    #[test]
+    fn render_intensity_png_reaches_the_engine() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let backups = BackupTokens::new();
+        let call = |cmd: &str, args: Value| dispatch(&shell, &backups, cmd, &args);
+        let render = |args: Value| call("render_intensity_png", args);
+        let nothing = render(json!({
+            "theme": "light", "tzOffsetSecs": 28800, "scale": "cwa",
+            "t0": 1.7e9, "t1": 1.7e9 + 60.0,
+        }));
+        assert!(
+            nothing
+                .as_ref()
+                .is_err_and(|err| err.contains("沒有測站測得震度")),
+            "{nothing:?}"
+        );
+        let unknown = render(json!({"scale": "shindo", "t0": 1.7e9, "t1": 1.7e9 + 60.0}));
+        assert!(unknown.is_err_and(|err| err.contains("shindo")));
+        assert_eq!(
+            render(json!({"scale": "jma", "t0": 1.7e9, "t1": 1.7e9 + 7200.0})),
+            Err(qn_engine::WINDOW_TOO_LONG.to_string())
+        );
+        assert_eq!(
+            render(json!({"t0": 1.7e9, "t1": 1.7e9 + 60.0})),
+            Err("missing scale".to_string())
+        );
+        assert!(
+            call(
+                "save_intensity_png",
+                json!({"theme": "dark", "tzOffsetSecs": 0, "scale": "cwa",
+                       "t0": 1.7e9, "t1": 1.7e9 + 60.0, "defaultName": "x.png"})
+            )
+            .is_err_and(|err| err.contains("only available in the desktop app"))
+        );
         shell.shutdown();
     }
 

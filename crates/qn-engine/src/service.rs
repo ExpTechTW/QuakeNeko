@@ -27,6 +27,7 @@ mod history_fetch;
 mod history_probe;
 mod history_progress;
 mod intensity_map;
+mod intensity_report;
 mod jobs;
 mod live_sources;
 mod magnitude_due;
@@ -163,6 +164,17 @@ enum Msg {
         t0: Option<Epoch>,
         t1: Option<Epoch>,
         reply: Sender<ChannelDetailsReport>,
+    },
+    /// The intensity map's share image of `[t0, t1]` on `scale` (a frontend
+    /// `IntensityScaleId`): `service/intensity_report.rs`.
+    RenderIntensityReport {
+        theme: qn_report::Theme,
+        tz_offset_secs: i32,
+        version: String,
+        scale: String,
+        t0: Epoch,
+        t1: Epoch,
+        reply: Sender<Result<Vec<u8>, String>>,
     },
     /// Every station's intensity over `[t0, t1]` (`crate::intensity_map`).
     IntensityMap {
@@ -708,6 +720,15 @@ impl Actor {
             } => {
                 let _ = reply.send(self.inspect_channel_details(&nslc, t0, t1));
             }
+            Msg::RenderIntensityReport {
+                theme,
+                tz_offset_secs,
+                version,
+                scale,
+                t0,
+                t1,
+                reply,
+            } => self.render_intensity_report(theme, tz_offset_secs, version, scale, t0, t1, reply),
             Msg::IntensityMap { t0, t1, reply } => self.intensity_map(t0, t1, reply),
             Msg::DiscordTest { target, reply } => self.discord_test(target, reply),
         }
@@ -1172,6 +1193,7 @@ mod tests {
         source!("service/history_probe.rs"),
         source!("service/history_progress.rs"),
         source!("service/intensity_map.rs"),
+        source!("service/intensity_report.rs"),
         source!("service/jobs.rs"),
         source!("service/live_sources.rs"),
         source!("service/magnitude_due.rs"),

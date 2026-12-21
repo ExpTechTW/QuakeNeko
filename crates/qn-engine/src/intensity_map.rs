@@ -674,6 +674,32 @@ impl IntensityRunner {
         }
     }
 
+    /// The cached view of `key`, else the newest cached view of the same
+    /// window whatever its inputs: what the 震度 mode last showed of that
+    /// window. Supersedes nothing.
+    pub fn cached(&self, key: IntensityKey) -> Option<IntensityMapView> {
+        let cache = lock(&self.cache);
+        cache
+            .iter()
+            .find(|(k, _)| *k == key)
+            .or_else(|| cache.iter().find(|(k, _)| k.t0 == key.t0 && k.t1 == key.t1))
+            .map(|(_, view)| IntensityMapView {
+                cached: true,
+                ..view.clone()
+            })
+    }
+
+    /// A reading of one window that supersedes nothing (the share image's,
+    /// when the 震度 mode has not read that window): it runs where it is
+    /// called, without progress notices, and its view is cached as a
+    /// request's is.
+    pub fn detached(&self) -> DetachedRead {
+        DetachedRead {
+            cache: Arc::clone(&self.cache),
+            read: Arc::clone(&self.read),
+        }
+    }
+
     /// Stops every request and waits for the workers.
     pub fn shutdown(&mut self) {
         self.seq += 1;
@@ -682,6 +708,58 @@ impl IntensityRunner {
             let _ = thread.join();
         }
     }
+}
+
+/// A reading of one window outside the request queue
+/// ([`IntensityRunner::detached`]).
+pub(crate) struct DetachedRead {
+    cache: Cache,
+    read: ReadStation,
+}
+
+impl DetachedRead {
+    /// Reads every station of `inputs` for `key`'s window, caches the view
+    /// and returns it (its `id` is 0: no request asked for it).
+    pub fn run(
+        self,
+        key: IntensityKey,
+        window: (Epoch, Epoch),
+        inputs: &[StationInput],
+        stations: &[Station],
+    ) -> IntensityMapView {
+        let list: Vec<StationIntensity> = inputs
+            .par_iter()
+            .map(|input| (self.read)(input, stations))
+            .collect();
+        let view = assemble(0, window, list);
+        remember(&self.cache, key, &view);
+        view
+    }
+}
+
+/// The view of a request's readings: by station code, with the counts.
+fn assemble(id: u64, window: (Epoch, Epoch), mut list: Vec<StationIntensity>) -> IntensityMapView {
+    list.sort_by(|a, b| a.station.cmp(&b.station));
+    IntensityMapView {
+        id,
+        t0: window.0,
+        t1: window.1,
+        total: list.len(),
+        measured: list
+            .iter()
+            .filter(|s| s.status == IntensityStatus::Ok)
+            .count(),
+        cached: false,
+        stations: list,
+    }
+}
+
+/// Keeps `view` as the newest result of `key`.
+fn remember(cache: &Cache, key: IntensityKey, view: &IntensityMapView) {
+    let mut cache = lock(cache);
+    cache.retain(|(k, _)| *k != key);
+    cache.push_front((key, view.clone()));
+    cache.truncate(CACHE_LEN);
 }
 
 /// One request on its worker thread.
@@ -734,26 +812,9 @@ impl Job {
             let _ = to.reply.send(Err(SUPERSEDED.into()));
             return;
         }
-        let mut list: Vec<StationIntensity> = readings.into_iter().flatten().collect();
-        list.sort_by(|a, b| a.station.cmp(&b.station));
-        let view = IntensityMapView {
-            id: self.id,
-            t0: self.window.0,
-            t1: self.window.1,
-            total: list.len(),
-            measured: list
-                .iter()
-                .filter(|s| s.status == IntensityStatus::Ok)
-                .count(),
-            cached: false,
-            stations: list,
-        };
-        {
-            let mut cache = lock(&self.cache);
-            cache.retain(|(k, _)| *k != self.key);
-            cache.push_front((self.key, view.clone()));
-            cache.truncate(CACHE_LEN);
-        }
+        let list: Vec<StationIntensity> = readings.into_iter().flatten().collect();
+        let view = assemble(self.id, self.window, list);
+        remember(&self.cache, self.key, &view);
         let answer = if self.current() {
             Ok(view)
         } else {
@@ -1024,6 +1085,47 @@ mod tests {
         runner.request(key(2), (T0, T0 + 60.0), || inputs(3), to);
         assert!(!answer.recv_timeout(WAIT).unwrap().unwrap().cached);
         assert_eq!(calls.load(Ordering::SeqCst), 6);
+        runner.shutdown();
+    }
+
+    /// `cached` finds a window's view whatever its inputs (what the 震度
+    /// mode showed), supersedes nothing, and a detached reading is cached
+    /// as a request's is.
+    #[test]
+    fn a_window_s_view_is_found_and_a_detached_reading_cached() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runner = IntensityRunner::with_reader(counting(Arc::clone(&calls)));
+        assert!(runner.cached(key(1)).is_none());
+        let (to, _, answer) = reply();
+        runner.request(key(1), (T0, T0 + 60.0), || inputs(2), to);
+        let shown = answer.recv_timeout(WAIT).unwrap().unwrap();
+        let exact = runner.cached(key(1)).expect("the same key");
+        let newer_data = runner
+            .cached(key(9))
+            .expect("the same window, other inputs");
+        assert_eq!(
+            (exact.stations.clone(), exact.cached),
+            (shown.stations.clone(), true)
+        );
+        assert_eq!(newer_data.stations, shown.stations);
+        let other_window = IntensityKey {
+            t1: (T0 + 30.0).to_bits(),
+            ..key(1)
+        };
+        assert!(runner.cached(other_window).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let (list, stations) = inputs(3);
+        let view = runner
+            .detached()
+            .run(other_window, (T0, T0 + 30.0), &list, &stations);
+        assert_eq!((view.id, view.total, view.measured), (0, 3, 3));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        let (to, _, answer) = reply();
+        runner.request(other_window, (T0, T0 + 30.0), || inputs(3), to);
+        let again = answer.recv_timeout(WAIT).unwrap().unwrap();
+        assert!(again.cached, "the detached reading was cached");
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         runner.shutdown();
     }
 

@@ -32,6 +32,11 @@ use crate::basemap::{Basemap, Ring, is_seam, lonlat_to_world, world_to_lonlat};
 use crate::beachball::{BeachballColors, draw_beachball};
 use crate::text::{Align, Fonts, Style};
 
+mod intensity_report;
+pub use intensity_report::{
+    IntensityEventInput, IntensityReportInput, IntensityStationInput, render_intensity_report,
+};
+
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 

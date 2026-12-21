@@ -185,17 +185,28 @@ impl Shell {
         theme: &str,
         tz_offset_secs: i32,
     ) -> Result<Vec<u8>, String> {
-        let parsed_theme = match theme {
-            "light" => qn_engine::ReportTheme::Light,
-            _ => qn_engine::ReportTheme::Dark,
-        };
-        let ver = env!("CARGO_PKG_VERSION");
-        let display_ver = ver
-            .split_once('-')
-            .map(|(_, pre)| pre.to_string())
-            .unwrap_or_else(|| ver.to_string());
         self.engine
-            .render_report_png(parsed_theme, tz_offset_secs, display_ver)
+            .render_report_png(report_theme(theme), tz_offset_secs, report_version())
+    }
+
+    /// The intensity map's share image of `[t0, t1]` on `scale` (the
+    /// frontend's `IntensityScaleId`), as the location report's is made.
+    pub(crate) fn render_intensity_png(
+        &self,
+        theme: &str,
+        tz_offset_secs: i32,
+        scale: String,
+        t0: f64,
+        t1: f64,
+    ) -> Result<Vec<u8>, String> {
+        self.engine.render_intensity_png(
+            report_theme(theme),
+            tz_offset_secs,
+            report_version(),
+            scale,
+            t0,
+            t1,
+        )
     }
 
     /// Station metadata comes from the shared station registry, which every
@@ -241,6 +252,23 @@ impl Shell {
         let plan = plan_history_fetch(&sources, requests)?;
         self.send(plan.command(t0, t1))
     }
+}
+
+/// A report image's theme: `light`, else dark.
+fn report_theme(theme: &str) -> qn_engine::ReportTheme {
+    match theme {
+        "light" => qn_engine::ReportTheme::Light,
+        _ => qn_engine::ReportTheme::Dark,
+    }
+}
+
+/// The version a report image prints: the pre-release part (`26w51b`) of
+/// the crate's version, else the whole of it.
+fn report_version() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    ver.split_once('-')
+        .map(|(_, pre)| pre.to_string())
+        .unwrap_or_else(|| ver.to_string())
 }
 
 #[cfg(test)]

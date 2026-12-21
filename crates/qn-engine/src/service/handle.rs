@@ -177,6 +177,38 @@ impl EngineHandle {
         )?
     }
 
+    /// Renders the intensity map's 1920×1080 PNG share image of `[t0, t1]`
+    /// on `scale` (a frontend `IntensityScaleId`: `cwa`, `cwa_old`, `jma`,
+    /// `lpgm`, `mmi`, `csis`), with the current event when it is located.
+    /// The view is the 震度 mode's of that window, else read as a map
+    /// request reads it. Fails on an unknown scale, a window the map
+    /// refuses ([`crate::intensity_map::INVALID_WINDOW`],
+    /// [`crate::intensity_map::WINDOW_TOO_LONG`]), or when no station was
+    /// read.
+    pub fn render_intensity_png(
+        &self,
+        theme: qn_report::Theme,
+        tz_offset_secs: i32,
+        version: String,
+        scale: String,
+        t0: Epoch,
+        t1: Epoch,
+    ) -> Result<Vec<u8>, String> {
+        self.ask_text(
+            |reply| Msg::RenderIntensityReport {
+                theme,
+                tz_offset_secs,
+                version,
+                scale,
+                t0,
+                t1,
+                reply,
+            },
+            INTENSITY_TIMEOUT,
+            "intensity map image timed out",
+        )?
+    }
+
     /// Posts a Discord test message to `target` (a saved webhook by index,
     /// or a URL) and waits for Discord's answer. The error is the text for
     /// the user, the URL masked. Only the live engine sends.
@@ -359,6 +391,21 @@ mod tests {
         assert_eq!(report.nslc, "TW.NACB..BHZ");
         let png = engine.render_report_png(qn_report::Theme::Dark, 0, "test".into());
         assert!(png.is_err_and(|err| err != "engine has stopped" && !err.contains("timed out")));
+        let intensity = |scale: &str| {
+            engine.render_intensity_png(
+                qn_report::Theme::Dark,
+                0,
+                "test".into(),
+                scale.into(),
+                1.7e9,
+                1.7e9 + 60.0,
+            )
+        };
+        assert_eq!(
+            intensity("cwa"),
+            Err(crate::service::intensity_report::NOTHING_MEASURED.to_string())
+        );
+        assert!(intensity("shindo").is_err_and(|err| err.contains("shindo")));
         let analysis = engine.analyze_channel(nslc.clone(), None, None, CalibrationMode::Auto);
         assert!(
             analysis
@@ -388,6 +435,19 @@ mod tests {
         assert_eq!(
             engine
                 .render_report_png(qn_report::Theme::Dark, 0, "test".into())
+                .err(),
+            stopped.clone().err()
+        );
+        assert_eq!(
+            engine
+                .render_intensity_png(
+                    qn_report::Theme::Dark,
+                    0,
+                    "test".into(),
+                    "cwa".into(),
+                    1.7e9,
+                    1.7e9 + 60.0
+                )
                 .err(),
             stopped.clone().err()
         );

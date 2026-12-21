@@ -60,6 +60,54 @@ pub(crate) async fn save_report_png(
     )
 }
 
+/// The intensity map's share image of `[t0, t1]` on `scale` (the
+/// frontend's `IntensityScaleId`), base64 PNG.
+#[tauri::command]
+pub(crate) async fn render_intensity_png(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    theme: String,
+    tz_offset_secs: i32,
+    scale: String,
+    t0: f64,
+    t1: f64,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let shell = hub.shell_for(window.label())?;
+    let png = blocking(move || shell.render_intensity_png(&theme, tz_offset_secs, scale, t0, t1))
+        .await
+        .map_err(|err| format!("intensity image task failed: {err}"))??;
+    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+/// The intensity map's share image, saved where the user picks: the path
+/// written, or `None` when the dialog was cancelled.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn save_intensity_png(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    theme: String,
+    tz_offset_secs: i32,
+    scale: String,
+    t0: f64,
+    t1: f64,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let shell = hub.shell_for(window.label())?;
+    let png = blocking(move || shell.render_intensity_png(&theme, tz_offset_secs, scale, t0, t1))
+        .await
+        .map_err(|err| format!("intensity image task failed: {err}"))??;
+    save_png_dialog(
+        &app,
+        &png,
+        "Save Intensity Map Image",
+        default_name,
+        "quakeneko-intensity.png",
+    )
+}
+
 #[tauri::command]
 pub(crate) async fn save_png_bytes(
     app: tauri::AppHandle,

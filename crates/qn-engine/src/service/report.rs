@@ -490,31 +490,37 @@ struct ReportJob {
 impl ReportJob {
     /// Runs on a new thread. Should no thread start, it runs here as before.
     fn spawn(self) {
-        let (tx, rx) = bounded::<ReportJob>(1);
-        let started = std::thread::Builder::new()
-            .name("qn-report".into())
-            .spawn(move || {
-                if let Ok(job) = rx.recv() {
-                    job.run();
-                }
-            });
-        let job = match started {
-            Ok(_) => match tx.send(self) {
-                Ok(()) => return,
-                Err(err) => err.into_inner(),
-            },
-            Err(err) => {
-                log::warn!("report: no thread for the image ({err}); rendering on the engine");
-                self
-            }
-        };
-        job.run();
+        run_off_engine("qn-report", move || self.run());
     }
 
     fn run(self) {
         let png = render_report_png(&self.input, self.theme, self.data_dir.as_deref());
         let _ = self.reply.send(png);
     }
+}
+
+/// Runs `job` on a new thread named `name`, handed over once the thread
+/// runs, so it is never lost: should no thread start, it runs here.
+pub(super) fn run_off_engine<J: FnOnce() + Send + 'static>(name: &str, job: J) {
+    let (tx, rx) = bounded::<J>(1);
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            if let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+    let job = match started {
+        Ok(_) => match tx.send(job) {
+            Ok(()) => return,
+            Err(err) => err.into_inner(),
+        },
+        Err(err) => {
+            log::warn!("{name}: no thread for the image ({err}); rendering on the engine");
+            job
+        }
+    };
+    job();
 }
 
 /// The PNG of `input`, with the report fonts found from `data_dir`.
@@ -558,7 +564,7 @@ fn classify_report_source(
     ("手動撿拾".into(), extra)
 }
 
-fn format_tz_label(tz_offset_secs: i32) -> String {
+pub(super) fn format_tz_label(tz_offset_secs: i32) -> String {
     if tz_offset_secs == 0 {
         return "UTC".into();
     }
@@ -589,7 +595,7 @@ fn epoch_to_offset_dt_cs(
     Some((utc.with_timezone(&offset), cs))
 }
 
-fn format_epoch_tz(epoch_s: f64, tz_offset_secs: i32) -> String {
+pub(super) fn format_epoch_tz(epoch_s: f64, tz_offset_secs: i32) -> String {
     use chrono::{Datelike, Timelike};
     match epoch_to_offset_dt_cs(epoch_s, tz_offset_secs) {
         Some((dt, cs)) => format!(

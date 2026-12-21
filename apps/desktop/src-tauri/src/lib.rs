@@ -411,6 +411,8 @@ pub fn run() {
             commands::files::open_saved_events_dir,
             commands::files::render_report_png,
             commands::files::save_report_png,
+            commands::files::render_intensity_png,
+            commands::files::save_intensity_png,
             commands::files::save_png_bytes,
             commands::logs::log_dir,
             commands::logs::open_log_dir,

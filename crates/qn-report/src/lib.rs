@@ -18,15 +18,23 @@
 //! - for an automatic event's report, its state ([`ReportStamp`]): the
 //!   last report's badge filled in the accent, a withdrawn one greyed under
 //!   a veil with a rotated `已撤銷` stamp.
+//!
+//! [`render_intensity_report`] draws the intensity map's share image (the
+//! map tab's 震度 mode) in the same visual language: each station's class on
+//! one scale ([`intensity`]) over the basemap, the maximum, the stations per
+//! class and the stations by intensity.
 
 pub mod basemap;
 pub mod beachball;
+pub mod intensity;
 pub mod render;
 pub mod text;
 
 pub use basemap::Basemap;
+pub use intensity::{IntensityScale, ScaleReadingInput};
 pub use render::{
-    ArrivalRowInput, CmtInput, FocalPlaneInput, HEIGHT, LocationReportInput, MagnitudeInput,
-    ReportStamp, StationPinInput, Theme, WIDTH, WaveformStripInput, render_location_report,
+    ArrivalRowInput, CmtInput, FocalPlaneInput, HEIGHT, IntensityEventInput, IntensityReportInput,
+    IntensityStationInput, LocationReportInput, MagnitudeInput, ReportStamp, StationPinInput,
+    Theme, WIDTH, WaveformStripInput, render_intensity_report, render_location_report,
 };
 pub use text::{Align, Fonts, Style, Weight};
