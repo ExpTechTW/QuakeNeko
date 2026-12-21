@@ -247,7 +247,7 @@ export function pickSummary(picks: { nslc: string }[], t: Translate): string {
 export function originSummary(
   origin: Pick<
     NonNullable<EventView["origin"]>,
-    "lat" | "lon" | "depth_km" | "depth_fixed" | "quality"
+    "lat" | "lon" | "depth_km" | "depth_fixed" | "depth_source" | "quality"
   > | null,
   t: Translate
 ): string {
@@ -257,7 +257,13 @@ export function originSummary(
   const line = fill(t("inspector.result_origin"), {
     lat: fixed(origin.lat, 2),
     lon: fixed(origin.lon, 2),
-    depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
+    depth: depthText(
+      origin.depth_km,
+      origin.depth_fixed,
+      origin.depth_source,
+      1,
+      t
+    ),
   })
   return origin.quality === "" ? line : `${line} · ${origin.quality}`
 }

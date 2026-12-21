@@ -977,19 +977,36 @@ fn autopick_waits_for_stations_while_discovery_runs() {
     eng.shutdown();
 }
 
+/// East of Hokkaido, the centre of a default-depth grid cell (43.5–44° N,
+/// 147.5–148° E): an epicentre found near it stays in the cell.
+const EAST_OF_HOKKAIDO: (f64, f64) = (43.75, 147.75);
+
+/// The default-depth grid's depth at [`EAST_OF_HOKKAIDO`] (48.6 km), where
+/// the desk holds a depth its stations cannot resolve.
+fn default_depth_east_of_hokkaido() -> f64 {
+    let (lat, lon) = EAST_OF_HOKKAIDO;
+    qn_pipeline::default_depth::DefaultDepthGrid::load_default()
+        .expect("the bundled grid")
+        .lookup(lat, lon)
+        .expect("a gridded cell")
+        .depth_km
+}
+
 /// A network outside the Taiwan models (stations 170–800 km west of a
 /// source east of Hokkaido, all on one side, their times in AK135): the
 /// chosen Taiwan model is no candidate there; JMA2001, Japan's model whose
 /// box holds the stations, and AK135 are, and AK135, in which the times
 /// were made, fits them more than 10 % better: the desk keeps it and says
 /// so, with both misfits. The nearest station is too far to resolve the
-/// 40 km depth: it is held at 33 km
-/// (`qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM`) and marked fixed.
+/// depth: it is held at the default-depth grid's depth there (the source's
+/// depth), marked fixed, its source `seismicity_prior`.
 #[test]
 fn locate_outside_taiwan_uses_ak135() {
     let timing = qn_velocity::BundledModel::with_role(qn_velocity::Role::DeskGlobal);
-    let (lat0, lon0, time0) = (44.0, 147.6, 1_000.0);
-    let (located, n) = locate_east_of_hokkaido(timing, 40.0);
+    let ((lat0, lon0), time0) = (EAST_OF_HOKKAIDO, 1_000.0);
+    let depth0 = default_depth_east_of_hokkaido();
+    assert_eq!(depth0, 48.6);
+    let (located, n) = locate_east_of_hokkaido(timing, depth0);
     let why = format!("{:?}", located.message);
     let origin = located.origin.clone().expect(&why);
     assert_eq!(origin.velocity_model, "AK135");
@@ -1017,21 +1034,23 @@ fn locate_outside_taiwan_uses_ak135() {
     assert!(off < 2.0, "{off} km: {origin:?}");
     assert!(origin.depth_fixed, "{origin:?}");
     assert_eq!(
-        origin.depth_km,
-        Some(qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM)
+        origin.depth_source,
+        qn_core::DepthSource::SeismicityPrior,
+        "{origin:?}"
     );
+    assert_eq!(origin.depth_km, Some(depth0));
     assert!((origin.time.unwrap() - time0).abs() < 0.5, "{origin:?}");
     // Every pick is used, the farthest 800 km away.
     assert_eq!(origin.arrivals.iter().filter(|a| a.used).count(), n);
 }
 
 /// Places P picks on eight stations 170–800 km west of a source at
-/// 44.0 N 147.6 E (S on every third), timed in `timing` for a source at
-/// `depth0` km and t0 = 1000 s, then locates them on the Taiwan H14 1-D
+/// [`EAST_OF_HOKKAIDO`] (S on every third), timed in `timing` for a source
+/// at `depth0` km and t0 = 1000 s, then locates them on the Taiwan H14 1-D
 /// model with station terms. Returns the settled view and the pick count.
 fn locate_east_of_hokkaido(timing: qn_velocity::BundledModel, depth0: f64) -> (EventView, usize) {
     let table = qn_engine::assets::global_travel_times(timing).expect("a travel-time table");
-    let (lat0, lon0, time0) = (44.0, 147.6, 1_000.0);
+    let ((lat0, lon0), time0) = (EAST_OF_HOKKAIDO, 1_000.0);
     let mut text = String::new();
     let mut channels = Vec::new();
     let mut picks = Vec::new();
@@ -1112,16 +1131,17 @@ fn locate_east_of_hokkaido(timing: qn_velocity::BundledModel, depth0: f64) -> (E
     (located, n)
 }
 
-/// The same network with times made in JMA2001 for a source at 33 km:
-/// the chosen Taiwan model is no candidate, Japan's JMA2001 fits the picks
-/// and AK135 does not fit them 10 % better, so the desk keeps JMA2001 and
-/// says it used another region's model because the chosen one does not
-/// cover the stations.
+/// The same network with times made in JMA2001 for a source at the
+/// default-depth grid's depth there: the chosen Taiwan model is no
+/// candidate, Japan's JMA2001 fits the picks and AK135 does not fit them
+/// 10 % better, so the desk keeps JMA2001 and says it used another region's
+/// model because the chosen one does not cover the stations.
 #[test]
 fn locate_outside_taiwan_uses_another_regions_model() {
     let timing = qn_velocity::BundledModel::get("jma2001").expect("JMA2001");
-    let (lat0, lon0, time0) = (44.0, 147.6, 1_000.0);
-    let (located, n) = locate_east_of_hokkaido(timing, 33.0);
+    let ((lat0, lon0), time0) = (EAST_OF_HOKKAIDO, 1_000.0);
+    let depth0 = default_depth_east_of_hokkaido();
+    let (located, n) = locate_east_of_hokkaido(timing, depth0);
     let why = format!("{:?}", located.message);
     let origin = located.origin.clone().expect(&why);
     assert_eq!(origin.velocity_model, "JMA2001");
@@ -1138,10 +1158,8 @@ fn locate_outside_taiwan_uses_another_regions_model() {
     let (lat, lon) = (origin.lat.unwrap(), origin.lon.unwrap());
     let off = qn_core::geo::distance_km(lat, lon, lat0, lon0);
     assert!(off < 2.0, "{off} km: {origin:?}");
-    assert_eq!(
-        origin.depth_km,
-        Some(qn_pipeline::locate::REGIONAL_FIXED_DEPTH_KM)
-    );
+    assert_eq!(origin.depth_km, Some(depth0));
+    assert_eq!(origin.depth_source, qn_core::DepthSource::SeismicityPrior);
     assert!((origin.time.unwrap() - time0).abs() < 0.5, "{origin:?}");
     assert_eq!(origin.arrivals.iter().filter(|a| a.used).count(), n);
 }

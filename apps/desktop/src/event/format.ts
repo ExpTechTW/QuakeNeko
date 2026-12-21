@@ -1,3 +1,4 @@
+import type { DepthSource } from "@/engine/client.ts"
 import { fill } from "@/i18n/fill.ts"
 
 // `stationKey` lives in `engine/nslc.ts`; re-exported for existing importers.
@@ -55,32 +56,106 @@ export function depthKm(
 }
 
 /**
- * `text` (a {@link depthKm}) marked as held fixed — `33 km（固定）`
- * (`eventpanel.depth_fixed`) — when `depthFixed`; unchanged otherwise or
- * when it is the em dash.
+ * A depth's mark ({@link markDepth}), its short form and its tooltip
+ * ({@link depthHint}).
  */
-export function markHeldDepth(
+export interface DepthMark {
+  /** `{depth}（區域歷史深度）` and the like. */
+  key: string
+  /** `區域歷史深度` and the like, where the depth is shown beside it. */
+  short: string
+  /** Why the depth is what it is. */
+  hint: string
+}
+
+/**
+ * The messages that say where a depth came from: for a held one
+ * (`depthFixed`) `eventpanel.depth_prior` (the median depth of past
+ * earthquakes there), `eventpanel.depth_user` (fixed by hand) or
+ * `eventpanel.depth_fixed` (the conventional 33 km, or held for a reason
+ * not recorded); `eventpanel.depth_phases` for one from depth phases; null
+ * for a solved depth.
+ */
+export function depthMark(
+  depthFixed: boolean,
+  source: DepthSource | undefined
+): DepthMark | null {
+  if (depthFixed) {
+    switch (source) {
+      case "seismicity_prior":
+        return {
+          key: "eventpanel.depth_prior",
+          short: "eventpanel.depth_prior_short",
+          hint: "eventpanel.depth_prior_hint",
+        }
+      case "user":
+        return {
+          key: "eventpanel.depth_user",
+          short: "eventpanel.depth_user_short",
+          hint: "eventpanel.depth_user_hint",
+        }
+      default:
+        return {
+          key: "eventpanel.depth_fixed",
+          short: "eventpanel.depth_fixed_short",
+          hint: "eventpanel.depth_fixed_hint",
+        }
+    }
+  }
+  return source === "depth_phases"
+    ? {
+        key: "eventpanel.depth_phases",
+        short: "eventpanel.depth_phases_short",
+        hint: "eventpanel.depth_phases_hint",
+      }
+    : null
+}
+
+/**
+ * `text` (a {@link depthKm}) marked with where the depth came from —
+ * `33 km（固定）`, `48.6 km（區域歷史深度）`, `20 km（手動固定）`,
+ * `35.0 km（深度相位）` ({@link depthMark}); unchanged for a solved depth
+ * or the em dash.
+ */
+export function markDepth(
   text: string,
   depthFixed: boolean,
+  source: DepthSource | undefined,
   t: (key: string) => string
 ): string {
-  return depthFixed && text !== DASH
-    ? fill(t("eventpanel.depth_fixed"), { depth: text })
+  const mark = depthMark(depthFixed, source)
+  return mark !== null && text !== DASH
+    ? fill(t(mark.key), { depth: text })
     : text
 }
 
 /**
- * The one way a hypocentre depth is written: `14.6 km`, `33 km（固定）`
- * for a depth the locator held fixed, or an em dash. A held depth has no
- * depth error: see {@link depthErrorKm}.
+ * The tooltip that explains a marked depth ({@link depthMark}), or
+ * undefined for a solved one.
+ */
+export function depthHint(
+  depthFixed: boolean,
+  source: DepthSource | undefined,
+  t: (key: string) => string
+): string | undefined {
+  const mark = depthMark(depthFixed, source)
+  return mark === null ? undefined : t(mark.hint)
+}
+
+/**
+ * The one way a hypocentre depth is written: `14.6 km`; a held one as held
+ * with where it came from (`33 km（固定）`, `48.6 km（區域歷史深度）`), one
+ * from depth phases marked so ({@link markDepth}); or an em dash. A held
+ * depth has no depth error: see {@link depthErrorKm}.
  */
 export function depthText(
   km: number | null,
   depthFixed: boolean,
+  source: DepthSource | undefined,
   digits: number,
   t: (key: string) => string
 ): string {
-  return markHeldDepth(depthKm(km, depthFixed, digits), depthFixed, t)
+  return markDepth(depthKm(km, depthFixed, digits), depthFixed, source, t)
 }
 
 /**

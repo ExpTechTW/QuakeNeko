@@ -20,9 +20,9 @@ pub mod trace;
 pub mod traveltime;
 
 pub use event::{
-    Arrival, CmtSolution, CmtWaveformFit, Detection, Event, FocalPlane, HeadlineFlags, Hypocenter,
-    MOMENT_HEADLINE_MIN_STATIONS, MWP_HEADLINE_FROM, MWPD_HEADLINE_FROM, MagType, Magnitude,
-    Origin, PlaneWave, SURFACE_WAVE_MAX_DEPTH_KM, SilentStation, StationMagnitude,
+    Arrival, CmtSolution, CmtWaveformFit, DepthSource, Detection, Event, FocalPlane, HeadlineFlags,
+    Hypocenter, MOMENT_HEADLINE_MIN_STATIONS, MWP_HEADLINE_FROM, MWPD_HEADLINE_FROM, MagType,
+    Magnitude, Origin, PlaneWave, SURFACE_WAVE_MAX_DEPTH_KM, SilentStation, StationMagnitude,
     TELESEISMIC_BROADBAND_FROM, headline_magnitude, teleseismic_preference,
 };
 pub use nslc::{Nslc, StationId};

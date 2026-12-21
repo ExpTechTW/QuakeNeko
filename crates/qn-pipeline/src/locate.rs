@@ -23,7 +23,8 @@ use std::collections::BTreeMap;
 
 use qn_core::traveltime::{Source, TravelTimeModel};
 use qn_core::{
-    Epoch, Event, Hypocenter, Onset, Origin, Phase, Pick, PickSource, Polarity, StationId,
+    DepthSource, Epoch, Event, Hypocenter, Onset, Origin, Phase, Pick, PickSource, Polarity,
+    StationId,
 };
 use qn_locate::{LocateConfig, Observation, TheoreticalArrival, observations_from_picks};
 use qn_picker::PhaseNet;
@@ -31,6 +32,7 @@ use qn_velocity::LayeredModel;
 use serde::{Deserialize, Serialize};
 
 use crate::autopick::StationCurves;
+use crate::default_depth::DefaultDepthGrid;
 use crate::error::{PipelineError, Result};
 use crate::magnitude::{MagnitudeTravelTimes, REGIONAL_TT_MAX_KM};
 use crate::models::{ModelChoice, ModelRegistry, Validity};
@@ -219,7 +221,10 @@ pub fn regional_start(model: &dyn TravelTimeModel, obs: &[Observation]) -> Optio
 
 /// A regional location whose nearest used station is farther than this
 /// from its epicentre, km, cannot resolve its depth: [`locate_regional`]
-/// then holds the depth at [`REGIONAL_FIXED_DEPTH_KM`].
+/// then holds the depth at the median depth of past earthquakes there
+/// ([`crate::default_depth`], [`DepthSource::SeismicityPrior`]), or at
+/// [`REGIONAL_FIXED_DEPTH_KM`] where past seismicity gives none
+/// ([`DepthSource::Conventional`]).
 ///
 /// A focal depth is constrained by stations at epicentral distances
 /// comparable to it, where the travel time still changes with depth faster
@@ -232,15 +237,24 @@ pub fn regional_start(model: &dyn TravelTimeModel, obs: &[Observation]) -> Optio
 /// ERZ of 31–36 km.
 pub const REGIONAL_DEPTH_CONTROL_KM: f64 = 100.0;
 
-/// The depth a regional location is held at when its stations cannot
-/// resolve it ([`REGIONAL_DEPTH_CONTROL_KM`]), km: 33 km, the conventional
-/// default depth that catalogues (USGS, ISC) give unconstrained events,
-/// near the base of an average continental crust. It says the depth is
-/// unknown (the origin is marked `depth_fixed`) instead of reporting a
-/// surface focus the data do not support; it does not by itself correct
-/// the epicentre, which with one-sided stations has its own trade-off
-/// against the origin time.
+/// The conventional default depth, km: 33 km, what catalogues (USGS, ISC)
+/// give unconstrained events, near the base of an average continental
+/// crust. A regional location whose stations cannot resolve its depth
+/// ([`REGIONAL_DEPTH_CONTROL_KM`]) is first held here to find its
+/// epicentre, then at the default-depth grid's depth for that epicentre
+/// ([`crate::default_depth`]); it stays here only where the grid has
+/// nothing ([`DepthSource::Conventional`]). Either way the origin is marked
+/// `depth_fixed`: the depth is not reported as solved, and a surface focus
+/// the data do not support is not reported either. Holding the depth does
+/// not by itself correct the epicentre, which with one-sided stations has
+/// its own trade-off against the origin time.
 pub const REGIONAL_FIXED_DEPTH_KM: f64 = 33.0;
+
+/// How many times [`locate_regional`] relocates at the default-depth grid's
+/// depth: once at the depth of the cell the conventional-depth epicentre
+/// is in, and once more if the new epicentre is in a cell with another
+/// depth.
+pub const DEFAULT_DEPTH_PASSES: usize = 2;
 
 /// Locates `event` in a model for regional and distant earthquakes (a
 /// global table, or another region's model, [`locate_desk`]):
@@ -252,10 +266,17 @@ pub const REGIONAL_FIXED_DEPTH_KM: f64 = 33.0;
 ///
 /// When that solution's nearest used station (non-zero final weight) is
 /// more than [`REGIONAL_DEPTH_CONTROL_KM`] from its epicentre, the depth is
-/// not resolvable: the event is located again from the same starts with the
-/// depth held at [`REGIONAL_FIXED_DEPTH_KM`] (`Origin::depth_fixed` set),
-/// and that solution is returned — unless it fails, then the free one is.
-/// A depth `cfg` already fixes is kept as it is.
+/// not resolvable, and is held (`Origin::depth_fixed` set): the event is
+/// located again from the same starts at [`REGIONAL_FIXED_DEPTH_KM`]; the
+/// bundled default-depth grid ([`DefaultDepthGrid::load_default`]) is
+/// looked up at that epicentre, and where it has a depth the event is
+/// located at that depth instead ([`DepthSource::SeismicityPrior`]), again
+/// if the new epicentre's cell has another depth, up to
+/// [`DEFAULT_DEPTH_PASSES`] times (a pass that fails, or an epicentre the
+/// grid has nothing for, keeps the solution before it); where the grid has
+/// nothing, the 33 km solution stands ([`DepthSource::Conventional`]). If
+/// the 33 km location fails, the free solution is returned. A depth `cfg`
+/// already fixes is kept as it is ([`DepthSource::User`]).
 pub fn locate_regional(
     event: &Event,
     stations: &StationIndex,
@@ -284,11 +305,66 @@ fn locate_regional_obs(
     if cfg.fixed_depth.is_some() || free.dmin_km <= REGIONAL_DEPTH_CONTROL_KM {
         return Ok(free);
     }
-    let held = LocateConfig {
-        fixed_depth: Some(REGIONAL_FIXED_DEPTH_KM),
-        ..cfg
+    let defaults = DefaultDepthGrid::load_default()
+        .inspect_err(|e| log::warn!("no default-depth grid: {e}"))
+        .ok();
+    Ok(locate_held(model, obs, &cfg, start, grid, defaults).unwrap_or(free))
+}
+
+/// [`locate_regional`]'s location with an unresolvable depth: held at
+/// [`REGIONAL_FIXED_DEPTH_KM`], then at `defaults`' depth for the epicentre
+/// (up to [`DEFAULT_DEPTH_PASSES`] times); errors when the first fails.
+fn locate_held(
+    model: &dyn TravelTimeModel,
+    obs: &[Observation],
+    cfg: &LocateConfig,
+    start: Option<Hypocenter>,
+    grid: Option<Hypocenter>,
+    defaults: Option<&DefaultDepthGrid>,
+) -> Result<Origin> {
+    let held_at = |depth_km: f64, source: DepthSource| {
+        let held = LocateConfig {
+            fixed_depth: Some(depth_km),
+            ..cfg.clone()
+        };
+        locate_from_starts(model, obs, &held, start, grid).map(|o| Origin {
+            depth_source: source,
+            ..o
+        })
     };
-    Ok(locate_from_starts(model, obs, &held, start, grid).unwrap_or(free))
+    let origin = held_at(REGIONAL_FIXED_DEPTH_KM, DepthSource::Conventional)?;
+    Ok(match defaults {
+        Some(defaults) => follow_default_depth(origin, defaults, |depth_km| {
+            held_at(depth_km, DepthSource::SeismicityPrior)
+        }),
+        None => origin,
+    })
+}
+
+/// `origin` (held at the conventional depth) relocated by `relocate` at
+/// `defaults`' depth for its epicentre, then for the new epicentre if that
+/// depth differs, up to [`DEFAULT_DEPTH_PASSES`] times; a failed pass or an
+/// epicentre the grid has nothing for keeps the origin before it.
+fn follow_default_depth(
+    mut origin: Origin,
+    defaults: &DefaultDepthGrid,
+    mut relocate: impl FnMut(f64) -> Result<Origin>,
+) -> Origin {
+    let mut held = None;
+    for _ in 0..DEFAULT_DEPTH_PASSES {
+        let Some(d) = defaults.lookup(origin.hypo.lat, origin.hypo.lon) else {
+            break;
+        };
+        if held == Some(d.depth_km) {
+            break;
+        }
+        match relocate(d.depth_km) {
+            Ok(o) => origin = o,
+            Err(_) => break,
+        }
+        held = Some(d.depth_km);
+    }
+    origin
 }
 
 /// Arrivals at least this far from the epicentre, km, make a review-desk
@@ -628,7 +704,8 @@ pub fn locate_desk(
 /// [`locate_desk`] for an earthquake beyond its stations (the automatic
 /// association's out-of-network candidates): the chosen model too is
 /// located with [`locate_regional`] (the regional window, an unresolvable
-/// depth held at [`REGIONAL_FIXED_DEPTH_KM`]), as the other regions'
+/// depth held at the default-depth grid's depth or
+/// [`REGIONAL_FIXED_DEPTH_KM`]), as the other regions'
 /// models and the global table are, so that no solution's free depth
 /// trades off against a one-sided network's origin time. With `search`
 /// each model also starts from its grid search ([`regional_start`]);
@@ -1415,20 +1492,38 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
     }
 
-    /// A source east of Hokkaido at `depth_km` and 24 stations
-    /// `near_km`–`far_km` west and south-west of it, on land only (as JMA's
-    /// network sees the 2026-12-18 M 7.1), with their IASP91 P (and, on
-    /// every fourth, S) times plus `noise(i)` s.
+    /// East of Hokkaido, the centre of a default-depth grid cell (43.5–44° N,
+    /// 147.5–148° E; 48.6 km): a one-sided network's epicentre stays in it.
+    const EAST_OF_HOKKAIDO: (f64, f64) = (43.75, 147.75);
+
+    /// The open central Pacific, where the default-depth grid has nothing.
+    const OPEN_PACIFIC: (f64, f64) = (10.0, -150.0);
+
+    /// A source east of Hokkaido ([`EAST_OF_HOKKAIDO`]) at `depth_km` and 24
+    /// stations `near_km`–`far_km` west and south-west of it, on land only
+    /// (as JMA's network sees the 2026-12-18 M 7.1), with their IASP91 P
+    /// (and, on every fourth, S) times plus `noise(i)` s.
     fn regional_net(
         model: &dyn TravelTimeModel,
+        depth_km: f64,
+        range_km: (f64, f64),
+        noise: impl Fn(usize) -> f64,
+    ) -> (Hypocenter, StationIndex, Event) {
+        regional_net_at(model, EAST_OF_HOKKAIDO, depth_km, range_km, noise)
+    }
+
+    /// [`regional_net`] with the source at `(lat, lon)`.
+    fn regional_net_at(
+        model: &dyn TravelTimeModel,
+        (lat, lon): (f64, f64),
         depth_km: f64,
         (near_km, far_km): (f64, f64),
         noise: impl Fn(usize) -> f64,
     ) -> (Hypocenter, StationIndex, Event) {
         let truth = Hypocenter {
             time: 1000.0,
-            lat: 44.0,
-            lon: 147.6,
+            lat,
+            lon,
             depth_km,
         };
         let mut stations = Vec::new();
@@ -1494,13 +1589,20 @@ mod tests {
         assert_eq!(regional_start(&table, &[]), None);
     }
 
+    /// The bundled default depth at `(lat, lon)`.
+    fn default_depth_at((lat, lon): (f64, f64)) -> Option<f64> {
+        let grid = DefaultDepthGrid::load_default().unwrap();
+        grid.lookup(lat, lon).map(|d| d.depth_km)
+    }
+
     #[test]
     fn locate_regional_finds_a_one_sided_source_from_any_start() {
         let table = iasp91();
         let cfg = LocateConfig::default();
         // Exact times from a source at the depth a network this far away is
-        // held at: the source itself, whatever the start.
-        let held = REGIONAL_FIXED_DEPTH_KM;
+        // held at (the default depth there): the source itself, whatever the
+        // start.
+        let held = default_depth_at(EAST_OF_HOKKAIDO).unwrap();
         let (truth, idx, event) = regional_net(&table, held, (170.0, 800.0), |_| 0.0);
         let among = Hypocenter {
             lat: 42.0,
@@ -1518,6 +1620,7 @@ mod tests {
             let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
             assert!(off_km(&o.hypo, &truth) < 1.0, "{start:?}: {:?}", o.hypo);
             assert!(o.depth_fixed, "{:?}", o.hypo);
+            assert_eq!(o.depth_source, DepthSource::SeismicityPrior);
             assert_eq!(o.hypo.depth_km, truth.depth_km);
             assert!((o.hypo.time - truth.time).abs() < 0.3, "{:?}", o.hypo);
             assert_eq!(o.velocity_model, "IASP91");
@@ -1537,22 +1640,27 @@ mod tests {
     }
 
     #[test]
-    fn locate_regional_holds_an_unresolvable_depth() {
+    fn locate_regional_holds_an_unresolvable_depth_at_the_default_depth() {
         let table = iasp91();
         let cfg = LocateConfig::default();
-        // Every station 150–700 km away on one side of a 40 km source: the
-        // depth is held at 33 km, and the epicentre stays near the source.
+        // Every station 150–700 km away on one side of a 40 km source under
+        // a gridded cell: the depth is held at the cell's median depth
+        // (48.6 km), and the epicentre stays near the source.
         let (truth, idx, event) = regional_net(&table, 40.0, (150.0, 700.0), |_| 0.0);
+        let prior = default_depth_at(EAST_OF_HOKKAIDO).unwrap();
+        assert_eq!(prior, 48.6);
         let free_cfg = LocateConfig {
             regional_window: true,
             ..cfg.clone()
         };
         let free = locate_with_model(&event, &idx, &table, &free_cfg, Some(truth)).unwrap();
         assert!(free.dmin_km > REGIONAL_DEPTH_CONTROL_KM, "{free:?}");
+        assert_eq!(free.depth_source, DepthSource::Free);
         for start in [None, Some(truth)] {
             let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
             assert!(o.depth_fixed, "{:?}", o.hypo);
-            assert_eq!(o.hypo.depth_km, REGIONAL_FIXED_DEPTH_KM);
+            assert_eq!(o.depth_source, DepthSource::SeismicityPrior);
+            assert_eq!(o.hypo.depth_km, prior);
             assert!(off_km(&o.hypo, &truth) < 3.0, "{start:?}: {:?}", o.hypo);
             assert!(o.dmin_km > REGIONAL_DEPTH_CONTROL_KM, "{o:?}");
             assert_eq!(o.velocity_model, "IASP91");
@@ -1564,7 +1672,132 @@ mod tests {
         };
         let o = locate_regional(&event, &idx, &table, &mine, None).unwrap();
         assert!(o.depth_fixed);
+        assert_eq!(o.depth_source, DepthSource::User);
         assert_eq!(o.hypo.depth_km, 60.0);
+    }
+
+    #[test]
+    fn locate_regional_holds_33_km_where_the_grid_has_nothing() {
+        let table = iasp91();
+        let cfg = LocateConfig::default();
+        assert_eq!(default_depth_at(OPEN_PACIFIC), None);
+        // Exact times from a source at 33 km: found where it is.
+        let (truth, idx, event) = regional_net_at(
+            &table,
+            OPEN_PACIFIC,
+            REGIONAL_FIXED_DEPTH_KM,
+            (150.0, 700.0),
+            |_| 0.0,
+        );
+        for start in [None, Some(truth)] {
+            let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
+            assert!(o.depth_fixed, "{:?}", o.hypo);
+            assert_eq!(o.depth_source, DepthSource::Conventional);
+            assert_eq!(o.hypo.depth_km, REGIONAL_FIXED_DEPTH_KM);
+            assert!(off_km(&o.hypo, &truth) < 1.0, "{start:?}: {:?}", o.hypo);
+        }
+    }
+
+    /// The default-depth passes: the conventional epicentre's cell gives
+    /// the depth; a second pass follows the epicentre into a cell with
+    /// another depth, and no third; an epicentre that stays, leaves the
+    /// grid or fails to relocate ends the passes.
+    #[test]
+    fn default_depth_passes_follow_the_epicentre() {
+        use crate::default_depth::GridRow;
+        let row = |lat_center, depth_km| GridRow {
+            lat_center,
+            lon_center: 20.25,
+            depth_km,
+            n: 20,
+            iqr_km: 10.0,
+        };
+        // Cells one above the other: 50, 70 and 90 km deep.
+        let grid =
+            DefaultDepthGrid::from_rows([row(10.25, 50.0), row(10.75, 70.0), row(11.25, 90.0)])
+                .unwrap();
+        let at = |lat, depth_km, source| Origin {
+            hypo: Hypocenter {
+                lat,
+                lon: 20.25,
+                depth_km,
+                time: 0.0,
+            },
+            depth_fixed: true,
+            depth_source: source,
+            ..Default::default()
+        };
+        let first = at(10.25, REGIONAL_FIXED_DEPTH_KM, DepthSource::Conventional);
+        let run = |moves: &dyn Fn(f64) -> Option<f64>| {
+            let mut calls = Vec::new();
+            let o = follow_default_depth(first.clone(), &grid, |d| {
+                calls.push(d);
+                moves(d)
+                    .map(|lat| at(lat, d, DepthSource::SeismicityPrior))
+                    .ok_or_else(|| PipelineError::InvalidInput("no solution".into()))
+            });
+            (o, calls)
+        };
+        // Each depth moves the epicentre one cell north: two passes.
+        let (o, calls) = run(&|d| Some(if d == 50.0 { 10.75 } else { 11.25 }));
+        assert_eq!(calls, [50.0, 70.0]);
+        assert_eq!((o.hypo.lat, o.hypo.depth_km), (11.25, 70.0));
+        assert_eq!(o.depth_source, DepthSource::SeismicityPrior);
+        // The epicentre stays in its cell: one pass.
+        let (o, calls) = run(&|_| Some(10.3));
+        assert_eq!((calls, o.hypo.depth_km), (vec![50.0], 50.0));
+        // It leaves the grid: the first pass's solution stands.
+        let (o, calls) = run(&|_| Some(30.0));
+        assert_eq!((calls, o.hypo.depth_km), (vec![50.0], 50.0));
+        // The first pass fails: the conventional solution stands.
+        let (o, calls) = run(&|_| None);
+        assert_eq!((calls, o), (vec![50.0], first.clone()));
+        // An epicentre the grid has nothing for: no pass.
+        let outside = at(-30.0, REGIONAL_FIXED_DEPTH_KM, DepthSource::Conventional);
+        let o = follow_default_depth(outside.clone(), &grid, |_| unreachable!());
+        assert_eq!(o, outside);
+    }
+
+    /// [`locate_held`] on a synthetic grid: the source's cell gives the depth
+    /// and the source is found; no grid, or nothing near, keeps 33 km.
+    #[test]
+    fn locate_held_takes_the_depth_of_the_epicentres_cell() {
+        use crate::default_depth::GridRow;
+        let table = iasp91();
+        let cfg = LocateConfig {
+            regional_window: true,
+            ..LocateConfig::default()
+        };
+        let (truth, idx, event) = regional_net(&table, 60.0, (150.0, 700.0), |_| 0.0);
+        let obs = observations(&event.picks, &idx);
+        let held = |grid: Option<&DefaultDepthGrid>| {
+            locate_held(&table, &obs, &cfg, Some(truth), None, grid).unwrap()
+        };
+        let row = |depth_km| GridRow {
+            lat_center: EAST_OF_HOKKAIDO.0,
+            lon_center: EAST_OF_HOKKAIDO.1,
+            depth_km,
+            n: 20,
+            iqr_km: 10.0,
+        };
+        let conventional = held(None);
+        assert_eq!(conventional.hypo.depth_km, REGIONAL_FIXED_DEPTH_KM);
+        assert_eq!(conventional.depth_source, DepthSource::Conventional);
+        let grid = DefaultDepthGrid::from_rows([row(60.0)]).unwrap();
+        let o = held(Some(&grid));
+        assert_eq!(
+            (o.hypo.depth_km, o.depth_source),
+            (60.0, DepthSource::SeismicityPrior)
+        );
+        assert!(off_km(&o.hypo, &truth) < 0.5, "{:?}", o.hypo);
+        assert!(o.depth_fixed);
+        // Nothing in the grid near the source: 33 km.
+        let far = DefaultDepthGrid::from_rows([GridRow {
+            lat_center: 10.25,
+            ..row(60.0)
+        }])
+        .unwrap();
+        assert_eq!(held(Some(&far)), conventional);
     }
 
     #[test]
@@ -1577,6 +1810,7 @@ mod tests {
         for start in [None, Some(truth)] {
             let o = locate_regional(&event, &idx, &table, &cfg, start).unwrap();
             assert!(!o.depth_fixed, "{:?}", o.hypo);
+            assert_eq!(o.depth_source, DepthSource::Free);
             assert!(o.dmin_km <= REGIONAL_DEPTH_CONTROL_KM, "{o:?}");
             assert!(off_km(&o.hypo, &truth) < 1.0, "{:?}", o.hypo);
             assert!(

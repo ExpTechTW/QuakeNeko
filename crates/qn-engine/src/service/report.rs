@@ -272,6 +272,7 @@ impl Actor {
             lon,
             depth_km,
             depth_fixed: origin.depth_fixed,
+            depth_source: origin.depth_source,
             rms_s: origin.rms.unwrap_or(0.0),
             erh_km: origin.erh_km.filter(|v| v.is_finite()),
             // A held depth has no error (the locator reports 0).
@@ -1356,6 +1357,7 @@ mod tests {
             lon: Some(121.5),
             depth_km: Some(10.0),
             depth_fixed: false,
+            depth_source: qn_core::DepthSource::Free,
             magnitude: None,
             quality: Some("A".into()),
             n_picks: 4,

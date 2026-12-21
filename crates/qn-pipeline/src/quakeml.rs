@@ -19,8 +19,39 @@
 
 use std::fmt::Write as _;
 
-use qn_core::{CmtSolution, Epoch, Event, MagType, Nslc, Onset, PickSource, Polarity, geo, time};
+use qn_core::{
+    CmtSolution, DepthSource, Epoch, Event, MagType, Nslc, Onset, Origin, PickSource, Polarity,
+    geo, time,
+};
 use qn_magnitude::MagnitudeQualifier;
+
+/// QuakeML's `depthType` of `o`: `operator assigned` for a held depth
+/// (`depth_fixed`, whatever held it), `constrained by depth phases` for
+/// [`DepthSource::DepthPhases`], `from location` otherwise.
+pub(crate) fn depth_type(o: &Origin) -> &'static str {
+    if o.depth_fixed {
+        "operator assigned"
+    } else if o.depth_source == DepthSource::DepthPhases {
+        "constrained by depth phases"
+    } else {
+        "from location"
+    }
+}
+
+/// The origin comment saying what held a depth (`depthType` alone says only
+/// `operator assigned`); `None` for a solved depth.
+fn depth_source_comment(source: DepthSource) -> Option<&'static str> {
+    match source {
+        DepthSource::Free | DepthSource::DepthPhases => None,
+        DepthSource::SeismicityPrior => Some(
+            "depth source: seismicity_prior (held at the median depth of past earthquakes in the region, ISC default-depth method)",
+        ),
+        DepthSource::Conventional => {
+            Some("depth source: conventional (held at the conventional 33 km)")
+        }
+        DepthSource::User => Some("depth source: user (held where the user fixed it)"),
+    }
+}
 
 /// `s` escaped for XML text and attributes (control characters other than
 /// tab and line breaks dropped).
@@ -223,16 +254,7 @@ fn write_event(out: &mut String, e: &Event, n: usize, qualifiers: &[MagnitudeQua
             h.depth_km * 1000.0,
             Some(o.erz_km * 1000.0),
         );
-        simple(
-            out,
-            i2,
-            "depthType",
-            if o.depth_fixed {
-                "operator assigned"
-            } else {
-                "from location"
-            },
-        );
+        simple(out, i2, "depthType", depth_type(o));
         simple(
             out,
             i2,
@@ -275,6 +297,9 @@ fn write_event(out: &mut String, e: &Event, n: usize, qualifiers: &[MagnitudeQua
             "evaluationMode",
             if manual { "manual" } else { "automatic" },
         );
+        if let Some(text) = depth_source_comment(o.depth_source) {
+            let _ = writeln!(out, "{i2}<comment><text>{text}</text></comment>");
+        }
         for (k, a) in o.arrivals.iter().enumerate() {
             if a.pick_index >= e.picks.len() || !e.picks[a.pick_index].time.is_finite() {
                 continue;

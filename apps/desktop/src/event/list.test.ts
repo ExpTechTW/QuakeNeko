@@ -24,6 +24,7 @@ function item(extra: Partial<WorkspaceEvent> = {}): WorkspaceEvent {
     lon: null,
     depth_km: null,
     depth_fixed: false,
+    depth_source: "free",
     magnitude: null,
     quality: null,
     n_picks: 0,
@@ -118,6 +119,7 @@ describe("eventListRows", () => {
       magnitudeTitle: "ML 4.62",
       depth: "14 km",
       depthFixed: false,
+      depthSource: "free",
       quality: "B",
       picks: 12,
       stations: 7,
@@ -130,13 +132,42 @@ describe("eventListRows", () => {
     const [held, none] = eventListRows({
       current_id: "e1",
       events: [
-        item({ located: true, depth_km: 33, depth_fixed: true }),
+        item({
+          located: true,
+          depth_km: 33,
+          depth_fixed: true,
+          depth_source: "conventional",
+        }),
         item({ id: "e2", depth_km: null }),
       ],
     })
     expect(held).toMatchObject({ depth: "33 km", depthFixed: true })
     expect(rowDepth(held!, tw)).toBe("33 km（固定）")
     expect(rowDepth(none!, tw)).toBe("\u2014")
+  })
+
+  it("says where a held depth came from", () => {
+    const [prior, user] = eventListRows({
+      current_id: "e1",
+      events: [
+        item({
+          located: true,
+          depth_km: 48.6,
+          depth_fixed: true,
+          depth_source: "seismicity_prior",
+        }),
+        item({
+          id: "e2",
+          located: true,
+          depth_km: 10,
+          depth_fixed: true,
+          depth_source: "user",
+        }),
+      ],
+    })
+    expect(prior).toMatchObject({ depthSource: "seismicity_prior" })
+    expect(rowDepth(prior!, tw)).toBe("49 km（區域歷史深度）")
+    expect(rowDepth(user!, tw)).toBe("10 km（手動固定）")
   })
 
   it("shows dashes for what the event does not have yet", () => {

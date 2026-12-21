@@ -97,6 +97,7 @@ function origin(extra: Partial<Origin> = {}): Origin {
     lon: 121.604,
     depth_km: 14.6,
     depth_fixed: false,
+    depth_source: "free",
     rms: 0.14,
     erh_km: 1.8,
     erz_km: 2.6,

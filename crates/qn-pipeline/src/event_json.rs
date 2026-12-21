@@ -329,8 +329,9 @@ impl<'de> VariantAccess<'de> for NanDe<'_> {
 mod tests {
     use super::*;
     use qn_core::{
-        Arrival, CmtSolution, Detection, FocalPlane, Hypocenter, MagType, Magnitude, Nslc, Origin,
-        Phase, Pick, PickSource, Polarity, SilentStation, StationId, StationMagnitude,
+        Arrival, CmtSolution, DepthSource, Detection, FocalPlane, Hypocenter, MagType, Magnitude,
+        Nslc, Origin, Phase, Pick, PickSource, Polarity, SilentStation, StationId,
+        StationMagnitude,
     };
 
     fn sample() -> Event {
@@ -372,6 +373,7 @@ mod tests {
                 iterations: 7,
                 converged: true,
                 depth_fixed: false,
+                depth_source: DepthSource::Free,
                 arrivals: vec![Arrival {
                     pick_index: 0,
                     nslc: Nslc::new("TW", "NACB", "", "HHZ"),

@@ -41,6 +41,8 @@ function item(extra: Partial<AutoEventItem> = {}): AutoEventItem {
       lat: 23.85,
       lon: 121.6,
       depth_km: 12.3,
+      depth_fixed: false,
+      depth_source: "free",
       rms: 0.2,
       quality: "B",
     },

@@ -11,6 +11,7 @@
 //! | picks → candidate events (REAL-style grid, best first) | [`assoc`] | gdms-eq `internal/assoc` (parity-tested) |
 //! | velocity models by name; 3-D tables built in the background; station terms | [`models`] | `qn_velocity` |
 //! | locate an event; predicted arrivals; rescan stations | [`locate`] | gdms-eq `pipeline.associate` |
+//! | default depth for an unresolvable focus, from past seismicity | [`default_depth`] | ISC default-depth grid (Bondár & Storchak 2011) |
 //! | associate → locate → rescan → gate → absorb | [`workflow`] | gdms-eq `pipeline.associate` |
 //! | ML, Mw, Mpd, Md | [`magnitude`] | `qn_magnitude` (gdms-eq `measure`) |
 //! | Mww and its moment tensor from the W phase | [`wphase`] | `qn_magnitude::wphase` (Kanamori & Rivera 2008) |
@@ -55,6 +56,7 @@
 
 pub mod assoc;
 pub mod autopick;
+pub mod default_depth;
 pub mod error;
 pub mod event_json;
 pub mod grouping;

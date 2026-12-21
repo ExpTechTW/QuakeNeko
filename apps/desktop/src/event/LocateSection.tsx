@@ -17,7 +17,9 @@ import { ChoiceMenu, StaleBanner } from "./controls.tsx"
 import {
   clockMs,
   depthErrorKm,
+  depthHint,
   depthKm,
+  depthMark,
   depthText,
   fixed,
   localStamp,
@@ -62,18 +64,27 @@ function quantity(value: number | null, digits: number, unit: string): string {
 }
 
 /**
- * The depth tile's second line: `±1.2 km` (ERZ), `固定` for a depth the
- * locator held fixed (it has no error), or nothing.
+ * The depth tile's second line: `±1.2 km` (ERZ); for a held depth where it
+ * came from instead (`區域歷史深度`, `固定`, `手動固定`: it has no error);
+ * for one from depth phases `深度相位 ±1.2 km`; or nothing.
  */
 function depthTileSub(
-  origin: Pick<NonNullable<EventView["origin"]>, "erz_km" | "depth_fixed">,
+  origin: Pick<
+    NonNullable<EventView["origin"]>,
+    "erz_km" | "depth_fixed" | "depth_source"
+  >,
   t: Translate
 ): string | null {
-  if (origin.depth_fixed) {
-    return t("eventpanel.depth_fixed_short")
+  const mark = depthMark(origin.depth_fixed, origin.depth_source)
+  if (origin.depth_fixed && mark) {
+    return t(mark.short)
   }
   const erz = depthErrorKm(origin.erz_km, origin.depth_fixed)
-  return erz === null ? null : `±${erz.toFixed(1)} km`
+  const error = erz === null ? null : `±${erz.toFixed(1)} km`
+  if (mark) {
+    return error === null ? t(mark.short) : `${t(mark.short)} ${error}`
+  }
+  return error
 }
 
 function qualityBadgeClass(quality: string | null): string {
@@ -230,7 +241,13 @@ export function OriginHeroCard({
       originTime(origin.time, offsetSeconds),
       `${latText(origin.lat)} ${lonText(origin.lon)}`,
       fill(t("eventpanel.depth"), {
-        depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
+        depth: depthText(
+          origin.depth_km,
+          origin.depth_fixed,
+          origin.depth_source,
+          1,
+          t
+        ),
       }),
       ...(mag
         ? [magnitudeLabel(mag.value, mag.mag_type, mag.lower_bound === true)]
@@ -367,9 +384,7 @@ export function OriginHeroCard({
       >
         <MetricTile
           label={t("inspector.depth")}
-          title={
-            origin.depth_fixed ? t("eventpanel.depth_fixed_hint") : undefined
-          }
+          title={depthHint(origin.depth_fixed, origin.depth_source, t)}
           value={depthKm(origin.depth_km, origin.depth_fixed, 1)}
           sub={depthTileSub(origin, t)}
         />
@@ -453,7 +468,7 @@ function ReferenceBadge({ event, t }: { event: EventView; t: Translate }) {
   if (reference.depth_km !== null && Number.isFinite(reference.depth_km)) {
     parts.push(
       fill(t("eventpanel.depth"), {
-        depth: depthText(reference.depth_km, false, 0, t),
+        depth: depthText(reference.depth_km, false, "free", 0, t),
       })
     )
   }
@@ -507,9 +522,10 @@ export function LocateDetailsCard({
         },
         {
           label: "ERZ",
-          title: origin.depth_fixed
-            ? t("eventpanel.depth_fixed_hint")
-            : t("inspector.erz"),
+          title:
+            (origin.depth_fixed
+              ? depthHint(origin.depth_fixed, origin.depth_source, t)
+              : undefined) ?? t("inspector.erz"),
           value: origin.depth_fixed
             ? t("eventpanel.depth_fixed_short")
             : quantity(

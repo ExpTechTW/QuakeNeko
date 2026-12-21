@@ -109,7 +109,7 @@ export function EventSummaryCard({
     event.reference !== null ||
     event.path !== null
   const facts = [
-    depthText(summary.depthKm, summary.depthFixed, 1, t),
+    depthText(summary.depthKm, summary.depthFixed, summary.depthSource, 1, t),
     summary.quality ?? "—",
     `${countText(summary.picks)}/${countText(summary.stations)}`,
   ]

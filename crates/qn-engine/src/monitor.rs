@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDateTime, TimeZone};
 use crossbeam_channel::{Receiver, Sender};
-use qn_core::{Epoch, Event, MagType, Nslc, PickSource, Station, StationId, Trace, TraceBuffer};
+use qn_core::{
+    DepthSource, Epoch, Event, MagType, Nslc, PickSource, Station, StationId, Trace, TraceBuffer,
+};
 use qn_dsp::{Band, SosFilter, butter};
 use qn_magnitude::MagnitudeConfig;
 use qn_net::{DataRequest, FdsnClient};
@@ -276,6 +278,10 @@ pub struct AutoOrigin {
     pub lat: f64,
     pub lon: f64,
     pub depth_km: f64,
+    /// The locator held the depth (`Origin::depth_fixed`).
+    pub depth_fixed: bool,
+    /// What decided the depth (`Origin::depth_source`).
+    pub depth_source: DepthSource,
     pub rms: Option<f64>,
     /// HYPO71 quality `A`–`D`.
     pub quality: Option<String>,
@@ -570,6 +576,8 @@ fn auto_event_item(e: &AutoEvent, path: Option<&Path>) -> Option<AutoEventItem> 
             lat: o.hypo.lat,
             lon: o.hypo.lon,
             depth_km: o.hypo.depth_km,
+            depth_fixed: o.depth_fixed,
+            depth_source: o.depth_source,
             rms: finite(o.rms),
             quality: ('A'..='D')
                 .contains(&o.quality)
@@ -2576,7 +2584,19 @@ mod tests {
             .map(String::as_str)
             .collect();
         o.sort_unstable();
-        assert_eq!(o, ["depth_km", "lat", "lon", "quality", "rms", "time"]);
+        assert_eq!(
+            o,
+            [
+                "depth_fixed",
+                "depth_km",
+                "depth_source",
+                "lat",
+                "lon",
+                "quality",
+                "rms",
+                "time"
+            ]
+        );
         let mut bare = a.clone();
         bare.event.origin.as_mut().unwrap().rms = f64::NAN;
         bare.event.origin.as_mut().unwrap().quality = '\0';

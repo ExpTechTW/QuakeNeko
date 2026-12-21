@@ -182,8 +182,11 @@ fn monitor_cycles_are_bit_identical_to_the_snapshot() {
     // flag (`Judgement::outer`, `superseded`); with their 15
     // `, outer: None, superseded: false` cut from the text the hash is the
     // one before, 0x7885_917d_5114_deef (this model has no far models, so
-    // no outer search).
-    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0x72a4_0234_8e61_f06f)];
+    // no outer search). 2026-12-22: origins carry their depth source
+    // (`Origin::depth_source`, all 28 `Free` here); with the 28
+    // `, depth_source: Free` cut from the text the hash is the one before,
+    // 0x72a4_0234_8e61_f06f.
+    let scenes: [(&str, Scene, u64); 1] = [("gdms", scene_gdms, 0x141f_ec12_8a29_f9bf)];
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("realtime_bits");
     let _ = std::fs::create_dir_all(&dir);
     let mut bad = Vec::new();

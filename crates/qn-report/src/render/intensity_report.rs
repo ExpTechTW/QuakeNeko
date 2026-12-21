@@ -17,16 +17,17 @@
 //! The scales' colours and marks are [`crate::intensity`]'s, copied from the
 //! app; every literal lives in [`labels`].
 
+use qn_core::DepthSource;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{Color, FillRule, LineJoin, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::{
     CONTENT_R, CONTENT_W, CONTENT_X, Ctx, H, HERO_H, HERO_Y, MAP_H, MAP_W, MagnitudeInput,
     MapViewport, PANEL_X, Palette, SECTION_TITLE_PX, TABLE_HEADER_H, TABLE_ROW_H, TABLE_TITLE_H,
-    Theme, W, alpha, depth_class, distance_text, draw_badge, draw_basemap, draw_graticule_labels,
-    draw_graticule_lines, draw_hline, draw_neko_logo, draw_scale_bar, draw_vline, fill_rect,
-    fill_rounded_rect, format_lat, format_lon, haversine_km, magnitude_text, paint, plan_graticule,
-    rounded_rect_path, words,
+    Theme, W, alpha, depth_class, depth_source_note, distance_text, draw_badge, draw_basemap,
+    draw_graticule_labels, draw_graticule_lines, draw_hline, draw_neko_logo, draw_scale_bar,
+    draw_vline, fill_rect, fill_rounded_rect, format_lat, format_lon, haversine_km, magnitude_text,
+    paint, plan_graticule, rounded_rect_path, words,
 };
 use crate::basemap::{Basemap, lonlat_to_world, world_to_lonlat};
 use crate::intensity::{
@@ -156,6 +157,10 @@ pub struct IntensityEventInput {
     /// The locator held the depth.
     #[serde(default)]
     pub depth_fixed: bool,
+    /// What decided the depth (the note under it, as on the location
+    /// report).
+    #[serde(default)]
+    pub depth_source: DepthSource,
     /// The place to print when the basemap names none (a catalogue's).
     #[serde(default)]
     pub place_override: Option<String>,
@@ -1083,11 +1088,8 @@ fn draw_event(pixmap: &mut Pixmap, cx: &Ctx, ev: &IntensityEventInput) {
         Align::Left,
         &Style::new(22.0, pal.muted),
     );
-    let depth_note = if ev.depth_fixed {
-        words::DEPTH_FIXED
-    } else {
-        depth_class(ev.depth_km)
-    };
+    let depth_note = depth_source_note(ev.depth_fixed, ev.depth_source)
+        .unwrap_or_else(|| depth_class(ev.depth_km));
     cx.fonts
         .draw(pixmap, depth_note, x, y + 106.0, Align::Left, &note);
 }
@@ -1635,6 +1637,7 @@ mod tests {
             lon: HUALIEN.1,
             depth_km: HUALIEN.2,
             depth_fixed: false,
+            depth_source: DepthSource::Free,
             place_override: None,
             magnitude: Some(MagnitudeInput {
                 label: "ML".into(),

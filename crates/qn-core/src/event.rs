@@ -44,6 +44,75 @@ pub struct Arrival {
     pub used: bool,
 }
 
+/// Where an [`Origin`]'s depth comes from.
+///
+/// [`Origin::depth_fixed`] says whether the depth took part in the
+/// inversion; this says what decided it. Every source but [`Free`] and
+/// [`DepthPhases`] is a held depth.
+///
+/// [`Free`]: DepthSource::Free
+/// [`DepthPhases`]: DepthSource::DepthPhases
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepthSource {
+    /// Solved from the arrival times with the epicentre and origin time.
+    #[default]
+    Free,
+    /// Constrained by teleseismic depth phases (pP, sP).
+    DepthPhases,
+    /// Held at the median depth of past earthquakes around the epicentre
+    /// (the ISC default-depth method), because the stations cannot resolve
+    /// it.
+    SeismicityPrior,
+    /// Held at the conventional default depth (33 km), because the stations
+    /// cannot resolve it and past seismicity gives no depth there.
+    Conventional,
+    /// Held where the user (or the caller of the locator) fixed it.
+    User,
+}
+
+impl DepthSource {
+    /// Whether a depth from this source is held rather than solved for
+    /// ([`Origin::depth_fixed`]).
+    pub fn is_held(self) -> bool {
+        matches!(
+            self,
+            Self::SeismicityPrior | Self::Conventional | Self::User
+        )
+    }
+
+    /// The serde name (`free`, `depth_phases`, `seismicity_prior`,
+    /// `conventional`, `user`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::DepthPhases => "depth_phases",
+            Self::SeismicityPrior => "seismicity_prior",
+            Self::Conventional => "conventional",
+            Self::User => "user",
+        }
+    }
+
+    /// The source named `name` ([`as_str`](Self::as_str)), if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Free,
+            Self::DepthPhases,
+            Self::SeismicityPrior,
+            Self::Conventional,
+            Self::User,
+        ]
+        .into_iter()
+        .find(|s| s.as_str() == name)
+    }
+}
+
+impl fmt::Display for DepthSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A hypocentre solution with HYPO71's summary of its quality.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
@@ -71,7 +140,12 @@ pub struct Origin {
     pub n_s: usize,
     pub iterations: usize,
     pub converged: bool,
+    /// The depth did not take part in the inversion (held at a value).
     pub depth_fixed: bool,
+    /// What decided the depth ([`DepthSource`]); held sources go with
+    /// `depth_fixed`.
+    #[serde(default)]
+    pub depth_source: DepthSource,
     pub arrivals: Vec<Arrival>,
     /// The velocity model's name and the method, for the record.
     pub velocity_model: String,
@@ -603,6 +677,43 @@ mod tests {
         // A field missing from an older file reads as NaN, not an error.
         let old: Arrival = serde_json::from_str(r#"{"pick_index":0,"nslc":{"net":"","sta":"","loc":"","cha":""},"phase":null,"used":false}"#).unwrap();
         assert!(old.residual.is_nan());
+    }
+
+    #[test]
+    fn depth_sources_are_snake_case_and_default_to_free() {
+        for (s, name, held) in [
+            (DepthSource::Free, "free", false),
+            (DepthSource::DepthPhases, "depth_phases", false),
+            (DepthSource::SeismicityPrior, "seismicity_prior", true),
+            (DepthSource::Conventional, "conventional", true),
+            (DepthSource::User, "user", true),
+        ] {
+            assert_eq!(serde_json::to_string(&s).unwrap(), format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<DepthSource>(&format!("\"{name}\"")).unwrap(),
+                s
+            );
+            assert_eq!(
+                (s.as_str(), s.to_string(), s.is_held()),
+                (name, name.into(), held)
+            );
+            assert_eq!(DepthSource::from_name(name), Some(s));
+        }
+        assert_eq!(DepthSource::from_name("fixed"), None);
+        assert_eq!(DepthSource::default(), DepthSource::Free);
+        let o = Origin {
+            depth_fixed: true,
+            depth_source: DepthSource::SeismicityPrior,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&o).unwrap();
+        assert_eq!(json["depth_source"], "seismicity_prior");
+        let back: Origin = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.depth_source, DepthSource::SeismicityPrior);
+        let mut without = json;
+        without.as_object_mut().unwrap().remove("depth_source");
+        let back: Origin = serde_json::from_value(without).unwrap();
+        assert_eq!(back.depth_source, DepthSource::Free);
     }
 
     #[test]

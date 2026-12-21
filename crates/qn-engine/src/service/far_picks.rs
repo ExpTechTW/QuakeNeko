@@ -959,9 +959,14 @@ mod tests {
             .filter(|a| a.used && a.weight > 0.0)
             .collect();
         assert_eq!(used.len(), picked + 1, "{:?}", origin.arrivals);
-        // The note the magnitudes show again when they succeed (while
-        // their records load the message says so).
-        let note = actor.magnitude_note.clone().expect("the note");
+        // The note the magnitudes show again when they succeed: the
+        // message says so while their records load, and the job holds it
+        // once it starts (at once when the records for the new origin, at
+        // its held depth, are in hand already).
+        let note = message(&actor).expect("the note");
+        if let Some(held) = &actor.magnitude_note {
+            assert_eq!(held, &note);
+        }
         if again > 0 {
             assert_eq!(note.key, "event.global_stations_relocated_missing_again");
             assert_eq!(note.args["again"], again.to_string());

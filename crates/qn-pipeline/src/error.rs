@@ -22,6 +22,10 @@ pub enum PipelineError {
     /// A JSON document could not be written or read.
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// The default-depth grid could not be read
+    /// ([`crate::default_depth::DefaultDepthGrid`]).
+    #[error("default depth: {0}")]
+    DefaultDepth(#[from] crate::default_depth::DefaultDepthError),
     /// A file could not be read or written.
     #[error("{}: {source}", path.display())]
     Io {

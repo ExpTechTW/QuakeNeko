@@ -355,6 +355,7 @@ const ORIGIN: Origin = {
   lon: 121.6,
   depth_km: 10,
   depth_fixed: false,
+  depth_source: "free",
   rms: 0.2,
   erh_km: 1,
   erz_km: 2,

@@ -3749,6 +3749,7 @@ dependencies = [
 name = "qn-report"
 version = "26.1.0-26w50a"
 dependencies = [
+ "qn-core",
  "serde",
  "tiny-skia",
  "ttf-parser",

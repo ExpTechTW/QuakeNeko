@@ -216,6 +216,7 @@ export function MapTip({
               depth: depthText(
                 hoverWorkspace.depth_km,
                 hoverWorkspace.depth_fixed,
+                hoverWorkspace.depth_source,
                 1,
                 t
               ),

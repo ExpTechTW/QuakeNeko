@@ -116,7 +116,8 @@ pub struct LocateConfig {
     pub start_offset_deg: f64,
     /// Start depth (km) when no start hypocentre is given. Default 10.
     pub start_depth: f64,
-    /// Holds the depth fixed at this value (km). Default `None`.
+    /// Holds the depth fixed at this value (km): the origin is marked
+    /// `depth_fixed`, its source `DepthSource::User`. Default `None`.
     pub fixed_depth: Option<f64>,
     /// Iterates the trial starts in parallel (rayon). The result does not
     /// depend on it. Default `false`.

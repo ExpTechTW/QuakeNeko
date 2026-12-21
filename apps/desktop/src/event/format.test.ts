@@ -15,7 +15,9 @@ import {
   fixed,
   localClock,
   localStamp,
-  markHeldDepth,
+  depthHint,
+  depthMark,
+  markDepth,
   originTime,
   preferredMagnitude,
   qualityText,
@@ -199,16 +201,52 @@ it("writes a measured depth to the digits asked, a held one as held", () => {
 it("marks a held depth as fixed in every language", () => {
   const t = (locale: Parameters<typeof translate>[0]) => (key: string) =>
     translate(locale, key)
-  expect(depthText(33, true, 1, t("zh-TW"))).toBe("33 km（固定）")
-  expect(depthText(33, true, 1, t("zh-CN"))).toBe("33 km（固定）")
-  expect(depthText(33, true, 1, t("ja"))).toBe("33 km（固定）")
-  expect(depthText(33, true, 1, t("en"))).toBe("33 km (fixed)")
+  const held = "conventional" as const
+  expect(depthText(33, true, held, 1, t("zh-TW"))).toBe("33 km（固定）")
+  expect(depthText(33, true, held, 1, t("zh-CN"))).toBe("33 km（固定）")
+  expect(depthText(33, true, held, 1, t("ja"))).toBe("33 km（固定）")
+  expect(depthText(33, true, held, 1, t("en"))).toBe("33 km (fixed)")
   // A measured depth, or none, carries no mark.
-  expect(depthText(14.56, false, 1, t("zh-TW"))).toBe("14.6 km")
-  expect(depthText(null, true, 1, t("en"))).toBe("\u2014")
-  expect(markHeldDepth("14 km", false, t("en"))).toBe("14 km")
-  expect(markHeldDepth("33 km", true, t("en"))).toBe("33 km (fixed)")
-  expect(markHeldDepth("\u2014", true, t("en"))).toBe("\u2014")
+  expect(depthText(14.56, false, "free", 1, t("zh-TW"))).toBe("14.6 km")
+  expect(depthText(null, true, held, 1, t("en"))).toBe("\u2014")
+  expect(markDepth("14 km", false, "free", t("en"))).toBe("14 km")
+  expect(markDepth("33 km", true, held, t("en"))).toBe("33 km (fixed)")
+  expect(markDepth("\u2014", true, held, t("en"))).toBe("\u2014")
+})
+
+it("says where every depth came from", () => {
+  const tw = (key: string) => translate("zh-TW", key)
+  expect(depthText(48.6, true, "seismicity_prior", 1, tw)).toBe(
+    "48.6 km（區域歷史深度）"
+  )
+  expect(depthText(20, true, "user", 1, tw)).toBe("20 km（手動固定）")
+  expect(depthText(35, false, "depth_phases", 1, tw)).toBe(
+    "35.0 km（深度相位）"
+  )
+  // Held for no recorded reason, or by the conventional depth: 固定.
+  expect(depthText(33, true, "free", 1, tw)).toBe("33 km（固定）")
+  expect(depthText(33, true, undefined, 1, tw)).toBe("33 km（固定）")
+  // Solved, and the conventional source without a hold, carry no mark.
+  expect(depthText(14.6, false, "conventional", 1, tw)).toBe("14.6 km")
+  expect(depthMark(false, "free")).toBeNull()
+  expect(depthHint(false, "free", tw)).toBeUndefined()
+  expect(depthHint(true, "seismicity_prior", tw)).toBe(
+    "測站離震央太遠，到時無法解出深度；採用此處歷史地震的深度中位數（ISC 預設深度法）"
+  )
+  expect(depthHint(false, "depth_phases", tw)).toBe(
+    "由遠地測站的 pP、sP 深度相位測得深度"
+  )
+  expect(depthHint(true, "conventional", tw)).toBe(
+    "測站離震央太遠，無法解出深度，已固定深度"
+  )
+  expect(tw(depthMark(true, "user")?.short ?? "")).toBe("手動固定")
+  const en = (key: string) => translate("en", key)
+  expect(depthText(48.6, true, "seismicity_prior", 1, en)).toBe(
+    "48.6 km (regional seismicity)"
+  )
+  expect(depthText(35, false, "depth_phases", 1, en)).toBe(
+    "35.0 km (depth phases)"
+  )
 })
 
 it("has no depth error for a held depth", () => {

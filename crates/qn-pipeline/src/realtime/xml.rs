@@ -15,15 +15,16 @@
 use std::fmt::Write as _;
 
 use qn_core::{
-    Arrival, CmtSolution, Detection, Epoch, Event, Hypocenter, MagType, Magnitude, Nslc, Onset,
-    Origin, Phase, Pick, PickSource, PlaneWave, Polarity, StationId, StationMagnitude, geo, time,
+    Arrival, CmtSolution, DepthSource, Detection, Epoch, Event, Hypocenter, MagType, Magnitude,
+    Nslc, Onset, Origin, Phase, Pick, PickSource, PlaneWave, Polarity, StationId, StationMagnitude,
+    geo, time,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event as XmlEvent};
 
 use super::{AutoEvent, EventStatus, ReportKind, RevisionRecord};
 use crate::error::{PipelineError, Result};
-use crate::quakeml::{esc, mag_type, quantity, rid, simple};
+use crate::quakeml::{depth_type, esc, mag_type, quantity, rid, simple};
 
 const QUAKEML_NS: &str = "http://quakeml.org/xmlns/quakeml/1.2";
 const BED_NS: &str = "http://quakeml.org/xmlns/bed/1.2";
@@ -216,16 +217,8 @@ fn write_origin_xml(out: &mut String, o: &Origin, ctx: &OriginXmlCtx<'_>) {
     if h.depth_km.is_finite() {
         simple(out, I2, "qn:depthKm", fmt_f64(h.depth_km));
     }
-    simple(
-        out,
-        I2,
-        "depthType",
-        if o.depth_fixed {
-            "operator assigned"
-        } else {
-            "from location"
-        },
-    );
+    simple(out, I2, "depthType", depth_type(o));
+    simple(out, I2, "qn:depthSource", o.depth_source);
     if !o.method.is_empty() {
         simple(
             out,
@@ -747,7 +740,11 @@ fn write_report_origin(out: &mut String, o: &Origin) {
     attr_opt_f64(out, "lat", h.lat);
     attr_opt_f64(out, "lon", h.lon);
     attr_opt_f64(out, "depthKm", h.depth_km);
-    let _ = write!(out, " depthFixed=\"{}\"", o.depth_fixed);
+    let _ = write!(
+        out,
+        " depthFixed=\"{}\" depthSource=\"{}\"",
+        o.depth_fixed, o.depth_source
+    );
     attr_opt_f64(out, "rms", o.rms);
     attr_opt_f64(out, "erhKm", o.erh_km);
     attr_opt_f64(out, "erzKm", o.erz_km);
@@ -1081,6 +1078,7 @@ fn empty_origin() -> Origin {
         iterations: 0,
         converged: false,
         depth_fixed: false,
+        depth_source: DepthSource::Free,
         arrivals: Vec::new(),
         velocity_model: String::new(),
         method: String::new(),
@@ -1321,6 +1319,9 @@ impl Parser {
                             depth_km: attr_f64(el, "depthKm").unwrap_or(f64::NAN),
                         },
                         depth_fixed: attr_bool(el, "depthFixed").unwrap_or(false),
+                        depth_source: attr_str(el, "depthSource")
+                            .and_then(|s| DepthSource::from_name(&s))
+                            .unwrap_or_default(),
                         rms: attr_f64(el, "rms").unwrap_or(f64::NAN),
                         erh_km: attr_f64(el, "erhKm").unwrap_or(f64::NAN),
                         erz_km: attr_f64(el, "erzKm").unwrap_or(f64::NAN),
@@ -1650,6 +1651,11 @@ impl Parser {
             "depthType" if parent == "origin" => {
                 if let Some((_, o)) = cur_origin.as_mut() {
                     o.depth_fixed = val == "operator assigned";
+                }
+            }
+            "qn:depthSource" if parent == "origin" => {
+                if let Some((_, o)) = cur_origin.as_mut() {
+                    o.depth_source = DepthSource::from_name(val).unwrap_or_default();
                 }
             }
             "qn:velocityModel" if parent == "origin" => {
@@ -2119,7 +2125,8 @@ mod tests {
             converged: true,
             velocity_model: "TW-PS-H14".into(),
             method: "HYPO71/Geiger".into(),
-            depth_fixed: false,
+            depth_fixed: true,
+            depth_source: DepthSource::Conventional,
             arrivals: Vec::new(),
         };
         let orig2 = Origin {
@@ -2145,6 +2152,7 @@ mod tests {
             velocity_model: "TW-PS-H14".into(),
             method: "HYPO71/Geiger".into(),
             depth_fixed: false,
+            depth_source: DepthSource::Free,
             arrivals: vec![
                 Arrival {
                     pick_index: 0,
@@ -2386,6 +2394,7 @@ mod tests {
         if let Some(o) = b.event.origin.as_mut() {
             o.erh_km = f64::NAN;
             o.depth_fixed = true;
+            o.depth_source = DepthSource::SeismicityPrior;
             o.quality = ' ';
         }
         b.event.magnitudes.push(Magnitude {
@@ -2470,6 +2479,11 @@ mod tests {
     /// Then events carry the W-phase tensor (`Event::wphase`): the XML is
     /// the same, the result's text gains `wphase: None` (before:
     /// 0xc268_0fd9…, 0x09d5_a218…, 0xc198_8ce8…, 0xc268_0fd9…).
+    /// 2026-12-22: origins carry their depth source (`qn:depthSource`, and
+    /// `depthSource` on a report's `qn:origin`; the result's text gains
+    /// `depth_source`), the sample's held depth from the default-depth grid
+    /// (before: 0x02f7_8047…, 0xca48_7eda…, 0xd314_c691… (unchanged, no
+    /// origin), 0x6a76_7287… for the XML).
     #[test]
     fn writer_and_reader_are_pinned() {
         let mut got = Vec::new();
@@ -2485,10 +2499,10 @@ mod tests {
         assert_eq!(
             got,
             [
-                (0x02f7_8047_6819_5ae8, 0xd0c4_709a_cb3c_4ee1),
-                (0xca48_7eda_e04c_5a63, 0x5888_5fe3_65cf_6fe3),
+                (0x3fe9_641d_b99a_788e, 0xfd00_4caf_a22e_473e),
+                (0xb640_6a3e_43e6_610d, 0xa3fc_08a9_06e6_1865),
                 (0xd314_c691_1c73_5101, 0xa46c_6f1b_59af_a50a),
-                (0x6a76_7287_28e5_d92f, 0xd0c4_709a_cb3c_4ee1),
+                (0xdcab_71be_ce1b_0d45, 0xfd00_4caf_a22e_473e),
             ],
             "{}",
             hex.join(", ")

@@ -12,7 +12,7 @@ use crate::quality::{quality_fit, quality_geometry, quality_overall};
 use crate::{LocateError, METHOD};
 use qn_core::geo;
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
-use qn_core::{Arrival, Hypocenter, Origin, Phase};
+use qn_core::{Arrival, DepthSource, Hypocenter, Origin, Phase};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -1116,6 +1116,13 @@ fn finalize(p: &Problem, s: Trial, starts: usize) -> Location {
         iterations: s.iterations,
         converged: s.converged,
         depth_fixed: fixed,
+        // The caller held the depth (`LocateConfig::fixed_depth`); a caller
+        // that holds it for its own reason re-marks the source.
+        depth_source: if fixed {
+            DepthSource::User
+        } else {
+            DepthSource::Free
+        },
         arrivals,
         velocity_model: p.model.name().to_string(),
         method: METHOD.to_string(),

@@ -126,6 +126,7 @@ impl Actor {
             lon,
             depth_km,
             depth_fixed: origin.depth_fixed,
+            depth_source: origin.depth_source,
             place_override: self
                 .session
                 .reference()

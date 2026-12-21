@@ -3,7 +3,7 @@
 //! report image.
 
 use chrono::{DateTime, FixedOffset, SecondsFormat};
-use qn_core::{Epoch, Magnitude};
+use qn_core::{DepthSource, Epoch, Magnitude};
 use qn_pipeline::realtime::{AutoEvent, ReportKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -128,6 +128,8 @@ pub(crate) struct ReportSnapshot {
     pub place: Option<String>,
     pub depth_km: f64,
     pub depth_fixed: bool,
+    /// What decided the depth (the note after it, [`Self::depth_text`]).
+    pub depth_source: DepthSource,
     pub erz_km: Option<f64>,
     pub headline: Option<MagnitudeLine>,
     /// The other magnitudes, at most [`MAX_OTHER_MAGNITUDES`].
@@ -207,6 +209,7 @@ impl ReportSnapshot {
             place,
             depth_km: finite(hypo.depth_km).unwrap_or(0.0),
             depth_fixed: origin.depth_fixed,
+            depth_source: origin.depth_source,
             erz_km: finite(origin.erz_km).filter(|_| !origin.depth_fixed),
             headline: headline.map(|m| MagnitudeLine::of(m, &hypo)),
             others,
@@ -249,6 +252,7 @@ impl ReportSnapshot {
                 .and_then(|map| map.describe_taiwan_place(lon, lat)),
             depth_km: 12.3,
             depth_fixed: false,
+            depth_source: DepthSource::Free,
             erz_km: Some(1.8),
             headline: Some(line("ML", 4.3, 0.2, 18)),
             others: vec![line("Mpd", 4.1, 0.3, 9)],
@@ -296,14 +300,26 @@ impl ReportSnapshot {
         format!("{magnitude} {}", self.where_text())
     }
 
+    /// `23.5 km ± 1.2 km`; a held depth with where it came from instead of
+    /// an error (`48.6 km（區域歷史深度）`, `33.0 km（固定）`,
+    /// `20.0 km（手動固定）`); one from depth phases with them after it.
     fn depth_text(&self) -> String {
         if self.depth_fixed {
-            format!("{:.1} km（固定）", self.depth_km)
+            let note = match self.depth_source {
+                DepthSource::SeismicityPrior => "區域歷史深度",
+                DepthSource::User => "手動固定",
+                _ => "固定",
+            };
+            return format!("{:.1} km（{note}）", self.depth_km);
+        }
+        let depth = match self.erz_km {
+            Some(erz) => format!("{:.1} km ± {erz:.1} km", self.depth_km),
+            None => format!("{:.1} km", self.depth_km),
+        };
+        if self.depth_source == DepthSource::DepthPhases {
+            format!("{depth}（深度相位）")
         } else {
-            match self.erz_km {
-                Some(erz) => format!("{:.1} km ± {erz:.1} km", self.depth_km),
-                None => format!("{:.1} km", self.depth_km),
-            }
+            depth
         }
     }
 
@@ -678,6 +694,7 @@ pub(crate) mod tests {
             place: Some("花蓮縣秀林鄉".into()),
             depth_km: 23.46,
             depth_fixed: false,
+            depth_source: DepthSource::Free,
             erz_km: Some(1.24),
             headline: Some(line("ML", value, 12)),
             others: vec![
@@ -729,6 +746,30 @@ pub(crate) mod tests {
             let got = s.payload(Style::Report, image);
             assert_eq!(got, golden(name, &got), "{name}");
         }
+    }
+
+    /// The depth field says where a held depth, or one from depth phases,
+    /// came from.
+    #[test]
+    fn the_depth_says_where_it_came_from() {
+        let mut s = snapshot(ReportKind::Update, 2, 4.3);
+        assert_eq!(s.depth_text(), "23.5 km ± 1.2 km");
+        s.depth_source = DepthSource::DepthPhases;
+        assert_eq!(s.depth_text(), "23.5 km ± 1.2 km（深度相位）");
+        s.depth_fixed = true;
+        s.erz_km = None;
+        s.depth_km = 48.6;
+        for (source, text) in [
+            (DepthSource::SeismicityPrior, "48.6 km（區域歷史深度）"),
+            (DepthSource::Conventional, "48.6 km（固定）"),
+            (DepthSource::User, "48.6 km（手動固定）"),
+            (DepthSource::Free, "48.6 km（固定）"),
+        ] {
+            s.depth_source = source;
+            assert_eq!(s.depth_text(), text, "{source}");
+        }
+        let embed = &s.payload(Style::Report, false)["embeds"][0];
+        assert!(embed.to_string().contains("（固定）"), "{embed}");
     }
 
     #[test]

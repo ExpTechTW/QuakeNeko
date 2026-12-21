@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use qn_core::{
-    CmtSolution, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick,
-    PickSource, Polarity, Station, StationId,
+    CmtSolution, DepthSource, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase,
+    Pick, PickSource, Polarity, Station, StationId,
 };
 use qn_pipeline::magnitude::{
     MagnitudeDiagnostic, MagnitudeOutcome, MagnitudeQualifier, WarningReason,
@@ -564,6 +564,9 @@ pub struct WorkspaceEvent {
     pub depth_km: Option<f64>,
     /// The origin's depth was held fixed ([`OriginView::depth_fixed`]).
     pub depth_fixed: bool,
+    /// What decided the origin's depth ([`OriginView::depth_source`];
+    /// `free` without an origin).
+    pub depth_source: DepthSource,
     /// ML when measured, else the preferred magnitude.
     pub magnitude: Option<EventMagnitude>,
     pub quality: Option<String>,
@@ -604,6 +607,10 @@ pub struct OriginView {
     /// stations cannot resolve it): not a measured depth, and `erz_km` is
     /// meaningless.
     pub depth_fixed: bool,
+    /// What decided the depth: `free` (solved), `depth_phases`, or for a
+    /// held one `seismicity_prior` (the default-depth grid),
+    /// `conventional` (33 km) or `user`.
+    pub depth_source: DepthSource,
     pub rms: Option<f64>,
     pub erh_km: Option<f64>,
     pub erz_km: Option<f64>,
@@ -2078,6 +2085,7 @@ fn workspace_event(event: &WsEvent, number: usize, picks: &[&WsPick]) -> Workspa
         lon: origin.and_then(|o| finite(o.hypo.lon)),
         depth_km: origin.and_then(|o| finite(o.hypo.depth_km)),
         depth_fixed: origin.is_some_and(|o| o.depth_fixed),
+        depth_source: origin.map_or(DepthSource::Free, |o| o.depth_source),
         magnitude: event.summary_magnitude().map(|mag| {
             let flags = event.magnitude_flags(mag);
             EventMagnitude {
@@ -2128,6 +2136,7 @@ fn origin_view(origin: &Origin) -> OriginView {
         lon: finite(origin.hypo.lon),
         depth_km: finite(origin.hypo.depth_km),
         depth_fixed: origin.depth_fixed,
+        depth_source: origin.depth_source,
         rms: finite(origin.rms),
         erh_km: finite(origin.erh_km),
         erz_km: finite(origin.erz_km),
@@ -3624,26 +3633,31 @@ mod tests {
 
     #[test]
     fn a_held_depth_reaches_the_origin_and_the_event_list() {
+        use serde_json::json;
         let mut session = EventSession::default();
         let view = |session: &EventSession| {
             let value = serde_json::to_value(session.view()).unwrap();
             (
                 value["origin"]["depth_fixed"].clone(),
                 value["events"][0]["depth_fixed"].clone(),
+                value["origin"]["depth_source"].clone(),
+                value["events"][0]["depth_source"].clone(),
             )
         };
         // No origin yet: the event list says free.
-        assert_eq!(view(&session).1, serde_json::json!(false));
+        let (_, fixed, _, source) = view(&session);
+        assert_eq!((fixed, source), (json!(false), json!("free")));
         session.set_origin(located(0.2), Vec::new(), false);
         assert_eq!(
             view(&session),
-            (serde_json::json!(false), serde_json::json!(false))
+            (json!(false), json!(false), json!("free"), json!("free"))
         );
         session.set_origin(
             Origin {
                 depth_fixed: true,
+                depth_source: DepthSource::SeismicityPrior,
                 hypo: Hypocenter {
-                    depth_km: 33.0,
+                    depth_km: 48.6,
                     ..Hypocenter::default()
                 },
                 ..located(0.2)
@@ -3653,9 +3667,14 @@ mod tests {
         );
         assert_eq!(
             view(&session),
-            (serde_json::json!(true), serde_json::json!(true))
+            (
+                json!(true),
+                json!(true),
+                json!("seismicity_prior"),
+                json!("seismicity_prior")
+            )
         );
-        assert_eq!(session.view().origin.unwrap().depth_km, Some(33.0));
+        assert_eq!(session.view().origin.unwrap().depth_km, Some(48.6));
     }
 
     fn keys(value: &serde_json::Value) -> Vec<String> {
@@ -3734,6 +3753,7 @@ mod tests {
                 "auto_id",
                 "depth_fixed",
                 "depth_km",
+                "depth_source",
                 "dirty",
                 "edited",
                 "id",

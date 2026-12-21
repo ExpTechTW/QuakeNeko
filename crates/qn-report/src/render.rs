@@ -22,6 +22,7 @@
 
 use std::collections::BTreeSet;
 
+use qn_core::DepthSource;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash,
@@ -78,6 +79,9 @@ mod words {
 
     pub const DEPTH: &str = "震源深度";
     pub const DEPTH_FIXED: &str = "固定深度";
+    pub const DEPTH_PRIOR: &str = "區域歷史深度";
+    pub const DEPTH_USER: &str = "手動固定";
+    pub const DEPTH_PHASES: &str = "深度相位";
     pub const FIXED: &str = "固定";
     pub const DEPTH_VERY_SHALLOW: &str = "極淺層地震";
     pub const DEPTH_SHALLOW: &str = "淺層地震";
@@ -217,6 +221,9 @@ mod words {
         OTHER_MAGNITUDES,
         DEPTH,
         DEPTH_FIXED,
+        DEPTH_PRIOR,
+        DEPTH_USER,
+        DEPTH_PHASES,
         FIXED,
         DEPTH_VERY_SHALLOW,
         DEPTH_SHALLOW,
@@ -578,6 +585,10 @@ pub struct LocationReportInput {
     /// stations cannot resolve it): drawn as fixed, without an ERZ.
     #[serde(default)]
     pub depth_fixed: bool,
+    /// What decided the depth: the note under it says so for a held depth
+    /// and for one from depth phases ([`depth_source_note`]).
+    #[serde(default)]
+    pub depth_source: DepthSource,
     pub rms_s: f64,
     pub erh_km: Option<f64>,
     pub erz_km: Option<f64>,
@@ -3000,22 +3011,36 @@ fn depth_value_text(input: &LocationReportInput) -> String {
     }
 }
 
-/// The note under the depth: the depth class and the ERZ (`淺層地震 · ±2.2
-/// km`), or `固定深度` for a held depth (neither applies to it).
-fn depth_note(input: &LocationReportInput) -> String {
-    if input.depth_fixed {
-        return words::DEPTH_FIXED.to_string();
+/// What the note under a depth says about where it came from: for a held
+/// depth `區域歷史深度` (past seismicity), `手動固定` (the user) or
+/// `固定深度` (the conventional depth, or held for no recorded reason);
+/// `深度相位` for one from depth phases; `None` for a solved one.
+pub(crate) fn depth_source_note(depth_fixed: bool, source: DepthSource) -> Option<&'static str> {
+    if depth_fixed {
+        return Some(match source {
+            DepthSource::SeismicityPrior => words::DEPTH_PRIOR,
+            DepthSource::User => words::DEPTH_USER,
+            _ => words::DEPTH_FIXED,
+        });
     }
+    (source == DepthSource::DepthPhases).then_some(words::DEPTH_PHASES)
+}
+
+/// The note under the depth: the depth class and the ERZ (`淺層地震 · ±2.2
+/// km`); for a held depth only where it came from (`區域歷史深度`,
+/// `固定深度`, `手動固定`: neither class nor ERZ applies to it); for one from
+/// depth phases `深度相位` in place of the class.
+fn depth_note(input: &LocationReportInput) -> String {
+    let lead = match depth_source_note(input.depth_fixed, input.depth_source) {
+        Some(note) if input.depth_fixed => return note.to_string(),
+        Some(note) => note,
+        None => depth_class(input.depth_km),
+    };
     match input.erz_km {
         Some(erz) if erz.is_finite() => {
-            format!(
-                "{}{}±{erz:.1} {}",
-                depth_class(input.depth_km),
-                words::SEP,
-                words::KM
-            )
+            format!("{lead}{}±{erz:.1} {}", words::SEP, words::KM)
         }
-        _ => depth_class(input.depth_km).to_string(),
+        _ => lead.to_string(),
     }
 }
 
@@ -3741,6 +3766,7 @@ mod tests {
             lon: 121.5667,
             depth_km: 19.7,
             depth_fixed: false,
+            depth_source: DepthSource::Free,
             rms_s: 0.18,
             erh_km: Some(1.42),
             erz_km: Some(2.15),
@@ -3837,12 +3863,46 @@ mod tests {
         assert_eq!(erz_text(&report), "—");
         report.depth_km = 33.0;
         report.depth_fixed = true;
+        report.depth_source = DepthSource::Conventional;
         report.erz_km = Some(0.0);
         assert_eq!(depth_value_text(&report), "33");
         assert_eq!(depth_note(&report), "固定深度");
         assert_eq!(erz_text(&report), "固定");
         report.depth_km = 7.5;
         assert_eq!(depth_value_text(&report), "7.5");
+        let png = render_location_report(&report, Theme::Light, &test_fonts()).expect("render");
+        assert!(is_png_1920x1080(&png));
+        // Held for each reason, the note says which; the ERZ stays `固定`.
+        for (source, note) in [
+            (DepthSource::SeismicityPrior, "區域歷史深度"),
+            (DepthSource::User, "手動固定"),
+            (DepthSource::Free, "固定深度"),
+        ] {
+            report.depth_source = source;
+            assert_eq!(depth_note(&report), note, "{source}");
+            assert_eq!(erz_text(&report), "固定", "{source}");
+        }
+        report.depth_source = DepthSource::SeismicityPrior;
+        report.depth_km = 48.6;
+        assert_eq!(depth_value_text(&report), "48.6");
+        let png = render_location_report(&report, Theme::Dark, &test_fonts()).expect("render");
+        assert!(is_png_1920x1080(&png));
+    }
+
+    /// A depth from depth phases is solved: its note names them in place of
+    /// the class, with the ERZ.
+    #[test]
+    fn a_depth_from_depth_phases_says_so() {
+        let mut report = sample_report();
+        report.depth_source = DepthSource::DepthPhases;
+        report.depth_km = 35.0;
+        assert_eq!(depth_value_text(&report), "35.0");
+        assert_eq!(depth_note(&report), "深度相位 · ±2.1 km");
+        assert_eq!(erz_text(&report), "2.15 km");
+        report.erz_km = None;
+        assert_eq!(depth_note(&report), "深度相位");
+        assert_eq!(depth_source_note(false, DepthSource::Free), None);
+        assert_eq!(depth_source_note(false, DepthSource::Conventional), None);
         let png = render_location_report(&report, Theme::Light, &test_fonts()).expect("render");
         assert!(is_png_1920x1080(&png));
     }

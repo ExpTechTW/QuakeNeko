@@ -1,11 +1,11 @@
-import type { EventView, MessageView, WorkspaceEvent } from "@/engine/client.ts"
+import type {
+  DepthSource,
+  EventView,
+  MessageView,
+  WorkspaceEvent,
+} from "@/engine/client.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
-import {
-  componentLetter,
-  depthKm,
-  markHeldDepth,
-  stationCode,
-} from "./format.ts"
+import { componentLetter, depthKm, markDepth, stationCode } from "./format.ts"
 import { magnitudeWarnings } from "./panel.ts"
 
 /**
@@ -37,6 +37,8 @@ export interface EventListRow {
   depth: string
   /** The locator held the depth fixed: drawn `33 km（固定）`. */
   depthFixed: boolean
+  /** What decided the depth: the mark after it ({@link rowDepth}). */
+  depthSource: DepthSource
   /** HYPO71 quality A–D, or an em dash. */
   quality: string
   picks: number
@@ -137,6 +139,7 @@ export function eventListRows(
         magnitudeWarnings: magnitudeWarnings(magnitude),
         depth: depthKm(item.depth_km, item.depth_fixed, 0),
         depthFixed: item.depth_fixed,
+        depthSource: item.depth_source,
         quality: item.quality && item.quality !== "" ? item.quality : DASH,
         picks: item.n_picks,
         stations: item.n_stations,
@@ -165,12 +168,15 @@ export function magnitudeRowTitle(
     : row.magnitudeTitle
 }
 
-/** A row's depth as drawn: `14 km`, `33 km（固定）` when held, or a dash. */
+/**
+ * A row's depth as drawn: `14 km`; when held `33 km（固定）`,
+ * `49 km（區域歷史深度）` and the like ({@link markDepth}); or a dash.
+ */
 export function rowDepth(
-  row: Pick<EventListRow, "depth" | "depthFixed">,
+  row: Pick<EventListRow, "depth" | "depthFixed" | "depthSource">,
   t: (key: string) => string
 ): string {
-  return markHeldDepth(row.depth, row.depthFixed, t)
+  return markDepth(row.depth, row.depthFixed, row.depthSource, t)
 }
 
 /**

@@ -455,7 +455,16 @@ fn replaying_the_m5_makes_one_final_event_its_file_and_one_alert() {
     );
     assert_eq!(
         sorted_keys(&entry["origin"]),
-        ["depth_km", "lat", "lon", "quality", "rms", "time"]
+        [
+            "depth_fixed",
+            "depth_km",
+            "depth_source",
+            "lat",
+            "lon",
+            "quality",
+            "rms",
+            "time"
+        ]
     );
     assert!(entry["place"].is_null());
     assert!(!entry.to_string().contains("NaN"));

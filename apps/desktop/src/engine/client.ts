@@ -272,6 +272,20 @@ export interface PickItem {
   probability: number | null
 }
 
+/**
+ * What decided an origin's depth (`qn_core::DepthSource`): `free` solved
+ * from the arrival times, `depth_phases` from teleseismic pP/sP, or for a
+ * held one (`depth_fixed`) `seismicity_prior` (the median depth of past
+ * earthquakes there), `conventional` (33 km, where past seismicity gives
+ * none) or `user` (fixed by hand).
+ */
+export type DepthSource =
+  | "free"
+  | "depth_phases"
+  | "seismicity_prior"
+  | "conventional"
+  | "user"
+
 /** One event of the workspace, for the event list and the map. */
 export interface WorkspaceEvent {
   id: string
@@ -284,6 +298,8 @@ export interface WorkspaceEvent {
   depth_km: number | null
   /** The origin's depth was held fixed (see `EventView.origin.depth_fixed`). */
   depth_fixed: boolean
+  /** What decided the origin's depth; `free` without an origin. */
+  depth_source: DepthSource
   /** The engine's headline magnitude (`EventView.magnitudes[].preferred`). */
   magnitude: HeadlineMagnitude | null
   quality: string | null
@@ -682,9 +698,12 @@ export interface EventView {
     /**
      * The locator held the depth at `depth_km` (a regional location whose
      * stations cannot resolve it): not a measured depth, and `erz_km` means
-     * nothing. Shown as `33 km（固定）` (`depthText` in `event/format.ts`).
+     * nothing. Shown as held with where it came from, `33 km（固定）`,
+     * `48.6 km（區域歷史深度）` (`depthText` in `event/format.ts`).
      */
     depth_fixed: boolean
+    /** What decided the depth. */
+    depth_source: DepthSource
     rms: number | null
     erh_km: number | null
     erz_km: number | null
@@ -2200,6 +2219,10 @@ export interface AutoEventItem {
     lat: number
     lon: number
     depth_km: number
+    /** The locator held the depth (`EventView.origin.depth_fixed`). */
+    depth_fixed: boolean
+    /** What decided the depth. */
+    depth_source: DepthSource
     rms: number | null
     /** HYPO71 quality A-D. */
     quality: string | null
@@ -5163,6 +5186,7 @@ export function currentEventItem(
     lon: located ? origin.lon : null,
     depth_km: located ? origin.depth_km : null,
     depth_fixed: located ? origin.depth_fixed : false,
+    depth_source: located ? origin.depth_source : "free",
     magnitude: chosen
       ? {
           value: chosen.value,
@@ -5344,6 +5368,7 @@ export function emptyEventItem(id: string, number: number): WorkspaceEvent {
     lon: null,
     depth_km: null,
     depth_fixed: false,
+    depth_source: "free",
     magnitude: null,
     quality: null,
     n_picks: 0,
@@ -5414,6 +5439,7 @@ function summaryDetail(item: WorkspaceEvent): EventDetail {
           lon: item.lon,
           depth_km: item.depth_km,
           depth_fixed: item.depth_fixed,
+          depth_source: item.depth_source,
           rms: null,
           erh_km: null,
           erz_km: null,

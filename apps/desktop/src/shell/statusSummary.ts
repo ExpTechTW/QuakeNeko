@@ -44,7 +44,13 @@ export function statusEventSummary(
       fill(t("status.origin"), {
         lat: fixed(origin.lat, 2),
         lon: fixed(origin.lon, 2),
-        depth: depthText(origin.depth_km, origin.depth_fixed, 1, t),
+        depth: depthText(
+          origin.depth_km,
+          origin.depth_fixed,
+          origin.depth_source,
+          1,
+          t
+        ),
       })
     )
     if (origin.quality) {

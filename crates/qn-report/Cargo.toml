@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+qn-core.workspace = true
 serde.workspace = true
 tiny-skia.workspace = true
 ttf-parser.workspace = true

@@ -1,6 +1,7 @@
 import type {
   AutoEventItem,
   CatalogView,
+  DepthSource,
   EventView,
   MessageView,
   MonitorView,
@@ -104,6 +105,8 @@ export interface EventSummary {
   depthKm: number | null
   /** The origin's depth was held fixed: drawn `33 km（固定）`. */
   depthFixed: boolean
+  /** What decided the depth (`48.6 km（區域歷史深度）` and the like). */
+  depthSource: DepthSource
   quality: string | null
   picks: number | null
   stations: number | null
@@ -159,7 +162,8 @@ export function eventSummary(
         ? item.place.trim()
         : latLonText(item.origin.lat, item.origin.lon),
       depthKm: finite(item.origin.depth_km) ? item.origin.depth_km : null,
-      depthFixed: false,
+      depthFixed: finite(item.origin.depth_km) && item.origin.depth_fixed,
+      depthSource: item.origin.depth_source,
       quality: item.origin.quality?.trim() ? item.origin.quality.trim() : null,
       picks: item.picks,
       stations: item.stations,
@@ -223,6 +227,8 @@ export function eventSummary(
     depthKm,
     // Only the origin's own depth can be held; a catalogue one is as given.
     depthFixed: finite(origin?.depth_km) && origin.depth_fixed,
+    // A catalogue depth is as the catalogue gives it.
+    depthSource: finite(origin?.depth_km) ? origin.depth_source : "free",
     quality: origin?.quality.trim() ? origin.quality.trim() : null,
     picks: counted ? view.picks.length : null,
     stations: counted ? stationCount(view.picks) : null,
