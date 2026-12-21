@@ -57,6 +57,7 @@
 pub mod assoc;
 pub mod autopick;
 pub mod default_depth;
+pub mod depth_phase;
 pub mod error;
 pub mod event_json;
 pub mod grouping;

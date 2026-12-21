@@ -3736,6 +3736,7 @@ dependencies = [
  "qn-locate",
  "qn-magnitude",
  "qn-mseed",
+ "qn-net",
  "qn-picker",
  "qn-velocity",
  "quick-xml 0.38.4",

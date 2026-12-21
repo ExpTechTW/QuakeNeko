@@ -1,7 +1,8 @@
 //! Signal processing for QuakeNeko: baseline removal and tapers, Butterworth
 //! filters as second-order sections (causal, zero-phase, streaming, gap
 //! aware), integration and differentiation, resampling and decimation,
-//! spectra (amplitude, Welch PSD), instrument-response removal, the
+//! spectra (amplitude, Welch PSD), the analytic signal and envelope
+//! (Hilbert transform), instrument-response removal, the
 //! Wood-Anderson simulation behind ML, the 5 s displacement seismograph
 //! behind Mj, and the WWSSN short- and long-period responses behind the
 //! IASPEI teleseismic magnitudes mb and Ms_20.
@@ -25,6 +26,7 @@ pub mod error;
 pub mod evalresp;
 pub mod filter;
 pub mod gdms;
+pub mod hilbert;
 pub mod intensity;
 pub mod resample;
 pub mod response;
@@ -48,6 +50,7 @@ pub use filter::{
     sosfilt_zi, sosfiltfilt, sosfiltfilt_padlen, sosfiltfilt_steady,
 };
 pub use gdms::ML_BAND_50HZ;
+pub use hilbert::{analytic_signal, envelope};
 pub use intensity::{
     AxisPeaks, CWA_OLD_PGA_BOUNDS, CWA_PGA_BOUNDS, CWA_PGV_BOUNDS, CsisAnalysis, CwaAnalysis,
     CwaOldAnalysis, EngineeringMetrics, FourierData, GroundMotionAnalysis, INTENSITY_LEVELS,

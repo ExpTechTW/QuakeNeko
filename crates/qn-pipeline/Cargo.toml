@@ -27,3 +27,5 @@ num-complex.workspace = true
 approx.workspace = true
 qn-magnitude = { workspace = true, features = ["testkit"] }
 qn-mseed.workspace = true
+# The ignored real-data depth-phase test fetches GSN records (tests/depth_phase_real.rs).
+qn-net.workspace = true
