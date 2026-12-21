@@ -12,9 +12,11 @@
 //! (its own layers, its fallback's, or its velocity profile cut into layers),
 //! [`ModelEntry::load_grid`] a 3-D grid, [`ModelEntry::load_table`] a
 //! first-arrival table (in QuakeNeko's format or JMA's, [`Format`]),
-//! [`ModelEntry::load_profile`] the 1-D velocity profile a table goes with
-//! ([`VelocityProfile`]), and [`ModelEntry::load_station_terms`] its station
-//! terms. The app finds the models it needs by [`Role`].
+//! [`ModelEntry::load_depth_phases`] a table of teleseismic depth phases
+//! ([`DepthPhaseTable`]), [`ModelEntry::load_profile`] the 1-D velocity
+//! profile a table goes with ([`VelocityProfile`]), and
+//! [`ModelEntry::load_station_terms`] its station terms. The app finds the
+//! models it needs by [`Role`].
 //!
 //! Adding a model is its data file and an entry; a data format the catalogue
 //! does not read yet is also a [`Kind`] and its loader here.
@@ -26,6 +28,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::depth_phases::DepthPhaseTable;
 use crate::error::VelocityError;
 use crate::global::GlobalTravelTimes;
 use crate::layered::LayeredModel;
@@ -80,6 +83,10 @@ pub enum Kind {
     /// A 3-D Vp/Vs grid in the `TWH14` format ([`VelocityGrid`]), located in
     /// through per-station tables built from it, with a 1-D fallback.
     Grid3d,
+    /// Teleseismic depth phases: P, pP and sP times on a distance–depth
+    /// grid ([`DepthPhaseTable`]); a global model, not located in, with no
+    /// fallback.
+    DepthPhaseTable,
 }
 
 impl fmt::Display for Kind {
@@ -88,6 +95,7 @@ impl fmt::Display for Kind {
             Kind::Layers => "layers",
             Kind::Table => "table",
             Kind::Grid3d => "grid3d",
+            Kind::DepthPhaseTable => "depth_phase_table",
         })
     }
 }
@@ -139,15 +147,19 @@ pub enum Role {
     DeskGlobal,
     /// The global table of the monitor's teleseismic sentinel.
     Teleseism,
+    /// The global table of teleseismic depth phases (pP, sP) a focal depth
+    /// is measured with ([`DepthPhaseTable`]).
+    DepthPhases,
 }
 
 impl Role {
     /// Every role.
-    pub const ALL: [Role; 4] = [
+    pub const ALL: [Role; 5] = [
         Self::Default,
         Self::Tables,
         Self::DeskGlobal,
         Self::Teleseism,
+        Self::DepthPhases,
     ];
 }
 
@@ -158,6 +170,7 @@ impl fmt::Display for Role {
             Role::Tables => "tables",
             Role::DeskGlobal => "desk_global",
             Role::Teleseism => "teleseism",
+            Role::DepthPhases => "depth_phases",
         })
     }
 }
@@ -251,8 +264,9 @@ impl Catalog {
     /// models (matched in any case), paths stay inside the catalogue, each
     /// kind has what it needs (a 3-D model its 1-D fallback, a regional
     /// table a fallback or a profile, a JMA table its profile, a Swarm file
-    /// its Vp/Vs), regional models carry a validity box and only they do,
-    /// and each role is on one fitting model.
+    /// its Vp/Vs; a depth-phase table is global and has no fallback),
+    /// regional models carry a validity box and only they do, and each role
+    /// is on one fitting model.
     pub fn parse(text: &str, origin: &str) -> Result<Self, VelocityError> {
         let manifest: Manifest =
             toml::from_str(text).map_err(|e| VelocityError::Catalog(format!("{origin}: {e}")))?;
@@ -455,13 +469,14 @@ impl ModelEntry {
 
     /// How the data file is written: the entry's `format`, or its kind's
     /// default ([`Format::Vel`] for layers, [`Format::Qn`] for tables;
-    /// `None` for a 3-D grid, which has one format).
+    /// `None` for a 3-D grid or a depth-phase table, which have one format
+    /// each).
     pub fn format(&self) -> Option<Format> {
         match (self.format, self.kind) {
             (Some(f), _) => Some(f),
             (None, Kind::Layers) => Some(Format::Vel),
             (None, Kind::Table) => Some(Format::Qn),
-            (None, Kind::Grid3d) => None,
+            (None, Kind::Grid3d | Kind::DepthPhaseTable) => None,
         }
     }
 
@@ -548,6 +563,26 @@ impl ModelEntry {
         })
     }
 
+    /// The depth-phase table ([`Kind::DepthPhaseTable`] only), read from
+    /// the catalogue directory `dir` ([`Self::parse_depth_phases`]).
+    pub fn load_depth_phases(&self, dir: &Path) -> Result<DepthPhaseTable, VelocityError> {
+        self.expect(Kind::DepthPhaseTable)?;
+        let path = self.path(dir);
+        let text = crate::gz::read_to_string(&path)?;
+        self.parse_depth_phases(&text, &path.display().to_string())
+    }
+
+    /// The depth-phase table ([`Kind::DepthPhaseTable`] only) from the text
+    /// of its file; `origin` names it in errors.
+    pub fn parse_depth_phases(
+        &self,
+        text: &str,
+        origin: &str,
+    ) -> Result<DepthPhaseTable, VelocityError> {
+        self.expect(Kind::DepthPhaseTable)?;
+        DepthPhaseTable::parse(text, origin)
+    }
+
     /// The model's static station terms, plus the source-specific ones of a
     /// [`SSST_FILE`] beside them when there is one; `None` for a model
     /// without station terms.
@@ -586,6 +621,9 @@ impl ModelEntry {
             let f = self.format.map_or(String::new(), |f| f.to_string());
             return Err(format!("{id}: format {f} is not for {} models", self.kind));
         }
+        if self.kind == Kind::DepthPhaseTable && self.scope != Scope::Global {
+            return Err(format!("{id}: a depth-phase table is global"));
+        }
         match (self.format, self.vpvs) {
             (Some(Format::Swarm), Some(r)) if !(r.is_finite() && r > 1.0) => {
                 Err(format!("{id}: vpvs {r} must be a number > 1"))
@@ -623,6 +661,9 @@ impl ModelEntry {
             ),
             (None, _) => Ok(()),
             (Some(_), Kind::Layers) => Err(format!("{id}: a layers model has no fallback")),
+            (Some(_), Kind::DepthPhaseTable) => {
+                Err(format!("{id}: a depth-phase table has no fallback"))
+            }
             (Some(f), _) => match catalog.get(f) {
                 Some(m) if m.kind == Kind::Layers => Ok(()),
                 Some(_) => Err(format!("{id}: fallback {f} is not a layers model")),
@@ -644,6 +685,7 @@ impl ModelEntry {
             Role::DeskGlobal | Role::Teleseism => {
                 self.kind == Kind::Table && self.scope == Scope::Global
             }
+            Role::DepthPhases => self.kind == Kind::DepthPhaseTable && self.scope == Scope::Global,
         };
         if fits {
             Ok(())
@@ -719,6 +761,7 @@ mod tests {
             [
                 "iasp91",
                 "ak135",
+                "ak135_depth_phases",
                 "taiwan_1d",
                 "taiwan_h14_1d",
                 "tw_ps_h14",
@@ -749,9 +792,9 @@ mod tests {
                 "{f}: not gz::compress's output"
             );
         }
-        // 18 data files, 8 profiles and the one terms file the Taiwan
+        // 19 data files, 8 profiles and the one terms file the Taiwan
         // models share.
-        assert_eq!(c.files().len(), 27);
+        assert_eq!(c.files().len(), 28);
         for m in c.models() {
             assert!(c.files().contains(&m.file.as_str()), "{}", m.id);
             if let Some(p) = &m.profile {
@@ -765,6 +808,21 @@ mod tests {
         assert_eq!(c.with_role(Role::Tables).unwrap().id, "tw_ps_h14");
         assert_eq!(c.with_role(Role::DeskGlobal).unwrap().id, "ak135");
         assert_eq!(c.with_role(Role::Teleseism).unwrap().id, "iasp91");
+        assert_eq!(
+            c.with_role(Role::DepthPhases).unwrap().id,
+            "ak135_depth_phases"
+        );
+        let names = Role::ALL.map(|r| r.to_string());
+        assert_eq!(
+            names,
+            [
+                "default",
+                "tables",
+                "desk_global",
+                "teleseism",
+                "depth_phases"
+            ]
+        );
     }
 
     #[test]
@@ -838,6 +896,18 @@ mod tests {
                         )),
                     }
                     assert!(m.load_layers(dir).is_err() && m.load_grid(dir).is_err());
+                    assert!(m.load_depth_phases(dir).is_err());
+                }
+                Kind::DepthPhaseTable => {
+                    let t = m.load_depth_phases(dir).unwrap();
+                    assert_eq!(t.name(), m.name);
+                    assert_eq!(m.scope, Scope::Global);
+                    assert!(m.load_table(dir).is_err() && m.load_layers(dir).is_err());
+                    assert!(m.load_grid(dir).is_err() && m.load_profile(dir).unwrap().is_none());
+                    assert!(matches!(
+                        c.layered(m, dir),
+                        Err(VelocityError::InvalidModel(_))
+                    ));
                 }
             }
             let terms = m.load_station_terms(dir).unwrap();
@@ -866,6 +936,7 @@ mod tests {
             ("neic_wus", Some(Format::Qn)),
             ("jma2001", Some(Format::Jma)),
             ("tw_ps_h14", None),
+            ("ak135_depth_phases", None),
         ] {
             assert_eq!(c.get(id).unwrap().format(), want, "{id}");
         }
@@ -908,6 +979,24 @@ mod tests {
             layers.parse_table(&text, "t", None),
             Err(VelocityError::InvalidModel(_))
         ));
+        // The depth-phase table from its text; only its kind parses it.
+        let dp = c.get("ak135_depth_phases").unwrap();
+        let text = crate::gz::read_to_string(dp.path(dir)).unwrap();
+        let t = dp.parse_depth_phases(&text, "t").unwrap();
+        assert_eq!(t, dp.load_depth_phases(dir).unwrap());
+        assert!(matches!(
+            ak.parse_depth_phases(&text, "t"),
+            Err(VelocityError::InvalidModel(_))
+        ));
+        assert!(matches!(
+            dp.parse_table(&text, "t", None),
+            Err(VelocityError::InvalidModel(_))
+        ));
+        assert!(matches!(
+            dp.load_depth_phases(Path::new("/nonexistent")),
+            Err(VelocityError::Io { .. })
+        ));
+        assert_eq!(Kind::DepthPhaseTable.to_string(), "depth_phase_table");
     }
 
     #[test]
@@ -984,6 +1073,26 @@ mod tests {
         );
         assert!(err(&global).contains("global"));
         assert!(err(&one("").replace("citation = \"c\"", "citation = \" \"")).contains("citation"));
+        // A depth-phase table: global, one format, no fallback, and the only
+        // kind for the depth_phases role.
+        let dp = one("").replace("\"layers\"", "\"depth_phase_table\"");
+        assert!(err(&dp).contains("is global"));
+        let dp = dp.replace(
+            "\"generic\"\nregion = \"generic\"",
+            "\"global\"\nregion = \"global\"",
+        );
+        assert!(Catalog::parse(&dp, "t").is_ok());
+        assert!(Catalog::parse(&format!("{dp}roles = [\"depth_phases\"]"), "t").is_ok());
+        assert!(err(&format!("{dp}format = \"qn\"")).contains("not for depth_phase_table"));
+        let with_fallback = format!(
+            "{dp}fallback = \"n\"\n{}",
+            one("")
+                .replace("id = \"m\"", "id = \"n\"")
+                .replace("name = \"M\"", "name = \"N\"")
+        );
+        assert!(err(&with_fallback).contains("has no fallback"));
+        assert!(err(&one("roles = [\"depth_phases\"]")).contains("depth_phases"));
+        assert!(err(&format!("{dp}roles = [\"desk_global\"]")).contains("desk_global"));
     }
 
     #[test]

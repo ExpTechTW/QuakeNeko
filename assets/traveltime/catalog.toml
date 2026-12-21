@@ -20,6 +20,11 @@
 #                            published)
 #                    grid3d  a 3-D Vp/Vs grid (`TWH14`), located in through
 #                            per-station tables, with a 1-D `fallback`
+#                    depth_phase_table
+#                            teleseismic depth phases: P, pP and sP times on
+#                            a distance-depth grid
+#                            (`qn_velocity::DepthPhaseTable`); global only,
+#                            no fallback, never located in
 #   file           the data file, a path under this directory, gzip
 #   station_terms  optional: static station terms (`station,p,s[,loc]`),
 #                  gzip; a `station_terms_ssst.csv` beside it, when present,
@@ -47,6 +52,8 @@
 #                                 in beside the chosen model
 #                    teleseism    the global table of the monitor's
 #                                 teleseismic sentinel
+#                    depth_phases the depth-phase table a teleseismic focal
+#                                 depth is measured with
 #   source, licence, citation
 #
 # Adding a model: put its gzip file under this directory and add an entry;
@@ -78,6 +85,18 @@ roles = ["desk_global"]
 source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from AK135's velocity-depth nodes (ObsPy 1.5.2 obspy/taup/data/ak135.tvel): exact rays through 0.5 km shells, first P and S to 100 degrees, sources 0-700 km"
 licence = "AGPL-3.0-only (the table, computed by QuakeNeko); node values as distributed with ObsPy (LGPL-3.0); the model is published in the citation"
 citation = "Kennett, B. L. N., Engdahl, E. R. & Buland, R. (1995). Constraints on seismic velocities in the Earth from traveltimes. Geophys. J. Int. 122, 108-124. doi:10.1111/j.1365-246X.1995.tb03540.x"
+
+[[model]]
+id = "ak135_depth_phases"
+name = "AK135 depth phases"
+scope = "global"
+region = "global"
+kind = "depth_phase_table"
+file = "global/ak135_depth_phases.tt.gz"
+roles = ["depth_phases"]
+source = "Computed by crates/qn-velocity/examples/iasp91_table.rs from AK135's velocity-depth nodes (ObsPy 1.5.2 obspy/taup/data/ak135.tvel): exact rays through 0.5 km shells, P (first arrival), pP and sP from one set of rays for a surface receiver, 15-100 degrees every 0.5, sources 0-700 km every 2 km"
+licence = "AGPL-3.0-only (the table, computed by QuakeNeko); node values as distributed with ObsPy (LGPL-3.0); the model and the method are published in the citation"
+citation = "Kennett, B. L. N., Engdahl, E. R. & Buland, R. (1995). Constraints on seismic velocities in the Earth from traveltimes. Geophys. J. Int. 122, 108-124. doi:10.1111/j.1365-246X.1995.tb03540.x. Depth phases for focal depth: Engdahl, E. R., van der Hilst, R. & Buland, R. (1998). Global teleseismic earthquake relocation with improved travel times and procedures for depth determination. Bull. Seismol. Soc. Am. 88, 722-743; Bondár, I. & Storchak, D. (2011). Improved location procedures at the International Seismological Centre. Geophys. J. Int. 186, 1220-1244. doi:10.1111/j.1365-246X.2011.05107.x"
 
 # Regional: Taiwan (regional/taiwan/README.md). The box is TW-PS-H14's grid.
 

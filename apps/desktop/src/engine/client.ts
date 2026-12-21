@@ -1031,8 +1031,11 @@ export interface VelocityModelView {
   scope: "global" | "regional" | "generic"
   /** Where it belongs: `taiwan`, `japan`, …, `global`, `generic`. */
   region: string
-  /** `grid3d`: its station tables are built in the background. */
-  kind: "layers" | "table" | "grid3d"
+  /**
+   * `grid3d`: its station tables are built in the background;
+   * `depth_phase_table`: teleseismic depth phases, never located in.
+   */
+  kind: "layers" | "table" | "grid3d" | "depth_phase_table"
   /** A locate can be asked for it; the global tables are tried beside it. */
   locatable: boolean
   /** It has station terms to add. */
@@ -1361,6 +1364,14 @@ export const BUNDLED_VELOCITY_MODELS: readonly VelocityModelView[] = (
   [
     ["iasp91", "IASP91", "global", "global", "table", false],
     ["ak135", "AK135", "global", "global", "table", false],
+    [
+      "ak135_depth_phases",
+      "AK135 depth phases",
+      "global",
+      "global",
+      "depth_phase_table",
+      false,
+    ],
     ["taiwan_1d", "Taiwan 1-D", "regional", "taiwan", "layers", true],
     ["taiwan_h14_1d", "Taiwan H14 1-D", "regional", "taiwan", "layers", true],
     ["tw_ps_h14", "TW-PS-H14 3-D", "regional", "taiwan", "grid3d", true],

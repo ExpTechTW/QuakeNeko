@@ -48,7 +48,14 @@ fn ids_names_and_files() {
         .filter(|m| m.scope() == Scope::Global)
         .map(|m| (m.id(), m.name()))
         .collect();
-    assert_eq!(global, [("iasp91", "IASP91"), ("ak135", "AK135")]);
+    assert_eq!(
+        global,
+        [
+            ("iasp91", "IASP91"),
+            ("ak135", "AK135"),
+            ("ak135_depth_phases", "AK135 depth phases")
+        ]
+    );
     for m in BundledModel::all() {
         assert_eq!(BundledModel::from_name(m.name()), Some(m));
         assert_eq!(BundledModel::from_name(&m.name().to_uppercase()), Some(m));
@@ -80,6 +87,10 @@ fn roles() {
     assert_eq!(BundledModel::with_role(Role::Tables), bundled("tw_ps_h14"));
     assert_eq!(BundledModel::with_role(Role::DeskGlobal), bundled("ak135"));
     assert_eq!(BundledModel::with_role(Role::Teleseism), bundled("iasp91"));
+    assert_eq!(
+        BundledModel::with_role(Role::DepthPhases),
+        bundled("ak135_depth_phases")
+    );
     assert_eq!(
         bundled("tw_ps_h14").fallback(),
         Some(bundled("taiwan_h14_1d"))
@@ -211,6 +222,23 @@ fn grid_only_for_the_3d_model_and_tables_only_for_tables() {
         bundled("tw_ps_h14").load_table(dir()),
         Err(VelocityError::InvalidModel(_))
     ));
+    // The depth-phase table only for its kind.
+    let dp = bundled("ak135_depth_phases");
+    assert_eq!(dp.kind(), Kind::DepthPhaseTable);
+    assert_eq!(
+        dp.load_depth_phases(dir()).unwrap().name(),
+        "AK135 depth phases"
+    );
+    for id in ["ak135", "taiwan_1d", "tw_ps_h14"] {
+        assert!(matches!(
+            bundled(id).load_depth_phases(dir()),
+            Err(VelocityError::InvalidModel(_))
+        ));
+    }
+    assert!(matches!(
+        dp.load_table(dir()),
+        Err(VelocityError::InvalidModel(_))
+    ));
 }
 
 #[test]
@@ -232,7 +260,7 @@ fn bundled_station_terms() {
         assert_eq!(t.len(), 74);
         assert_eq!(t.ssst_len(), 0, "no SSST file is bundled");
     }
-    for id in ["swarm_default", "iasp91", "ak135"] {
+    for id in ["swarm_default", "iasp91", "ak135", "ak135_depth_phases"] {
         assert!(
             bundled(id).load_station_terms(dir()).unwrap().is_none(),
             "{id}"

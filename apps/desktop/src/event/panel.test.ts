@@ -1087,7 +1087,7 @@ describe("the velocity-model menu", () => {
     // A region the page does not know keeps the catalogue's word; nothing
     // listed, no menu.
     const extra = {
-      ...models[2]!,
+      ...models.find((m) => m.id === "taiwan_1d")!,
       id: "nz_1d",
       name: "NZ 1-D",
       region: "new_zealand",

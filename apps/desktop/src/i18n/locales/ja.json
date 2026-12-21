@@ -290,6 +290,7 @@
   "event.region_generic": "汎用",
   "velocity.model.iasp91": "IASP91",
   "velocity.model.ak135": "AK135",
+  "velocity.model.ak135_depth_phases": "AK135 深さフェーズ",
   "velocity.model.taiwan_1d": "台湾 1-D",
   "velocity.model.taiwan_h14_1d": "台湾 H14 1-D",
   "velocity.model.tw_ps_h14": "TW-PS-H14 3-D",

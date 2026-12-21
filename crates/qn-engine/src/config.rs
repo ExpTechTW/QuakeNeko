@@ -1502,8 +1502,9 @@ pub struct VelocityModelView {
     pub scope: String,
     /// Where it belongs: `taiwan`, `japan`, …, `global`, `generic`.
     pub region: String,
-    /// The data format: `layers`, `table` or `grid3d` (whose station tables
-    /// are built in the background).
+    /// The data format: `layers`, `table`, `grid3d` (whose station tables
+    /// are built in the background) or `depth_phase_table` (teleseismic
+    /// depth phases, not a model to locate in).
     pub kind: String,
     /// A locate can be asked for it ([`model_ids`]); the global tables are
     /// tried beside the chosen model instead.

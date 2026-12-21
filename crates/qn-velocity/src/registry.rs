@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, Kind, ModelEntry, Role, Scope, ValidityBox};
+use crate::depth_phases::DepthPhaseTable;
 use crate::error::VelocityError;
 use crate::global::GlobalTravelTimes;
 use crate::layered::LayeredModel;
@@ -125,6 +126,12 @@ impl BundledModel {
     /// The first-arrival table (a [`Kind::Table`] model only).
     pub fn load_table(self, velocity_dir: &Path) -> Result<GlobalTravelTimes, VelocityError> {
         self.0.load_table(velocity_dir)
+    }
+
+    /// The depth-phase table (a [`Kind::DepthPhaseTable`] model only;
+    /// [`DepthPhaseTable::bundled`] reads the bundled one once).
+    pub fn load_depth_phases(self, velocity_dir: &Path) -> Result<DepthPhaseTable, VelocityError> {
+        self.0.load_depth_phases(velocity_dir)
     }
 
     /// The model's station terms; `None` when it has none

@@ -274,7 +274,9 @@ mod tests {
     fn source_tree_assets_are_found_and_extraction_works() {
         assert!(PHASENET_ONNX.len() > 100_000);
         assert!(GDMS_STATIONS_CSV.lines().count() > 100);
-        for model in BundledModel::all().filter(|m| m.scope() == Scope::Global) {
+        for model in
+            BundledModel::all().filter(|m| m.scope() == Scope::Global && m.kind() == Kind::Table)
+        {
             let tt = global_travel_times(model).expect("the global table parses");
             assert_eq!(tt.name(), model.name());
             assert_eq!((tt.max_delta_deg(), tt.max_depth_km()), (100.0, 700.0));
@@ -284,6 +286,7 @@ mod tests {
         assert_eq!(global_travel_times(teleseism).unwrap().name(), "IASP91");
         let not_a_table = BundledModel::with_role(Role::Default);
         assert!(global_travel_times(not_a_table).is_none());
+        assert!(global_travel_times(BundledModel::with_role(Role::DepthPhases)).is_none());
         assert!(is_assets_dir(&assets_dir(None)));
         let dir = std::env::temp_dir().join(format!("qn-assets-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

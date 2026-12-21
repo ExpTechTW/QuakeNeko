@@ -249,8 +249,14 @@ fn the_view_lists_the_travel_time_catalogue() {
     assert_eq!(model("scsn_hk").kind, "layers");
     // What the page reads.
     let json = serde_json::to_value(&view).expect("json");
+    let depth_phases = model("ak135_depth_phases");
     assert_eq!(
-        json["velocity_models"][2],
+        (depth_phases.kind.as_str(), depth_phases.scope.as_str()),
+        ("depth_phase_table", "global")
+    );
+    assert!(!depth_phases.locatable);
+    assert_eq!(
+        json["velocity_models"][3],
         json!({
             "id": "taiwan_1d",
             "name": "Taiwan 1-D",

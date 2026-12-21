@@ -30,6 +30,7 @@ and compares). The loaders read gzip and plain files alike.
 |---|---|---|---|---|---|
 | `iasp91` | IASP91 | global | table | `teleseism` | `global/iasp91.tt.gz` |
 | `ak135` | AK135 | global | table | `desk_global` | `global/ak135.tt.gz` |
+| `ak135_depth_phases` | AK135 depth phases | global | depth_phase_table | `depth_phases` | `global/ak135_depth_phases.tt.gz` |
 | `taiwan_1d` | Taiwan 1-D | regional / taiwan | layers | | `regional/taiwan/taiwan_1d.vel.gz` |
 | `taiwan_h14_1d` | Taiwan H14 1-D | regional / taiwan | layers | `default` | `regional/taiwan/taiwan_h14_1d.vel.gz` |
 | `tw_ps_h14` | TW-PS-H14 3-D | regional / taiwan | grid3d (fallback `taiwan_h14_1d`) | `tables` | `regional/taiwan/tw_ps_h14.bin.gz` |
@@ -73,7 +74,9 @@ validity box of TW-PS-H14's grid (21.3–26.1° N, 119–125° E, stations withi
 unless another is chosen and the monitor's 1-D model; `tables`, the 3-D
 model whose station tables are built in the background; `desk_global`, the
 global table the review desk locates in beside the chosen model;
-`teleseism`, the global table of the monitor's teleseismic sentinel.
+`teleseism`, the global table of the monitor's teleseismic sentinel;
+`depth_phases`, the table of teleseismic depth phases a focal depth is
+measured with (below).
 
 Sources, licences and citations:
 
@@ -86,6 +89,15 @@ Sources, licences and citations:
   AGPL-3.0-only. Kennett, B. L. N., Engdahl, E. R. & Buland, R. (1995).
   Constraints on seismic velocities in the Earth from traveltimes. *Geophys.
   J. Int.* 122, 108–124.
+- **AK135 depth phases** — computed by QuakeNeko from the same AK135
+  nodes (below); the table AGPL-3.0-only. The model: Kennett, Engdahl &
+  Buland (1995), above. The method it serves, focal depths from
+  teleseismic depth phases: Engdahl, E. R., van der Hilst, R. & Buland, R.
+  (1998). Global teleseismic earthquake relocation with improved travel
+  times and procedures for depth determination. *Bull. Seismol. Soc. Am.*
+  88, 722–743; Bondár, I. & Storchak, D. (2011). Improved location
+  procedures at the International Seismological Centre. *Geophys. J. Int.*
+  186, 1220–1244.
 - **Taiwan 1-D, Taiwan H14 1-D, TW-PS-H14 3-D, the Taiwan station terms** —
   see [regional/taiwan/README.md](regional/taiwan/README.md).
 - **JMA2001, JMA2020A/B/C** — 出典：気象庁ホームページ（https://www.data.jma.go.jp/eqev/data/bulletin/catalog/appendix/trtime/trt_j.html）.
@@ -125,7 +137,7 @@ folder of its scope and region, and add a `[[model]]` entry to
 `licence` and `citation`, and add it to the table above). Nothing else in
 the engine is needed when its format is one the catalogue reads (`layers` in `vel` or
 `swarm` format, `table` in QuakeNeko's `qn` or JMA's `jma` format,
-`grid3d`; a table's `profile` in JMA's or NEIC's format); a new format is a
+`grid3d`, `depth_phase_table`; a table's `profile` in JMA's or NEIC's format); a new format is a
 new `format` or `kind` and its loader in `qn_velocity::catalog`. A table
 computed from a profile (QuakeNeko's format, with a `profile`) is written
 by `cargo run --release -p qn-velocity --example iasp91_table -- <id>`
@@ -220,6 +232,99 @@ The IASP91 table against reference values (`crates/qn-velocity/tests/global.rs`)
 The larger interpolation error below 5° comes from the 0.5° distance step
 on the near-source hyperbola; it stays well inside the teleseismic check's
 6 s pick tolerance.
+
+## The depth-phase table (`global/ak135_depth_phases.tt.gz`)
+
+Teleseismic depth phases in AK135, for a receiver at the surface: the
+travel times of P (the first arrival), pP (P up from the source, reflected
+at the free surface, then P down and back up) and sP (S up, converted to P
+at the surface, then the same P ray), in seconds, from a source 0–700 km
+deep (every 2 km, 351 depths) to 15–100° away (every 0.5°, 171
+distances), to 0.01 s. The delays pP − P and sP − P grow with the source's
+depth and hardly with its distance; they are what measures a teleseismic
+focal depth (Engdahl, van der Hilst & Buland 1998; Bondár & Storchak
+2011). `qn_velocity::DepthPhaseTable` reads it through the catalogue
+(`DepthPhaseTable::bundled(dir)`, the model with the `depth_phases` role,
+read once per directory): `times(Δ, z)` gives the three times, `delays(Δ,
+z)` the two delays, `time(phase, Δ, z)` one phase, all bilinear between
+the nodes and `None` outside the grid or next to a blank node.
+
+The three phases come from the same rays, so the delays are consistent:
+each is the earliest of its branches at a distance (the upper mantle's
+triplications), goes on along the core-grazing ray's slowness beyond it
+(Pdiff, pPdiff, sPdiff), and is blank (`-`) where it does not reach. P and
+sP reach every node; pP is blank at 3 923 of its 60 021 nodes, the shorter
+distances from deep sources (from 15.5° at 100 km, 25° at 600 km, 37° at
+700 km; a source just below 410 or 660 km has pP begin farther, its
+near-horizontal rays running along the discontinuity). There are no core
+phases, no water layer (pwP), no ellipticity and no station elevation.
+The P column is the first arrival `ak135.tt.gz` holds (the same model
+and shells along other slownesses, within 0.0006 s of that table's
+tracer), to 0.01 s instead of 0.1 s.
+
+The file (QuakeNeko's text, documented in `qn_velocity::depth_phases`):
+`#` comments, `name`, the distances (`delta_first_deg`, `delta_step_deg`,
+`delta_count`), the depths (`depth_first_km`, `depth_step_km`,
+`depth_count`), then one row per phase and depth, `P|pP|sP <depth km>` and
+the 171 times. 1.25 MB of text, 489 KB compressed (the desktop app embeds
+it).
+
+### How it was produced
+
+```text
+cargo run --release -p qn-velocity --example iasp91_table -- ak135_depth_phases
+```
+
+(under a second; `--out <path>` writes elsewhere). The example traces
+AK135, from the same nodes as `ak135.tt.gz`, cut into 0.5 km spherical
+shells of constant velocity down to the core, along one set of slownesses
+shared by every source depth: 30 000 even ones from 0 to the surface's,
+plus each source's horizontal P and S rays and the core-grazing ray. For a
+slowness `p`, U is the leg from the source up to the surface and F the P
+ray from the surface down to its turning point; in distance and time the
+down-going P is 2F − U, the up-going P is U, pP is U + 2F and sP is
+U<sub>S</sub> + 2F. P and pP take the slownesses up to the source's
+horizontal P ray, sP those up to its horizontal S ray (its P leg may turn
+above the source). Regenerating gives the committed file byte for byte;
+the example's test (`cargo test -p qn-velocity --example iasp91_table`)
+regenerates it and compares.
+
+### Checks
+
+`cargo run --release -p qn-velocity --example iasp91_table -- ak135_depth_phases --check`
+(about ten seconds) prints:
+
+| check | P | pP | sP |
+|---|---|---|---|
+| homogeneous sphere, 15–70°: straight chord (P), Fermat's reflected ray (pP, sP) | 0.000012 s | 0.000002 s | 0.000002 s |
+| against the first-arrival tables' tracer, 14 depths | 0.0006 s | | |
+| 0.5 km against 0.25 km shells, 14 depths | 0.006 s | 0.028 s | 0.006 s |
+| bilinear interpolation at the midpoints between nodes, 30–90° | ≤ 0.018 s | ≤ 0.020 s | ≤ 0.022 s |
+
+and in 30–90° the delays interpolate to 0.036 s (pP − P) and 0.038 s
+(sP − P) at most, both at the Moho (35 km, between two depth nodes), and
+to 0.0003 s on average. Over the whole table the interpolation error
+averages 0.0015–0.0043 s; it reaches 0.17–0.18 s for P and sP where a
+triplication's branches cross between nodes below 30°, and for pP 5.5 s
+at 411 km and 22°, where pP from just below the 410 km discontinuity
+begins 1.5° farther than from on it and the earliest pP there changes
+branch between two depth nodes.
+
+Against ObsPy TauP's AK135 (ObsPy 1.5.0;
+`crates/qn-velocity/tests/depth_phases.rs`, fixture and command in
+`crates/qn-velocity/tests/fixtures/taup/`): the earliest P, pP and sP at
+174 points, 10, 33, 80, 150, 300 and 600 km deep and 25–95° every 2.5°,
+mean / largest |table − TauP|:
+
+| P | pP | sP | pP − P | sP − P |
+|---|---|---|---|---|
+| 0.0030 / 0.0070 s | 0.0030 / 0.0080 s | 0.0029 / 0.0070 s | 0.0032 / 0.0100 s | 0.0033 / 0.0100 s |
+
+that is, the table's rounding to 0.01 s. The same test file checks what
+the physics says: the delays are 0 from the surface and within 0.015 s of
+`pP − P = 2zη_P`, `sP − P = z(η_P + η_S)` in the top layer; pP − P and
+sP − P grow with depth at every distance from 30° to 90° and sP − P is the
+larger; they change by at most 0.45 % per 0.5° there beyond the rounding.
 
 ## The regional tables (`regional/`)
 

@@ -18,6 +18,9 @@
 //!   review desk's global location in AK135), and the regional tables to
 //!   2000 km (JMA's, read in JMA's format, and those computed from the NEIC
 //!   models).
+//! - [`DepthPhaseTable`] — teleseismic depth phases: P, pP and sP times on
+//!   a distance–depth grid (AK135, 15–100°, sources 0–700 km), whose delays
+//!   pP − P and sP − P measure a focal depth ([`depth_phases`]).
 //! - [`VelocityProfile`] — a 1-D velocity–depth profile (JMA's structures,
 //!   NEIC's `.mod` files): what a regional table was computed from, and,
 //!   averaged into layers, the table's 1-D model.
@@ -39,6 +42,7 @@
 //! take-off angle.
 
 pub mod catalog;
+pub mod depth_phases;
 pub mod error;
 pub mod global;
 mod gomath;
@@ -51,6 +55,7 @@ pub mod terms;
 pub mod tt3d;
 
 pub use catalog::{Catalog, Format, Kind, ModelEntry, Role, Scope};
+pub use depth_phases::{DepthPhase, DepthPhaseTable, DepthPhaseTimes};
 pub use error::VelocityError;
 pub use global::{GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated};
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};

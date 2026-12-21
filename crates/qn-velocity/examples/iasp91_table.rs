@@ -60,6 +60,33 @@
 //! in steps — compare with JMA's (they tell how JMA built it). The tests
 //! regenerate the regional tables' header and some rows byte for byte, and
 //! check the tracer against JMA2001's official table and AK135.
+//!
+//! # Depth phases
+//!
+//! ```text
+//! cargo run --release -p qn-velocity --example iasp91_table -- ak135_depth_phases [--check]
+//! ```
+//!
+//! writes the catalogue's depth-phase table
+//! (`assets/traveltime/global/ak135_depth_phases.tt.gz`,
+//! [`qn_velocity::DepthPhaseTable`]): P (the first arrival), pP and sP for
+//! a surface receiver 15-100° away (every 0.5°) from sources 0-700 km deep
+//! (every 2 km), to 0.01 s, in AK135 cut into 0.5 km shells.
+//! [`DepthPhaseRays`] traces one set of slownesses for every source depth
+//! (30 000 even ones, plus each source's horizontal P and S rays and the
+//! core-grazing ray): a ray leaves the source upwards as P (pP) or S (sP),
+//! reflects at the surface and goes on as the P ray of the same slowness
+//! down and back up to the receiver, so the three phases from one source
+//! come from the same rays and the delays pP − P and sP − P are
+//! consistent. Each phase is the earliest of its branches at a distance
+//! (the upper mantle's triplications), continues along the core-grazing
+//! ray's slowness beyond it (Pdiff, pPdiff, sPdiff), and is left blank
+//! (`-`) where it does not reach (pP from deep sources at the shorter
+//! distances). `--check` prints the tracer against straight chords and
+//! Fermat's reflected rays in a homogeneous sphere, the direct P against
+//! [`Tracer`]'s, 0.5 km against 0.25 km shells, and the table's bilinear
+//! interpolation error at the midpoints between its nodes. The test
+//! regenerates the committed table byte for byte.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -1039,6 +1066,610 @@ fn check_jma(entry: &'static ModelEntry) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Depth phases: P, pP and sP from one set of rays.
+
+/// The depth-phase table's catalogue id and the model it is traced in.
+const DEPTH_PHASES: (&str, &Model) = ("ak135_depth_phases", &AK135);
+/// The depth-phase table's first distance, step and count, degrees: 15° to
+/// 100° every 0.5°.
+const DP_DELTA_FIRST: f64 = 15.0;
+const DP_DELTA_STEP: f64 = 0.5;
+const DP_DELTA_COUNT: usize = 171;
+/// Its source depths: every 2 km from 0 to 700 km.
+const DP_DEPTH_STEP: f64 = 2.0;
+const DP_DEPTH_COUNT: usize = 351;
+/// Evenly spaced slownesses from 0 to the surface's, shared by every
+/// source depth; each depth's horizontal P and S rays and the core-grazing
+/// ray are added to them.
+const DP_RAYS: usize = 30_000;
+
+/// The depth-phase table's source depths, km.
+fn dp_depths() -> Vec<f64> {
+    (0..DP_DEPTH_COUNT)
+        .map(|k| DP_DEPTH_STEP * k as f64)
+        .collect()
+}
+
+/// The depth-phase table's distances.
+fn dp_targets() -> Targets {
+    Targets::degrees(DP_DELTA_FIRST, DP_DELTA_STEP, DP_DELTA_COUNT)
+}
+
+/// Evenly spaced distances a branch's times are read at, radians.
+#[derive(Clone, Copy)]
+struct Targets {
+    first: f64,
+    step: f64,
+    n: usize,
+}
+
+impl Targets {
+    fn degrees(first: f64, step: f64, n: usize) -> Self {
+        Self {
+            first: first.to_radians(),
+            step: step.to_radians(),
+            n,
+        }
+    }
+
+    fn at(&self, i: usize) -> f64 {
+        self.first + self.step * i as f64
+    }
+
+    /// Lowers `row`'s times wherever the segment of a branch between the
+    /// rays (d0 rad, t0 s) and (d1, t1) crosses a target distance: the time
+    /// there, linear between the two.
+    fn cross(&self, (d0, t0): (f64, f64), (d1, t1): (f64, f64), row: &mut [f64]) {
+        if !(d0.is_finite() && d1.is_finite()) {
+            return;
+        }
+        let (lo, hi) = (d0.min(d1), d0.max(d1));
+        let i0 = ((lo - self.first) / self.step - 1e-9).ceil().max(0.0);
+        let i1 = ((hi - self.first) / self.step + 1e-9).floor();
+        if i1 < 0.0 || i0 >= self.n as f64 {
+            return;
+        }
+        for (i, slot) in row
+            .iter_mut()
+            .enumerate()
+            .take((i1 as usize).min(self.n - 1) + 1)
+            .skip(i0 as usize)
+        {
+            let x = self.at(i);
+            if x < lo - 1e-12 || x > hi + 1e-12 {
+                continue;
+            }
+            let t = if d1 != d0 {
+                t0 + (x - d0) / (d1 - d0) * (t1 - t0)
+            } else {
+                t0.min(t1)
+            };
+            if t < *slot {
+                *slot = t;
+            }
+        }
+    }
+}
+
+/// Distance (rad) and time (s) across a shell of velocity `v` from radius
+/// `r1` down to `r2`, or to the turning radius when the impact parameter
+/// `b = p·v` is inside the shell.
+fn crossing(r1: f64, r2: f64, v: f64, b: f64) -> (f64, f64) {
+    let r2e = r2.max(b).min(r1);
+    let d = (b / r1).min(1.0).acos() - (b / r2e).min(1.0).acos();
+    let t = ((r1 * r1 - b * b).max(0.0).sqrt() - (r2e * r2e - b * b).max(0.0).sqrt()) / v;
+    (d, t)
+}
+
+/// One shell for both wave types: outer radius, inner radius, Vp, Vs.
+type Shell2 = (f64, f64, f64, f64);
+
+/// The P ray of slowness `p` from the surface down to its turning point
+/// (or to a discontinuity it cannot cross, where it reflects): distance
+/// rad, time s; `None` when it reaches the core.
+fn surface_leg(shells: &[Shell2], p: f64) -> Option<(f64, f64)> {
+    let (mut d, mut t) = (0.0, 0.0);
+    for &(r1, r2, vp, _) in shells {
+        let b = p * vp;
+        if b >= r1 {
+            return Some((d, t));
+        }
+        let (dd, dt) = crossing(r1, r2, vp, b);
+        d += dd;
+        t += dt;
+        if b > r2 {
+            return Some((d, t));
+        }
+    }
+    None
+}
+
+/// The shell boundary a source `z` km deep sits on, in shells of `dz` km.
+///
+/// # Panics
+///
+/// When `z` is not a multiple of `dz` (the sources sit on boundaries).
+fn source_shell(z: f64, dz: f64) -> usize {
+    let s = (z / dz).round();
+    assert!(
+        (s * dz - z).abs() < 1e-9 && s >= 0.0,
+        "a source {z} km deep is not on a {dz} km shell boundary"
+    );
+    s as usize
+}
+
+/// The rays of the depth-phase table through one model, cut into spherical
+/// shells of constant velocity down to the core: one set of slownesses for
+/// every source depth, so P, pP and sP from a source come from the same
+/// rays. For a slowness `p`, U is the leg from the source up to the
+/// surface (P or S, summed from the surface down to the source) and F the
+/// P ray from the surface down to its turning point; then, in distance and
+/// time, the down-going P is 2F − U, the up-going P is U, pP is U + 2F and
+/// sP is U_S + 2F. P and pP take the slownesses up to the source's
+/// horizontal P ray, sP those up to its horizontal S ray (its P leg may
+/// turn above the source). Each phase's time at a distance is the earliest
+/// of its branches there (the rays in slowness order, linear between
+/// neighbours); beyond the core-grazing ray it continues at that ray's
+/// slowness (Pdiff, pPdiff, sPdiff). No core phases.
+struct DepthPhaseRays {
+    shells: Vec<Shell2>,
+    /// Shell thickness, km.
+    dz: f64,
+    /// The largest slowness that enters the top shell, s/rad.
+    p_top: f64,
+    /// Slownesses, s/rad, increasing.
+    ps: Vec<f64>,
+    /// F per slowness ([`surface_leg`]).
+    surface: Vec<Option<(f64, f64)>>,
+    /// The first slowness whose F turns above the core: the core-grazing
+    /// ray.
+    graze: usize,
+}
+
+impl DepthPhaseRays {
+    /// `model` in shells of `dz` km, for sources at `depths` (km, each on a
+    /// shell boundary).
+    fn model(model: &Model, dz: f64, depths: &[f64]) -> Self {
+        Self::new(dz, model.cmb_km, depths, model.velocity)
+    }
+
+    /// A sphere whose Vp, Vs at a depth (km) is `velocity(z)`, down to a
+    /// core `cmb` km deep, in shells of `dz` km (each shell takes its
+    /// mid-depth velocities), for sources at `depths`.
+    fn new(dz: f64, cmb: f64, depths: &[f64], velocity: impl Fn(f64) -> (f64, f64)) -> Self {
+        let mut bounds: Vec<f64> = (0..=(cmb / dz).ceil() as usize)
+            .map(|i| (i as f64 * dz).min(cmb))
+            .collect();
+        bounds.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let shells: Vec<Shell2> = bounds
+            .windows(2)
+            .map(|w| {
+                let (vp, vs) = velocity(0.5 * (w[0] + w[1]));
+                (R - w[0], R - w[1], vp, vs)
+            })
+            .collect();
+        let p_top = R / shells[0].2;
+        let mut ps: Vec<f64> = (0..DP_RAYS)
+            .map(|j| p_top * j as f64 / DP_RAYS as f64)
+            .collect();
+        ps.push(p_top);
+        for &z in depths {
+            let (_, _, vp, vs) = shells[source_shell(z, dz)];
+            ps.push((R - z) / vp);
+            ps.push(((R - z) / vs).min(p_top));
+        }
+        let &(_, r_core, vp_core, _) = shells.last().expect("shells");
+        ps.push(r_core / vp_core * (1.0 + 1e-9));
+        ps.retain(|&p| p <= p_top);
+        ps.sort_by(f64::total_cmp);
+        ps.dedup();
+        let surface: Vec<Option<(f64, f64)>> =
+            ps.par_iter().map(|&p| surface_leg(&shells, p)).collect();
+        let graze = surface
+            .iter()
+            .position(Option::is_some)
+            .expect("some ray turns above the core");
+        Self {
+            shells,
+            dz,
+            p_top,
+            ps,
+            surface,
+            graze,
+        }
+    }
+
+    /// The P, pP and sP times (s) at `targets` from each source of
+    /// `depths` (km, increasing, on shell boundaries); infinite where the
+    /// phase does not reach.
+    fn rows(&self, depths: &[f64], targets: Targets) -> Vec<[Vec<f64>; 3]> {
+        let m = self.ps.len();
+        // U per slowness, summed down to the current source: P distance and
+        // time, S distance and time; and whether the P and S rays still
+        // reach that deep.
+        let mut up = vec![[0.0f64; 4]; m];
+        let mut reach = vec![[true; 2]; m];
+        let mut summed = 0usize;
+        let mut out = Vec::with_capacity(depths.len());
+        for &z in depths {
+            let s = source_shell(z, self.dz);
+            assert!(s >= summed, "source depths increase");
+            let shells = &self.shells[summed..s];
+            up.par_iter_mut()
+                .zip(reach.par_iter_mut())
+                .zip(self.ps.par_iter())
+                .for_each(|((u, ok), &p)| {
+                    for &(r1, r2, vp, vs) in shells {
+                        for (w, v) in [(0, vp), (1, vs)] {
+                            if !ok[w] {
+                                continue;
+                            }
+                            let b = p * v;
+                            // Turning above the source: not an up-going leg.
+                            if b > r2 * (1.0 + 1e-12) {
+                                ok[w] = false;
+                                continue;
+                            }
+                            let (dd, dt) = crossing(r1, r2, v, b);
+                            u[2 * w] += dd;
+                            u[2 * w + 1] += dt;
+                        }
+                    }
+                });
+            summed = s;
+            out.push(self.source_rows(z, s, &up, &reach, targets));
+        }
+        out
+    }
+
+    /// [`Self::rows`] for one source `z` km deep on boundary `s`, with the
+    /// up-going legs summed down to it.
+    fn source_rows(
+        &self,
+        z: f64,
+        s: usize,
+        up: &[[f64; 4]],
+        reach: &[[bool; 2]],
+        targets: Targets,
+    ) -> [Vec<f64>; 3] {
+        let (_, _, vp, vs) = self.shells[s];
+        // The source's horizontal rays: the largest slownesses that leave
+        // it (at a discontinuity, into the deeper side).
+        let tol = 1.0 + 1e-12;
+        let p_max = (R - z) / vp * tol;
+        let s_max = ((R - z) / vs).min(self.p_top) * tol;
+        let mut rows = [
+            vec![f64::INFINITY; targets.n],
+            vec![f64::INFINITY; targets.n],
+            vec![f64::INFINITY; targets.n],
+        ];
+        // Branches: P down-going, P up-going, pP, sP; the row each fills.
+        const ROW: [usize; 4] = [0, 0, 1, 2];
+        let mut prev: [Option<(f64, f64)>; 4] = [None; 4];
+        let mut grazing: [Option<(f64, f64, f64)>; 4] = [None; 4];
+        for (j, &p) in self.ps.iter().enumerate() {
+            let u = up[j];
+            let p_ok = reach[j][0] && p <= p_max;
+            let s_ok = reach[j][1] && p <= s_max;
+            let f = self.surface[j];
+            let cur = [
+                f.filter(|_| p_ok)
+                    .map(|(fd, ft)| (2.0 * fd - u[0], 2.0 * ft - u[1])),
+                (p_ok && s > 0).then_some((u[0], u[1])),
+                f.filter(|_| p_ok)
+                    .map(|(fd, ft)| (u[0] + 2.0 * fd, u[1] + 2.0 * ft)),
+                f.filter(|_| s_ok)
+                    .map(|(fd, ft)| (u[2] + 2.0 * fd, u[3] + 2.0 * ft)),
+            ];
+            for b in 0..4 {
+                if let (Some(a), Some(c)) = (prev[b], cur[b]) {
+                    targets.cross(a, c, &mut rows[ROW[b]]);
+                }
+                if j == self.graze
+                    && b != 1
+                    && let Some((d, t)) = cur[b]
+                {
+                    grazing[b] = Some((d, t, p));
+                }
+            }
+            prev = cur;
+        }
+        for (b, g) in grazing.iter().enumerate() {
+            let Some(&(dg, tg, pg)) = g.as_ref() else {
+                continue;
+            };
+            for (i, slot) in rows[ROW[b]].iter_mut().enumerate() {
+                let x = targets.at(i);
+                if x > dg {
+                    *slot = slot.min(tg + pg * (x - dg));
+                }
+            }
+        }
+        rows
+    }
+}
+
+/// The depth-phase table file's lines before its rows.
+fn depth_phase_header(name: &str) -> String {
+    [
+        format!("# {name}: travel times (s) of P (the first arrival), pP and sP"),
+        "# for a receiver at the surface. Written by".into(),
+        "# crates/qn-velocity/examples/iasp91_table.rs (see".into(),
+        "# assets/traveltime/README.md): exact rays through 0.5 km shells, the three".into(),
+        "# phases from one set of rays, each the earliest of its branches; Pdiff,".into(),
+        "# pPdiff and sPdiff beyond the core-grazing ray; no core phases. One row".into(),
+        "# per phase and depth: `P|pP|sP <depth km>` then the times at the".into(),
+        "# distances, `-` where the phase does not reach.".into(),
+        format!("name {name}"),
+        format!("delta_first_deg {DP_DELTA_FIRST}"),
+        format!("delta_step_deg {DP_DELTA_STEP}"),
+        format!("delta_count {DP_DELTA_COUNT}"),
+        "depth_first_km 0".into(),
+        format!("depth_step_km {DP_DEPTH_STEP}"),
+        format!("depth_count {DP_DEPTH_COUNT}"),
+    ]
+    .iter()
+    .fold(String::new(), |mut out, l| {
+        out.push_str(l);
+        out.push('\n');
+        out
+    })
+}
+
+/// One row of the depth-phase table file: `phase` from `z` km deep, the
+/// times to 0.01 s, `-` where it does not reach.
+fn depth_phase_line(phase: &str, z: f64, row: &[f64]) -> String {
+    let mut text = format!("{phase} {z}");
+    for &t in row {
+        if t.is_finite() {
+            let _ = write!(text, " {t:.2}");
+        } else {
+            text.push_str(" -");
+        }
+    }
+    text
+}
+
+/// The phases of the depth-phase table's rows, in file order.
+const DP_PHASES: [&str; 3] = ["P", "pP", "sP"];
+
+/// The depth-phase table file's text: `name`, traced in `model`.
+fn depth_phase_text(name: &str, model: &Model) -> String {
+    let depths = dp_depths();
+    let rows = DepthPhaseRays::model(model, 0.5, &depths).rows(&depths, dp_targets());
+    let mut out = depth_phase_header(name);
+    for (b, phase) in DP_PHASES.iter().enumerate() {
+        for (&z, r) in depths.iter().zip(&rows) {
+            if b == 0 {
+                assert!(
+                    r[0].iter().all(|t| t.is_finite()),
+                    "{name}: no P somewhere from {z} km"
+                );
+            }
+            out.push_str(&depth_phase_line(phase, z, &r[b]));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The time (s) of a ray from `r_s` km from the centre of a homogeneous
+/// sphere, up to the surface at velocity `v_up` and reflected there, then
+/// on as P (velocity `vp`) along a chord to a receiver on the surface
+/// `delta` rad away: Fermat's rays are the reflection points where the
+/// time is stationary (Snell's law there), the earliest of them is the
+/// first arrival. pP with `v_up = vp`, sP with `v_up = vs`; `None` when no
+/// reflection point reached by an up-going leg satisfies Snell's law (the
+/// phase does not reach that distance).
+fn homogeneous_reflection(r_s: f64, delta: f64, v_up: f64, vp: f64) -> Option<f64> {
+    // φ: the angle from the source to the reflection point, up to where the
+    // up leg leaves the source horizontally. dT/dφ is the up leg's
+    // slowness minus the chord's.
+    let up = |phi: f64| (R * R + r_s * r_s - 2.0 * R * r_s * phi.cos()).sqrt();
+    let time = |phi: f64| up(phi) / v_up + 2.0 * R * ((delta - phi) / 2.0).sin() / vp;
+    let slope =
+        |phi: f64| R * r_s * phi.sin() / (up(phi) * v_up) - R * ((delta - phi) / 2.0).cos() / vp;
+    let hi = (r_s / R).acos().min(delta);
+    let n = 4000;
+    let mut best: Option<f64> = None;
+    for k in 0..n {
+        let (mut a, mut b) = (hi * k as f64 / n as f64, hi * (k + 1) as f64 / n as f64);
+        if a == 0.0 {
+            a = hi * 1e-9;
+        }
+        if slope(a).signum() == slope(b).signum() {
+            continue;
+        }
+        let rising = slope(a) < 0.0;
+        for _ in 0..100 {
+            let mid = 0.5 * (a + b);
+            if (slope(mid) < 0.0) == rising {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        let t = time(0.5 * (a + b));
+        best = Some(best.map_or(t, |x: f64| x.min(t)));
+    }
+    best
+}
+
+/// Largest |a − b| over the cells where both are finite, where it is, and
+/// how many cells are finite in one and not the other.
+fn depth_phase_diff(a: &[Vec<f64>], b: &[Vec<f64>]) -> (f64, (usize, usize), usize) {
+    let (mut max, mut at, mut mismatched) = (0.0f64, (0, 0), 0);
+    for (k, (ra, rb)) in a.iter().zip(b).enumerate() {
+        for (i, (&x, &y)) in ra.iter().zip(rb).enumerate() {
+            match (x.is_finite(), y.is_finite()) {
+                (true, true) => {
+                    if (x - y).abs() > max {
+                        max = (x - y).abs();
+                        at = (k, i);
+                    }
+                }
+                (false, false) => {}
+                _ => mismatched += 1,
+            }
+        }
+    }
+    (max, at, mismatched)
+}
+
+/// The depth-phase rows of a homogeneous sphere (`vp`, `vs`) from
+/// `sources` against straight chords (P) and Fermat's reflected rays (pP,
+/// sP), every 2.5° from 15° to 70°: the largest |error| per phase, and how
+/// many cells one has and the other not.
+fn homogeneous_errors(
+    sources: &[f64],
+    rows: &[[Vec<f64>; 3]],
+    vp: f64,
+    vs: f64,
+) -> ([f64; 3], usize) {
+    let mut worst = [0.0f64; 3];
+    let mut mismatched = 0;
+    for (&z, r) in sources.iter().zip(rows) {
+        let r_s = R - z;
+        for i in (0..=110).step_by(5) {
+            let delta = (DP_DELTA_FIRST + DP_DELTA_STEP * i as f64).to_radians();
+            let chord = (R * R + r_s * r_s - 2.0 * R * r_s * delta.cos()).sqrt() / vp;
+            let want = [
+                Some(chord),
+                homogeneous_reflection(r_s, delta, vp, vp),
+                homogeneous_reflection(r_s, delta, vs, vp),
+            ];
+            for b in 0..3 {
+                match (r[b][i].is_finite(), want[b]) {
+                    (true, Some(w)) => worst[b] = worst[b].max((r[b][i] - w).abs()),
+                    (false, None) => {}
+                    _ => mismatched += 1,
+                }
+            }
+        }
+    }
+    (worst, mismatched)
+}
+
+fn check_depth_phases(name: &str, model: &Model) {
+    eprintln!("{name}");
+    let depths = dp_depths();
+    let deg = |i: usize| DP_DELTA_FIRST + DP_DELTA_STEP * i as f64;
+    // A homogeneous sphere: straight chords and Fermat's reflected rays.
+    let (vp, vs) = (8.0, 4.5);
+    let sources = [0.0, 10.0, 100.0, 400.0, 700.0];
+    let homogeneous = DepthPhaseRays::new(0.5, model.cmb_km, &sources, |_| (vp, vs));
+    let rows = homogeneous.rows(&sources, dp_targets());
+    let (worst, mismatched) = homogeneous_errors(&sources, &rows, vp, vs);
+    eprintln!(
+        "homogeneous sphere, 15-70°: max |t - chord or Fermat| P {:.6} s, pP {:.6} s, sP {:.6} s; {mismatched} cells reached by one only",
+        worst[0], worst[1], worst[2]
+    );
+    // The direct P against the first-arrival tables' tracer.
+    let rays = DepthPhaseRays::model(model, 0.5, &depths);
+    let some = [
+        0.0, 2.0, 10.0, 20.0, 34.0, 36.0, 100.0, 210.0, 300.0, 410.0, 500.0, 600.0, 660.0, 700.0,
+    ];
+    let ours = rays.rows(&some, dp_targets());
+    let mut worst = (0.0f64, (0.0, 0.0));
+    for (&z, r) in some.iter().zip(&ours) {
+        let tr = Tracer::model(model, z, false, 0.5);
+        for (i, &t) in r[0].iter().enumerate() {
+            let e = (t - tr.first_arrival(deg(i))).abs();
+            if e > worst.0 {
+                worst = (e, (z, deg(i)));
+            }
+        }
+    }
+    eprintln!(
+        "P against the first-arrival tracer at {} depths: max difference {:.4} s at {:?} (km, °)",
+        some.len(),
+        worst.0,
+        worst.1
+    );
+    // Shell thickness: 0.5 km against 0.25 km.
+    let fine = DepthPhaseRays::model(model, 0.25, &some).rows(&some, dp_targets());
+    for (b, phase) in DP_PHASES.iter().enumerate() {
+        let a: Vec<Vec<f64>> = ours.iter().map(|r| r[b].clone()).collect();
+        let f: Vec<Vec<f64>> = fine.iter().map(|r| r[b].clone()).collect();
+        let (max, (k, i), mismatched) = depth_phase_diff(&a, &f);
+        eprintln!(
+            "{phase} 0.5 km vs 0.25 km shells: max difference {max:.4} s at {} km, {}°; {mismatched} cells reached in one only",
+            some[k],
+            deg(i)
+        );
+    }
+    // Bilinear interpolation at the midpoints between nodes, against the
+    // traced times: every 1 km and 0.25°.
+    let all: Vec<f64> = (0..=700).map(f64::from).collect();
+    let half = Targets::degrees(DP_DELTA_FIRST, DP_DELTA_STEP / 2.0, 2 * DP_DELTA_COUNT - 1);
+    let dense = rays.rows(&all, half);
+    let quantity = |r: &[Vec<f64>; 3], q: usize, i: usize| match q {
+        0..=2 => r[q][i],
+        3 => r[1][i] - r[0][i],
+        _ => r[2][i] - r[0][i],
+    };
+    for (q, label) in ["P", "pP", "sP", "pP-P", "sP-P"].iter().enumerate() {
+        // [15-100°, 30-90°]: max error and where, sum, count, count over
+        // 0.1 s.
+        let mut worst = [(0.0f64, (0.0, 0.0)); 2];
+        let mut sum = [0.0; 2];
+        let mut n = [0usize; 2];
+        let mut over = [0usize; 2];
+        for k in (0..all.len() - 1).step_by(2) {
+            for i in (0..half.n - 1).step_by(2) {
+                let node = |kk: usize, ii: usize| quantity(&dense[kk], q, ii);
+                let corners = [
+                    node(k, i),
+                    node(k, i + 2),
+                    node(k + 2, i),
+                    node(k + 2, i + 2),
+                ];
+                if !corners.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let (a, b, c, d) = (corners[0], corners[1], corners[2], corners[3]);
+                for (dk, di, interp) in [
+                    (0, 1, (a + b) / 2.0),
+                    (1, 0, (a + c) / 2.0),
+                    (1, 1, (a + b + c + d) / 4.0),
+                ] {
+                    let truth = node(k + dk, i + di);
+                    if !truth.is_finite() {
+                        continue;
+                    }
+                    let e = (interp - truth).abs();
+                    let at = (all[k + dk], DP_DELTA_FIRST + 0.25 * (i + di) as f64);
+                    for band in 0..2 {
+                        if band == 1 && !(30.0..=90.0).contains(&at.1) {
+                            continue;
+                        }
+                        sum[band] += e;
+                        n[band] += 1;
+                        over[band] += usize::from(e > 0.1);
+                        if e > worst[band].0 {
+                            worst[band] = (e, at);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{label} interpolation at midpoints: 15-100° mean {:.4} s, max {:.3} s at {:?}, {} of {} over 0.1 s; 30-90° mean {:.4} s, max {:.3} s at {:?}, {} of {} over 0.1 s (km, °)",
+            sum[0] / n[0].max(1) as f64,
+            worst[0].0,
+            worst[0].1,
+            over[0],
+            n[0],
+            sum[1] / n[1].max(1) as f64,
+            worst[1].0,
+            worst[1].1,
+            over[1],
+            n[1],
+        );
+    }
+}
+
 /// The catalogue directory in the source tree.
 fn catalogue_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime")
@@ -1101,6 +1732,20 @@ fn main() {
     }
     if let Some(id) = regional {
         let entry = Catalog::bundled().get(&id).expect("checked above");
+        if entry.kind == Kind::DepthPhaseTable {
+            let (dp_id, model) = DEPTH_PHASES;
+            if id != dp_id {
+                eprintln!("{id}: this example writes only {dp_id}'s depth phases");
+                std::process::exit(2);
+            }
+            if check_only {
+                check_depth_phases(&entry.name, model);
+                return;
+            }
+            let path = out.unwrap_or_else(|| entry.path(&catalogue_dir()));
+            write_or_exit(&path, &depth_phase_text(&entry.name, model));
+            return;
+        }
         if entry.format() == Some(Format::Jma) {
             // An official table: nothing to write, only to compare.
             check_jma(entry);
@@ -1272,6 +1917,64 @@ mod tests {
                 mean <= mean_pin && max <= max_pin,
                 "{phase:?}: mean {mean:.4} s, max {max:.4} s at {at:?}"
             );
+        }
+    }
+
+    /// The depth-phase table the generator writes is the committed file,
+    /// byte for byte, compressed as `gz::compress` does.
+    #[test]
+    fn regenerating_gives_the_committed_depth_phase_table() {
+        let (id, model) = DEPTH_PHASES;
+        let entry = Catalog::bundled().get(id).expect("in the catalogue");
+        assert_eq!(entry.kind, Kind::DepthPhaseTable);
+        let path = entry.path(&catalogue_dir());
+        let committed = std::fs::read(&path).expect("the committed table");
+        let text = depth_phase_text(&entry.name, model);
+        assert!(
+            gz::decompress(&committed).expect("gzip") == text.as_bytes(),
+            "{}: the committed table is not what the generator writes",
+            path.display()
+        );
+        assert!(
+            gz::compress(text.as_bytes()) == committed,
+            "{}: the same table, compressed differently",
+            path.display()
+        );
+    }
+
+    /// In a homogeneous sphere the rays are straight: the direct P is the
+    /// chord, and pP and sP are Fermat's reflected rays (the earliest
+    /// stationary reflection point), reached at the same distances.
+    #[test]
+    fn depth_phases_in_a_homogeneous_sphere_are_fermats_rays() {
+        let (vp, vs) = (8.0, 4.5);
+        let sources = [0.0, 10.0, 100.0, 400.0, 700.0];
+        let rays = DepthPhaseRays::new(0.5, AK135.cmb_km, &sources, |_| (vp, vs));
+        let (worst, mismatched) =
+            homogeneous_errors(&sources, &rays.rows(&sources, dp_targets()), vp, vs);
+        // Measured 2026-12-22: P 0.000012 s, pP and sP 0.000002 s.
+        assert_eq!(mismatched, 0);
+        assert!(worst.iter().all(|&e| e < 1e-4), "{worst:?}");
+        // From the surface the three are the same ray.
+        let rows = rays.rows(&[0.0], dp_targets());
+        assert_eq!(rows[0][0], rows[0][1]);
+        assert_eq!(rows[0][0], rows[0][2]);
+    }
+
+    /// The depth-phase table's P is the first-arrival tables' P: the same
+    /// shells, other slownesses.
+    #[test]
+    fn the_depth_phase_p_is_the_first_arrival_tracers() {
+        let depths = [0.0, 36.0, 410.0, 700.0];
+        let rows = DepthPhaseRays::model(&AK135, 0.5, &depths).rows(&depths, dp_targets());
+        for (&z, r) in depths.iter().zip(&rows) {
+            let tr = Tracer::model(&AK135, z, false, 0.5);
+            for (i, &t) in r[0].iter().enumerate() {
+                let deg = DP_DELTA_FIRST + DP_DELTA_STEP * i as f64;
+                // Measured 2026-12-22: 0.0006 s at most over 14 depths.
+                let e = (t - tr.first_arrival(deg)).abs();
+                assert!(e < 0.002, "{z} km, {deg}°: {e}");
+            }
         }
     }
 
