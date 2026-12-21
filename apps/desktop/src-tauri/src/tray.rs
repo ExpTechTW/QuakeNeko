@@ -42,6 +42,11 @@ pub(crate) fn tray_labels(locale: Locale) -> TrayLabels {
             restart: "再起動",
             quit: "終了",
         },
+        Locale::Ko => TrayLabels {
+            show: "창 표시",
+            restart: "다시 시작",
+            quit: "종료",
+        },
     }
 }
 
@@ -130,6 +135,7 @@ mod tests {
             }
         );
         assert_eq!(tray_labels(Locale::Ja).restart, "再起動");
+        assert_eq!(tray_labels(Locale::Ko).restart, "다시 시작");
         // The default language is the default menu.
         assert_eq!(tray_labels(Locale::default()), tray_labels(Locale::ZhTw));
     }

@@ -223,8 +223,8 @@ const EVERY_SUMMARY: BackupSummary[] = [
 
 /** Two English words in a row, the second lower-case: an untranslated sentence. */
 const ENGLISH_WORDS = /\b[A-Za-z]{2,} [a-z]{2,}\b/
-/** A letter of Chinese or Japanese. */
-const CJK = /[\u3040-\u30ff\u3400-\u9fff]/
+/** A letter of Chinese, Japanese, or Korean. */
+const CJK = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/
 
 function summaryIn(locale: Locale, summary: BackupSummary): string {
   return formatBackupSummary(summary, (key) => translate(locale, key), locale)

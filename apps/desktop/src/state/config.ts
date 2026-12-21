@@ -146,6 +146,7 @@ const LOCALES: readonly GeneralSettings["locale"][] = [
   "zh-CN",
   "en",
   "ja",
+  "ko",
 ]
 const TIMEZONES: readonly GeneralSettings["timezone"][] = ["taipei", "utc"]
 const THEMES: readonly GeneralSettings["theme"][] = ["system", "light", "dark"]

@@ -115,6 +115,7 @@ const SUMMARY_LABELS: {
     "zh-CN": "lang.zh-CN",
     en: "lang.en",
     ja: "lang.ja",
+    ko: "lang.ko",
   },
   timezone: {
     taipei: "settings.timezone_taipei",

@@ -940,7 +940,7 @@ export type SetSection =
 
 /** App-wide appearance and shell behaviour (format 4.1). */
 export interface GeneralSettings {
-  locale: "zh-TW" | "zh-CN" | "en" | "ja"
+  locale: "zh-TW" | "zh-CN" | "en" | "ja" | "ko"
   timezone: "taipei" | "utc"
   theme: "system" | "light" | "dark"
   run_in_background: boolean

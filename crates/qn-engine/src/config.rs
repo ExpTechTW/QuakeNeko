@@ -611,6 +611,8 @@ pub enum Locale {
     En,
     #[serde(rename = "ja")]
     Ja,
+    #[serde(rename = "ko")]
+    Ko,
 }
 
 /// `general.timezone`: the display timezone of every time label.
