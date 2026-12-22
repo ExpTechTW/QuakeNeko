@@ -217,23 +217,25 @@ struct ActiveSource {
     poll_in_flight: bool,
 }
 
-/// One multiplexed SeedLink TCP connection shared by every enabled SeedLink
-/// [`ActiveSource`] pointing at the same normalized `host:port`.
+/// SeedLink connections shared by enabled sources on a normalized `host:port`.
 struct HostSeedLink {
     /// Original `host:port` string for dialing and logging.
     host: String,
-    /// Active SeedLink handle shared by all sources on this host.
-    handle: Option<SeedLinkHandle>,
-    /// Worker reported `Stopped` or exited; reap on next loop pass.
-    finished: bool,
+    connections: Vec<HostSeedLinkConnection>,
     /// Last packet sequence number per station, preserved across reconnects.
     resume: HashMap<StationId, u32>,
-    /// Sorted union of NSLCs currently subscribed on the active TCP socket.
+    /// Sorted union of NSLCs requested across the active sockets.
     active_streams: Vec<Nslc>,
     /// Already-open SeedLink socket from `INFO STREAMS`, consumed on first start.
     initial_conn: Option<SeedLinkConn>,
     /// Debounced restart deadline set by `subscribe`/`unsubscribe`.
     restart_at: Option<Instant>,
+}
+
+struct HostSeedLinkConnection {
+    handle: Option<SeedLinkHandle>,
+    phase: LinkPhase,
+    detail: String,
 }
 
 impl ActiveSource {
@@ -383,6 +385,10 @@ struct Actor {
     /// `(source_idx, station_id)` pairs already queried for FDSN metadata in the
     /// current generation, preventing duplicate cross-source enrichment requests.
     coords_enriched: BTreeSet<(usize, StationId)>,
+    /// Outstanding station batches by source. An endpoint refresh invalidates
+    /// only its own previous requests, even if other endpoints are still busy.
+    station_requests: HashMap<usize, BTreeSet<u64>>,
+    station_request_seq: u64,
     stations_pending: bool,
     registry: ModelRegistry,
     /// Present once a 3-D table build was asked for: this engine's
@@ -495,6 +501,8 @@ impl Actor {
             station_registry,
             station_revision,
             coords_enriched: BTreeSet::new(),
+            station_requests: HashMap::new(),
+            station_request_seq: 0,
             stations_pending: false,
             registry: ModelRegistry::new(velocity),
             tables: None,
@@ -548,10 +556,10 @@ impl Actor {
             self.run_monitor_startup();
         }
         let mut next_tick = Instant::now();
-        // Each host's event receiver, kept across wakes so draining them
+        // Each connection's event receiver, kept across wakes so draining them
         // reuses one buffer. Emptied right after the drain: a link reaped
         // or restarted below must not stay in it.
-        let mut link_rxs: Vec<(String, Receiver<SeedLinkEvent>)> = Vec::new();
+        let mut link_rxs: Vec<(String, usize, Receiver<SeedLinkEvent>)> = Vec::new();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
                 self.on_msg(msg);
@@ -570,14 +578,16 @@ impl Actor {
                 self.on_monitor(out);
             }
             let mut sta_triggered = false;
-            link_rxs.extend(
-                self.host_links.iter().filter_map(|(k, h)| {
-                    h.handle.as_ref().map(|sl| (k.clone(), sl.events.clone()))
-                }),
-            );
-            for (host_key, rx) in &link_rxs {
+            for (host_key, host) in &self.host_links {
+                for (index, connection) in host.connections.iter().enumerate() {
+                    if let Some(handle) = &connection.handle {
+                        link_rxs.push((host_key.clone(), index, handle.events.clone()));
+                    }
+                }
+            }
+            for (host_key, index, rx) in &link_rxs {
                 while let Ok(ev) = rx.try_recv() {
-                    if self.on_seedlink_host(host_key, ev) {
+                    if self.on_seedlink_host(host_key, *index, ev) {
                         sta_triggered = true;
                     }
                 }
@@ -586,19 +596,7 @@ impl Actor {
             if sta_triggered {
                 self.pump_monitor();
             }
-            let finished_keys: Vec<String> = self
-                .host_links
-                .iter_mut()
-                .filter_map(|(k, h)| {
-                    if h.handle.as_ref().is_some_and(|sl| sl.is_finished()) {
-                        h.finished = true;
-                    }
-                    h.finished.then(|| k.clone())
-                })
-                .collect();
-            for host_key in finished_keys {
-                self.reap_host_link(&host_key);
-            }
+            self.reap_host_connections();
             self.flush_due_host_restarts();
             self.follow_depth_phases();
             self.follow_magnitude_inputs();
@@ -625,8 +623,10 @@ impl Actor {
             let _cmd = sel.recv(&cmd_rx);
             let _job = sel.recv(&done_rx);
             let _monitor = sel.recv(&self.monitor_rx);
-            for sl in self.host_links.values().filter_map(|h| h.handle.as_ref()) {
-                sel.recv(&sl.events);
+            for host in self.host_links.values() {
+                for handle in host.connections.iter().filter_map(|c| c.handle.as_ref()) {
+                    sel.recv(&handle.events);
+                }
             }
             let _ = sel.ready_timeout(wait);
         }
@@ -891,10 +891,10 @@ impl Actor {
         match job {
             JobOut::Fetch { id, result } => self.on_fetch(id, result),
             JobOut::Stations {
-                generation,
+                request,
                 source_idx,
                 result,
-            } => self.on_stations(generation, source_idx, result),
+            } => self.on_stations(request, source_idx, result),
             JobOut::Discover {
                 generation,
                 source_idx,

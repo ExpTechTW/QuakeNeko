@@ -114,7 +114,7 @@ impl Actor {
 
         // Group SeedLink discovery requests by normalized `host:port` so multiple
         // new/changed sources targeting the same server issue only one
-        // `INFO STREAMS` query and share a single TCP socket.
+        // `INFO STREAMS` query and share the streaming connections.
         let mut sl_discover_groups: BTreeMap<String, (String, Vec<(usize, DataSourceConfig)>)> =
             BTreeMap::new();
         let mut sl_ready_hosts: Vec<String> = Vec::new();
