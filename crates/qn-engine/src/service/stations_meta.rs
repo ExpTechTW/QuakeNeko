@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use qn_core::{Epoch, Nslc, Station, StationId};
-use qn_net::{StationQuery, StreamFilter};
+use qn_net::{FdsnClient, StationQuery, StreamFilter};
 
 use crate::sources::SourceProtocol;
 use crate::stations::{
@@ -16,19 +16,25 @@ use crate::stations::{
 use super::Actor;
 use super::api::EngineEvent;
 use super::jobs::Job;
-use super::streams::{sort_unique, station_query_for, taiwan_fallback_streams};
+use super::streams::{sort_unique, station_queries_for, taiwan_fallback_streams};
 
 impl Actor {
     pub(super) fn on_stations(
         &mut self,
-        generation: u64,
+        request: u64,
         source_idx: usize,
         result: Result<Vec<Station>, String>,
     ) {
-        if generation != self.generation || source_idx >= self.sources.len() {
+        let Some(pending) = self.station_requests.get_mut(&source_idx) else {
+            return;
+        };
+        if !pending.remove(&request) {
             return;
         }
-        self.sources[source_idx].stations_pending = false;
+        if pending.is_empty() {
+            self.station_requests.remove(&source_idx);
+            self.sources[source_idx].stations_pending = self.sources[source_idx].discover_pending;
+        }
         self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
         match result {
             Ok(stations) => {
@@ -41,7 +47,13 @@ impl Actor {
                 let mut combined = stations;
                 let prev = std::mem::take(&mut self.sources[source_idx].stations);
                 for old in prev {
-                    if !combined.iter().any(|s| s.id == old.id) {
+                    if let Some(new) = combined.iter_mut().find(|s| s.id == old.id) {
+                        if !is_located(new) && is_located(&old) {
+                            new.lat = old.lat;
+                            new.lon = old.lon;
+                            new.elev_m = old.elev_m;
+                        }
+                    } else {
                         combined.push(old);
                     }
                 }
@@ -315,9 +327,9 @@ impl Actor {
             return;
         }
         for idx in 0..self.sources.len() {
-            let Some(client) = self.sources[idx].fdsn_client.clone() else {
+            if self.sources[idx].fdsn_client.is_none() {
                 continue;
-            };
+            }
             let to_query: Vec<Nslc> = missing
                 .iter()
                 .filter(|n| !self.coords_enriched.contains(&(idx, n.station_id())))
@@ -326,28 +338,9 @@ impl Actor {
             if to_query.is_empty() {
                 continue;
             }
-            let Some(query) = station_query_for(&to_query) else {
-                continue;
-            };
-            for n in &to_query {
-                self.coords_enriched.insert((idx, n.station_id()));
-            }
-            self.sources[idx].stations_pending = true;
-            self.stations_pending = true;
-            if self
-                .jobs
-                .send(Job::Stations {
-                    generation: self.generation,
-                    source_idx: idx,
-                    client: Box::new(client),
-                    query,
-                })
-                .is_err()
-            {
-                self.sources[idx].stations_pending = false;
-                self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
-                self.problem("archive workers have stopped".into());
-                break;
+            if self.queue_station_queries(idx, station_queries_for(&to_query)) {
+                self.coords_enriched
+                    .extend(to_query.iter().map(|n| (idx, n.station_id())));
             }
         }
     }
@@ -361,109 +354,92 @@ impl Actor {
                 (s.config.protocol == SourceProtocol::Seedlink
                     && !s.config.seedlink_enabled()
                     && s.fdsn_client.is_some()
+                    && !self.station_requests.contains_key(&idx)
                     && (s.stations_pending || s.stations.is_empty()))
                 .then_some(idx)
             })
             .collect();
         for idx in targets {
-            let Some(client) = self.sources[idx].fdsn_client.clone() else {
-                self.sources[idx].stations_pending = false;
-                continue;
-            };
-            let query = if !self.subscribed.is_empty() {
-                station_query_for(&self.subscribed)
-            } else {
-                let filter = StreamFilter::parse(&self.sources[idx].config.filter);
-                if !filter.is_empty() {
-                    let exact = filter.exact_nslcs();
-                    if !exact.is_empty() {
-                        station_query_for(&exact)
-                    } else if self.sources[idx].config.discover_taiwan {
-                        station_query_for(&taiwan_fallback_streams())
-                    } else {
-                        Some(StationQuery::default())
-                    }
-                } else if self.sources[idx].config.discover_taiwan {
-                    station_query_for(&taiwan_fallback_streams())
-                } else {
-                    None
-                }
-            };
-            let Some(query) = query else {
-                self.sources[idx].stations_pending = false;
-                continue;
-            };
-            self.sources[idx].stations_pending = true;
-            self.stations_pending = true;
-            if self
-                .jobs
-                .send(Job::Stations {
-                    generation: self.generation,
-                    source_idx: idx,
-                    client: Box::new(client),
-                    query,
-                })
-                .is_err()
-            {
-                self.sources[idx].stations_pending = false;
-                self.problem("archive workers have stopped".into());
-            }
+            self.fetch_fdsn_only_station_metadata(idx);
         }
-        self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+    }
+
+    pub(super) fn fetch_fdsn_only_station_metadata(&mut self, idx: usize) {
+        let source = &self.sources[idx];
+        let filter = StreamFilter::parse(&source.config.filter);
+        let channels = if !self.subscribed.is_empty() {
+            self.subscribed.clone()
+        } else if source.config.discover_taiwan && filter.exact_nslcs().is_empty() {
+            taiwan_fallback_streams()
+        } else {
+            filter.exact_nslcs()
+        };
+        let queries = if channels.is_empty() {
+            filter.to_station_queries()
+        } else {
+            station_queries_for(&channels)
+        };
+        if self.queue_station_queries(idx, queries) {
+            self.coords_enriched
+                .extend(channels.iter().map(|n| (idx, n.station_id())));
+        }
     }
 
     pub(super) fn fetch_source_stations(&mut self, idx: usize) {
         if idx >= self.sources.len() {
             return;
         }
-        self.sources[idx].stations_pending = false;
         let sub = self.sources[idx].subscribed.clone();
-        let Some(client) = self.sources[idx].fdsn_client.clone() else {
-            if !sub.is_empty() {
-                let cur = std::mem::take(&mut self.sources[idx].stations);
-                let known = self.station_registry.stations_for(&sub);
-                self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
-                self.rebuild_stations();
-            }
-            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
-            self.enrich_missing_station_coords();
+        if self.queue_station_queries(idx, station_queries_for(&sub)) {
+            self.coords_enriched
+                .extend(sub.iter().map(|n| (idx, n.station_id())));
             return;
-        };
-        let Some(query) = station_query_for(&sub) else {
-            if !sub.is_empty() {
-                let cur = std::mem::take(&mut self.sources[idx].stations);
-                let known = self.station_registry.stations_for(&sub);
-                self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
-                self.rebuild_stations();
-            }
-            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
-            self.enrich_missing_station_coords();
-            return;
-        };
-        for n in &sub {
-            self.coords_enriched.insert((idx, n.station_id()));
         }
-        self.sources[idx].stations_pending = true;
-        self.stations_pending = true;
-        if self
-            .jobs
-            .send(Job::Stations {
-                generation: self.generation,
-                source_idx: idx,
-                client: Box::new(client),
-                query,
-            })
-            .is_err()
-        {
-            self.sources[idx].stations_pending = false;
-            if !sub.is_empty() {
-                let cur = std::mem::take(&mut self.sources[idx].stations);
-                let known = self.station_registry.stations_for(&sub);
-                self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
-                self.rebuild_stations();
+        if !sub.is_empty() {
+            let cur = std::mem::take(&mut self.sources[idx].stations);
+            let known = self.station_registry.stations_for(&sub);
+            self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
+            self.rebuild_stations();
+        }
+        self.enrich_missing_station_coords();
+    }
+
+    fn queue_station_queries(&mut self, idx: usize, queries: Vec<StationQuery>) -> bool {
+        if let Some(client) = self.sources[idx].fdsn_client.clone() {
+            self.queue_station_batches(idx, client, queries);
+        }
+        let pending = self.station_requests.contains_key(&idx);
+        self.sources[idx].stations_pending = pending || self.sources[idx].discover_pending;
+        self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
+        pending
+    }
+
+    fn queue_station_batches(
+        &mut self,
+        idx: usize,
+        client: FdsnClient,
+        queries: Vec<StationQuery>,
+    ) {
+        for query in queries {
+            self.station_request_seq = self.station_request_seq.wrapping_add(1);
+            let request = self.station_request_seq;
+            if self
+                .jobs
+                .send(Job::Stations {
+                    request,
+                    source_idx: idx,
+                    client: Box::new(client.clone()),
+                    query,
+                })
+                .is_err()
+            {
+                self.problem("archive workers have stopped".into());
+                break;
             }
-            self.stations_pending = self.sources.iter().any(|s| s.stations_pending);
-            self.problem("archive workers have stopped".into());
+            self.station_requests
+                .entry(idx)
+                .or_default()
+                .insert(request);
         }
     }
 }
@@ -527,5 +503,71 @@ mod tests {
             "a station with only retired channels is dropped"
         );
         assert_eq!(kept[0].id.sta, "NACB", "coordinates-only stations stay");
+    }
+
+    use crossbeam_channel::unbounded;
+    use std::sync::Arc;
+
+    use crate::service::{ActiveSource, EngineConfig, LinkPhase, ManualClock};
+    use crate::sources::DataSourceConfig;
+
+    fn actor() -> Actor {
+        let (events, _) = unbounded();
+        let (jobs, _) = unbounded();
+        let (analysis_tx, _) = unbounded();
+        let analysis = std::thread::spawn(|| {});
+        Actor::new(
+            EngineConfig::default(),
+            Arc::new(ManualClock::new(1.7e9)),
+            events,
+            jobs,
+            Vec::new(),
+            analysis_tx,
+            analysis,
+        )
+    }
+
+    #[test]
+    fn station_batches_keep_pending_until_all_answer() {
+        let mut actor = actor();
+        actor.sources.push(ActiveSource {
+            config: DataSourceConfig {
+                id: "test".into(),
+                name: "test".into(),
+                protocol: SourceProtocol::Seedlink,
+                enabled: true,
+                auto_connect: false,
+                endpoint: String::new(),
+                fdsn: String::new(),
+                discover_taiwan: false,
+                filter: String::new(),
+                poll_secs: 10,
+                use_seedlink: false,
+                use_fdsn: false,
+                streams: Vec::new(),
+            },
+            phase: LinkPhase::Disconnected,
+            detail: String::new(),
+            subscribed: Vec::new(),
+            discover_pending: false,
+            fdsn_client: None,
+            ws_client: None,
+            stations: Vec::new(),
+            stations_pending: true,
+            last_poll: None,
+            poll_in_flight: false,
+        });
+        actor
+            .station_requests
+            .insert(0, [1_u64, 2_u64].into_iter().collect());
+        actor.stations_pending = true;
+
+        actor.on_stations(1, 0, Ok(Vec::new()));
+        assert!(actor.sources[0].stations_pending);
+        assert!(actor.stations_pending);
+
+        actor.on_stations(2, 0, Ok(Vec::new()));
+        assert!(!actor.sources[0].stations_pending);
+        assert!(!actor.stations_pending);
     }
 }

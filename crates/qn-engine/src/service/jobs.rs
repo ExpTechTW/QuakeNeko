@@ -37,7 +37,7 @@ pub(super) enum Job {
         t1: Epoch,
     },
     Stations {
-        generation: u64,
+        request: u64,
         source_idx: usize,
         client: Box<FdsnClient>,
         query: StationQuery,
@@ -119,7 +119,7 @@ pub(super) enum JobOut {
         result: Result<Vec<Trace>, String>,
     },
     Stations {
-        generation: u64,
+        request: u64,
         source_idx: usize,
         result: Result<Vec<Station>, String>,
     },
@@ -277,14 +277,18 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 JobOut::Fetch { id, result }
             }
             Job::Stations {
-                generation,
+                request,
                 source_idx,
                 client,
                 query,
             } => JobOut::Stations {
-                generation,
+                request,
                 source_idx,
-                result: client.stations(&query).map_err(|e| e.to_string()),
+                result: client.stations(&query).map_err(|err| {
+                    let net = query.network.as_deref().unwrap_or("*");
+                    let sta = query.station.as_deref().unwrap_or("*");
+                    format!("{net}.{sta}: {err}")
+                }),
             },
             Job::Discover {
                 generation,
