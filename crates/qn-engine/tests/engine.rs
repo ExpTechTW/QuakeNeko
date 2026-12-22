@@ -1875,6 +1875,64 @@ IU|GUMO|00|BHZ|13.5893|144.8684|14.0|0.0|0.0|-90.0|Guam|1.5E9|0.02|m/s|40.0|2020
 }
 
 #[test]
+fn fdsn_discovery_keeps_stations_from_successful_queries_when_another_fails() {
+    let tato = Nslc::new("IU", "TATO", "00", "BHZ");
+    let now = 1_797_219_000.0_f64;
+    let fdsn = MockHttp::spawn(Arc::new(|req| {
+        if req.target.contains("/fdsnws/station/") {
+            if req.target.contains("TAO1") {
+                HttpReply::text(400, "station limit exceeded")
+            } else {
+                HttpReply::text(
+                    200,
+                    "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+IU|TATO|00|BHZ|24.9735|121.4971|75|0|0|-90|||||40|2025-08-05T10:00:00|\n",
+                )
+            }
+        } else {
+            HttpReply::empty(204)
+        }
+    }));
+
+    let eng = Engine::spawn(test_config(), clock(now));
+    eng.send(EngineCommand::ReconnectSources(vec![DataSourceConfig {
+        id: "fdsn-partial".into(),
+        name: "PartialFdsn".into(),
+        protocol: SourceProtocol::Fdsn,
+        enabled: true,
+        auto_connect: true,
+        endpoint: fdsn.url.clone(),
+        fdsn: fdsn.url.clone(),
+        discover_taiwan: false,
+        filter: "ET.TAO1.00.EHZ, IU.TATO.00.BHZ".into(),
+        poll_secs: 10,
+        use_seedlink: false,
+        use_fdsn: true,
+        streams: Vec::new(),
+    }]))
+    .unwrap();
+
+    let mut found = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(EngineEvent::StationsUpdated { stations }) =
+            eng.events().recv_timeout(Duration::from_millis(50))
+            && stations
+                .iter()
+                .any(|s| s.id == tato.station_id() && (s.lat - 24.9735).abs() < 1e-3)
+        {
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "IU.TATO coordinates must survive the failed ET.TAO1 station query"
+    );
+    eng.shutdown();
+}
+
+#[test]
 fn reconnect_sources_preserves_unchanged_seedlink_connections() {
     let a = Nslc::new("TW", "NACB", "", "BHZ");
     let b = Nslc::new("TW", "YULB", "", "BHZ");
