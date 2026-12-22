@@ -228,6 +228,14 @@ impl Actor {
         }
         self.sources[source_idx].discover_pending = false;
         if let Some(err) = error {
+            if !stations.is_empty() {
+                self.station_registry.record(&stations);
+                let sub = self.sources[source_idx].subscribed.clone();
+                let cur = std::mem::take(&mut self.sources[source_idx].stations);
+                self.sources[source_idx].stations = merge_subscribed_stations(stations, &sub, &cur);
+                self.rebuild_stations();
+                self.enrich_missing_station_coords();
+            }
             self.sources[source_idx].phase = LinkPhase::Error;
             self.sources[source_idx].detail = err.clone();
             self.sources[source_idx].stations_pending = false;

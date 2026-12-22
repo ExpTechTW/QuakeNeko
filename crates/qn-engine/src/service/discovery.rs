@@ -386,14 +386,19 @@ pub(super) fn discover_source_streams(
                 filter.to_station_queries()
             };
             let mut stations = Vec::new();
+            let mut failures: Vec<String> = Vec::new();
             for q in &queries {
                 match client.stations(q) {
                     Ok(mut found) => stations.append(&mut found),
                     Err(err) => {
-                        return (Vec::new(), Vec::new(), None, Some(format!("{url}: {err}")));
+                        failures.push(format!("{url}: {err}"));
                     }
                 }
             }
+            if stations.is_empty() && !failures.is_empty() {
+                return (Vec::new(), Vec::new(), None, Some(failures.join("; ")));
+            }
+            let partial_warning = (!failures.is_empty()).then(|| failures.join("; "));
             let mut streams = Vec::new();
             for st in &stations {
                 for ch in &st.channels {
@@ -410,19 +415,15 @@ pub(super) fn discover_source_streams(
             if streams.is_empty() {
                 let exact = filter.exact_nslcs();
                 if !exact.is_empty() {
-                    return (exact, stations, None, None);
+                    return (exact, stations, partial_warning, None);
                 }
-                return (
-                    Vec::new(),
-                    stations,
-                    None,
-                    Some(format!(
-                        "{}: FDSN returned no matching channels",
-                        config.name
-                    )),
-                );
+                let mut detail = format!("{}: FDSN returned no matching channels", config.name);
+                if !failures.is_empty() {
+                    detail.push_str(&format!("; {}", failures.join("; ")));
+                }
+                return (Vec::new(), stations, None, Some(detail));
             }
-            (streams, stations, None, None)
+            (streams, stations, partial_warning, None)
         }
         SourceProtocol::Winston | SourceProtocol::Earthworm => {
             let host = config.effective_host();
