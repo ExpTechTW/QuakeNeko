@@ -285,6 +285,7 @@ pub struct HistorySourceOption {
 pub const EARTHSCOPE_SOURCE_ID: &str = "earthscope-tw";
 /// Id of the ExpTech Studio built-in source.
 pub const EXPTECH_SOURCE_ID: &str = "exptech-studio";
+pub(crate) const EXPTECH_SEEDLINK: &str = "seedlink.exptech.dev:18000";
 /// Ids of the built-in sources, which can be disabled but not deleted.
 pub const BUILTIN_SOURCE_IDS: [&str; 2] = [EARTHSCOPE_SOURCE_ID, EXPTECH_SOURCE_ID];
 
@@ -315,7 +316,7 @@ pub fn exptech_source() -> DataSourceConfig {
         protocol: SourceProtocol::Seedlink,
         enabled: true,
         auto_connect: true,
-        endpoint: "seedlink.exptech.dev:18000".into(),
+        endpoint: EXPTECH_SEEDLINK.into(),
         fdsn: "https://fdsn.exptech.dev".into(),
         discover_taiwan: false,
         filter:
@@ -731,7 +732,7 @@ where
     urls
 }
 
-/// The key one SeedLink TCP connection is shared under: `host:port`, trimmed
+/// The key SeedLink connections are shared under: `host:port`, trimmed
 /// and lower-case.
 pub(crate) fn normalize_host_key(host: &str) -> String {
     host.trim().to_ascii_lowercase()

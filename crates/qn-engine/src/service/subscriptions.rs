@@ -110,7 +110,7 @@ impl Actor {
             if self
                 .host_links
                 .get(&key)
-                .is_some_and(|h| h.handle.is_some() || h.restart_at.is_some())
+                .is_some_and(|h| h.has_active_connections() || h.restart_at.is_some())
             {
                 self.schedule_host_restart(&key);
             } else {
@@ -203,7 +203,7 @@ impl Actor {
             } else if self
                 .host_links
                 .get(&key)
-                .is_some_and(|h| h.handle.is_some() || h.restart_at.is_some())
+                .is_some_and(|h| h.has_active_connections() || h.restart_at.is_some())
             {
                 self.schedule_host_restart(&key);
             }
