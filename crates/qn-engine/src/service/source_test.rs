@@ -9,7 +9,7 @@ use qn_net::{FdsnClient, StreamFilter, WaveServerClient};
 use crate::sources::{DataSourceConfig, SourceProtocol, SourceTestResult};
 
 use super::discovery::is_data_stream;
-use super::streams::{is_taiwan_stream, station_query_for, tw_broadband_query};
+use super::streams::{is_taiwan_stream, station_queries_for, tw_broadband_query};
 
 pub(super) fn validate_http_base_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -28,16 +28,29 @@ pub(super) fn validate_http_base_url(url: &str) -> Result<(), String> {
 fn probe_paired_fdsn(
     url: &str,
     sample_streams: &[Nslc],
+    filter: &StreamFilter,
     timeout: Duration,
 ) -> Result<usize, String> {
     validate_http_base_url(url)?;
     let client = FdsnClient::new_with_timeout(url, timeout);
-    let query = station_query_for(&sample_streams[..sample_streams.len().min(12)])
-        .unwrap_or_else(tw_broadband_query);
-    client
-        .stations(&query)
-        .map(|stations| stations.len())
-        .map_err(|err| format!("FDSN ({url}): {err}"))
+    // The sample streams say what to ask for; without them the source's own
+    // filter does, and only a filterless source falls back to the Taiwan
+    // broadband default. Asking for `TW.*.*.BH?` of a source that serves one
+    // device (or another network) can only 404.
+    let queries = match station_queries_for(&sample_streams[..sample_streams.len().min(12)]) {
+        q if !q.is_empty() => q,
+        _ if !filter.is_empty() => filter.to_station_queries(),
+        _ => vec![tw_broadband_query()],
+    };
+    // One station can answer more than one query; count it once.
+    let mut stations = BTreeSet::new();
+    for query in &queries {
+        let found = client
+            .stations(query)
+            .map_err(|err| format!("FDSN ({url}): {err}"))?;
+        stations.extend(found.into_iter().map(|station| station.id));
+    }
+    Ok(stations.len())
 }
 
 /// The result of a stream listing that matched `matched`, described by
@@ -49,11 +62,12 @@ fn matched_result(
     matched: &[Nslc],
     detail: String,
     paired_fdsn: Option<&str>,
+    filter: &StreamFilter,
     timeout: Duration,
 ) -> SourceTestResult {
     let stations: BTreeSet<StationId> = matched.iter().map(Nslc::station_id).collect();
     let counted = SourceTestResult::ok(protocol, endpoint, matched.len(), stations.len(), detail);
-    match paired_fdsn.map(|url| probe_paired_fdsn(url, matched, timeout)) {
+    match paired_fdsn.map(|url| probe_paired_fdsn(url, matched, filter, timeout)) {
         None => counted,
         Some(Ok(n)) => SourceTestResult {
             detail: format!("{} · FDSN OK ({n} stations)", counted.detail),
@@ -84,7 +98,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                 let Some(url) = src.effective_fdsn() else {
                     return SourceTestResult::fail(protocol, host, "FDSN URL is empty");
                 };
-                return match probe_paired_fdsn(url, &[], timeout) {
+                return match probe_paired_fdsn(url, &[], &filter, timeout) {
                     Ok(n) => {
                         SourceTestResult::ok(protocol, url, 0, n, format!("FDSN OK ({n} stations)"))
                     }
@@ -121,6 +135,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         &matched,
                         detail,
                         src.configured_fdsn(),
+                        &filter,
                         timeout,
                     )
                 }
@@ -189,6 +204,7 @@ pub fn test_source_connection(src: &DataSourceConfig, timeout: Duration) -> Sour
                         &matched,
                         detail,
                         src.effective_fdsn(),
+                        &filter,
                         timeout,
                     )
                 }
@@ -215,6 +231,67 @@ mod tests {
         TW|NACB||BHE|24.17|121.59|700|0|90|0|||||20|2010-01-01T00:00:00|\n\
         TW|SSLB||BHZ|23.79|120.95|2300|0|0|-90|||||20|2010-01-01T00:00:00|\n";
 
+    /// Parse the station text and filter by query parameters (net, sta, cha).
+    fn filter_station_text(text: &str, target: &str) -> String {
+        let mut out = String::new();
+        // Extract header
+        for line in text.lines() {
+            if line.starts_with('#') {
+                out.push_str(line);
+                out.push('\n');
+                break;
+            }
+        }
+        // Parse query params from target URL
+        let (net_filter, sta_filter, cha_filter) = if let Some(q) = target.split('?').nth(1) {
+            let mut nf = None;
+            let mut sf = None;
+            let mut cf = None;
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    // Simple percent-decode for test queries
+                    let v = v.replace('%', "");
+                    match k {
+                        "net" => nf = Some(v),
+                        "sta" => sf = Some(v),
+                        "cha" => cf = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            (nf, sf, cf)
+        } else {
+            (None, None, None)
+        };
+        // Filter data lines
+        for line in text.lines().skip(1) {
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let net = parts[0];
+            let sta = parts[1];
+            let cha = parts[3];
+            let net_ok = net_filter.as_ref().is_none_or(|f| f == net || f == "*");
+            let sta_ok = sta_filter.as_ref().is_none_or(|f| f == sta || f == "*");
+            let cha_ok = cha_filter.as_ref().is_none_or(|f| {
+                if f.ends_with('?') {
+                    cha.starts_with(&f[..f.len() - 1])
+                } else {
+                    f == cha
+                }
+            });
+            if net_ok && sta_ok && cha_ok {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// A loopback HTTP server answering every request with `status` and
     /// `body`; returns its base URL and the request targets it saw.
     fn mock_http(status: u16, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -240,14 +317,19 @@ mod tests {
                     }
                 }
                 let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
-                seen.lock().unwrap().push(target);
+                seen.lock().unwrap().push(target.clone());
+                let filtered = if status == 200 {
+                    filter_station_text(body, &target)
+                } else {
+                    body.to_string()
+                };
                 let head = format!(
                     "HTTP/1.1 {status} Reply\r\nContent-Type: text/plain\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    filtered.len()
                 );
                 let _ = writer.write_all(head.as_bytes());
-                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.write_all(filtered.as_bytes());
             }
         });
         (format!("http://{addr}"), log)
@@ -557,7 +639,7 @@ mod tests {
                 "Winston OK (3 matched / 3 total channels) · FDSN OK (2 stations)"
             )
         );
-        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap().len(), 2);
 
         let (url, _) = mock_http(500, "down");
         let got = test_source_connection(&source(SourceProtocol::Winston, &host, &url), TIMEOUT);

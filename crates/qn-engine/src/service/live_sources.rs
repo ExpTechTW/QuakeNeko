@@ -59,6 +59,7 @@ impl Actor {
             self.host_available_streams.clear();
             self.stations.clear();
             self.coords_enriched.clear();
+            self.station_requests.clear();
             self.stations_pending = false;
             self.monitor.reset_backfill();
             self.monitor.reset_schedule();
@@ -92,6 +93,7 @@ impl Actor {
         self.reset_discover_cancel();
         self.generation = self.generation.wrapping_add(1);
         self.coords_enriched.clear();
+        self.station_requests.clear();
 
         let mut old_by_id: HashMap<String, ActiveSource> = if full_reset {
             let old_name = self.aggregate_source_name();
@@ -350,10 +352,9 @@ impl Actor {
             return;
         };
         client.clear_etag_cache();
-        self.station_registry
-            .forget(self.sources[idx].stations.iter().map(|st| &st.id));
-        self.sources[idx].stations.clear();
-        self.coords_enriched.retain(|(src_idx, _)| *src_idx != idx);
+        // Keep the current metadata until the replacement answers: a failed
+        // refresh must not erase coordinates another source supplied.
+        self.station_requests.remove(&idx);
         self.store.reset_fetch_ledger();
         self.coverage_dirty = true;
 
@@ -379,6 +380,7 @@ impl Actor {
         self.host_available_streams.clear();
         self.stations.clear();
         self.coords_enriched.clear();
+        self.station_requests.clear();
         if !self.last_station_qc.is_empty() || !self.last_channel_qc.is_empty() {
             self.last_station_qc.clear();
             self.last_channel_qc.clear();

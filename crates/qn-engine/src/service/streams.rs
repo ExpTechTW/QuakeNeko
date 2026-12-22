@@ -44,6 +44,30 @@ pub(super) fn station_query_for(channels: &[Nslc]) -> Option<StationQuery> {
     })
 }
 
+/// Keeps each station under its own network and within ExpTech's 32-code
+/// limit. A comma-separated network and station list would form a cross product.
+pub(super) fn station_queries_for(channels: &[Nslc]) -> Vec<StationQuery> {
+    const MAX_STATIONS_PER_QUERY: usize = 32;
+    let mut networks: BTreeMap<&str, BTreeMap<&str, Vec<&Nslc>>> = BTreeMap::new();
+    for channel in channels {
+        networks
+            .entry(&channel.net)
+            .or_default()
+            .entry(&channel.sta)
+            .or_default()
+            .push(channel);
+    }
+    let mut queries = Vec::new();
+    for stations in networks.into_values() {
+        let stations: Vec<_> = stations.into_values().collect();
+        for batch in stations.chunks(MAX_STATIONS_PER_QUERY) {
+            let channels: Vec<_> = batch.iter().flatten().map(|&n| n.clone()).collect();
+            queries.extend(station_query_for(&channels));
+        }
+    }
+    queries
+}
+
 /// The station query when a source names no streams: Taiwan broadband
 /// (`TW`, `BH?`).
 pub(super) fn tw_broadband_query() -> StationQuery {
@@ -355,6 +379,32 @@ mod tests {
             name: name.into(),
             channels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn station_queries_for_isolates_networks_and_batches_stations() {
+        let channels = vec![
+            Nslc::new("ET", "TAO1", "00", "EHZ"),
+            Nslc::new("IU", "TATO", "00", "BHZ"),
+            Nslc::new("ET", "TAO1", "00", "SHZ"),
+        ];
+        let queries = station_queries_for(&channels);
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0].network.as_deref(), Some("ET"));
+        assert_eq!(queries[0].station.as_deref(), Some("TAO1"));
+        assert_eq!(queries[0].channel.as_deref(), Some("EHZ,SHZ"));
+        assert_eq!(queries[1].network.as_deref(), Some("IU"));
+        assert_eq!(queries[1].station.as_deref(), Some("TATO"));
+        assert_eq!(queries[1].channel.as_deref(), Some("BHZ"));
+
+        let mut many = Vec::new();
+        for i in 0..33 {
+            many.push(Nslc::new("TW", &format!("S{i:02}"), "", "BHZ"));
+        }
+        let queries = station_queries_for(&many);
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0].station.as_ref().unwrap().split(',').count(), 32);
+        assert_eq!(queries[1].station.as_deref(), Some("S32"));
     }
 
     /// Ranks: station code equal (0), station code prefix (1), `NET.STA`

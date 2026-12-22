@@ -20,7 +20,7 @@ use super::history_probe::{
 };
 use super::history_progress::HistoryProgressTracker;
 use super::source_test::validate_http_base_url;
-use super::streams::{sort_unique, station_query_for, taiwan_fallback_streams};
+use super::streams::{sort_unique, station_queries_for, taiwan_fallback_streams};
 
 /// What one history source returned: traces, station metadata, and one
 /// attempt per station it was asked for, in code order.
@@ -336,11 +336,15 @@ fn fetch_history_waveforms(
             } else {
                 Ok(all_traces)
             };
-            if stations.is_empty()
-                && let Some(q) = station_query_for(&list)
-            {
+            if stations.is_empty() && !list.is_empty() {
                 let now = now_unix_secs() as f64;
-                stations = keep_latest_station_epochs(client.stations(&q).unwrap_or_default(), now);
+                let mut fetched = Vec::new();
+                for q in station_queries_for(&list) {
+                    if let Ok(mut found) = client.stations(&q) {
+                        fetched.append(&mut found);
+                    }
+                }
+                stations = keep_latest_station_epochs(fetched, now);
             }
             if let Ok(ref fetched_traces) = traces
                 && !fetched_traces.is_empty()
