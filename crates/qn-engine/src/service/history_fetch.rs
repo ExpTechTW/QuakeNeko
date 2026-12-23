@@ -172,42 +172,61 @@ fn fetch_history_waveforms(
                     }
                 }
                 if !wildcards.is_empty() {
-                    let q_any = StationQuery {
-                        network: Some(join_unique(wildcards.iter().map(|s| s.net.as_str()))),
-                        station: Some(join_unique(wildcards.iter().map(|s| s.sta.as_str()))),
-                        channel: Some(STATION_QUERY_CHANNELS.into()),
-                        ..StationQuery::default()
-                    };
-                    let q_window = StationQuery {
-                        start: Some(t0 - HISTORY_MARGIN_S),
-                        end: Some(t1 + HISTORY_MARGIN_S),
-                        ..q_any.clone()
-                    };
-                    // The last lookup error stands only when no later
-                    // lookup answered.
+                    // Batches are generated in the same order for the
+                    // windowed and unwindowed variants, so each windowed
+                    // batch can fall back to its own unwindowed twin.
+                    let windowed = wildcard_station_queries(
+                        &wildcards,
+                        Some(t0 - HISTORY_MARGIN_S),
+                        Some(t1 + HISTORY_MARGIN_S),
+                    );
+                    let unwindowed = wildcard_station_queries(&wildcards, None, None);
+                    let mut found = Vec::new();
                     let mut lookup_err: Option<qn_net::FdsnError> = None;
-                    let mut lookup = |q: &StationQuery| match client.stations(q) {
-                        Ok(found) => {
-                            lookup_err = None;
-                            found
+                    for (window_q, any_q) in windowed.into_iter().zip(unwindowed) {
+                        match client.stations(&window_q) {
+                            Ok(found_batch) if !found_batch.is_empty() => {
+                                lookup_err = None;
+                                found.extend(found_batch);
+                                continue;
+                            }
+                            Ok(_) => {
+                                // Empty answer: fall through to the
+                                // unwindowed twin for this batch.
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "history: source {source}: GET {} failed for {}: {err}",
+                                    crate::history::redact_url(&client.station_url(
+                                        &window_q,
+                                        qn_net::Level::Channel,
+                                        "text"
+                                    )),
+                                    crate::history::station_list(&wildcards),
+                                );
+                            }
                         }
-                        Err(err) => {
-                            log::warn!(
-                                "history: source {source}: GET {} failed for {}: {err}",
-                                crate::history::redact_url(&client.station_url(
-                                    q,
-                                    qn_net::Level::Channel,
-                                    "text"
-                                )),
-                                crate::history::station_list(&wildcards),
-                            );
-                            lookup_err = Some(err);
-                            Vec::new()
+                        match client.stations(&any_q) {
+                            Ok(found_batch) if !found_batch.is_empty() => {
+                                lookup_err = None;
+                                found.extend(found_batch);
+                            }
+                            Ok(_) => {
+                                lookup_err = None;
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "history: source {source}: GET {} failed for {}: {err}",
+                                    crate::history::redact_url(&client.station_url(
+                                        &any_q,
+                                        qn_net::Level::Channel,
+                                        "text"
+                                    )),
+                                    crate::history::station_list(&wildcards),
+                                );
+                                lookup_err = Some(err);
+                            }
                         }
-                    };
-                    let mut found = lookup(&q_window);
-                    if found.is_empty() {
-                        found = lookup(&q_any);
                     }
                     let mid = 0.5 * (t0 + t1);
                     let active = keep_latest_station_epochs(found, mid);
@@ -572,6 +591,41 @@ fn join_unique<'a>(codes: impl IntoIterator<Item = &'a str>) -> String {
     unique.into_iter().collect::<Vec<_>>().join(",")
 }
 
+/// Wildcard station lookups grouped by network and split into batches of
+/// at most 32 stations, matching the ExpTech FDSN limit that
+/// `station_queries_for` already respects. `start`/`end` carry the
+/// history window when set; the unwindowed variant passes `None` for both.
+fn wildcard_station_queries(
+    wildcards: &[StationId],
+    start: Option<Epoch>,
+    end: Option<Epoch>,
+) -> Vec<StationQuery> {
+    const MAX_STATIONS_PER_QUERY: usize = 32;
+    let mut by_network: BTreeMap<String, Vec<StationId>> = BTreeMap::new();
+    for sid in wildcards {
+        by_network
+            .entry(sid.net.clone())
+            .or_default()
+            .push(sid.clone());
+    }
+    let mut queries = Vec::new();
+    for (network, stations) in by_network {
+        let mut stations = stations;
+        stations.sort_by(|a, b| a.sta.cmp(&b.sta));
+        for batch in stations.chunks(MAX_STATIONS_PER_QUERY) {
+            queries.push(StationQuery {
+                network: Some(network.clone()),
+                station: Some(join_unique(batch.iter().map(|s| s.sta.as_str()))),
+                channel: Some(STATION_QUERY_CHANNELS.into()),
+                start,
+                end,
+                ..StationQuery::default()
+            });
+        }
+    }
+    queries
+}
+
 /// Fetches every history target in parallel (one thread per source, each
 /// with its own bounded dataselect workers), then retries the stations that
 /// got no samples on the fallback sources, one round per source in page
@@ -848,5 +902,41 @@ mod tests {
         assert_eq!(join_unique(["TW", "IU", "TW", "BH"]), "BH,IU,TW");
         assert_eq!(join_unique(["BHZ"]), "BHZ");
         assert_eq!(join_unique(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn wildcard_station_queries_batches_by_network_and_station_limit() {
+        let mut wildcards = Vec::new();
+        for i in 0..33 {
+            wildcards.push(StationId::new("TW", &format!("S{i:02}")));
+        }
+        wildcards.push(StationId::new("IU", "TATO"));
+        let windowed = wildcard_station_queries(&wildcards, Some(100.0), Some(200.0));
+        assert_eq!(windowed.len(), 3);
+        // Network-isolated: IU first (sorted), then TW split 32 + 1.
+        assert_eq!(windowed[0].network.as_deref(), Some("IU"));
+        assert_eq!(windowed[0].station.as_deref(), Some("TATO"));
+        assert_eq!(windowed[1].station.as_ref().unwrap().split(',').count(), 32);
+        assert_eq!(windowed[1].network.as_deref(), Some("TW"));
+        assert_eq!(windowed[2].network.as_deref(), Some("TW"));
+        assert_eq!(windowed[2].station.as_deref(), Some("S32"));
+        for q in &windowed {
+            assert_eq!(q.channel.as_deref(), Some(STATION_QUERY_CHANNELS));
+            assert_eq!(q.start, Some(100.0));
+            assert_eq!(q.end, Some(200.0));
+        }
+        let unwindowed = wildcard_station_queries(&wildcards, None, None);
+        assert_eq!(unwindowed.len(), 3);
+        assert!(
+            unwindowed
+                .iter()
+                .all(|q| q.start.is_none() && q.end.is_none())
+        );
+        assert!(
+            unwindowed
+                .iter()
+                .zip(&windowed)
+                .all(|(a, b)| a.network == b.network && a.station == b.station)
+        );
     }
 }
