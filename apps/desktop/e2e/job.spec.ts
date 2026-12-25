@@ -99,13 +99,13 @@ async function barSettled(page: Page) {
     .toBeCloseTo(24, 0)
 }
 
+/** How much of the track is filled, both widths read at the same moment. */
 async function fraction(page: Page): Promise<number> {
-  const track = await page.locator("[data-job-track]").boundingBox()
-  const fill = await page.locator("[data-job-fraction]").boundingBox()
-  if (!track || !fill || !(track.width > 0)) {
-    throw new Error("missing fraction")
-  }
-  return fill.width / track.width
+  return page.locator("[data-job-track]").evaluate((track) => {
+    const width = (el: Element | null) =>
+      el?.getBoundingClientRect().width ?? NaN
+    return width(track.querySelector("[data-job-fraction]")) / width(track)
+  })
 }
 
 /**
@@ -161,7 +161,7 @@ test("each stage shows its text, count, percentage and fraction in a 24 px bar",
     }
     await expect(page.locator("[data-job-percent]")).toHaveText("38%")
     await expect(page.locator("[data-job-indeterminate]")).toHaveCount(0)
-    expect(await fraction(page)).toBeCloseTo(3 / 8, 1)
+    await expect.poll(() => fraction(page)).toBeCloseTo(3 / 8, 1)
     await expect(page.locator("[data-job-bar] [data-job-cancel]")).toHaveText(
       "Cancel"
     )
