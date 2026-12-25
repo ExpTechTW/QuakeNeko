@@ -4,15 +4,16 @@
 //! codecs; the real ones live in `qn-engine` (`config.rs`).
 
 use std::io::{self, Read, Write};
+use std::marker::PhantomData;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use qn_store::{
     ARCHIVE_FORMAT, ApplyError, ArchiveOptions, ImportCounts, ImportMode, ImportPlan, JsonDocument,
-    JsonSection, Limits, Merged, Problem, ProblemCode, SectionCodec, SectionDiff, SectionError,
-    SectionPreview, Store, StoreError, WriteTx, apply, archive_file_name, diff_by_key, export,
-    format_rfc3339_utc, merge_by_key, preview, read_archive, read_archive_from, read_archive_with,
+    Limits, Merged, Problem, ProblemCode, SectionCodec, SectionDiff, SectionError, SectionPreview,
+    Store, StoreError, WriteTx, apply, archive_file_name, diff_by_key, export, format_rfc3339_utc,
+    merge_by_key, preview, read_archive, read_archive_from, read_archive_with, read_section,
     redact_userinfo,
 };
 use rusqlite::Connection;
@@ -20,6 +21,138 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 // ------------------------------------------------------------ test codecs
+
+/// What the test codec needs besides the document itself.
+trait TestDocument: JsonDocument {
+    fn check(&self) -> Vec<Problem> {
+        Vec::new()
+    }
+
+    fn summary(&self) -> String {
+        Self::NAME.to_owned()
+    }
+}
+
+/// The plainest codec of a [`JsonDocument`]; unknown fields are kept.
+struct TestSection<T>(PhantomData<fn() -> T>);
+
+impl<T: TestDocument> TestSection<T> {
+    /// The stored object, or an empty one, and its value.
+    fn local(&self, conn: &Connection) -> Result<(Map<String, Value>, T), StoreError> {
+        let Some(row) = read_section(conn, T::NAME)? else {
+            return Ok((Map::new(), T::default()));
+        };
+        let value = serde_json::from_value(row.data.clone())?;
+        Ok((serde_json::from_value(row.data)?, value))
+    }
+}
+
+impl<T: TestDocument> SectionCodec<String> for TestSection<T> {
+    fn name(&self) -> &'static str {
+        T::NAME
+    }
+    fn schema(&self) -> u32 {
+        T::SCHEMA
+    }
+    fn default_export(&self) -> bool {
+        T::DEFAULT_EXPORT
+    }
+    fn modes(&self) -> &'static [ImportMode] {
+        T::MODES
+    }
+    fn migrate(&self, from: u32, data: Value) -> Result<Value, SectionError> {
+        if from == T::SCHEMA {
+            Ok(data)
+        } else {
+            T::migrate(from, data)
+        }
+    }
+    fn validate(&self, data: &Value) -> Result<(), Vec<Problem>> {
+        let problems = match serde_json::from_value::<T>(data.clone()) {
+            _ if !data.is_object() => {
+                vec![Problem::new(
+                    ProblemCode::InvalidSection,
+                    "data must be an object",
+                )]
+            }
+            Ok(value) => value.check(),
+            Err(e) => vec![Problem::new(ProblemCode::InvalidValue, e.to_string())],
+        };
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(problems
+            .into_iter()
+            .map(|p| p.with_section(T::NAME))
+            .collect())
+    }
+    fn export(
+        &self,
+        conn: &Connection,
+        _opts: &qn_store::ExportOptions,
+    ) -> Result<Value, StoreError> {
+        let (raw, value) = self.local(conn)?;
+        overlay(raw, &value)
+    }
+    fn preview(
+        &self,
+        conn: &Connection,
+        incoming: &Value,
+        mode: ImportMode,
+    ) -> Result<SectionPreview, StoreError> {
+        let problems = self.validate(incoming).err().unwrap_or_default();
+        let diff = if problems.is_empty() && mode != ImportMode::Skip {
+            let (_, local) = self.local(conn)?;
+            let incoming = serde_json::from_value(incoming.clone())?;
+            match mode {
+                ImportMode::Merge => SectionDiff::Keyed(T::merge(local, incoming).counts),
+                _ => T::diff(&local, &incoming),
+            }
+        } else {
+            SectionDiff::Fields(Vec::new())
+        };
+        Ok(SectionPreview {
+            mode,
+            diff,
+            problems,
+        })
+    }
+    fn import(
+        &self,
+        tx: &mut WriteTx<'_>,
+        incoming: Value,
+        mode: ImportMode,
+    ) -> Result<ImportCounts, StoreError> {
+        let (mut raw, local) = self.local(tx)?;
+        let value: T = serde_json::from_value(incoming.clone())?;
+        let extra: Map<String, Value> = serde_json::from_value(incoming)?;
+        let (data, counts) = match mode {
+            ImportMode::Skip => return Ok(ImportCounts::default()),
+            ImportMode::Merge => {
+                raw.extend(extra);
+                let merged = T::merge(local, value);
+                (overlay(raw, &merged.value)?, merged.counts)
+            }
+            ImportMode::Overwrite => {
+                let counts = T::diff(&local, &value).into_counts();
+                (overlay(extra, &value)?, counts)
+            }
+        };
+        tx.put_section(T::NAME, T::SCHEMA, &data)?;
+        Ok(counts)
+    }
+    fn summary(&self, data: &Value) -> String {
+        serde_json::from_value::<T>(data.clone())
+            .map_or_else(|_| T::NAME.to_owned(), |v| TestDocument::summary(&v))
+    }
+}
+
+/// `base` with the fields of `value` laid over it.
+fn overlay<T: JsonDocument>(mut base: Map<String, Value>, value: &T) -> Result<Value, StoreError> {
+    let known: Map<String, Value> = serde_json::from_value(serde_json::to_value(value)?)?;
+    base.extend(known);
+    Ok(Value::Object(base))
+}
 
 /// A list section merged by `id`, shaped like the real `sources`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -42,23 +175,6 @@ impl JsonDocument for Sources {
     const MODES: &'static [ImportMode] =
         &[ImportMode::Merge, ImportMode::Overwrite, ImportMode::Skip];
 
-    fn check(&self) -> Result<(), Vec<Problem>> {
-        let mut problems = Vec::new();
-        for (i, s) in self.sources.iter().enumerate() {
-            if self.sources[..i].iter().any(|t| t.id == s.id) {
-                problems.push(
-                    Problem::new(ProblemCode::DuplicateKey, format!("id {:?} repeats", s.id))
-                        .at(format!("sources[{i}].id")),
-                );
-            }
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems)
-        }
-    }
-
     fn merge(local: Self, incoming: Self) -> Merged<Self> {
         let m = merge_by_key(local.sources, incoming.sources, |s| s.id.clone());
         Merged {
@@ -71,6 +187,21 @@ impl JsonDocument for Sources {
         SectionDiff::Keyed(diff_by_key(&local.sources, &incoming.sources, |s| {
             s.id.clone()
         }))
+    }
+}
+
+impl TestDocument for Sources {
+    fn check(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        for (i, s) in self.sources.iter().enumerate() {
+            if self.sources[..i].iter().any(|t| t.id == s.id) {
+                problems.push(
+                    Problem::new(ProblemCode::DuplicateKey, format!("id {:?} repeats", s.id))
+                        .at(format!("sources[{i}].id")),
+                );
+            }
+        }
+        problems
     }
 
     fn summary(&self) -> String {
@@ -111,19 +242,20 @@ impl JsonDocument for Monitor {
         }
         Ok(data)
     }
+}
 
-    fn check(&self) -> Result<(), Vec<Problem>> {
+impl TestDocument for Monitor {
+    fn check(&self) -> Vec<Problem> {
         if (1.0..=600.0).contains(&self.step_s) {
-            Ok(())
-        } else {
-            Err(vec![
-                Problem::new(
-                    ProblemCode::InvalidValue,
-                    format!("must be between 1 and 600, got {}", self.step_s),
-                )
-                .at("step_s"),
-            ])
+            return Vec::new();
         }
+        vec![
+            Problem::new(
+                ProblemCode::InvalidValue,
+                format!("must be between 1 and 600, got {}", self.step_s),
+            )
+            .at("step_s"),
+        ]
     }
 }
 
@@ -139,6 +271,8 @@ impl JsonDocument for Window {
     const SCHEMA: u32 = 1;
     const DEFAULT_EXPORT: bool = false;
 }
+
+impl TestDocument for Window {}
 
 /// Writes its section, then fails: the whole apply must roll back.
 struct Failing;
@@ -195,9 +329,9 @@ impl SectionCodec<String> for Failing {
     }
 }
 
-const SOURCES: JsonSection<Sources> = JsonSection::new();
-const MONITOR: JsonSection<Monitor> = JsonSection::new();
-const WINDOW: JsonSection<Window> = JsonSection::new();
+const SOURCES: TestSection<Sources> = TestSection(PhantomData);
+const MONITOR: TestSection<Monitor> = TestSection(PhantomData);
+const WINDOW: TestSection<Window> = TestSection(PhantomData);
 
 fn codecs() -> Vec<&'static dyn SectionCodec<String>> {
     vec![&SOURCES, &MONITOR, &WINDOW]

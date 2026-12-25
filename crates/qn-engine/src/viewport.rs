@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::FreqTick;
 use crate::pyramid::{ColumnGrid, Dirty, EnvelopeCache, MinMaxPyramid, RangeStats};
-use crate::scale::{AmplitudeScale, AmplitudeTransform, HeldRange, ScaleInputs};
+use crate::scale::{HeldRange, fit_range};
 use crate::spectro::{GridLayout, PayloadChoice, SpectroCache};
 use crate::store::{ChannelStore, CoverageSpan, VisibleWindow};
-use crate::time_axis::{DisplayTz, TickConfig, TimeView, ViewLimits, time_ticks};
+use crate::time_axis::{Tick, TimeView, ViewLimits, time_ticks};
 
 /// Relative step of the column-width ladder (one 48th of an octave, about 1.5%).
 const DT_LADDER: f64 = std::f64::consts::LN_2 / 48.0;
@@ -511,15 +511,8 @@ pub(crate) struct ViewportDraw {
     pub view: TimeView,
     pub dt: f64,
     pub rows: Vec<RowDraw>,
-    pub ticks: Vec<TickMark>,
-}
-
-/// One time-axis tick. `t` is UTC epoch seconds and is never past now.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TickMark {
-    pub t: Epoch,
-    pub major: bool,
-    pub label: Option<String>,
+    /// Time-axis ticks, none past now.
+    pub ticks: Vec<Tick>,
 }
 
 /// Cached output of a display-filtered wave row, valid while the filter band,
@@ -852,16 +845,16 @@ impl Viewports {
             rows.push(drawn);
         }
         let axis_px = slot.spec.display.axis_px_width;
-        let ticks = axis_ticks(
-            view,
+        let mut ticks = time_ticks(
+            &view,
             if axis_px > 0.0 {
                 axis_px
             } else {
                 slot.spec.px_width
             },
             slot.spec.display.utc_offset_secs,
-            now,
         );
+        ticks.retain(|tick| tick.t <= now + 1e-3);
         Some(ViewportDraw {
             id: slot.spec.id.clone(),
             view,
@@ -1867,16 +1860,7 @@ fn held_scale(
     now: Epoch,
 ) -> (f64, f64, bool) {
     let (center, half) = match stats {
-        Some(s) => {
-            let inputs = ScaleInputs {
-                view_range: Some((s.min, s.max)),
-                all_range: None,
-                view_mean: Some(s.mean()),
-            };
-            let amp =
-                AmplitudeTransform::compute(AmplitudeScale::AutoView, &inputs, false, 1.0, false);
-            (amp.center, amp.half_range)
-        }
+        Some(s) => fit_range(s.min, s.max),
         None => (f64::NAN, f64::NAN),
     };
     let (c, h) = held.update(center, half, now);
@@ -1887,27 +1871,6 @@ fn held_scale(
     });
     *last_half = Some(h);
     (c - h, c + h, easing)
-}
-
-fn axis_ticks(view: TimeView, px_width: f32, utc_offset_secs: i32, now: Epoch) -> Vec<TickMark> {
-    // `HH:MM:SS` on every clock step and no date in place of midnight: the
-    // page writes the date on a row of its own (docs/CHARTS.md 2.3).
-    let cfg = TickConfig {
-        tz: DisplayTz::fixed(utc_offset_secs),
-        date_at_midnight: false,
-        clock_seconds: true,
-        ..TickConfig::default()
-    };
-    time_ticks(&view, px_width, &cfg)
-        .ticks
-        .into_iter()
-        .filter(|tick| tick.t <= now + 1e-3)
-        .map(|tick| TickMark {
-            t: tick.t,
-            major: tick.major,
-            label: tick.label,
-        })
-        .collect()
 }
 
 fn empty_row(nslc: &Nslc, dt: f64, k0: i64, pad: TimeView) -> RowDraw {

@@ -313,12 +313,7 @@ impl Store {
             sections,
             tables,
         } = wtx;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![REVISION_KEY, revision.to_string()],
-        )
-        .map_err(StoreError::from)?;
+        put_meta(&tx, REVISION_KEY, &revision.to_string())?;
         tx.commit().map_err(StoreError::from)?;
         *known_revision = revision;
         self.inner.broadcast(&StoreChange {
@@ -420,14 +415,21 @@ impl WriteTx<'_> {
             });
         }
         let text = serde_json::to_string(data)?;
-        self.tx.execute(
-            "INSERT INTO settings (section, schema, data, revision, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (section) DO UPDATE SET
-                 schema = excluded.schema, data = excluded.data,
-                 revision = excluded.revision, updated_at = excluded.updated_at",
-            params![name, schema, text, to_sql_int(self.revision), now_ms()],
-        )?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO settings (section, schema, data, revision, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (section) DO UPDATE SET
+                     schema = excluded.schema, data = excluded.data,
+                     revision = excluded.revision, updated_at = excluded.updated_at",
+            )?
+            .execute(params![
+                name,
+                schema,
+                text,
+                to_sql_int(self.revision),
+                now_ms()
+            ])?;
         self.touch_section(name);
         Ok(())
     }
@@ -448,12 +450,7 @@ impl WriteTx<'_> {
         if key == REVISION_KEY {
             return Err(StoreError::ReservedMetaKey(key.to_owned()));
         }
-        self.tx.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            [key, value],
-        )?;
-        Ok(())
+        put_meta(&self.tx, key, value)
     }
 }
 
@@ -493,25 +490,34 @@ pub fn read_revision(conn: &Connection) -> Result<u64, StoreError> {
 /// One `meta` value on any connection to the store.
 pub fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>, StoreError> {
     Ok(conn
-        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+        .query_row([key], |r| r.get(0))
         .optional()?)
+}
+
+fn put_meta(conn: &Connection, key: &str, value: &str) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )?
+    .execute([key, value])?;
+    Ok(())
 }
 
 /// One `settings` row on any connection to the store.
 pub fn read_section(conn: &Connection, name: &str) -> Result<Option<StoredSection>, StoreError> {
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT schema, data, revision, updated_at FROM settings WHERE section = ?1",
-            [name],
-            |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        )
+        )?
+        .query_row([name], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
         .optional()?;
     let Some((schema, text, revision, updated_at)) = row else {
         return Ok(None);
@@ -587,7 +593,9 @@ fn external_change(
 }
 
 fn read_data_version(conn: &Connection) -> Result<i64, StoreError> {
-    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    Ok(conn
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |r| r.get(0))?)
 }
 
 /// User tables matching `filter` (an SQL condition on `name`), sorted.
@@ -645,12 +653,7 @@ fn stamp_app_version(conn: &Connection, app_version: Option<&str>) -> Result<(),
         "INSERT OR IGNORE INTO meta (key, value) VALUES ('created_by', ?1)",
         [version],
     )?;
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('last_opened_by', ?1)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        [version],
-    )?;
-    Ok(())
+    put_meta(conn, "last_opened_by", version)
 }
 
 fn open_file(path: &Path, opts: &StoreOptions, latest: u32) -> Result<Opened, StoreError> {

@@ -608,7 +608,7 @@ pub fn export(
 ) -> Result<BackupReply, BackupError> {
     let names: Vec<&str> = sections.iter().map(String::as_str).collect();
     let redacted = if names.contains(&"sources") {
-        redacted_source_ids(&shared.config.view()?.sources)
+        redacted_source_ids(&shared.config.sources()?)
     } else {
         Vec::new()
     };

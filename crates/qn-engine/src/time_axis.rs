@@ -1,12 +1,12 @@
-//! The shared time axis: visible time window, time ↔ pixel transform, display
-//! time zone, calendar helpers, and "nice" tick generation from milliseconds
-//! to decades.
+//! The shared time axis: the visible time window, calendar times, and "nice"
+//! ticks from milliseconds to decades.
 //!
 //! All times are [`Epoch`] (`f64` UTC seconds). The display zone is a fixed
 //! offset from UTC (no DST rules): ticks and labels are aligned in *local*
 //! time, i.e. `t + offset`.
 
 use qn_core::Epoch;
+use qn_core::time::{civil_from_days, days_from_civil};
 use serde::{Deserialize, Serialize};
 
 const DAY: f64 = 86_400.0;
@@ -15,7 +15,7 @@ const WEEK: f64 = 7.0 * DAY;
 const MONDAY_PHASE: f64 = 4.0 * DAY;
 
 // ---------------------------------------------------------------------------
-// TimeView / limits / transform
+// TimeView / limits
 // ---------------------------------------------------------------------------
 
 /// The visible time window `[t0, t1]` (always `t1 > t0`, both finite).
@@ -68,11 +68,6 @@ impl TimeView {
             };
         }
         Self { t0, t1 }
-    }
-
-    /// A view of `span` seconds ending at `end`.
-    pub fn ending_at(end: Epoch, span: f64) -> Self {
-        Self::new(end - span.abs(), end)
     }
 
     /// `t1 - t0`.
@@ -174,164 +169,9 @@ fn clamp_span(span: f64, limits: &ViewLimits) -> f64 {
     }
 }
 
-/// Maps a [`TimeView`] onto the horizontal pixel range `[x0, x1]` (points or
-/// physical pixels — whatever unit the caller uses). Arithmetic is `f64`, so
-/// sub-millisecond positions stay exact at present-day epochs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TimeTransform {
-    pub view: TimeView,
-    pub x0: f64,
-    pub x1: f64,
-}
-
-impl TimeTransform {
-    /// A transform from `view` to `[x0, x1]`; a zero-width range is widened to 1.
-    pub fn new(view: TimeView, x0: f32, x1: f32) -> Self {
-        let (x0, mut x1) = (x0 as f64, x1 as f64);
-        if !x1.is_finite() || x1 - x0 <= 0.0 || (x1 - x0).is_nan() {
-            x1 = x0 + 1.0;
-        }
-        Self { view, x0, x1 }
-    }
-
-    /// Width of the pixel range.
-    pub fn width(&self) -> f64 {
-        self.x1 - self.x0
-    }
-
-    /// Pixels per second.
-    pub fn px_per_sec(&self) -> f64 {
-        self.width() / self.view.span()
-    }
-
-    /// Seconds per pixel.
-    pub fn sec_per_px(&self) -> f64 {
-        self.view.span() / self.width()
-    }
-
-    /// The x position of `t` in full precision.
-    pub fn time_to_x_f64(&self, t: Epoch) -> f64 {
-        self.x0 + (t - self.view.t0) * self.px_per_sec()
-    }
-
-    /// The x position of `t`.
-    pub fn time_to_x(&self, t: Epoch) -> f32 {
-        self.time_to_x_f64(t) as f32
-    }
-
-    /// The time at x position `x`.
-    pub fn x_to_time(&self, x: f32) -> Epoch {
-        self.view.t0 + (x as f64 - self.x0) * self.sec_per_px()
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Display time zone and calendar
+// Calendar
 // ---------------------------------------------------------------------------
-
-/// A fixed display offset from UTC (no daylight-saving rules).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DisplayTz {
-    /// Seconds east of UTC (e.g. `28_800` for UTC+8).
-    pub offset_seconds: i32,
-    /// Optional short name shown instead of `UTC±hh:mm` (e.g. `"CST"`).
-    pub name: Option<String>,
-}
-
-impl DisplayTz {
-    /// UTC.
-    pub const UTC: DisplayTz = DisplayTz {
-        offset_seconds: 0,
-        name: None,
-    };
-
-    /// A fixed offset in seconds east of UTC.
-    pub fn fixed(offset_seconds: i32) -> Self {
-        Self {
-            offset_seconds,
-            name: None,
-        }
-    }
-
-    /// A fixed offset in (possibly fractional) hours, rounded to the minute.
-    pub fn from_hours(hours: f64) -> Self {
-        let mins = if hours.is_finite() {
-            (hours * 60.0).round().clamp(-1440.0, 1440.0)
-        } else {
-            0.0
-        };
-        Self::fixed(mins as i32 * 60)
-    }
-
-    /// A fixed offset with a display name.
-    pub fn named(offset_seconds: i32, name: impl Into<String>) -> Self {
-        Self {
-            offset_seconds,
-            name: Some(name.into()),
-        }
-    }
-
-    /// The offset in seconds as `f64`.
-    pub fn offset(&self) -> f64 {
-        self.offset_seconds as f64
-    }
-
-    /// UTC → local (display) seconds.
-    pub fn to_local(&self, t: Epoch) -> f64 {
-        t + self.offset()
-    }
-
-    /// Local (display) seconds → UTC.
-    #[allow(clippy::wrong_self_convention)] // name matches `to_local`; `self` holds the offset
-    pub fn from_local(&self, local: f64) -> Epoch {
-        local - self.offset()
-    }
-
-    /// `"UTC"`, `"UTC+08:00"`, `"UTC-03:30"`, or the custom name.
-    pub fn label(&self) -> String {
-        if let Some(n) = &self.name {
-            return n.clone();
-        }
-        if self.offset_seconds == 0 {
-            return "UTC".into();
-        }
-        let sign = if self.offset_seconds < 0 { '-' } else { '+' };
-        let a = self.offset_seconds.unsigned_abs();
-        format!("UTC{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
-    }
-}
-
-/// Days since 1970-01-01 of a proleptic-Gregorian civil date (H. Hinnant).
-pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let m = month.clamp(1, 12) as i64;
-    let d = day.clamp(1, 31) as i64;
-    let y = if m <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The civil date `(year, month, day)` of a day count since 1970-01-01.
-pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// Whether `year` is a Gregorian leap year.
-pub fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
 
 /// A broken-down calendar time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,8 +179,6 @@ pub struct CivilTime {
     pub year: i64,
     pub month: u32,
     pub day: u32,
-    /// Day of year, 1-based.
-    pub doy: u32,
     pub hour: u32,
     pub minute: u32,
     pub second: u32,
@@ -367,28 +205,16 @@ impl CivilTime {
         let days = secs.div_euclid(86_400);
         let sod = secs.rem_euclid(86_400) as u32;
         let (year, month, day) = civil_from_days(days);
-        let doy = (days - days_from_civil(year, 1, 1) + 1) as u32;
         Some(Self {
             year,
             month,
             day,
-            doy,
             hour: sod / 3600,
             minute: (sod % 3600) / 60,
             second: sod % 60,
             frac,
             decimals,
         })
-    }
-
-    /// `YYYY-MM-DD`.
-    pub fn date(&self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
-    }
-
-    /// `YYYY.DDD` (day of year).
-    pub fn date_doy(&self) -> String {
-        format!("{:04}.{:03}", self.year, self.doy)
     }
 
     /// `HH:MM:SS` plus `.fff…` when `decimals > 0`.
@@ -398,47 +224,6 @@ impl CivilTime {
             s.push_str(&format!(".{:0w$}", self.frac, w = self.decimals as usize));
         }
         s
-    }
-}
-
-/// Formats `t` in `tz` as `YYYY-MM-DD HH:MM:SS[.fff]` with `decimals`
-/// fractional digits (0–9). Non-finite input gives `"—"`.
-pub fn format_time(t: Epoch, tz: &DisplayTz, decimals: u32) -> String {
-    match CivilTime::from_local(tz.to_local(t), decimals) {
-        Some(c) => format!("{} {}", c.date(), c.time()),
-        None => "—".into(),
-    }
-}
-
-/// Formats only the time of day of `t` in `tz` (`HH:MM:SS[.fff]`).
-pub fn format_time_of_day(t: Epoch, tz: &DisplayTz, decimals: u32) -> String {
-    match CivilTime::from_local(tz.to_local(t), decimals) {
-        Some(c) => c.time(),
-        None => "—".into(),
-    }
-}
-
-/// Formats a duration compactly: `850 ms`, `12.5 s`, `4 min 05 s`, `2 h 03 min`, `3 d 4 h`.
-pub fn format_duration(seconds: f64) -> String {
-    if !seconds.is_finite() {
-        return "—".into();
-    }
-    let sign = if seconds < 0.0 { "-" } else { "" };
-    let s = seconds.abs();
-    if s < 1.0 {
-        format!("{sign}{:.0} ms", s * 1000.0)
-    } else if s < 60.0 {
-        let txt = format!("{s:.1}");
-        format!("{sign}{} s", txt.trim_end_matches(".0"))
-    } else if s < 3600.0 {
-        let total = s.round() as u64;
-        format!("{sign}{} min {:02} s", total / 60, total % 60)
-    } else if s < DAY {
-        let total = (s / 60.0).round() as u64;
-        format!("{sign}{} h {:02} min", total / 60, total % 60)
-    } else {
-        let total = (s / 3600.0).round() as u64;
-        format!("{sign}{} d {} h", total / 24, total % 24)
     }
 }
 
@@ -479,55 +264,14 @@ impl TickStep {
     }
 }
 
-/// How tick labels are written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum TimeLabelStyle {
-    /// Calendar labels: `HH:MM:SS`, dates as `MM-DD`.
-    #[default]
-    Calendar,
-    /// Calendar labels with dates as day-of-year (`DDD`, context `YYYY.DDD`).
-    DayOfYear,
-    /// Seconds relative to `origin` (e.g. an event origin time).
-    Relative { origin: Epoch },
-}
-
-/// Tick generation settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TickConfig {
-    /// Display time zone.
-    pub tz: DisplayTz,
-    /// Label style.
-    pub style: TimeLabelStyle,
-    /// Minimum distance between major ticks, in the transform's pixel unit.
-    pub min_major_px: f32,
-    /// Minimum distance between minor ticks; denser minor series are dropped.
-    pub min_minor_px: f32,
-    /// Estimated width of one label character (monospace), same unit.
-    pub char_px: f32,
-    /// Empty space required between labels, same unit.
-    pub label_gap_px: f32,
-    /// Label ticks at local midnight with the date instead of `00:00`.
-    pub date_at_midnight: bool,
-    /// Label minute and hour steps `HH:MM:SS` (docs/CHARTS.md 2.3) instead of
-    /// `HH:MM`; steps of a day and longer keep their dates.
-    #[serde(default)]
-    pub clock_seconds: bool,
-}
-
-impl Default for TickConfig {
-    fn default() -> Self {
-        Self {
-            tz: DisplayTz::UTC,
-            style: TimeLabelStyle::Calendar,
-            min_major_px: 70.0,
-            min_minor_px: 7.0,
-            char_px: 7.0,
-            label_gap_px: 18.0,
-            date_at_midnight: true,
-            clock_seconds: false,
-        }
-    }
-}
+/// Smallest distance between major ticks, px.
+const MIN_MAJOR_PX: f64 = 70.0;
+/// Smallest distance between minor ticks, px; a denser minor series is dropped.
+const MIN_MINOR_PX: f64 = 7.0;
+/// Estimated width of one label character (monospace), px.
+const LABEL_CHAR_PX: f64 = 7.0;
+/// Empty space between two labels, px.
+const LABEL_GAP_PX: f64 = 18.0;
 
 /// One tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -538,43 +282,10 @@ pub struct Tick {
     pub label: Option<String>,
 }
 
-/// The ticks for one view.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TickSet {
-    pub major: TickStep,
-    pub minor: Option<TickStep>,
-    /// Sorted by time; a time that is both major and minor appears once, as major.
-    pub ticks: Vec<Tick>,
-    /// Context shown once beside the axis: the date of the view start and the
-    /// zone (e.g. `2026-11-07 UTC+08:00`), or the relative origin.
-    pub context: String,
-}
-
-impl TickSet {
-    fn empty() -> Self {
-        Self {
-            major: TickStep::Seconds(1.0),
-            minor: None,
-            ticks: Vec::new(),
-            context: String::new(),
-        }
-    }
-
-    /// Iterator over the major ticks.
-    pub fn majors(&self) -> impl Iterator<Item = &Tick> {
-        self.ticks.iter().filter(|t| t.major)
-    }
-
-    /// Iterator over the minor ticks.
-    pub fn minors(&self) -> impl Iterator<Item = &Tick> {
-        self.ticks.iter().filter(|t| !t.major)
-    }
-}
-
 /// (major, minor) step ladder, ascending.
-fn ladder() -> &'static [(TickStep, TickStep)] {
+const LADDER: &[(TickStep, TickStep)] = {
     use TickStep::{Months as M, Seconds as S, Years as Y};
-    const L: &[(TickStep, TickStep)] = &[
+    &[
         (S(0.001), S(0.0002)),
         (S(0.002), S(0.0005)),
         (S(0.005), S(0.001)),
@@ -614,20 +325,20 @@ fn ladder() -> &'static [(TickStep, TickStep)] {
         (Y(20), Y(5)),
         (Y(50), Y(10)),
         (Y(100), Y(20)),
-    ];
-    L
-}
+    ]
+};
 
 /// Hard cap on ticks generated for one series (guards absurd inputs).
 const MAX_TICKS: usize = 20_000;
 
-/// Generates ticks for `view` spread over `width_px` pixels.
+/// The ticks of `view` spread over `width_px` pixels, aligned `utc_offset_s`
+/// east of UTC and sorted by time; a time both major and minor is one major
+/// tick. Empty for a non-finite view or non-positive width.
 ///
-/// The major step is the smallest in the ladder whose spacing is at least
-/// `min_major_px` and leaves room for its label; the matching minor series is
-/// added when its spacing is at least `min_minor_px`. Returns an empty set
-/// for a non-finite view or non-positive width.
-pub fn time_ticks(view: &TimeView, width_px: f32, cfg: &TickConfig) -> TickSet {
+/// Labels are `HH:MM:SS`, with decimals below a second, and dates from a day
+/// up. Midnight is a clock time like any other: the page writes the date on a
+/// row of its own (docs/CHARTS.md 2.3).
+pub fn time_ticks(view: &TimeView, width_px: f32, utc_offset_s: i32) -> Vec<Tick> {
     let span = view.span();
     if !span.is_finite()
         || span <= 0.0
@@ -635,44 +346,23 @@ pub fn time_ticks(view: &TimeView, width_px: f32, cfg: &TickConfig) -> TickSet {
         || !width_px.is_finite()
         || width_px <= 0.0
     {
-        return TickSet::empty();
+        return Vec::new();
     }
-    let px_per_sec = width_px as f64 / span;
-    let relative = matches!(cfg.style, TimeLabelStyle::Relative { .. });
-    let steps: Vec<(TickStep, TickStep)> = ladder()
-        .iter()
-        .copied()
-        .filter(|(m, _)| !relative || matches!(m, TickStep::Seconds(_)))
-        .collect();
-    let mut chosen = *steps
-        .last()
-        .unwrap_or(&(TickStep::Seconds(1.0), TickStep::Seconds(0.2)));
-    for &(major, minor) in &steps {
-        let spacing = major.approx_seconds() * px_per_sec;
-        let label_w = label_for(view.t0, major, cfg).chars().count() as f64 * cfg.char_px as f64
-            + cfg.label_gap_px as f64;
-        if spacing >= cfg.min_major_px as f64 && spacing >= label_w {
-            chosen = (major, minor);
-            break;
-        }
-    }
-    let (major, minor) = chosen;
-    let majors = tick_times(view, major, cfg);
+    let offset = f64::from(utc_offset_s);
+    let (major, minor) = tick_steps(view, width_px, offset);
+    let majors = tick_times(view, major, offset);
     let mut ticks: Vec<Tick> = majors
         .iter()
         .map(|&t| Tick {
             t,
             major: true,
-            label: Some(label_for(t, major, cfg)),
+            label: Some(label_for(t, major, offset)),
         })
         .collect();
-    let minor_on = minor.approx_seconds() * px_per_sec >= cfg.min_minor_px as f64;
-    if minor_on {
+    if let Some(minor) = minor {
         let tol = minor.approx_seconds() * 1e-3;
-        for t in tick_times(view, minor, cfg) {
-            let dup = majors.binary_search_by(|m| m.total_cmp(&t)).is_ok()
-                || nearest_dist(&majors, t) < tol;
-            if !dup {
+        for t in tick_times(view, minor, offset) {
+            if nearest_dist(&majors, t) >= tol {
                 ticks.push(Tick {
                     t,
                     major: false,
@@ -682,12 +372,24 @@ pub fn time_ticks(view: &TimeView, width_px: f32, cfg: &TickConfig) -> TickSet {
         }
         ticks.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
-    TickSet {
-        major,
-        minor: minor_on.then_some(minor),
-        ticks,
-        context: context_label(view.t0, cfg),
-    }
+    ticks
+}
+
+/// The major and minor step of a view: the smallest major step at least
+/// [`MIN_MAJOR_PX`] wide with room for its label, and its minor step when that
+/// is at least [`MIN_MINOR_PX`] wide.
+fn tick_steps(view: &TimeView, width_px: f32, offset: f64) -> (TickStep, Option<TickStep>) {
+    let px_per_sec = f64::from(width_px) / view.span();
+    let px = |step: TickStep| step.approx_seconds() * px_per_sec;
+    let label_px = |step| {
+        label_for(view.t0, step, offset).chars().count() as f64 * LABEL_CHAR_PX + LABEL_GAP_PX
+    };
+    let (major, minor) = LADDER
+        .iter()
+        .copied()
+        .find(|&(major, _)| px(major) >= MIN_MAJOR_PX && px(major) >= label_px(major))
+        .unwrap_or(LADDER[LADDER.len() - 1]);
+    (major, (px(minor) >= MIN_MINOR_PX).then_some(minor))
 }
 
 fn nearest_dist(sorted: &[f64], t: f64) -> f64 {
@@ -703,19 +405,13 @@ fn nearest_dist(sorted: &[f64], t: f64) -> f64 {
 }
 
 /// Tick instants of one series within `view` (inclusive), ascending.
-fn tick_times(view: &TimeView, step: TickStep, cfg: &TickConfig) -> Vec<Epoch> {
+fn tick_times(view: &TimeView, step: TickStep, offset: f64) -> Vec<Epoch> {
     let mut out = Vec::new();
     match step {
         TickStep::Seconds(s) => {
-            let (origin, phase) = match cfg.style {
-                TimeLabelStyle::Relative { origin } => (origin, 0.0),
-                _ => {
-                    let phase = if s == WEEK { MONDAY_PHASE } else { 0.0 };
-                    (-cfg.tz.offset(), phase)
-                }
-            };
-            // t = origin + phase + k * s
-            let base = origin + phase;
+            // t = base + k * s, weeks counted from a Monday.
+            let phase = if s == WEEK { MONDAY_PHASE } else { 0.0 };
+            let base = phase - offset;
             let k0 = ((view.t0 - base) / s - 1e-9).ceil();
             let k1 = ((view.t1 - base) / s + 1e-9).floor();
             if !(k0.is_finite() && k1.is_finite()) || k1 - k0 > MAX_TICKS as f64 {
@@ -734,14 +430,13 @@ fn tick_times(view: &TimeView, step: TickStep, cfg: &TickConfig) -> Vec<Epoch> {
             } else {
                 n
             };
-            let off = cfg.tz.offset();
-            let Some(c0) = CivilTime::from_local(view.t0 + off, 0) else {
+            let Some(c0) = CivilTime::from_local(view.t0 + offset, 0) else {
                 return out;
             };
             let mut m = (c0.year * 12 + c0.month as i64 - 1).div_euclid(months_per) * months_per;
             loop {
                 let (y, mo) = (m.div_euclid(12), m.rem_euclid(12) as u32 + 1);
-                let t = days_from_civil(y, mo, 1) as f64 * DAY - off;
+                let t = days_from_civil(y, mo, 1) as f64 * DAY - offset;
                 if t > view.t1 || out.len() > MAX_TICKS {
                     break;
                 }
@@ -757,74 +452,15 @@ fn tick_times(view: &TimeView, step: TickStep, cfg: &TickConfig) -> Vec<Epoch> {
 }
 
 /// The label of a major tick at `t` for a series with `step`.
-pub fn label_for(t: Epoch, step: TickStep, cfg: &TickConfig) -> String {
-    if let TimeLabelStyle::Relative { origin } = cfg.style {
-        return relative_label(t - origin, step);
-    }
-    let doy = matches!(cfg.style, TimeLabelStyle::DayOfYear);
-    let dec = step.decimals();
-    let Some(c) = CivilTime::from_local(cfg.tz.to_local(t), dec) else {
+fn label_for(t: Epoch, step: TickStep, offset: f64) -> String {
+    let Some(c) = CivilTime::from_local(t + offset, step.decimals()) else {
         return "—".into();
     };
-    let date = || {
-        if doy {
-            format!("{:03}", c.doy)
-        } else {
-            format!("{:02}-{:02}", c.month, c.day)
-        }
-    };
-    let midnight = c.hour == 0 && c.minute == 0 && c.second == 0 && c.frac == 0;
     match step {
         TickStep::Years(_) => format!("{:04}", c.year),
         TickStep::Months(_) => format!("{:04}-{:02}", c.year, c.month),
-        TickStep::Seconds(s) if s >= DAY => date(),
-        TickStep::Seconds(s) if cfg.date_at_midnight && midnight && s >= 1.0 => date(),
-        TickStep::Seconds(s) if s >= 60.0 && !cfg.clock_seconds => {
-            format!("{:02}:{:02}", c.hour, c.minute)
-        }
+        TickStep::Seconds(s) if s >= DAY => format!("{:02}-{:02}", c.month, c.day),
         TickStep::Seconds(_) => c.time(),
-    }
-}
-
-fn relative_label(rel: f64, step: TickStep) -> String {
-    let s = step.approx_seconds();
-    if s >= 60.0 {
-        let total = rel.round() as i64;
-        let sign = if total < 0 { "-" } else { "" };
-        let a = total.unsigned_abs();
-        if a >= 3600 {
-            format!("{sign}{}:{:02}:{:02}", a / 3600, (a % 3600) / 60, a % 60)
-        } else {
-            format!("{sign}{}:{:02}", a / 60, a % 60)
-        }
-    } else {
-        let d = step.decimals() as usize;
-        let v = if rel.abs() < 0.5 * 10f64.powi(-(d as i32)) {
-            0.0
-        } else {
-            rel
-        };
-        format!("{v:.d$}")
-    }
-}
-
-fn context_label(t0: Epoch, cfg: &TickConfig) -> String {
-    match cfg.style {
-        TimeLabelStyle::Relative { origin } => {
-            format!(
-                "s from {} {}",
-                format_time(origin, &cfg.tz, 3),
-                cfg.tz.label()
-            )
-        }
-        TimeLabelStyle::DayOfYear => match CivilTime::from_local(cfg.tz.to_local(t0), 0) {
-            Some(c) => format!("{} {}", c.date_doy(), cfg.tz.label()),
-            None => cfg.tz.label(),
-        },
-        TimeLabelStyle::Calendar => match CivilTime::from_local(cfg.tz.to_local(t0), 0) {
-            Some(c) => format!("{} {}", c.date(), cfg.tz.label()),
-            None => cfg.tz.label(),
-        },
     }
 }
 
@@ -843,7 +479,6 @@ mod tests {
         assert_eq!(view(10.0, 5.0), TimeView { t0: 5.0, t1: 10.0 });
         assert_eq!(view(3.0, 3.0), TimeView { t0: 2.5, t1: 3.5 });
         assert_eq!(view(f64::NAN, 3.0), TimeView::default());
-        assert_eq!(TimeView::ending_at(100.0, 30.0), view(70.0, 100.0));
         let v = view(0.0, 10.0);
         assert_eq!(v.span(), 10.0);
         assert_eq!(v.center(), 5.0);
@@ -913,98 +548,18 @@ mod tests {
     }
 
     #[test]
-    fn transform_round_trip() {
-        let t0 = from_ymdhms(2026, 11, 7, 0, 0, 0.0);
-        let tr = TimeTransform::new(view(t0, t0 + 10.0), 100.0, 1100.0);
-        assert_abs_diff_eq!(tr.px_per_sec(), 100.0);
-        assert_abs_diff_eq!(tr.sec_per_px(), 0.01);
-        assert_abs_diff_eq!(tr.time_to_x(t0 + 2.5), 350.0);
-        assert_abs_diff_eq!(tr.x_to_time(350.0), t0 + 2.5, epsilon = 1e-6);
-        // Sub-millisecond precision at present-day epochs.
-        assert_abs_diff_eq!(tr.time_to_x_f64(t0 + 0.0001), 100.01, epsilon = 1e-4);
-        let z = TimeTransform::new(view(0.0, 1.0), 5.0, 5.0);
-        assert_eq!(z.width(), 1.0);
-    }
-
-    #[test]
-    fn civil_round_trips() {
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        assert_eq!(civil_from_days(19_815), (2024, 4, 2));
-        for z in (-800_000..800_000).step_by(997) {
-            let (y, m, d) = civil_from_days(z);
-            assert_eq!(days_from_civil(y, m, d), z);
-        }
-        assert!(
-            is_leap_year(2024) && is_leap_year(2000) && !is_leap_year(1900) && !is_leap_year(2026)
-        );
-    }
-
-    #[test]
     fn civil_time_breakdown_and_rounding() {
+        let at = |local: f64, decimals: u32| {
+            let c = CivilTime::from_local(local, decimals).unwrap();
+            ((c.year, c.month, c.day), c.time())
+        };
         let t = from_ymdhms(2024, 4, 2, 23, 58, 9.0) + 0.9996;
-        let c = CivilTime::from_local(t, 3).unwrap();
-        assert_eq!(
-            (c.date(), c.time()),
-            ("2024-04-02".into(), "23:58:10.000".into())
-        );
-        assert_eq!(c.doy, 93);
-        let c = CivilTime::from_local(from_ymdhms(2023, 12, 31, 23, 59, 59.9999), 3).unwrap();
-        assert_eq!(c.date(), "2024-01-01");
-        assert_eq!(c.time(), "00:00:00.000");
+        assert_eq!(at(t, 3), ((2024, 4, 2), "23:58:10.000".into()));
+        let t = from_ymdhms(2023, 12, 31, 23, 59, 59.9999);
+        assert_eq!(at(t, 3), ((2024, 1, 1), "00:00:00.000".into()));
+        assert_eq!(at(-0.25, 2), ((1969, 12, 31), "23:59:59.75".into()));
         assert_eq!(CivilTime::from_local(f64::NAN, 3), None);
         assert_eq!(CivilTime::from_local(1e300, 0), None);
-        let neg = CivilTime::from_local(-0.25, 2).unwrap();
-        assert_eq!(
-            (neg.date(), neg.time()),
-            ("1969-12-31".into(), "23:59:59.75".into())
-        );
-        assert_eq!(neg.date_doy(), "1969.365");
-    }
-
-    #[test]
-    fn display_tz_labels_and_offsets() {
-        assert_eq!(DisplayTz::UTC.label(), "UTC");
-        assert_eq!(DisplayTz::fixed(8 * 3600).label(), "UTC+08:00");
-        assert_eq!(DisplayTz::fixed(-(3 * 3600 + 1800)).label(), "UTC-03:30");
-        assert_eq!(DisplayTz::from_hours(5.75).offset_seconds, 20_700);
-        assert_eq!(DisplayTz::from_hours(f64::NAN).offset_seconds, 0);
-        assert_eq!(DisplayTz::named(28_800, "CST").label(), "CST");
-        let tz = DisplayTz::fixed(3600);
-        assert_eq!(tz.from_local(tz.to_local(5.0)), 5.0);
-    }
-
-    #[test]
-    fn format_time_with_offset() {
-        let t = from_ymdhms(2024, 4, 2, 23, 58, 9.123);
-        assert_eq!(
-            format_time(t, &DisplayTz::UTC, 3),
-            "2024-04-02 23:58:09.123"
-        );
-        assert_eq!(
-            format_time(t, &DisplayTz::fixed(8 * 3600), 0),
-            "2024-04-03 07:58:09"
-        );
-        assert_eq!(
-            format_time(t, &DisplayTz::fixed(-5 * 3600), 1),
-            "2024-04-02 18:58:09.1"
-        );
-        assert_eq!(format_time_of_day(t, &DisplayTz::UTC, 2), "23:58:09.12");
-        assert_eq!(format_time(f64::INFINITY, &DisplayTz::UTC, 0), "—");
-    }
-
-    #[test]
-    fn format_duration_ranges() {
-        assert_eq!(format_duration(0.25), "250 ms");
-        assert_eq!(format_duration(12.5), "12.5 s");
-        assert_eq!(format_duration(3.0), "3 s");
-        assert_eq!(format_duration(245.0), "4 min 05 s");
-        assert_eq!(format_duration(7380.0), "2 h 03 min");
-        assert_eq!(format_duration(3.0 * DAY + 4.0 * 3600.0), "3 d 4 h");
-        assert_eq!(format_duration(-2.0), "-2 s");
-        assert_eq!(format_duration(f64::NAN), "—");
     }
 
     #[test]
@@ -1018,45 +573,24 @@ mod tests {
         assert_eq!(TickStep::Months(1).decimals(), 0);
     }
 
-    fn majors(ts: &TickSet) -> Vec<(f64, String)> {
-        ts.majors()
+    fn majors(ticks: &[Tick]) -> Vec<(f64, String)> {
+        ticks
+            .iter()
+            .filter(|t| t.major)
             .map(|t| (t.t, t.label.clone().unwrap()))
             .collect()
     }
 
-    /// Checks the invariants every tick set must satisfy.
-    fn check_invariants(v: &TimeView, width: f32, cfg: &TickConfig) -> TickSet {
-        let ts = time_ticks(v, width, cfg);
-        assert!(!ts.ticks.is_empty(), "no ticks for span {}", v.span());
-        assert!(
-            ts.ticks.windows(2).all(|w| w[0].t < w[1].t),
-            "sorted & unique"
-        );
-        assert!(ts.ticks.iter().all(|t| v.contains(t.t)));
-        assert!(ts.ticks.iter().all(|t| t.major == t.label.is_some()));
-        let px = width as f64 / v.span();
-        let maj: Vec<f64> = ts.majors().map(|t| t.t).collect();
-        for w in maj.windows(2) {
-            assert!(
-                (w[1] - w[0]) * px >= cfg.min_major_px as f64 * 0.9,
-                "majors too dense"
-            );
-            // Labels must not overlap.
-            let lw = ts.majors().next().unwrap().label.as_ref().unwrap().len() as f64
-                * cfg.char_px as f64;
-            assert!(
-                (w[1] - w[0]) * px >= lw,
-                "labels overlap at span {}",
-                v.span()
-            );
-        }
-        ts
+    /// The ticks of `[t0, t0 + span]` and their major step.
+    fn ticks_from(t0: f64, span: f64, width: f32, offset: i32) -> (Vec<Tick>, TickStep) {
+        let v = view(t0, t0 + span);
+        let (major, _) = tick_steps(&v, width, f64::from(offset));
+        (time_ticks(&v, width, offset), major)
     }
 
     #[test]
     fn ticks_across_all_scales() {
         let base = from_ymdhms(2026, 11, 7, 3, 17, 42.0);
-        let cfg = TickConfig::default();
         for span in [
             0.005,
             0.05,
@@ -1076,12 +610,20 @@ mod tests {
         ] {
             for width in [300.0f32, 1200.0, 3000.0] {
                 let v = view(base, base + span);
-                let ts = check_invariants(&v, width, &cfg);
-                // The step grows monotonically with span/width.
-                assert!(
-                    ts.major.approx_seconds() * width as f64 / span
-                        >= cfg.min_major_px as f64 * 0.9
-                );
+                let (ticks, major) = ticks_from(base, span, width, 0);
+                assert!(!ticks.is_empty(), "no ticks for span {span}");
+                assert!(ticks.windows(2).all(|w| w[0].t < w[1].t), "sorted & unique");
+                assert!(ticks.iter().all(|t| v.contains(t.t)));
+                assert!(ticks.iter().all(|t| t.major == t.label.is_some()));
+                let px = f64::from(width) / v.span();
+                let m = majors(&ticks);
+                for w in m.windows(2) {
+                    let apart = (w[1].0 - w[0].0) * px;
+                    assert!(apart >= MIN_MAJOR_PX * 0.9, "majors too dense");
+                    let label = w[0].1.len() as f64 * LABEL_CHAR_PX;
+                    assert!(apart >= label, "labels overlap at span {span}");
+                }
+                assert!(major.approx_seconds() * px >= MIN_MAJOR_PX * 0.9);
             }
         }
     }
@@ -1089,198 +631,113 @@ mod tests {
     #[test]
     fn second_ticks_are_aligned_and_labelled() {
         let t0 = from_ymdhms(2026, 11, 7, 12, 0, 0.0);
-        let ts = time_ticks(&view(t0 + 0.3, t0 + 60.3), 1000.0, &TickConfig::default());
-        assert_eq!(ts.major, TickStep::Seconds(5.0));
-        assert_eq!(ts.minor, Some(TickStep::Seconds(1.0)));
-        let m = majors(&ts);
+        let v = view(t0 + 0.3, t0 + 60.3);
+        assert_eq!(
+            tick_steps(&v, 1000.0, 0.0),
+            (TickStep::Seconds(5.0), Some(TickStep::Seconds(1.0)))
+        );
+        let ticks = time_ticks(&v, 1000.0, 0);
+        let m = majors(&ticks);
         assert_abs_diff_eq!(m[0].0, t0 + 5.0);
         assert_eq!(m[0].1, "12:00:05");
         assert_eq!(m.len(), 12);
-        assert_eq!(ts.minors().count(), 60 - 12);
-        assert_eq!(ts.context, "2026-11-07 UTC");
+        assert_eq!(ticks.len(), 60, "one a second, none twice");
     }
 
     #[test]
     fn millisecond_ticks_have_decimals() {
         let t0 = from_ymdhms(2026, 11, 7, 12, 0, 0.0);
-        let ts = time_ticks(&view(t0, t0 + 0.1), 1500.0, &TickConfig::default());
-        assert_eq!(ts.major, TickStep::Seconds(0.01));
-        let m = majors(&ts);
-        assert_eq!(m[1].1, "12:00:00.01");
-        let ts = time_ticks(&view(t0, t0 + 0.01), 1500.0, &TickConfig::default());
-        assert_eq!(ts.major, TickStep::Seconds(0.001));
-        assert_eq!(majors(&ts)[3].1, "12:00:00.003");
+        let (ticks, major) = ticks_from(t0, 0.1, 1500.0, 0);
+        assert_eq!(major, TickStep::Seconds(0.01));
+        assert_eq!(majors(&ticks)[1].1, "12:00:00.01");
+        let (ticks, major) = ticks_from(t0, 0.01, 1500.0, 0);
+        assert_eq!(major, TickStep::Seconds(0.001));
+        assert_eq!(majors(&ticks)[3].1, "12:00:00.003");
     }
 
     #[test]
-    fn utc_offset_aligns_hours_and_dates() {
+    fn the_offset_aligns_hours_and_dates() {
         // 2026-11-07 15:30 UTC == 23:30 at UTC+8: midnight local is 16:00 UTC.
         let t0 = from_ymdhms(2026, 11, 7, 15, 30, 0.0);
-        let cfg = TickConfig {
-            tz: DisplayTz::fixed(8 * 3600),
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(t0, t0 + 6.0 * 3600.0), 800.0, &cfg);
-        assert_eq!(ts.major, TickStep::Seconds(3600.0));
-        let m = majors(&ts);
+        let (ticks, major) = ticks_from(t0, 6.0 * 3600.0, 800.0, 8 * 3600);
+        assert_eq!(major, TickStep::Seconds(3600.0));
+        let m = majors(&ticks);
         assert_abs_diff_eq!(m[0].0, from_ymdhms(2026, 11, 7, 16, 0, 0.0));
-        assert_eq!(m[0].1, "11-08", "local midnight shows the date");
-        assert_eq!(m[1].1, "01:00");
-        assert_eq!(ts.context, "2026-11-07 UTC+08:00");
+        assert_eq!(m[0].1, "00:00:00", "the page writes the date apart");
+        assert_eq!(m[1].1, "01:00:00");
         // A half-hour zone shifts hour ticks by 30 min relative to UTC.
-        let cfg = TickConfig {
-            tz: DisplayTz::fixed(5 * 3600 + 1800),
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(t0, t0 + 6.0 * 3600.0), 800.0, &cfg);
+        let (ticks, _) = ticks_from(t0, 6.0 * 3600.0, 800.0, 5 * 3600 + 1800);
         assert!(
-            ts.majors()
-                .all(|t| ((t.t + 1800.0) / 3600.0).fract().abs() < 1e-9)
+            majors(&ticks)
+                .iter()
+                .all(|(t, _)| ((t + 1800.0) / 3600.0).fract().abs() < 1e-9)
         );
-        // Without date_at_midnight midnight is 00:00.
-        let cfg = TickConfig {
-            tz: DisplayTz::fixed(8 * 3600),
-            date_at_midnight: false,
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(t0, t0 + 6.0 * 3600.0), 800.0, &cfg);
-        assert_eq!(majors(&ts)[0].1, "00:00");
     }
 
     #[test]
-    fn clock_seconds_labels_every_step_below_a_day_hh_mm_ss() {
+    fn labels_are_clock_times_below_a_day_and_dates_above() {
         // 2026-11-07 15:30 UTC == 23:30 at UTC+8.
         let t0 = from_ymdhms(2026, 11, 7, 15, 30, 0.0);
-        let cfg = TickConfig {
-            tz: DisplayTz::fixed(8 * 3600),
-            date_at_midnight: false,
-            clock_seconds: true,
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(t0, t0 + 6.0 * 3600.0), 800.0, &cfg);
-        assert_eq!(ts.major, TickStep::Seconds(3600.0));
-        let m = majors(&ts);
-        // Midnight is a clock like any other: the page writes the date apart.
-        assert_eq!(m[0].1, "00:00:00");
-        assert_eq!(m[1].1, "01:00:00");
-        // The wider label still fits its step: 8 characters and the gap.
-        assert!(m.len() >= 2);
-        let ts = time_ticks(&view(t0, t0 + 1800.0), 800.0, &cfg);
-        assert!(matches!(ts.major, TickStep::Seconds(s) if s >= 60.0));
+        let (ticks, major) = ticks_from(t0, 1800.0, 800.0, 8 * 3600);
+        assert!(matches!(major, TickStep::Seconds(s) if s >= 60.0));
         assert!(
-            majors(&ts)
+            majors(&ticks)
                 .iter()
                 .all(|(_, l)| l.len() == 8 && l.ends_with(":00"))
         );
-        // Sub-second steps keep their decimals; day steps keep their dates.
-        let ts = time_ticks(&view(t0, t0 + 1.0), 1500.0, &cfg);
-        assert!(majors(&ts).iter().all(|(_, l)| l.contains('.')));
-        let ts = time_ticks(&view(t0, t0 + 10.0 * DAY), 900.0, &cfg);
-        assert_eq!(ts.major, TickStep::Seconds(DAY));
-        assert_eq!(majors(&ts)[0].1, "11-08");
+        // Sub-second steps keep their decimals; day steps show their dates.
+        let (ticks, _) = ticks_from(t0, 1.0, 1500.0, 8 * 3600);
+        assert!(majors(&ticks).iter().all(|(_, l)| l.contains('.')));
+        let (ticks, major) = ticks_from(t0, 10.0 * DAY, 900.0, 8 * 3600);
+        assert_eq!(major, TickStep::Seconds(DAY));
+        assert_eq!(majors(&ticks)[0].1, "11-08");
     }
 
     #[test]
-    fn day_and_week_ticks() {
+    fn week_ticks_fall_on_mondays() {
+        // 2026-11-02 is a Monday.
         let t0 = from_ymdhms(2026, 11, 1, 0, 0, 0.0);
-        let ts = time_ticks(&view(t0, t0 + 10.0 * DAY), 900.0, &TickConfig::default());
-        assert_eq!(ts.major, TickStep::Seconds(DAY));
-        assert_eq!(majors(&ts)[0].1, "11-01");
-        // Weekly ticks fall on Mondays (2026-11-02 is a Monday).
-        let ts = time_ticks(&view(t0, t0 + 60.0 * DAY), 700.0, &TickConfig::default());
-        assert_eq!(ts.major, TickStep::Seconds(WEEK));
-        let m = majors(&ts);
+        let (ticks, major) = ticks_from(t0, 60.0 * DAY, 700.0, 0);
+        assert_eq!(major, TickStep::Seconds(WEEK));
+        let m = majors(&ticks);
         assert_abs_diff_eq!(m[0].0, from_ymdhms(2026, 11, 2, 0, 0, 0.0));
         assert_eq!(m[0].1, "11-02");
-        // Day-of-year style.
-        let cfg = TickConfig {
-            style: TimeLabelStyle::DayOfYear,
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(t0, t0 + 10.0 * DAY), 900.0, &cfg);
-        assert_eq!(majors(&ts)[0].1, "305");
-        assert_eq!(ts.context, "2026.305 UTC");
     }
 
     #[test]
     fn month_and_year_ticks() {
         let t0 = from_ymdhms(2026, 1, 15, 0, 0, 0.0);
-        let ts = time_ticks(&view(t0, t0 + 365.0 * DAY), 1000.0, &TickConfig::default());
-        assert_eq!(ts.major, TickStep::Months(1));
-        let m = majors(&ts);
+        let (ticks, major) = ticks_from(t0, 365.0 * DAY, 1000.0, 0);
+        assert_eq!(major, TickStep::Months(1));
+        let m = majors(&ticks);
         assert_eq!(m[0].1, "2026-02");
         assert_abs_diff_eq!(m[0].0, from_ymdhms(2026, 2, 1, 0, 0, 0.0));
         assert_eq!(m.len(), 12);
-        let ts = time_ticks(
-            &view(t0, t0 + 30.0 * 365.0 * DAY),
-            800.0,
-            &TickConfig::default(),
-        );
-        assert!(matches!(ts.major, TickStep::Years(_)));
-        assert!(majors(&ts).iter().all(|(_, l)| l.len() == 4));
+        let (ticks, major) = ticks_from(t0, 30.0 * 365.0 * DAY, 800.0, 0);
+        assert!(matches!(major, TickStep::Years(_)));
+        assert!(majors(&ticks).iter().all(|(_, l)| l.len() == 4));
         // Months in a +8 h zone start at local midnight on the 1st.
-        let cfg = TickConfig {
-            tz: DisplayTz::fixed(8 * 3600),
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(t0, t0 + 365.0 * DAY), 1000.0, &cfg);
-        assert_abs_diff_eq!(majors(&ts)[0].0, from_ymdhms(2026, 1, 31, 16, 0, 0.0));
-    }
-
-    #[test]
-    fn relative_labels() {
-        let origin = from_ymdhms(2024, 4, 2, 23, 58, 9.0);
-        let cfg = TickConfig {
-            style: TimeLabelStyle::Relative { origin },
-            ..Default::default()
-        };
-        let ts = time_ticks(&view(origin - 10.0, origin + 50.0), 1000.0, &cfg);
-        let m = majors(&ts);
-        assert!(
-            m.iter()
-                .any(|(t, l)| (*t - origin).abs() < 1e-9 && l == "0")
-        );
-        assert!(m.iter().any(|(_, l)| l == "-5"));
-        assert!(ts.context.starts_with("s from 2024-04-02 23:58:09.000"));
-        let ts = time_ticks(&view(origin, origin + 2.0 * 3600.0), 1000.0, &cfg);
-        assert!(majors(&ts).iter().any(|(_, l)| l == "1:00:00"));
-        let ts = time_ticks(&view(origin, origin + 600.0), 1000.0, &cfg);
-        assert!(majors(&ts).iter().any(|(_, l)| l == "1:00"));
-        let ts = time_ticks(&view(origin - 1.0, origin + 1.0), 1000.0, &cfg);
-        assert!(majors(&ts).iter().any(|(_, l)| l == "0.0" || l == "0.00"));
-        // Relative ticks never use calendar steps.
-        let ts = time_ticks(&view(origin, origin + 1000.0 * DAY), 500.0, &cfg);
-        assert!(matches!(ts.major, TickStep::Seconds(_)));
+        let (ticks, _) = ticks_from(t0, 365.0 * DAY, 1000.0, 8 * 3600);
+        assert_abs_diff_eq!(majors(&ticks)[0].0, from_ymdhms(2026, 1, 31, 16, 0, 0.0));
     }
 
     #[test]
     fn degenerate_inputs_give_no_ticks() {
-        let cfg = TickConfig::default();
-        assert!(time_ticks(&view(0.0, 10.0), 0.0, &cfg).ticks.is_empty());
-        assert!(
-            time_ticks(&view(0.0, 10.0), f32::NAN, &cfg)
-                .ticks
-                .is_empty()
-        );
-        let bad = TimeView {
-            t0: f64::NAN,
-            t1: 1.0,
-        };
-        assert!(time_ticks(&bad, 100.0, &cfg).ticks.is_empty());
-        let bad = TimeView { t0: 5.0, t1: 5.0 };
-        assert!(time_ticks(&bad, 100.0, &cfg).ticks.is_empty());
+        assert!(time_ticks(&view(0.0, 10.0), 0.0, 0).is_empty());
+        assert!(time_ticks(&view(0.0, 10.0), f32::NAN, 0).is_empty());
+        for (t0, t1) in [(f64::NAN, 1.0), (5.0, 5.0)] {
+            assert!(time_ticks(&TimeView { t0, t1 }, 100.0, 0).is_empty());
+        }
         // A huge pixel width with a tiny span is capped, not exploded.
-        let ts = time_ticks(&view(0.0, 0.001), 1e9, &cfg);
-        assert!(ts.ticks.len() <= 2 * MAX_TICKS + 2);
+        assert!(time_ticks(&view(0.0, 0.001), 1e9, 0).len() <= 2 * MAX_TICKS + 2);
     }
 
     #[test]
     fn no_tick_is_after_the_window() {
         let now = from_ymdhms(2026, 11, 8, 12, 7, 30.0);
-        let cfg = TickConfig::default();
         for span in [30.0, 120.0, 3600.0, 86_400.0] {
-            let ts = time_ticks(&view(now - span, now), 900.0, &cfg);
-            let max = ts.ticks.iter().map(|t| t.t).fold(now, f64::max);
+            let ticks = time_ticks(&view(now - span, now), 900.0, 0);
+            let max = ticks.iter().map(|t| t.t).fold(now, f64::max);
             assert!(max <= now + 1e-3, "span {span}: tick {max} is after {now}");
         }
     }

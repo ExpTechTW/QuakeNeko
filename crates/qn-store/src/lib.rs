@@ -11,9 +11,9 @@
 //!   commit; a `PRAGMA data_version` watcher reports writes made by another
 //!   connection or process the same way.
 //! - **Sections.** One JSON document per section in `settings`.
-//!   [`SectionCodec`] is the per-section import/export interface;
-//!   [`JsonSection`] implements it for a [`JsonDocument`] type, and
-//!   [`merge_by_key`] / [`merge_maps`] implement keyed merges.
+//!   [`SectionCodec`] is the per-section import/export interface,
+//!   [`JsonDocument`] describes one section's type, and [`merge_by_key`] /
+//!   [`merge_maps`] implement keyed merges.
 //! - **Before launch.** [`peek`] reads one section without opening a store.
 //! - **Archives.** [`export`], [`read_archive`], [`preview`] and [`apply`]
 //!   implement the settings file of docs/SETTINGS_FORMAT.md over any set of
@@ -38,9 +38,9 @@ pub use archive::{
 pub use error::{SectionError, StoreError};
 pub use migrate::{MIGRATIONS, Migration, backup_path, latest_version, user_version};
 pub use section::{
-    ExportOptions, Fallback, ImportCounts, ImportMode, JsonDocument, JsonSection, Loaded, Merged,
-    Problem, ProblemCode, SectionCodec, SectionDiff, SectionPreview, diff_by_key, diff_maps,
-    field_diff, merge_by_key, merge_maps,
+    ExportOptions, ImportCounts, ImportMode, JsonDocument, Merged, Problem, ProblemCode,
+    SectionCodec, SectionDiff, SectionPreview, diff_by_key, diff_maps, field_diff, merge_by_key,
+    merge_maps,
 };
 pub use store::{
     BUSY_TIMEOUT, ChangeOrigin, DEFAULT_READERS, DEFAULT_WATCH_INTERVAL, NewerDatabase, OpenReport,

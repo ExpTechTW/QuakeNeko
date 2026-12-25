@@ -13,6 +13,7 @@
 //! undo steps and marks the events an edit touched.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use qn_core::{
     CmtSolution, Detection, Epoch, Event, Hypocenter, Magnitude, Nslc, Origin, Phase, Pick,
@@ -59,8 +60,9 @@ pub struct WsEvent {
     pub wphase: Option<CmtSolution>,
     /// The automatic association's verdict, when auto-pick made it.
     pub detection: Option<Detection>,
-    /// Predicted arrivals of the origin, for the wave rows.
-    pub arrivals: Vec<(String, ArrivalMark)>,
+    /// Predicted arrivals of the origin at every known station, for the wave
+    /// rows. Shared: replaced as a whole by the next location.
+    pub arrivals: Arc<Vec<(String, ArrivalMark)>>,
     /// The 3-D model was solved on its 1-D fallback.
     pub fallback_1d: bool,
     /// Picks changed after the last location.
@@ -130,11 +132,12 @@ impl WsEvent {
     }
 }
 
-/// Picks and events, and which event is current.
+/// Picks and events, and which event is current. Clones (the undo steps, a
+/// job's copy) share a list until one of them changes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Workspace {
-    picks: Vec<WsPick>,
-    events: Vec<WsEvent>,
+    picks: Arc<Vec<WsPick>>,
+    events: Arc<Vec<WsEvent>>,
     current: String,
     next_pick: u64,
     next_event: u64,
@@ -150,8 +153,8 @@ impl Workspace {
     /// One empty event, `e1`, current.
     pub fn new() -> Self {
         let mut ws = Self {
-            picks: Vec::new(),
-            events: Vec::new(),
+            picks: Arc::default(),
+            events: Arc::default(),
             current: String::new(),
             next_pick: 1,
             next_event: 1,
@@ -178,7 +181,8 @@ impl Workspace {
     }
 
     pub fn event_mut(&mut self, id: &str) -> Option<&mut WsEvent> {
-        self.events.iter_mut().find(|e| e.id == id)
+        let index = self.events.iter().position(|e| e.id == id)?;
+        Some(&mut self.events_mut()[index])
     }
 
     pub fn current_id(&self) -> &str {
@@ -193,7 +197,7 @@ impl Workspace {
 
     pub fn current_mut(&mut self) -> &mut WsEvent {
         let index = self.current_index();
-        &mut self.events[index]
+        &mut self.events_mut()[index]
     }
 
     fn current_index(&self) -> usize {
@@ -311,7 +315,7 @@ impl Workspace {
         let seq = self.next_event;
         self.next_event += 1;
         let id = format!("e{seq}");
-        self.events.push(WsEvent {
+        self.events_mut().push(WsEvent {
             id: id.clone(),
             seq,
             ..template
@@ -323,7 +327,7 @@ impl Workspace {
     pub fn add_pick(&mut self, pick: Pick, event_id: Option<String>) -> String {
         let id = format!("p{}", self.next_pick);
         self.next_pick += 1;
-        self.picks.push(WsPick {
+        self.picks_mut().push(WsPick {
             id: id.clone(),
             event_id,
             pick,
@@ -360,7 +364,7 @@ impl Workspace {
         let mut pick = Pick::manual(nslc, phase, time);
         pick.uncertainty = 0.05;
         pick.set_weight_from_uncertainty(&qn_core::pick::DEFAULT_WEIGHT_BOUNDS);
-        let own = self.picks.iter_mut().find(|p| {
+        let own = self.picks_mut().iter_mut().find(|p| {
             p.event_id.as_deref() == Some(current.as_str())
                 && p.pick.phase == phase
                 && p.pick.nslc.station_id() == sta
@@ -379,14 +383,14 @@ impl Workspace {
 
     /// Changes pick `id` with `edit`. A change turns an automatic pick manual.
     fn edit_pick(&mut self, id: &str, edit: impl FnOnce(&mut Pick)) -> EditResult {
-        let Some(entry) = self.picks.iter_mut().find(|p| p.id == id) else {
+        let Some(index) = self.picks.iter().position(|p| p.id == id) else {
             return EditResult::Missing;
         };
-        let mut next = entry.pick.clone();
+        let mut next = self.picks[index].pick.clone();
         edit(&mut next);
-        if next != entry.pick {
+        if next != self.picks[index].pick {
             next.source = PickSource::Manual;
-            entry.pick = next;
+            self.picks_mut()[index].pick = next;
         }
         EditResult::Applied
     }
@@ -434,7 +438,7 @@ impl Workspace {
     /// Makes event `event_id`'s pick of `phase` at `sta` (other than
     /// `keep`) unassociated.
     fn release(&mut self, event_id: &str, sta: &StationId, phase: Phase, keep: &str) {
-        for other in &mut self.picks {
+        for other in self.picks_mut() {
             if other.id != keep
                 && other.event_id.as_deref() == Some(event_id)
                 && other.pick.phase == phase
@@ -447,7 +451,7 @@ impl Workspace {
 
     pub fn delete_pick(&mut self, id: &str) -> EditResult {
         let before = self.picks.len();
-        self.picks.retain(|p| p.id != id);
+        self.picks_mut().retain(|p| p.id != id);
         if self.picks.len() == before {
             EditResult::Missing
         } else {
@@ -469,15 +473,15 @@ impl Workspace {
         let sta = self.picks[index].pick.nslc.station_id();
         let phase = self.picks[index].pick.phase;
         self.release(&current, &sta, phase, id);
-        let mut entry = self.picks.remove(index);
+        let mut entry = self.picks_mut().remove(index);
         entry.event_id = Some(current);
-        self.picks.push(entry);
+        self.picks_mut().push(entry);
         EditResult::Applied
     }
 
     /// Makes pick `id` unassociated.
     pub fn unassociate(&mut self, id: &str) -> EditResult {
-        let Some(entry) = self.picks.iter_mut().find(|p| p.id == id) else {
+        let Some(entry) = self.picks_mut().iter_mut().find(|p| p.id == id) else {
             return EditResult::Missing;
         };
         entry.event_id = None;
@@ -502,7 +506,7 @@ impl Workspace {
         });
         let was_last = self.events.len() == 1;
         if keep_picks {
-            for pick in &mut self.picks {
+            for pick in self.picks_mut() {
                 if pick.event_id.as_deref() == Some(id) {
                     pick.event_id = None;
                 }
@@ -510,11 +514,12 @@ impl Workspace {
         } else if was_last {
             // Removing the only event together with its picks also clears any
             // leftover unassociated picks (e.g. extra auto-picks from the same window).
-            self.picks.clear();
+            self.picks = Arc::default();
         } else {
-            self.picks.retain(|p| p.event_id.as_deref() != Some(id));
+            self.picks_mut()
+                .retain(|p| p.event_id.as_deref() != Some(id));
         }
-        self.events.remove(position);
+        self.events_mut().remove(position);
         if let Some(next) = next_current {
             self.current = match next {
                 Some(next) => next,
@@ -526,8 +531,8 @@ impl Workspace {
 
     /// Removes every pick and event; a new empty event is current.
     pub fn clear(&mut self) {
-        self.picks.clear();
-        self.events.clear();
+        self.picks = Arc::default();
+        self.events = Arc::default();
         self.current = self.add_event(WsEvent::default());
     }
 
@@ -550,10 +555,10 @@ impl Workspace {
             });
             match same {
                 Some(index) => {
-                    let mut entry = self.picks.remove(index);
+                    let mut entry = self.picks_mut().remove(index);
                     entry.pick = pick;
                     entry.event_id = event_id;
-                    self.picks.push(entry);
+                    self.picks_mut().push(entry);
                 }
                 None => {
                     self.add_pick(pick, event_id);
@@ -566,7 +571,7 @@ impl Workspace {
     /// Each event's picks, by event id, for telling which events a change touched.
     pub(crate) fn picks_by_event(&self) -> BTreeMap<&str, Vec<&WsPick>> {
         let mut map: BTreeMap<&str, Vec<&WsPick>> = BTreeMap::new();
-        for pick in &self.picks {
+        for pick in self.picks() {
             if let Some(event) = pick.event_id.as_deref() {
                 map.entry(event).or_default().push(pick);
             }
@@ -582,7 +587,7 @@ impl Workspace {
             && self.event(id).is_some_and(WsEvent::is_blank)
             && self.event_picks(id).next().is_none();
         if blank {
-            self.events.retain(|e| e.id != id);
+            self.events_mut().retain(|e| e.id != id);
         }
         blank
     }
@@ -608,7 +613,7 @@ impl Workspace {
         }
         let mut moved: Vec<(usize, WsPick)> = Vec::with_capacity(ids.len());
         let mut kept = Vec::with_capacity(self.picks.len());
-        for mut entry in std::mem::take(&mut self.picks) {
+        for mut entry in std::mem::take(self.picks_mut()) {
             match wanted
                 .get_mut(entry.id.as_str())
                 .and_then(VecDeque::pop_front)
@@ -622,15 +627,15 @@ impl Workspace {
         }
         moved.sort_by_key(|(k, _)| *k);
         kept.extend(moved.into_iter().map(|(_, entry)| entry));
-        self.picks = kept;
+        self.picks = Arc::new(kept);
     }
 
     pub(crate) fn picks_mut(&mut self) -> &mut Vec<WsPick> {
-        &mut self.picks
+        Arc::make_mut(&mut self.picks)
     }
 
     pub(crate) fn events_mut(&mut self) -> &mut Vec<WsEvent> {
-        &mut self.events
+        Arc::make_mut(&mut self.events)
     }
 
     /// Sets the current event without checking it exists: callers keep the
@@ -980,6 +985,23 @@ mod tests {
         ws.assign_in_order(&[], "e1");
         assert_eq!(ws.picks().len(), 5);
         assert_eq!(ws.event_picks(&id).count(), 3);
+    }
+
+    /// Every undo step is a clone: it must not see a later edit, nor cost a
+    /// copy of what the edit left alone.
+    #[test]
+    fn a_clone_shares_each_list_until_one_side_changes_it() {
+        let mut ws = Workspace::new();
+        ws.add_pick(Pick::manual(nslc("A"), Phase::P, 1.0), Some("e1".into()));
+        let before = ws.clone();
+        ws.move_pick("p1", 1.0);
+        assert!(Arc::ptr_eq(&ws.picks, &before.picks), "nothing changed");
+        ws.move_pick("p1", 2.0);
+        assert!(Arc::ptr_eq(&ws.events, &before.events));
+        ws.current_mut().dirty = true;
+        assert_eq!(before.picks()[0].pick.time, 1.0);
+        assert!(!before.current().dirty);
+        assert_eq!(ws.picks()[0].pick.time, 2.0);
     }
 
     #[test]

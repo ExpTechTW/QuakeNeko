@@ -68,13 +68,6 @@ impl StoreError {
         }
     }
 
-    pub(crate) fn section(section: &str, source: SectionError) -> Self {
-        StoreError::Section {
-            section: section.to_owned(),
-            source,
-        }
-    }
-
     /// The SQLite primary error code, when this error came from SQLite.
     pub fn sqlite_code(&self) -> Option<ErrorCode> {
         match self {

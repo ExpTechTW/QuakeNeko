@@ -34,6 +34,7 @@
 //! 6. Every pick no event took stays unassociated.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use qn_core::traveltime::TravelTimeModel;
@@ -622,7 +623,7 @@ fn locate_changed(
                 (Some(origin), Some(arrivals)) if !origin_unreliable(&origin) => {
                     entry.start = Some(origin.hypo);
                     entry.origin = Some(origin);
-                    entry.arrivals = arrivals;
+                    entry.arrivals = Arc::new(arrivals);
                     entry.origin_stale = false;
                     entry.fallback_1d = false;
                     measure.push(id.clone());
@@ -640,7 +641,7 @@ fn locate_changed(
     for id in created {
         let hypo = ws.event(id).and_then(|e| e.origin.as_ref().map(|o| o.hypo));
         if let (Some(hypo), Some(entry)) = (hypo, ws.event_mut(id)) {
-            entry.arrivals = arrival_marks(ctx.model, &hypo, ctx.stations);
+            entry.arrivals = Arc::new(arrival_marks(ctx.model, &hypo, ctx.stations));
         }
         measure.push(id.clone());
         done += 1;

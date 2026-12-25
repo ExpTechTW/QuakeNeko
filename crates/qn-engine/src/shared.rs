@@ -98,7 +98,8 @@ impl SharedState {
         let config = ConfigStore::new(store.clone());
         let responses = ResponseStore::new(store.clone());
         let temporary_responses = ResponseStore::open_temporary()?;
-        let followed_ntp = stored_ntp_server(&config);
+        // Unset, the built-in server, when the store cannot be read.
+        let followed_ntp = config.time().ok().and_then(|time| time.ntp_server);
         let handle = match spec {
             ClockSpec::System => None,
             ClockSpec::Running(handle) => Some(handle),
@@ -207,8 +208,8 @@ impl SharedState {
     /// test override keeps it until the setting really changes. Returns true
     /// when the clock was pointed at a new server.
     pub fn follow_time_settings(&self) -> bool {
-        let configured = match self.config.view() {
-            Ok(view) => view.time.ntp_server,
+        let configured = match self.config.time() {
+            Ok(time) => time.ntp_server,
             Err(err) => {
                 log::warn!("settings: cannot read the NTP server ({err})");
                 return false;
@@ -315,22 +316,13 @@ pub fn store_path(dir: &Path) -> PathBuf {
 /// The NTP host the settings ask for: `time.ntp_server`, or [`EXPTECH_NTP`]
 /// when it is unset or the store cannot be read.
 pub fn configured_ntp_host(config: &ConfigStore) -> String {
-    match config.view() {
-        Ok(view) => view
-            .time
-            .ntp_server
-            .unwrap_or_else(|| EXPTECH_NTP.to_owned()),
+    match config.time() {
+        Ok(time) => time.ntp_server.unwrap_or_else(|| EXPTECH_NTP.to_owned()),
         Err(err) => {
             log::warn!("settings: cannot read the NTP server ({err}); using {EXPTECH_NTP}");
             EXPTECH_NTP.to_owned()
         }
     }
-}
-
-/// `time.ntp_server` as stored; `None` (the built-in server) when it is
-/// unset or the store cannot be read.
-fn stored_ntp_server(config: &ConfigStore) -> Option<String> {
-    config.view().ok().and_then(|view| view.time.ntp_server)
 }
 
 impl fmt::Debug for SharedState {

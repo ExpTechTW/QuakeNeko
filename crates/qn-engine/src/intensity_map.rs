@@ -16,7 +16,7 @@
 //! as the Channel Analysis window (`channel_analysis::calibrate_motion`).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,8 +32,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::channel_analysis::{
-    CalibrationMode, ExtractedComponent, calibrate_motion, extract_continuous, has_calibration,
-    station_place,
+    CalibrationMode, ExtractedComponent, axis_slot, calibrate_motion, extract_continuous,
+    has_calibration, station_place,
 };
 use crate::responses::{installed_responses, installed_temporary_responses};
 use crate::service::EngineEvent;
@@ -172,16 +172,6 @@ impl InstrumentChannels {
     }
 }
 
-/// The axis slot of a component code: `N`/`1` → NS, `E`/`2` → EW, `Z` → UD.
-fn axis_slot(cha: &str) -> Option<usize> {
-    match cha.chars().last()?.to_ascii_uppercase() {
-        'N' | '1' => Some(0),
-        'E' | '2' => Some(1),
-        'Z' => Some(2),
-        _ => None,
-    }
-}
-
 /// How good an instrument is for intensity, lower first: accelerometers
 /// (`?N?`), then low-gain seismometers (`?L?`), then high-gain ones (`?H?`),
 /// then anything else; within each, the higher sample-rate band first
@@ -249,6 +239,15 @@ fn group_instruments(channels: &[Nslc]) -> BTreeMap<StationId, Vec<InstrumentCha
     grouped
 }
 
+/// `stations` by code; the first of a repeated code.
+fn by_id(stations: &[Station]) -> HashMap<&StationId, &Station> {
+    let mut known = HashMap::with_capacity(stations.len());
+    for station in stations {
+        known.entry(&station.id).or_insert(station);
+    }
+    known
+}
+
 /// The sum of the response stores' revisions: it grows with every import,
 /// delete or clear of either.
 fn responses_revision() -> u64 {
@@ -262,6 +261,7 @@ pub(crate) struct IntensityPlan {
     pub key: IntensityKey,
     pub t0: Epoch,
     pub t1: Epoch,
+    /// Sorted by station code.
     stations: Vec<(StationId, Vec<InstrumentChannels>)>,
 }
 
@@ -297,6 +297,7 @@ pub(crate) fn plan_intensity(
     t1.to_bits().hash(&mut hasher);
     responses.hash(&mut hasher);
     let grouped = group_instruments(&channels);
+    let known = by_id(stations);
     let mut planned = Vec::with_capacity(grouped.len());
     for (sid, mut instruments) in grouped {
         instruments.truncate(MAX_INSTRUMENTS);
@@ -313,7 +314,7 @@ pub(crate) fn plan_intensity(
                 end.to_bits().hash(&mut hasher);
             }
         }
-        if let Some(station) = stations.iter().find(|s| s.id == sid) {
+        if let Some(station) = known.get(&sid) {
             hash_station(station, &instruments, &mut hasher);
         }
         planned.push((sid, instruments));
@@ -377,9 +378,10 @@ impl IntensityPlan {
     /// Cuts the window of every planned instrument from `store`. A station
     /// with no samples in the window, or without a place, is left out.
     pub fn inputs(&self, store: &ChannelStore, stations: &[Station]) -> Vec<StationInput> {
+        let known = by_id(stations);
         let mut out = Vec::with_capacity(self.stations.len());
         for (sid, instruments) in &self.stations {
-            let place = station_place(stations, sid);
+            let place = station_place(known.get(sid).copied(), sid);
             let (Some(lat), Some(lon)) = (place.lat, place.lon) else {
                 continue;
             };
@@ -418,7 +420,11 @@ impl IntensityPlan {
     pub fn stations_of(&self, stations: &[Station]) -> Vec<Station> {
         stations
             .iter()
-            .filter(|s| self.stations.iter().any(|(sid, _)| sid == &s.id))
+            .filter(|s| {
+                self.stations
+                    .binary_search_by(|(sid, _)| sid.cmp(&s.id))
+                    .is_ok()
+            })
             .cloned()
             .collect()
     }
@@ -534,11 +540,7 @@ pub(crate) fn read_station(input: &StationInput, stations: &[Station]) -> Statio
             ));
             continue;
         }
-        let raws = [
-            inst.components[0].as_ref(),
-            inst.components[1].as_ref(),
-            inst.components[2].as_ref(),
-        ];
+        let raws = inst.components.each_ref().map(Option::as_ref);
         let motion = match calibrate_motion(raws, stations, CalibrationMode::Auto, &inst.label) {
             Ok(motion) => motion,
             Err(_) => {

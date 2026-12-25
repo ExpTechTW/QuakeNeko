@@ -17,7 +17,7 @@
 //!   in the store;
 //! - engine-validated sections fail validation on a bad value (with its
 //!   path) and are never repaired silently; normalisation (sorting sets,
-//!   canonical NSLC text, `normalize_source`) runs after validation;
+//!   canonical NSLC text, `DataSourceConfig::normalize`) runs after validation;
 //! - NSLC strings are stored upper-case with an empty location as `--`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -46,7 +46,7 @@ use crate::discord::{
 use crate::monitor::MonitorSettings;
 use crate::sources::{
     BUILTIN_SOURCE_IDS, DataSourceConfig, HistorySourceOption, active_signature, builtin_sources,
-    ensure_builtin_sources, history_sources, is_builtin_source, normalize_source,
+    ensure_builtin_sources, history_sources, is_builtin_source,
 };
 use crate::spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
 
@@ -169,7 +169,7 @@ fn check_range(path: &str, v: f64, lo: f64, hi: f64) -> Option<Problem> {
 fn decode<T: DeserializeOwned + Serialize + Default>(
     obj: &Map<String, Value>,
 ) -> Result<T, Vec<Problem>> {
-    let whole = match serde_json::from_value::<T>(Value::Object(obj.clone())) {
+    let whole = match T::deserialize(obj) {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
@@ -207,20 +207,6 @@ fn overlay<T: Serialize>(
         _ => Err(StoreError::NotAnObject {
             section: section.to_owned(),
         }),
-    }
-}
-
-fn counts_of(diff: SectionDiff) -> ImportCounts {
-    match diff {
-        SectionDiff::Keyed(c) => c,
-        SectionDiff::Fields(f) if f.is_empty() => ImportCounts {
-            unchanged: 1,
-            ..ImportCounts::default()
-        },
-        SectionDiff::Fields(_) => ImportCounts {
-            changed: 1,
-            ..ImportCounts::default()
-        },
     }
 }
 
@@ -265,8 +251,8 @@ pub trait ConfigSection: JsonDocument + Clone + PartialEq + Debug {
     }
 
     /// Update other sections in the same write after `value` was stored.
-    fn after_write(_tx: &mut WriteTx<'_>, _value: &Self) -> Result<Vec<Problem>, StoreError> {
-        Ok(Vec::new())
+    fn after_write(_tx: &mut WriteTx<'_>, _value: &Self) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Warnings about replacing `local` with `incoming`, e.g.
@@ -375,11 +361,6 @@ impl<T: ConfigSection> Stored<T> {
         }
         Ok(stored)
     }
-
-    /// The whole document: stored unknown fields plus every known field.
-    fn document(&self) -> Result<Map<String, Value>, StoreError> {
-        overlay(T::NAME, self.raw.clone(), &self.value)
-    }
 }
 
 fn into_object(v: Value) -> Map<String, Value> {
@@ -389,49 +370,30 @@ fn into_object(v: Value) -> Map<String, Value> {
     }
 }
 
+/// Store `value` over `raw`, whose unknown fields are kept, and update the
+/// sections that depend on it.
 fn put<T: ConfigSection>(
     tx: &mut WriteTx<'_>,
     raw: Map<String, Value>,
     value: &T,
 ) -> Result<(), StoreError> {
     let data = overlay(T::NAME, raw, value)?;
-    tx.put_section(T::NAME, T::SCHEMA, &Value::Object(data))
+    tx.put_section(T::NAME, T::SCHEMA, &Value::Object(data))?;
+    T::after_write(tx, value)
 }
 
-/// Validate, normalise, resolve and store `data` as the whole section,
-/// keeping the unknown fields of `data`. Returns the stored value and the
-/// warnings.
-fn write_whole<T: ConfigSection>(
+/// Store a section the store edited itself, after the value rules.
+fn write_edited<T: ConfigSection>(
     tx: &mut WriteTx<'_>,
-    data: Map<String, Value>,
-) -> Result<(T, Vec<Problem>), ConfigError> {
-    Stored::<T>::writable(tx)?;
-    let data = Value::Object(data);
-    let (mut value, mut warnings) = check_section::<T>(&data).map_err(ConfigError::Invalid)?;
-    value.normalize();
-    warnings.extend(tag(value.resolve(tx)?, T::NAME));
-    put(tx, into_object(data), &value)?;
-    warnings.extend(T::after_write(tx, &value)?);
-    Ok((value, warnings))
-}
-
-/// Store `value` over the stored document (keeping its unknown fields),
-/// after the value rules. For the store's own edits.
-fn write_value<T: ConfigSection>(
-    tx: &mut WriteTx<'_>,
-    mut value: T,
-) -> Result<Vec<Problem>, ConfigError> {
-    let stored = Stored::<T>::writable(tx)?;
+    Stored { raw, mut value, .. }: Stored<T>,
+) -> Result<(), ConfigError> {
     let problems = tag(value.rules(), T::NAME);
     if blocking(&problems) {
         return Err(ConfigError::Invalid(problems));
     }
     value.normalize();
-    let mut warnings = problems;
-    warnings.extend(tag(value.resolve(tx)?, T::NAME));
-    put(tx, stored.raw, &value)?;
-    warnings.extend(T::after_write(tx, &value)?);
-    Ok(warnings)
+    value.resolve(tx)?;
+    Ok(put(tx, raw, &value)?)
 }
 
 /// The `qn_store::SectionCodec` of a [`ConfigSection`].
@@ -584,12 +546,11 @@ impl<T: ConfigSection> SectionCodec<SectionSummary> for ConfigCodec<T> {
                 (base, merged.value, merged.counts)
             }
             _ => {
-                let counts = counts_of(T::diff(&local.value, &value));
+                let counts = T::diff(&local.value, &value).into_counts();
                 (incoming_raw, value, counts)
             }
         };
         put(tx, raw, &value)?;
-        T::after_write(tx, &value)?;
         Ok(counts)
     }
 
@@ -918,19 +879,6 @@ fn source_rules(prefix: &str, s: &DataSourceConfig) -> Vec<Problem> {
     out
 }
 
-/// Each source through `normalize_source` (the engine's own edit rules),
-/// then the built-ins added back.
-fn normalize_source_list(list: &[DataSourceConfig]) -> Vec<DataSourceConfig> {
-    ensure_builtin_sources(
-        list.iter()
-            .filter_map(|s| {
-                let raw = serde_json::to_value(s).ok()?;
-                normalize_source(&raw, &s.id)
-            })
-            .collect(),
-    )
-}
-
 /// True when `prefix` (the part of a history key before `|`) names one of
 /// `sources`: the source itself, or its paired FDSN (`<id>-fdsn`).
 fn history_source_exists(prefix: &str, sources: &[DataSourceConfig]) -> bool {
@@ -1104,7 +1052,10 @@ impl ConfigSection for SourcesSettings {
     }
 
     fn normalize(&mut self) {
-        self.sources = normalize_source_list(&self.sources);
+        self.sources
+            .iter_mut()
+            .for_each(DataSourceConfig::normalize);
+        self.sources = ensure_builtin_sources(std::mem::take(&mut self.sources));
     }
 
     fn effects(conn: &Connection, value: &Self) -> Result<Vec<Problem>, StoreError> {
@@ -1115,17 +1066,19 @@ impl ConfigSection for SourcesSettings {
         )))
     }
 
-    fn after_write(tx: &mut WriteTx<'_>, value: &Self) -> Result<Vec<Problem>, StoreError> {
-        let stations = Stored::<StationsSettings>::load(tx)?;
-        if stations.newer.is_some() {
-            return Ok(Vec::new());
+    fn after_write(tx: &mut WriteTx<'_>, value: &Self) -> Result<(), StoreError> {
+        let Stored {
+            raw,
+            value: mut stations,
+            newer,
+            ..
+        } = Stored::<StationsSettings>::load(tx)?;
+        if newer.is_none()
+            && !prune_history(&mut stations.history_selection, &value.sources).is_empty()
+        {
+            put(tx, raw, &stations)?;
         }
-        let mut next = stations.value.clone();
-        let dropped = prune_history(&mut next.history_selection, &value.sources);
-        if !dropped.is_empty() {
-            put(tx, stations.raw, &next)?;
-        }
-        Ok(dropped_problems(&dropped))
+        Ok(())
     }
 
     fn exported(&self) -> Self {
@@ -2604,17 +2557,24 @@ impl ConfigStore {
                     stored: at,
                 });
             }
-            let mut doc = stored.document()?;
+            let mut doc = overlay(T::NAME, stored.raw, &stored.value)?;
             doc.extend(patch);
-            write_whole::<T>(tx, doc)?;
+            let doc = Value::Object(doc);
+            let (mut value, _) = check_section::<T>(&doc).map_err(ConfigError::Invalid)?;
+            value.normalize();
+            value.resolve(tx)?;
+            put(tx, into_object(doc), &value)?;
             Ok(view_in(tx)?)
         })
     }
 
     /// Store validated monitor settings (`monitor_configure`).
     pub fn set_monitor(&self, settings: MonitorSettings) -> Result<ConfigView, ConfigError> {
-        self.store
-            .write(|tx| write_value(tx, MonitorSection(settings)).map(|_| ()))?;
+        self.store.write(|tx| {
+            let mut stored = Stored::<MonitorSection>::writable(tx)?;
+            stored.value = MonitorSection(settings);
+            write_edited(tx, stored)
+        })?;
         Ok(self.view()?)
     }
 
@@ -2631,8 +2591,9 @@ impl ConfigStore {
             ])
         })?;
         self.store.write(|tx| {
-            let mut value = Stored::<ChannelPrefsSettings>::writable(tx)?.value;
-            let mut entry = value.channels.remove(&key).unwrap_or_default();
+            let mut stored = Stored::<ChannelPrefsSettings>::writable(tx)?;
+            let channels = &mut stored.value.channels;
+            let mut entry = channels.remove(&key).unwrap_or_default();
             if let Some(db) = spectro_db {
                 entry.spectro_db = db;
             }
@@ -2640,9 +2601,9 @@ impl ConfigStore {
                 entry.spectro_window_s = w;
             }
             if !entry.is_empty() {
-                value.channels.insert(key.clone(), entry);
+                channels.insert(key.clone(), entry);
             }
-            write_value(tx, value).map(|_| ())
+            write_edited(tx, stored)
         })
     }
 
@@ -2657,12 +2618,13 @@ impl ConfigStore {
             return Err(ConfigError::Invalid(problems));
         }
         self.store.write(|tx| {
-            let mut value = Stored::<SourcesSettings>::writable(tx)?.value;
-            match value.sources.iter_mut().find(|s| s.id == source.id) {
+            let mut stored = Stored::<SourcesSettings>::writable(tx)?;
+            let sources = &mut stored.value.sources;
+            match sources.iter_mut().find(|s| s.id == source.id) {
                 Some(slot) => *slot = source.clone(),
-                None => value.sources.push(source.clone()),
+                None => sources.push(source.clone()),
             }
-            write_value(tx, value).map(|_| ())
+            write_edited(tx, stored)
         })
     }
 
@@ -2671,38 +2633,38 @@ impl ConfigStore {
             return Err(ConfigError::BuiltinSource(id.to_owned()));
         }
         self.store.write(|tx| {
-            let mut value = Stored::<SourcesSettings>::writable(tx)?.value;
-            let before = value.sources.len();
-            value.sources.retain(|s| s.id != id);
-            if value.sources.len() == before {
+            let mut stored = Stored::<SourcesSettings>::writable(tx)?;
+            let sources = &mut stored.value.sources;
+            let before = sources.len();
+            sources.retain(|s| s.id != id);
+            if sources.len() == before {
                 return Err(ConfigError::NoSuchSource(id.to_owned()));
             }
-            write_value(tx, value).map(|_| ())
+            write_edited(tx, stored)
         })
     }
 
     fn source_move(&self, id: &str, before: Option<&str>) -> Result<(), ConfigError> {
         self.store.write(|tx| {
-            let mut value = Stored::<SourcesSettings>::writable(tx)?.value;
-            let from = value
-                .sources
-                .iter()
-                .position(|s| s.id == id)
-                .ok_or_else(|| ConfigError::NoSuchSource(id.to_owned()))?;
+            let mut stored = Stored::<SourcesSettings>::writable(tx)?;
+            let sources = &mut stored.value.sources;
+            let position = |sources: &[DataSourceConfig], id: &str| {
+                sources
+                    .iter()
+                    .position(|s| s.id == id)
+                    .ok_or_else(|| ConfigError::NoSuchSource(id.to_owned()))
+            };
+            let from = position(sources, id)?;
             if before == Some(id) {
                 return Ok(());
             }
-            let moved = value.sources.remove(from);
+            let moved = sources.remove(from);
             let to = match before {
-                None => value.sources.len(),
-                Some(b) => value
-                    .sources
-                    .iter()
-                    .position(|s| s.id == b)
-                    .ok_or_else(|| ConfigError::NoSuchSource(b.to_owned()))?,
+                None => sources.len(),
+                Some(b) => position(sources, b)?,
             };
-            value.sources.insert(to, moved);
-            write_value(tx, value).map(|_| ())
+            sources.insert(to, moved);
+            write_edited(tx, stored)
         })
     }
 
@@ -2718,39 +2680,44 @@ impl ConfigStore {
         self.view()
     }
 
-    /// The `subscriptions` section alone, without building the whole view:
-    /// the live engine reads it when it starts and on each discovery.
+    /// One section alone, without building the whole view.
+    fn section<T: ConfigSection>(&self) -> Result<T, StoreError> {
+        self.store.read(|conn| Ok(Stored::<T>::load(conn)?.value))
+    }
+
+    /// The `subscriptions` section alone: the live engine reads it when it
+    /// starts and on each discovery.
     pub fn subscriptions(&self) -> Result<Subscriptions, StoreError> {
-        self.store
-            .read(|conn| Ok(Stored::<Subscriptions>::load(conn)?.value))
+        self.section()
     }
 
     /// The `sources` section's list alone, in priority order: a review desk
     /// without a history fetch finds its FDSN station service here
     /// (加入全球測站).
     pub fn sources(&self) -> Result<Vec<DataSourceConfig>, StoreError> {
-        self.store
-            .read(|conn| Ok(Stored::<SourcesSettings>::load(conn)?.value.sources))
+        Ok(self.section::<SourcesSettings>()?.sources)
     }
 
     /// The `general` section alone: the desktop shell reads
     /// `run_in_background` and `hardware_acceleration` from it (P17).
     pub fn general(&self) -> Result<GeneralSettings, StoreError> {
-        self.store
-            .read(|conn| Ok(Stored::<GeneralSettings>::load(conn)?.value))
+        self.section()
+    }
+
+    /// The `time` section alone: the clock follows it.
+    pub fn time(&self) -> Result<TimeSettings, StoreError> {
+        self.section()
     }
 
     /// The `discord` section alone: the live engine follows it.
     pub fn discord(&self) -> Result<DiscordSettings, StoreError> {
-        self.store
-            .read(|conn| Ok(Stored::<DiscordSettings>::load(conn)?.value))
+        self.section()
     }
 
     /// The `window` section: the window geometry the desktop shell restores
     /// (format 4.13, P17). It is left out of the view.
     pub fn window(&self) -> Result<WindowSettings, StoreError> {
-        self.store
-            .read(|conn| Ok(Stored::<WindowSettings>::load(conn)?.value))
+        self.section()
     }
 
     /// Store the geometry of each window in `windows`, keeping the stored
@@ -2769,11 +2736,10 @@ impl ConfigStore {
             return Ok(false);
         }
         self.store.write(|tx| {
-            let mut value = Stored::<WindowSettings>::writable(tx)?.value;
-            value
-                .windows
-                .extend(windows.iter().map(|(k, b)| (k.clone(), b.clone())));
-            write_value(tx, value).map(|_| ())
+            let mut stored = Stored::<WindowSettings>::writable(tx)?;
+            let known = &mut stored.value.windows;
+            known.extend(windows.iter().map(|(k, b)| (k.clone(), b.clone())));
+            write_edited(tx, stored)
         })?;
         Ok(true)
     }
@@ -2816,11 +2782,13 @@ impl ConfigStore {
             return Ok(self.view()?);
         }
         self.store.write(|tx| {
-            let mut states = Stored::<Subscriptions>::writable(tx)?.value.states();
+            let mut stored = Stored::<Subscriptions>::writable(tx)?;
+            let mut states = stored.value.states();
             for k in keys {
                 states.insert(k, pin);
             }
-            write_value(tx, Subscriptions::from_states(states)).map(|_| ())
+            stored.value = Subscriptions::from_states(states);
+            write_edited(tx, stored)
         })?;
         Ok(self.view()?)
     }
@@ -2833,49 +2801,56 @@ fn view_in(tx: &WriteTx<'_>) -> Result<ConfigView, StoreError> {
     Ok(view)
 }
 
-fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreError> {
-    let mut section_revisions = BTreeMap::new();
-    let mut read_only = Vec::new();
-    fn get<T: ConfigSection>(
-        conn: &Connection,
-        revisions: &mut BTreeMap<String, u64>,
-        read_only: &mut Vec<String>,
-    ) -> Result<T, StoreError> {
-        let stored = Stored::<T>::load(conn)?;
+/// Reads the sections of a view, noting the revision of each and which are
+/// read-only.
+struct SectionReader<'a> {
+    conn: &'a Connection,
+    revisions: BTreeMap<String, u64>,
+    read_only: Vec<String>,
+}
+
+impl SectionReader<'_> {
+    fn get<T: ConfigSection>(&mut self) -> Result<T, StoreError> {
+        let stored = Stored::<T>::load(self.conn)?;
         if let Some(r) = stored.revision {
-            revisions.insert(T::NAME.to_owned(), r);
+            self.revisions.insert(T::NAME.to_owned(), r);
         }
         if stored.newer.is_some() {
-            read_only.push(T::NAME.to_owned());
+            self.read_only.push(T::NAME.to_owned());
         }
         Ok(stored.value)
     }
-    let general = get::<GeneralSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let time = get::<TimeSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let sources = get::<SourcesSettings>(conn, &mut section_revisions, &mut read_only)?.sources;
-    let subscriptions = get::<Subscriptions>(conn, &mut section_revisions, &mut read_only)?;
-    let stations = get::<StationsSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let monitor = get::<MonitorSection>(conn, &mut section_revisions, &mut read_only)?.0;
-    let locate = get::<LocateSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let display = get::<DisplaySettings>(conn, &mut section_revisions, &mut read_only)?;
-    let channel_prefs =
-        get::<ChannelPrefsSettings>(conn, &mut section_revisions, &mut read_only)?.channels;
-    let map = get::<MapSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let keybindings = get::<KeybindingsSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let discord = get::<DiscordSettings>(conn, &mut section_revisions, &mut read_only)?;
-    let workspace_doc = get::<WorkspaceDoc>(conn, &mut section_revisions, &mut read_only)?;
-    let workspace = if workspace {
-        Some(serde_json::to_value(workspace_doc)?)
-    } else {
-        None
+}
+
+fn build_view(conn: &Connection, workspace: bool) -> Result<ConfigView, StoreError> {
+    let mut read = SectionReader {
+        conn,
+        revisions: BTreeMap::new(),
+        read_only: Vec::new(),
     };
-    get::<WindowSettings>(conn, &mut section_revisions, &mut read_only)?;
+    let general = read.get()?;
+    let time = read.get()?;
+    let sources = read.get::<SourcesSettings>()?.sources;
+    let subscriptions = read.get()?;
+    let stations = read.get()?;
+    let monitor = read.get::<MonitorSection>()?.0;
+    let locate = read.get()?;
+    let display = read.get()?;
+    let channel_prefs = read.get::<ChannelPrefsSettings>()?.channels;
+    let map = read.get()?;
+    let keybindings = read.get()?;
+    let discord = read.get()?;
+    let stored_workspace: WorkspaceDoc = read.get()?;
+    let workspace = workspace
+        .then(|| serde_json::to_value(stored_workspace))
+        .transpose()?;
+    read.get::<WindowSettings>()?;
     let needs_apply = read_meta(conn, APPLIED_SIGNATURE_META)?
         .is_some_and(|applied| applied != active_signature(&sources));
     Ok(ConfigView {
         revision: read_revision(conn)?,
-        section_revisions,
-        read_only_sections: read_only,
+        section_revisions: read.revisions,
+        read_only_sections: read.read_only,
         general,
         time,
         history_sources: history_sources(&sources),

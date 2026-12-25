@@ -187,7 +187,7 @@ same channel.
 | `streams` | array of NSLC strings | `[]` | explicit initial streams, `NET.STA.LOC.CHA`, with `--` or an empty LOC meaning blank |
 
 **Validation:** the same normalisation the engine applies to its own edits
-(`qn_engine::sources::normalize_source`).
+(`qn_engine::sources::DataSourceConfig::normalize`).
 
 **Built-in sources** (ids from `builtin_sources()`):
 - an import may change their fields but never removes them;

@@ -9,8 +9,8 @@
 //! and magnitudes and marks them stale. Auto-pick results arrive as a whole
 //! new workspace from [`crate::auto`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use qn_core::{
     CmtSolution, DepthSource, Epoch, Event, FocalPlane, Hypocenter, Magnitude, Nslc, Origin, Phase,
@@ -212,24 +212,20 @@ pub fn origin_unreliable(origin: &Origin) -> bool {
 /// network, station, location and band). The rows on screen are usually
 /// verticals only, but picking S and computing ML need the horizontals as well.
 pub fn with_all_components(channels: Vec<Nslc>, streams: &[Nslc]) -> Vec<Nslc> {
-    let mut out: Vec<Nslc> = Vec::with_capacity(channels.len());
-    for channel in &channels {
-        if !out.contains(channel) {
-            out.push(channel.clone());
-        }
+    fn instrument(n: &Nslc) -> (&str, &str, &str, Option<&str>) {
+        (&n.net, &n.sta, &n.loc, n.cha.get(..2))
     }
-    for channel in &channels {
-        for stream in streams {
-            let same_instrument = stream.net == channel.net
-                && stream.sta == channel.sta
-                && stream.loc == channel.loc
-                && stream.cha.get(..2) == channel.cha.get(..2);
-            if same_instrument && !out.contains(stream) {
-                out.push(stream.clone());
-            }
-        }
+    let mut streamed: HashMap<_, Vec<&Nslc>> = HashMap::new();
+    for stream in streams {
+        streamed.entry(instrument(stream)).or_default().push(stream);
     }
-    out
+    let mut seen: HashSet<&Nslc> = HashSet::with_capacity(channels.len());
+    let mut out: Vec<&Nslc> = channels.iter().filter(|c| seen.insert(*c)).collect();
+    for channel in &channels {
+        let components = streamed.remove(&instrument(channel)).unwrap_or_default();
+        out.extend(components.into_iter().filter(|c| seen.insert(*c)));
+    }
+    out.into_iter().cloned().collect()
 }
 
 /// Every streamed channel of the `n` stations nearest `(lat, lon)` that have
@@ -244,36 +240,36 @@ pub fn nearest_station_channels(
     if !(lat.is_finite() && lon.is_finite()) {
         return Vec::new();
     }
+    let mut streamed: HashMap<(&str, &str), Vec<&Nslc>> = HashMap::new();
+    for stream in streams {
+        streamed
+            .entry((&stream.net, &stream.sta))
+            .or_default()
+            .push(stream);
+    }
     let mut ranked: Vec<(f64, &StationId)> = Vec::new();
+    let mut seen: HashSet<&StationId> = HashSet::new();
     for station in stations {
-        if !(station.lat.is_finite() && station.lon.is_finite()) {
-            continue;
-        }
-        if ranked.iter().any(|(_, id)| **id == station.id) {
-            continue;
-        }
-        let streamed = streams
-            .iter()
-            .any(|s| s.net == station.id.net && s.sta == station.id.sta);
-        if !streamed {
+        let id = &station.id;
+        if !crate::stations::is_located(station)
+            || !streamed.contains_key(&(id.net.as_str(), id.sta.as_str()))
+        {
             continue;
         }
         let distance = qn_core::geo::distance_km(lat, lon, station.lat, station.lon);
-        if distance.is_finite() {
-            ranked.push((distance, &station.id));
+        if distance.is_finite() && seen.insert(id) {
+            ranked.push((distance, id));
         }
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     let mut out = Vec::new();
     for (_, id) in ranked.into_iter().take(n) {
-        let mut own: Vec<Nslc> = streams
-            .iter()
-            .filter(|s| s.net == id.net && s.sta == id.sta)
-            .cloned()
-            .collect();
+        let mut own = streamed
+            .remove(&(id.net.as_str(), id.sta.as_str()))
+            .unwrap_or_default();
         own.sort();
         own.dedup();
-        out.extend(own);
+        out.extend(own.into_iter().cloned());
     }
     out
 }
@@ -852,7 +848,7 @@ pub struct TableView {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameOverlay {
     pub picks: Vec<(String, crate::frame::PickMark)>,
-    pub arrivals: Vec<(String, ArrivalMark)>,
+    pub arrivals: Arc<Vec<(String, ArrivalMark)>>,
     /// The current event's epicentre from every station the frames know the
     /// coordinates of ([`EventSession::set_frame_stations`]). Empty while
     /// the current event has no origin.
@@ -1013,7 +1009,7 @@ impl EventSession {
             reference: current.reference.clone(),
             source: current.source.clone(),
             scope: self.scope.clone(),
-            arrivals: current.arrivals.clone(),
+            arrivals: current.arrivals.to_vec(),
             fallback_1d: current.fallback_1d,
             origin_stale: current.origin_stale,
             magnitudes_stale: current.magnitudes_stale,
@@ -1024,9 +1020,15 @@ impl EventSession {
     /// Adds an empty event and makes it current, dropping the left-behind
     /// event when it was already completely blank and had no picks.
     pub fn new_event(&mut self) -> String {
+        self.add_current(WsEvent::default(), Vec::new())
+    }
+
+    /// Adds `template` with `picks` and makes it current, in one undo step,
+    /// dropping the event left behind when it is blank and empty.
+    fn add_current(&mut self, template: WsEvent, picks: Vec<Pick>) -> String {
         self.change(false, |ws| {
             let left = ws.current_id().to_string();
-            let id = ws.add_event(WsEvent::default());
+            let id = ws.add_with_picks(template, picks);
             ws.select(&id);
             ws.drop_if_blank(&left);
             id
@@ -1070,12 +1072,7 @@ impl EventSession {
             edited: true,
             ..WsEvent::default()
         };
-        self.change(false, |ws| {
-            let left = ws.current_id().to_string();
-            let id = ws.add_event(template);
-            ws.select(&id);
-            ws.drop_if_blank(&left);
-        });
+        self.add_current(template, Vec::new());
         true
     }
 
@@ -1096,7 +1093,7 @@ impl EventSession {
             start: state.reference.as_ref().map(Reference::hypocenter),
             reference: state.reference,
             source: state.source,
-            arrivals: state.arrivals,
+            arrivals: Arc::new(state.arrivals),
             fallback_1d: state.fallback_1d,
             origin_stale: state.origin_stale && located,
             magnitudes_stale: state.magnitudes_stale && measured,
@@ -1114,13 +1111,7 @@ impl EventSession {
             edited: true,
             ..WsEvent::default()
         };
-        let picks = event.picks;
-        self.change(false, |ws| {
-            let left = ws.current_id().to_string();
-            let id = ws.add_with_picks(template, picks);
-            ws.select(&id);
-            ws.drop_if_blank(&left);
-        });
+        self.add_current(template, event.picks);
         true
     }
 
@@ -1147,13 +1138,7 @@ impl EventSession {
             edited: true,
             ..WsEvent::default()
         };
-        let picks = event.picks;
-        self.change(false, |ws| {
-            let left = ws.current_id().to_string();
-            let id = ws.add_with_picks(template, picks);
-            ws.select(&id);
-            ws.drop_if_blank(&left);
-        });
+        self.add_current(template, event.picks);
         true
     }
 
@@ -1228,7 +1213,10 @@ impl EventSession {
                 next.t1 = view.t1;
             }
         }
-        for channel in with_all_components(vec![nslc.clone()], streams) {
+        // Of the station's own streams: every pick placed or moved asks.
+        let of_station = |s: &&Nslc| s.sta == nslc.sta;
+        let streams: Vec<Nslc> = streams.iter().filter(of_station).cloned().collect();
+        for channel in with_all_components(vec![nslc.clone()], &streams) {
             if !next.channels.contains(&channel) {
                 next.channels.push(channel);
             }
@@ -1347,15 +1335,14 @@ impl EventSession {
     pub fn mark_pending(&mut self, job: &str) {
         self.measuring = false;
         self.pending = Some(job.into());
-        if self
-            .message
-            .as_ref()
-            .is_some_and(|message| message.key == "event.loading")
-        {
-            self.message = None;
-        }
+        self.drop_loading_note();
         self.touch();
     }
+
+    fn drop_loading_note(&mut self) {
+        self.message.take_if(|note| note.key == "event.loading");
+    }
+
     /// Stage and count. The per-station rows stay while the stage stays the
     /// same and are dropped when it changes.
     pub fn set_progress(&mut self, stage: impl Into<String>, done: u32, total: u32) {
@@ -1514,13 +1501,7 @@ impl EventSession {
     /// A job that waited for data ends without running ([`Self::stop_running`]):
     /// the "loading this window" note it showed while waiting goes too.
     pub fn stop_waiting(&mut self) {
-        if self
-            .message
-            .as_ref()
-            .is_some_and(|message| message.key == "event.loading")
-        {
-            self.message = None;
-        }
+        self.drop_loading_note();
         self.stop_running();
     }
 
@@ -1546,13 +1527,8 @@ impl EventSession {
     }
 
     pub fn fail(&mut self, message: MessageView) {
-        self.autopick = false;
-        self.magnitudes_waiting = false;
-        self.measuring = false;
-        self.pending = None;
-        self.progress = None;
+        self.stop_running();
         self.message = Some(message);
-        self.touch();
     }
 
     pub fn set_tables(&mut self, tables: TableView) {
@@ -1616,7 +1592,7 @@ impl EventSession {
         self.progress = None;
         if let Some(event) = self.ws.event_mut(target) {
             event.fallback_1d = fallback_1d;
-            event.arrivals = arrivals;
+            event.arrivals = Arc::new(arrivals);
             event.origin = Some(origin);
             // The depth-phase step's outcome described the origin replaced.
             event.depth_phases = None;
@@ -1647,12 +1623,7 @@ impl EventSession {
             || outcome.cmt.is_some())
             && let Some(event) = self.ws.event_mut(target)
         {
-            event.magnitudes = outcome.magnitudes;
-            event.magnitude_diagnostics = outcome.diagnostics;
-            event.magnitude_qualifiers = outcome.qualifiers;
-            event.cmt = outcome.cmt;
-            event.wphase = outcome.wphase;
-            event.magnitudes_stale = false;
+            take_measurement(event, outcome);
         }
     }
 
@@ -1709,12 +1680,7 @@ impl EventSession {
         }
         if let Some(event) = self.ws.event_mut(target) {
             let changed = event.magnitudes_stale || !same_measurement(event, &outcome);
-            event.magnitudes = outcome.magnitudes;
-            event.magnitude_diagnostics = outcome.diagnostics;
-            event.magnitude_qualifiers = outcome.qualifiers;
-            event.cmt = outcome.cmt;
-            event.wphase = outcome.wphase;
-            event.magnitudes_stale = false;
+            take_measurement(event, outcome);
             if changed {
                 event.dirty = true;
             }
@@ -1928,14 +1894,21 @@ impl EventSession {
     }
 }
 
-/// Marks the events of `before` whose picks differ in `ws`.
+/// Marks the events of `before` whose picks differ in `ws`. One already
+/// marked is not written, so the undo steps go on sharing the event list.
 fn mark_touched(ws: &mut Workspace, before: &Workspace, edit: bool) {
+    let marked = |event: &WsEvent| {
+        event.dirty
+            && (event.edited || !edit)
+            && (event.origin_stale || event.origin.is_none())
+            && (event.magnitudes_stale || event.magnitudes.is_empty())
+    };
     let changed: Vec<String> = {
         let old = before.picks_by_event();
         let new = ws.picks_by_event();
         ws.events()
             .iter()
-            .filter(|event| before.event(&event.id).is_some())
+            .filter(|event| !marked(event) && before.event(&event.id).is_some())
             .filter(|event| old.get(event.id.as_str()) != new.get(event.id.as_str()))
             .map(|event| event.id.clone())
             .collect()
@@ -1988,7 +1961,11 @@ fn adopt_history(ws: &mut Workspace, live: &Workspace) {
             .collect()
     };
     for (id, path, dirty, saved) in updates {
-        if let Some(event) = ws.event_mut(&id) {
+        // Written only when it differs, to keep sharing the event list.
+        let differs = ws.event(&id).is_some_and(|event| {
+            event.path != path || event.dirty != dirty || (saved && !event.edited)
+        });
+        if differs && let Some(event) = ws.event_mut(&id) {
             event.path = path;
             event.dirty = dirty;
             event.edited |= saved;
@@ -2223,7 +2200,16 @@ fn letter(quality: char) -> String {
     }
 }
 
-/// Channels named in a "no data" message, in order.
+/// Puts everything a magnitude job measured into `event`.
+fn take_measurement(event: &mut WsEvent, outcome: MagnitudeOutcome) {
+    event.magnitudes = outcome.magnitudes;
+    event.magnitude_diagnostics = outcome.diagnostics;
+    event.magnitude_qualifiers = outcome.qualifiers;
+    event.cmt = outcome.cmt;
+    event.wphase = outcome.wphase;
+    event.magnitudes_stale = false;
+}
+
 /// Whether `outcome` is what `event` holds already: its magnitudes,
 /// diagnostics, flags, CMT and W-phase tensor. Compared as `Debug` text, so
 /// a NaN (an uncertainty not measured) equals itself.
@@ -2245,6 +2231,7 @@ fn same_measurement(event: &WsEvent, outcome: &MagnitudeOutcome) -> bool {
     format!("{held:?}") == format!("{measured:?}")
 }
 
+/// Channels named in a "no data" message, in order.
 pub fn missing_message(channels: &[Nslc]) -> MessageView {
     let names: Vec<String> = channels.iter().map(ToString::to_string).collect();
     MessageView::new("event.no_data").arg("channels", names.join(", "))
@@ -2419,6 +2406,98 @@ mod tests {
         );
         assert!(nearest_station_channels(&stations, &streams, f64::NAN, 121.0, 10).is_empty());
         assert!(nearest_station_channels(&[], &streams, 23.0, 121.0, 10).is_empty());
+    }
+
+    /// The plain searches both look-ups stand for, over random lists with
+    /// repeated ids, equal distances, stations without a position and codes
+    /// shorter than a band and instrument.
+    #[test]
+    fn channel_look_ups_match_a_plain_search() {
+        fn components(channels: &[Nslc], streams: &[Nslc]) -> Vec<Nslc> {
+            let mut out: Vec<Nslc> = Vec::new();
+            for channel in channels {
+                if !out.contains(channel) {
+                    out.push(channel.clone());
+                }
+            }
+            for channel in channels {
+                for s in streams {
+                    let same = (&s.net, &s.sta, &s.loc)
+                        == (&channel.net, &channel.sta, &channel.loc)
+                        && s.cha.get(..2) == channel.cha.get(..2);
+                    if same && !out.contains(s) {
+                        out.push(s.clone());
+                    }
+                }
+            }
+            out
+        }
+        fn nearest(stations: &[Station], streams: &[Nslc], n: usize) -> Vec<Nslc> {
+            let own = |id: &StationId| -> Vec<Nslc> {
+                let all: BTreeSet<&Nslc> = streams
+                    .iter()
+                    .filter(|s| s.net == id.net && s.sta == id.sta)
+                    .collect();
+                all.into_iter().cloned().collect()
+            };
+            let mut ranked: Vec<(f64, &StationId)> = Vec::new();
+            for station in stations {
+                let distance = qn_core::geo::distance_km(23.0, 121.0, station.lat, station.lon);
+                if distance.is_finite()
+                    && !own(&station.id).is_empty()
+                    && ranked.iter().all(|(_, id)| **id != station.id)
+                {
+                    ranked.push((distance, &station.id));
+                }
+            }
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            ranked.iter().take(n).flat_map(|(_, id)| own(id)).collect()
+        }
+
+        let mut state = 7_u64;
+        let mut pick = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut found = (0, 0);
+        for round in 0..400 {
+            let channels = |pick: &mut dyn FnMut(usize) -> usize, most: usize| -> Vec<Nslc> {
+                (0..pick(most + 1))
+                    .map(|_| {
+                        Nslc::new(
+                            ["TW", "IU"][pick(2)],
+                            ["A", "B", "C", "D", "E"][pick(5)],
+                            ["", "00"][pick(2)],
+                            ["BHZ", "BHN", "BHE", "HHZ", "BH", "Z", "", "地動"][pick(8)],
+                        )
+                    })
+                    .collect()
+            };
+            let picked = channels(&mut pick, 6);
+            let streams = channels(&mut pick, 40);
+            let stations: Vec<Station> = (0..pick(12))
+                .map(|_| {
+                    let degrees = [23.0, 23.5, 24.0, 22.5, f64::NAN, f64::INFINITY];
+                    Station::new(
+                        ["TW", "IU"][pick(2)],
+                        ["A", "B", "C", "D", "E", "F"][pick(6)],
+                        degrees[pick(6)],
+                        98.0 + degrees[pick(6)],
+                        0.0,
+                    )
+                })
+                .collect();
+            let got = with_all_components(picked.clone(), &streams);
+            assert_eq!(got, components(&picked, &streams), "round {round}");
+            found.0 += got.len() - picked.len().min(got.len());
+            let n = pick(5);
+            let got = nearest_station_channels(&stations, &streams, 23.0, 121.0, n);
+            assert_eq!(got, nearest(&stations, &streams, n), "round {round}");
+            found.1 += got.len();
+        }
+        assert!(found.0 > 200 && found.1 > 400, "{found:?}");
     }
 
     #[test]
@@ -2942,6 +3021,22 @@ mod tests {
         assert!(!session.redo());
     }
 
+    /// The predicted arrivals hang off the events: an edit of an event
+    /// already marked changed, and undoing it, must not copy them.
+    #[test]
+    fn pick_edits_and_their_undo_share_the_event_list() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        let events = session.workspace().events().as_ptr();
+        for step in 0..5 {
+            session.move_pick("p1", 2.0 + f64::from(step));
+        }
+        assert_eq!(session.workspace().events().as_ptr(), events);
+        assert!(session.undo() && session.undo() && session.redo());
+        assert_eq!(session.workspace().events().as_ptr(), events);
+        assert_eq!(session.workspace().picks()[0].pick.time, 5.0);
+    }
+
     #[test]
     fn opening_loading_and_automatic_events_add_once_then_select() {
         let mut session = EventSession::default();
@@ -3278,7 +3373,7 @@ mod tests {
         assert!(edited.origin.is_some(), "an edit keeps the origin");
         assert_eq!(edited.magnitudes.len(), 1, "an edit keeps the magnitudes");
         assert!(edited.origin_stale && edited.magnitudes_stale);
-        assert_eq!(session.overlay().arrivals, arrival(5.0));
+        assert_eq!(*session.overlay().arrivals, arrival(5.0));
 
         session.set_origin(located(0.2), arrival(6.0), false);
         let relocated = session.view();
@@ -3447,7 +3542,7 @@ mod tests {
         assert!(opened.fallback_1d);
         assert!(!opened.dirty);
         assert_eq!(opened.path.as_deref(), Some("x.json"));
-        assert_eq!(session.overlay().arrivals, arrival(6.0));
+        assert_eq!(*session.overlay().arrivals, arrival(6.0));
         let state = session.saved_state();
         assert!(state.fallback_1d && state.origin_stale);
         assert_eq!(state.arrivals, arrival(6.0));

@@ -2,7 +2,7 @@
 //! multi-country seismic intensity analysis backed by the response epochs in
 //! the settings store (`response_epochs` in `quakeneko.db`).
 
-use qn_core::{Epoch, Nslc, ResponseUnits, Station, StationId};
+use qn_core::{Epoch, Nslc, Paz, ResponseUnits, Station, StationId};
 use qn_dsp::{
     DEFAULT_PRE_FILT, DEFAULT_WATER_LEVEL_DB, GroundMotion, GroundMotionAnalysis,
     MIN_DECONV_DURATION_S, RespEpoch, analyze_ground_motion, clamp_pre_filt, remove_response_epoch,
@@ -76,18 +76,15 @@ pub struct ChannelAnalysisReport {
     pub analysis: Option<GroundMotionAnalysis>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Axis {
-    Ns,
-    Ew,
-    Ud,
-}
+/// The axes in slot order ([`axis_slot`]).
+const AXES: [&str; 3] = ["NS", "EW", "UD"];
 
-fn axis_of_channel(cha: &str) -> Option<Axis> {
+/// The axis slot of a component code: `N`/`1` → NS, `E`/`2` → EW, `Z` → UD.
+pub(crate) fn axis_slot(cha: &str) -> Option<usize> {
     match cha.chars().last()?.to_ascii_uppercase() {
-        'N' | '1' => Some(Axis::Ns),
-        'E' | '2' => Some(Axis::Ew),
-        'Z' => Some(Axis::Ud),
+        'N' | '1' => Some(0),
+        'E' | '2' => Some(1),
+        'Z' => Some(2),
         _ => None,
     }
 }
@@ -187,35 +184,49 @@ pub(crate) fn extract_continuous(
     Some((adj_start, fs, trimmed))
 }
 
-fn precalibrated_acc_sensitivity(stations: &[Station], nslc: &Nslc) -> Option<f64> {
-    let sid = StationId::new(&nslc.net, &nslc.sta);
-    let st = stations.iter().find(|s| s.id == sid)?;
+/// The FDSN poles and zeros of `nslc`.
+fn paz_of<'a>(stations: &'a [Station], nslc: &Nslc) -> Option<&'a Paz> {
+    let st = stations
+        .iter()
+        .find(|s| s.id.net == nslc.net && s.id.sta == nslc.sta)?;
     let ch = st
         .channels
         .iter()
         .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)?;
-    let paz = ch.paz.as_ref()?;
-    if paz.zeros.is_empty()
+    ch.paz.as_ref()
+}
+
+/// The sensitivity (counts per m/s²) of a channel whose samples are
+/// acceleration already: no poles or zeros to remove.
+fn precalibrated_acc_sensitivity(paz: &Paz) -> Option<f64> {
+    (paz.zeros.is_empty()
         && paz.poles.is_empty()
         && paz.input_units == ResponseUnits::Acceleration
         && paz.sensitivity.is_finite()
-        && paz.sensitivity > 0.0
-    {
-        Some(paz.sensitivity)
-    } else {
-        None
-    }
+        && paz.sensitivity > 0.0)
+        .then_some(paz.sensitivity)
 }
 
-fn fdsn_paz_for(stations: &[Station], nslc: &Nslc) -> Option<RespEpoch> {
-    let sid = StationId::new(&nslc.net, &nslc.sta);
-    let st = stations.iter().find(|s| s.id == sid)?;
-    let ch = st
-        .channels
-        .iter()
-        .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)?;
-    let paz = ch.paz.as_ref()?;
-    Some(RespEpoch::from_paz(nslc, paz, "FDSN StationXML"))
+/// What a component says before any calibration is found.
+fn uncalibrated(axis: &str, nslc: String, fs: f64) -> ComponentCalibrationInfo {
+    ComponentCalibrationInfo {
+        axis: axis.into(),
+        nslc,
+        status: String::new(),
+        calibrated: false,
+        source_file: String::new(),
+        format: String::new(),
+        input_units: String::new(),
+        sensitivity: None,
+        stage_count: 0,
+        epoch_start: None,
+        epoch_end: None,
+        pre_filt: clamp_pre_filt(DEFAULT_PRE_FILT, fs),
+        water_level_db: DEFAULT_WATER_LEVEL_DB,
+        available_epochs: Vec::new(),
+        note: String::new(),
+        temporary_response: false,
+    }
 }
 
 fn calibrate_component(
@@ -227,201 +238,107 @@ fn calibrate_component(
     mode: CalibrationMode,
     stations: &[Station],
 ) -> (Vec<f64>, ComponentCalibrationInfo) {
-    let eff_pre = clamp_pre_filt(DEFAULT_PRE_FILT, fs);
-    match mode {
-        CalibrationMode::Gdms => (
-            raw.iter().map(|&v| v / GDMS_COUNTS_PER_GAL).collect(),
+    let blank = uncalibrated(axis, nslc.to_string(), fs);
+    if mode == CalibrationMode::Gdms {
+        let info = ComponentCalibrationInfo {
+            status: "gdms".into(),
+            calibrated: true,
+            source_file: "GDMS Pre-calibrated".into(),
+            format: "GDMS 1e4 counts/gal".into(),
+            input_units: "CM/S**2".into(),
+            sensitivity: Some(GDMS_COUNTS_PER_GAL),
+            stage_count: 1,
+            note: "Pre-calibrated GDMS counts (÷ 10,000 -> gal)".into(),
+            ..blank
+        };
+        return (raw.iter().map(|&v| v / GDMS_COUNTS_PER_GAL).collect(), info);
+    }
+    let paz = paz_of(stations, nslc);
+    if let Some(sens_mps2) = paz.and_then(precalibrated_acc_sensitivity) {
+        let scale = 100.0 / sens_mps2;
+        let info = ComponentCalibrationInfo {
+            status: "matched".into(),
+            calibrated: true,
+            source_file: "Waveform File Header".into(),
+            format: "Pre-calibrated (gal)".into(),
+            input_units: "CM/S**2".into(),
+            sensitivity: Some(sens_mps2 / 100.0),
+            stage_count: 1,
+            note: "Pre-calibrated acceleration in gal (no deconvolution needed)".into(),
+            ..blank
+        };
+        return (raw.iter().map(|&v| v * scale).collect(), info);
+    }
+    let hit = lookup_response_hit(nslc, t_mid);
+    let fdsn = || paz.map(|paz| RespEpoch::from_paz(nslc, paz, "FDSN StationXML"));
+    let (epoch, status, other_epochs) = match hit.lookup {
+        ResponseLookup::Matched(epoch) => (Some(epoch), "matched", Vec::new()),
+        ResponseLookup::OutOfRange(spans) => (fdsn(), "fdsn_paz", spans),
+        ResponseLookup::NotFound => (fdsn(), "fdsn_paz", Vec::new()),
+    };
+    let Some(epoch) = epoch else {
+        let info = match other_epochs.first() {
+            Some(span) => ComponentCalibrationInfo {
+                status: "out_of_range".into(),
+                source_file: span.source_file.clone(),
+                format: span.format.clone(),
+                note: "Response file found, but none covers this waveform timestamp".into(),
+                available_epochs: other_epochs,
+                ..blank
+            },
+            None => ComponentCalibrationInfo {
+                status: "missing".into(),
+                note: "No matching response found in SQLite store or FDSN".into(),
+                ..blank
+            },
+        };
+        return (raw.to_vec(), info);
+    };
+    let info = ComponentCalibrationInfo {
+        source_file: epoch.source_file.clone(),
+        format: epoch.format.clone(),
+        input_units: epoch.input_units().to_string(),
+        sensitivity: Some(epoch.overall_sensitivity()),
+        stage_count: epoch.stages.len(),
+        epoch_start: epoch.start.is_finite().then_some(epoch.start),
+        epoch_end: epoch.end,
+        available_epochs: other_epochs,
+        temporary_response: hit.temporary,
+        ..blank
+    };
+    let dur = raw.len() as f64 / fs;
+    let acc_mps2 = if dur < MIN_DECONV_DURATION_S {
+        Err(format!(
+            "Trace shorter than {MIN_DECONV_DURATION_S:.0} s ({dur:.1} s)"
+        ))
+    } else {
+        remove_response_epoch(
+            raw,
+            fs,
+            &epoch,
+            GroundMotion::Acceleration,
+            info.pre_filt,
+            DEFAULT_WATER_LEVEL_DB,
+        )
+        .map_err(|err| err.to_string())
+    };
+    match acc_mps2 {
+        Ok(acc) => (
+            acc.into_iter().map(|v| v * 100.0).collect(),
             ComponentCalibrationInfo {
-                axis: axis.into(),
-                nslc: nslc.to_string(),
-                status: "gdms".into(),
+                status: status.into(),
                 calibrated: true,
-                source_file: "GDMS Pre-calibrated".into(),
-                format: "GDMS 1e4 counts/gal".into(),
-                input_units: "CM/S**2".into(),
-                sensitivity: Some(GDMS_COUNTS_PER_GAL),
-                stage_count: 1,
-                epoch_start: None,
-                epoch_end: None,
-                pre_filt: eff_pre,
-                water_level_db: DEFAULT_WATER_LEVEL_DB,
-                available_epochs: Vec::new(),
-                note: "Pre-calibrated GDMS counts (÷ 10,000 -> gal)".into(),
-                temporary_response: false,
+                ..info
             },
         ),
-        CalibrationMode::Auto => {
-            if let Some(sens_mps2) = precalibrated_acc_sensitivity(stations, nslc) {
-                let scale = 100.0 / sens_mps2;
-                return (
-                    raw.iter().map(|&v| v * scale).collect(),
-                    ComponentCalibrationInfo {
-                        axis: axis.into(),
-                        nslc: nslc.to_string(),
-                        status: "matched".into(),
-                        calibrated: true,
-                        source_file: "Waveform File Header".into(),
-                        format: "Pre-calibrated (gal)".into(),
-                        input_units: "CM/S**2".into(),
-                        sensitivity: Some(sens_mps2 / 100.0),
-                        stage_count: 1,
-                        epoch_start: None,
-                        epoch_end: None,
-                        pre_filt: eff_pre,
-                        water_level_db: DEFAULT_WATER_LEVEL_DB,
-                        available_epochs: Vec::new(),
-                        note: "Pre-calibrated acceleration in gal (no deconvolution needed)".into(),
-                        temporary_response: false,
-                    },
-                );
-            }
-            let dur = raw.len() as f64 / fs;
-            let hit = lookup_response_hit(nslc, t_mid);
-            let temporary_response = hit.temporary;
-            let (epoch, is_fdsn, out_of_range_spans) = match hit.lookup {
-                ResponseLookup::Matched(ep) => (Some(ep), false, Vec::new()),
-                ResponseLookup::OutOfRange(spans) => {
-                    if let Some(ep) = fdsn_paz_for(stations, nslc) {
-                        (Some(ep), true, spans)
-                    } else {
-                        (None, false, spans)
-                    }
-                }
-                ResponseLookup::NotFound => {
-                    if let Some(ep) = fdsn_paz_for(stations, nslc) {
-                        (Some(ep), true, Vec::new())
-                    } else {
-                        (None, false, Vec::new())
-                    }
-                }
-            };
-
-            if let Some(ep) = epoch {
-                if dur < MIN_DECONV_DURATION_S {
-                    return (
-                        raw.to_vec(),
-                        ComponentCalibrationInfo {
-                            axis: axis.into(),
-                            nslc: nslc.to_string(),
-                            status: "error".into(),
-                            calibrated: false,
-                            source_file: ep.source_file.clone(),
-                            format: ep.format.clone(),
-                            input_units: ep.input_units().to_string(),
-                            sensitivity: Some(ep.overall_sensitivity()),
-                            stage_count: ep.stages.len(),
-                            epoch_start: ep.start.is_finite().then_some(ep.start),
-                            epoch_end: ep.end,
-                            pre_filt: eff_pre,
-                            water_level_db: DEFAULT_WATER_LEVEL_DB,
-                            available_epochs: out_of_range_spans,
-                            note: format!(
-                                "Trace shorter than {MIN_DECONV_DURATION_S:.0} s ({dur:.1} s)"
-                            ),
-                            temporary_response,
-                        },
-                    );
-                }
-                match remove_response_epoch(
-                    raw,
-                    fs,
-                    &ep,
-                    GroundMotion::Acceleration,
-                    eff_pre,
-                    DEFAULT_WATER_LEVEL_DB,
-                ) {
-                    Ok(acc_mps2) => {
-                        let acc_gal: Vec<f64> = acc_mps2.into_iter().map(|v| v * 100.0).collect();
-                        (
-                            acc_gal,
-                            ComponentCalibrationInfo {
-                                axis: axis.into(),
-                                nslc: nslc.to_string(),
-                                status: if is_fdsn { "fdsn_paz" } else { "matched" }.into(),
-                                calibrated: true,
-                                source_file: ep.source_file.clone(),
-                                format: ep.format.clone(),
-                                input_units: ep.input_units().to_string(),
-                                sensitivity: Some(ep.overall_sensitivity()),
-                                stage_count: ep.stages.len(),
-                                epoch_start: ep.start.is_finite().then_some(ep.start),
-                                epoch_end: ep.end,
-                                pre_filt: eff_pre,
-                                water_level_db: DEFAULT_WATER_LEVEL_DB,
-                                available_epochs: out_of_range_spans,
-                                note: String::new(),
-                                temporary_response,
-                            },
-                        )
-                    }
-                    Err(err) => (
-                        raw.to_vec(),
-                        ComponentCalibrationInfo {
-                            axis: axis.into(),
-                            nslc: nslc.to_string(),
-                            status: "error".into(),
-                            calibrated: false,
-                            source_file: ep.source_file.clone(),
-                            format: ep.format.clone(),
-                            input_units: ep.input_units().to_string(),
-                            sensitivity: Some(ep.overall_sensitivity()),
-                            stage_count: ep.stages.len(),
-                            epoch_start: ep.start.is_finite().then_some(ep.start),
-                            epoch_end: ep.end,
-                            pre_filt: eff_pre,
-                            water_level_db: DEFAULT_WATER_LEVEL_DB,
-                            available_epochs: out_of_range_spans,
-                            note: err.to_string(),
-                            temporary_response,
-                        },
-                    ),
-                }
-            } else if !out_of_range_spans.is_empty() {
-                (
-                    raw.to_vec(),
-                    ComponentCalibrationInfo {
-                        axis: axis.into(),
-                        nslc: nslc.to_string(),
-                        status: "out_of_range".into(),
-                        calibrated: false,
-                        source_file: out_of_range_spans[0].source_file.clone(),
-                        format: out_of_range_spans[0].format.clone(),
-                        input_units: String::new(),
-                        sensitivity: None,
-                        stage_count: 0,
-                        epoch_start: None,
-                        epoch_end: None,
-                        pre_filt: eff_pre,
-                        water_level_db: DEFAULT_WATER_LEVEL_DB,
-                        available_epochs: out_of_range_spans,
-                        note: "Response file found, but none covers this waveform timestamp".into(),
-                        temporary_response: false,
-                    },
-                )
-            } else {
-                (
-                    raw.to_vec(),
-                    ComponentCalibrationInfo {
-                        axis: axis.into(),
-                        nslc: nslc.to_string(),
-                        status: "missing".into(),
-                        calibrated: false,
-                        source_file: String::new(),
-                        format: String::new(),
-                        input_units: String::new(),
-                        sensitivity: None,
-                        stage_count: 0,
-                        epoch_start: None,
-                        epoch_end: None,
-                        pre_filt: eff_pre,
-                        water_level_db: DEFAULT_WATER_LEVEL_DB,
-                        available_epochs: Vec::new(),
-                        note: "No matching response found in SQLite store or FDSN".into(),
-                        temporary_response: false,
-                    },
-                )
-            }
-        }
+        Err(note) => (
+            raw.to_vec(),
+            ComponentCalibrationInfo {
+                status: "error".into(),
+                note,
+                ..info
+            },
+        ),
     }
 }
 
@@ -488,56 +405,35 @@ pub(crate) fn calibrate_motion(
         }
         Some((ch.clone(), v[off..off + common_n].to_vec()))
     };
-    let [raw_ns, raw_ew, raw_ud] = raws;
-    let aligned_ns = slice_aligned(raw_ns);
-    let aligned_ew = slice_aligned(raw_ew);
-    let aligned_ud = slice_aligned(raw_ud);
-
-    let triaxial = aligned_ns.is_some() && aligned_ew.is_some() && aligned_ud.is_some();
+    let aligned = raws.map(slice_aligned);
+    let triaxial = aligned.iter().all(Option::is_some);
     let t_mid = 0.5 * (common_start + common_end);
 
-    let absent = |axis: &str| ComponentCalibrationInfo {
-        axis: axis.into(),
-        nslc: String::new(),
-        status: "absent".into(),
-        calibrated: true,
-        source_file: String::new(),
-        format: String::new(),
-        input_units: String::new(),
-        sensitivity: None,
-        stage_count: 0,
-        epoch_start: None,
-        epoch_end: None,
-        pre_filt: clamp_pre_filt(DEFAULT_PRE_FILT, fs),
-        water_level_db: DEFAULT_WATER_LEVEL_DB,
-        available_epochs: Vec::new(),
-        note: String::new(),
-        temporary_response: false,
-    };
-
-    let (ns_gal, info_ns) = match aligned_ns {
-        Some((ch, v)) => calibrate_component("NS", &ch, &v, fs, t_mid, mode, stations),
-        None => (vec![0.0; common_n], absent("NS")),
-    };
-    let (ew_gal, info_ew) = match aligned_ew {
-        Some((ch, v)) => calibrate_component("EW", &ch, &v, fs, t_mid, mode, stations),
-        None => (vec![0.0; common_n], absent("EW")),
-    };
-    let (ud_gal, info_ud) = match aligned_ud {
-        Some((ch, v)) => calibrate_component("UD", &ch, &v, fs, t_mid, mode, stations),
-        None => (vec![0.0; common_n], absent("UD")),
-    };
-
-    let components = vec![info_ns, info_ew, info_ud];
-    let present_comps: Vec<&ComponentCalibrationInfo> =
-        components.iter().filter(|c| c.status != "absent").collect();
-    let calibrated = !present_comps.is_empty() && present_comps.iter().all(|c| c.calibrated);
+    let mut gal: [Vec<f64>; 3] = Default::default();
+    let mut components = Vec::with_capacity(AXES.len());
+    for ((axis, slot), gal) in AXES.into_iter().zip(aligned).zip(&mut gal) {
+        let info;
+        (*gal, info) = match slot {
+            Some((ch, v)) => calibrate_component(axis, &ch, &v, fs, t_mid, mode, stations),
+            None => (
+                vec![0.0; common_n],
+                ComponentCalibrationInfo {
+                    status: "absent".into(),
+                    calibrated: true,
+                    ..uncalibrated(axis, String::new(), fs)
+                },
+            ),
+        };
+        components.push(info);
+    }
+    let calibrated =
+        components.iter().any(|c| c.status != "absent") && components.iter().all(|c| c.calibrated);
     Ok(CalibratedMotion {
         fs,
         start: common_start,
         samples: common_n,
         triaxial,
-        gal: [ns_gal, ew_gal, ud_gal],
+        gal,
         components,
         calibrated,
     })
@@ -551,8 +447,7 @@ pub(crate) struct StationPlace {
     pub lon: Option<f64>,
 }
 
-pub(crate) fn station_place(stations: &[Station], sid: &StationId) -> StationPlace {
-    let meta = stations.iter().find(|s| &s.id == sid);
+pub(crate) fn station_place(meta: Option<&Station>, sid: &StationId) -> StationPlace {
     let global = qn_net::lookup_global_station(sid);
     let name = meta
         .map(|s| s.name.clone())
@@ -575,16 +470,15 @@ pub(crate) fn station_place(stations: &[Station], sid: &StationId) -> StationPla
 }
 
 /// Whether `nslc` can be calibrated to acceleration at `t_mid`, by the same
-/// sources [`calibrate_component`] tries in [`CalibrationMode::Auto`]: a
-/// pre-calibrated acceleration header, a response epoch in force, or FDSN
-/// poles and zeros.
+/// sources [`calibrate_component`] tries in [`CalibrationMode::Auto`]: FDSN
+/// poles and zeros (a pre-calibrated acceleration header among them) or a
+/// response epoch in force.
 pub(crate) fn has_calibration(stations: &[Station], nslc: &Nslc, t_mid: Epoch) -> bool {
-    precalibrated_acc_sensitivity(stations, nslc).is_some()
+    paz_of(stations, nslc).is_some()
         || matches!(
             lookup_response_hit(nslc, t_mid).lookup,
             ResponseLookup::Matched(_)
         )
-        || fdsn_paz_for(stations, nslc).is_some()
 }
 
 /// Runs the full ground-motion + multi-country seismic intensity analysis on `nslc`
@@ -600,10 +494,7 @@ pub fn analyze_channel_from_store(
     let band = band_of(&nslc.cha).to_string();
 
     // Find sibling channels in the same (net, sta, loc, band) currently buffered in `store`.
-    let mut slot_ns = None;
-    let mut slot_ew = None;
-    let mut slot_ud = None;
-
+    let mut slots: [Option<Nslc>; 3] = [None, None, None];
     let mut candidates: Vec<Nslc> = store
         .buffered_channels()
         .into_iter()
@@ -618,33 +509,23 @@ pub fn analyze_channel_from_store(
         candidates.push(nslc.clone());
     }
     for c in candidates {
-        match axis_of_channel(&c.cha) {
-            Some(Axis::Ns) if slot_ns.is_none() => slot_ns = Some(c),
-            Some(Axis::Ew) if slot_ew.is_none() => slot_ew = Some(c),
-            Some(Axis::Ud) if slot_ud.is_none() => slot_ud = Some(c),
-            _ => {}
+        if let Some(slot) = axis_slot(&c.cha) {
+            slots[slot].get_or_insert(c);
         }
     }
-    if slot_ns.is_none() && slot_ew.is_none() && slot_ud.is_none() {
-        slot_ud = Some(nslc.clone());
+    if slots.iter().all(Option::is_none) {
+        slots[2] = Some(nslc.clone());
     }
-
-    let raw_ns = slot_ns
-        .as_ref()
-        .and_then(|c| extract_continuous(store, c, t0, t1).map(|d| (c.clone(), d)));
-    let raw_ew = slot_ew
-        .as_ref()
-        .and_then(|c| extract_continuous(store, c, t0, t1).map(|d| (c.clone(), d)));
-    let raw_ud = slot_ud
-        .as_ref()
-        .and_then(|c| extract_continuous(store, c, t0, t1).map(|d| (c.clone(), d)));
-
-    let present = [raw_ns.as_ref(), raw_ew.as_ref(), raw_ud.as_ref()];
-    if present.iter().all(Option::is_none) {
+    let raws = slots.map(|slot| {
+        let channel = slot?;
+        let data = extract_continuous(store, &channel, t0, t1)?;
+        Some((channel, data))
+    });
+    if raws.iter().all(Option::is_none) {
         return Err(format!("No buffered waveform data for {nslc}"));
     }
     let label = format!("{}.{}.{}.{}", nslc.net, nslc.sta, nslc.loc, band);
-    let motion = calibrate_motion(present, stations, mode, &label)?;
+    let motion = calibrate_motion(raws.each_ref().map(Option::as_ref), stations, mode, &label)?;
     let (fs, common_start, common_n) = (motion.fs, motion.start, motion.samples);
 
     let mut warnings = Vec::new();
@@ -654,14 +535,9 @@ pub fn analyze_channel_from_store(
                 .into(),
         );
     }
-    let present_comps: Vec<&ComponentCalibrationInfo> = motion
-        .components
-        .iter()
-        .filter(|c| c.status != "absent")
-        .collect();
     let calibrated = motion.calibrated;
     if !calibrated && mode == CalibrationMode::Auto {
-        let out_of_range = present_comps.iter().any(|c| c.status == "out_of_range");
+        let out_of_range = motion.components.iter().any(|c| c.status == "out_of_range");
         if out_of_range {
             warnings.push(
                 "Response exists for this channel, but none covers the waveform timestamp".into(),
@@ -687,7 +563,8 @@ pub fn analyze_channel_from_store(
     };
     let components = motion.components;
 
-    let place = station_place(stations, &StationId::new(&nslc.net, &nslc.sta));
+    let sid = nslc.station_id();
+    let place = station_place(stations.iter().find(|s| s.id == sid), &sid);
     let (station_name, lat, lon) = (place.name, place.lat, place.lon);
 
     Ok(ChannelAnalysisReport {
@@ -712,6 +589,9 @@ pub fn analyze_channel_from_store(
 #[cfg(test)]
 mod tests {
     use std::sync::PoisonError;
+
+    use num_complex::Complex64;
+    use qn_core::ChannelInfo;
 
     use super::*;
     use crate::responses::{
@@ -770,5 +650,158 @@ mod tests {
         assert!(!info.temporary_response, "{info:?}");
         assert_eq!(info.source_file, "saved.xml");
         assert_eq!(info.sensitivity, Some(1000.0));
+    }
+
+    /// Every source a component can be calibrated by, what each says of
+    /// itself, and the samples left as counts when there is none.
+    #[test]
+    fn each_calibration_source_reports_itself() {
+        use CalibrationMode::{Auto, Gdms};
+
+        let _guard = INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let saved = ResponseStore::open_in_memory().unwrap();
+        install_responses(saved.clone());
+        install_temporary_responses(ResponseStore::open_temporary().unwrap());
+        let epochs = parse_stationxml_responses(&epoch_xml(1000.0), "saved.xml").unwrap();
+        saved.insert_epochs(epochs, ResponseOrigin::User).unwrap();
+
+        let known = Nslc::new("QZ", "TEMP", "", "HHZ");
+        let other = Nslc::new("QZ", "OTHER", "", "HHZ");
+        let listed = |nslc: &Nslc, poles: Vec<Complex64>| {
+            let mut station = Station::new(&nslc.net, &nslc.sta, 23.0, 121.0, 0.0);
+            station.channels.push(ChannelInfo {
+                cha: nslc.cha.clone(),
+                paz: Some(Paz {
+                    zeros: Vec::new(),
+                    poles,
+                    normalization: 1.0,
+                    normalization_freq: 1.0,
+                    sensitivity: 500.0,
+                    sensitivity_freq: 1.0,
+                    input_units: ResponseUnits::Acceleration,
+                    hertz: false,
+                }),
+                ..ChannelInfo::default()
+            });
+            vec![station]
+        };
+        let header = listed(&known, Vec::new());
+        let fdsn = listed(&known, vec![Complex64::new(-300.0, 0.0)]);
+        let raw: Vec<f64> = (0..6000).map(|i| (f64::from(i) * 0.05).sin()).collect();
+        let (in_2023, in_2017) = (1_700_000_000.0, 1_500_000_000.0);
+        let short = format!("Trace shorter than {MIN_DECONV_DURATION_S:.0} s (1.0 s)");
+
+        // (channel, samples, time, mode, stations) → (status, source, other
+        // epochs, note)
+        let cases: [(_, _, _, _, &[Station], _); 8] = [
+            (
+                &known,
+                6000,
+                in_2023,
+                Gdms,
+                &header,
+                (
+                    "gdms",
+                    "GDMS Pre-calibrated",
+                    0,
+                    "Pre-calibrated GDMS counts (÷ 10,000 -> gal)",
+                ),
+            ),
+            (
+                &known,
+                6000,
+                in_2023,
+                Auto,
+                &header,
+                (
+                    "matched",
+                    "Waveform File Header",
+                    0,
+                    "Pre-calibrated acceleration in gal (no deconvolution needed)",
+                ),
+            ),
+            (
+                &known,
+                6000,
+                in_2023,
+                Auto,
+                &fdsn,
+                ("matched", "saved.xml", 0, ""),
+            ),
+            (
+                &known,
+                100,
+                in_2023,
+                Auto,
+                &[],
+                ("error", "saved.xml", 0, short.as_str()),
+            ),
+            (
+                &known,
+                6000,
+                in_2017,
+                Auto,
+                &fdsn,
+                ("fdsn_paz", "FDSN StationXML", 1, ""),
+            ),
+            (
+                &known,
+                100,
+                in_2017,
+                Auto,
+                &fdsn,
+                ("error", "FDSN StationXML", 1, short.as_str()),
+            ),
+            (
+                &known,
+                6000,
+                in_2017,
+                Auto,
+                &[],
+                (
+                    "out_of_range",
+                    "saved.xml",
+                    1,
+                    "Response file found, but none covers this waveform timestamp",
+                ),
+            ),
+            (
+                &other,
+                6000,
+                in_2023,
+                Auto,
+                &fdsn,
+                (
+                    "missing",
+                    "",
+                    0,
+                    "No matching response found in SQLite store or FDSN",
+                ),
+            ),
+        ];
+        for (nslc, samples, t_mid, mode, stations, expected) in cases {
+            let raw = &raw[..samples];
+            let (gal, info) = calibrate_component("UD", nslc, raw, 100.0, t_mid, mode, stations);
+            let said = (
+                info.status.as_str(),
+                info.source_file.as_str(),
+                info.available_epochs.len(),
+                info.note.as_str(),
+            );
+            assert_eq!(said, expected);
+            assert_eq!((info.axis.as_str(), info.nslc), ("UD", nslc.to_string()));
+            assert_eq!(info.calibrated, gal != raw, "{expected:?}");
+            assert_eq!(info.sensitivity.is_some(), info.stage_count > 0);
+            if mode == Auto {
+                let source = has_calibration(stations, nslc, t_mid);
+                assert_eq!(source, info.calibrated || info.status == "error");
+            }
+        }
+        let scaled =
+            |mode| calibrate_component("UD", &known, &[500.0], 100.0, in_2023, mode, &header).0;
+        assert_eq!(scaled(Gdms), [0.05]);
+        assert_eq!(scaled(Auto), [100.0]);
     }
 }

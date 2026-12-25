@@ -311,15 +311,6 @@ impl<'a> StitchedRun<'a> {
         piece.start + j as f64 / piece.rate
     }
 
-    /// Run sample `i`, `NaN` past the end.
-    pub fn value(&self, i: usize) -> f32 {
-        if i >= self.len {
-            return f32::NAN;
-        }
-        let (p, j) = self.locate(i);
-        self.pieces[p].data[j]
-    }
-
     /// All samples in order.
     pub fn values(&self) -> impl Iterator<Item = f32> + '_ {
         self.pieces.iter().flat_map(|p| p.data.iter().copied())
@@ -665,13 +656,6 @@ impl SegPyr {
             self.query_abs(raw, self.origin + a, self.origin + b, acc);
         }
     }
-
-    fn memory_bytes(&self) -> usize {
-        self.levels
-            .iter()
-            .map(|l| l.blocks.len() * std::mem::size_of::<Block>())
-            .sum()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -786,16 +770,6 @@ impl MinMaxPyramid {
     /// Incremented by every sync that changed something.
     pub fn generation(&self) -> u64 {
         self.generation
-    }
-
-    /// Bytes held by the block levels.
-    pub fn memory_bytes(&self) -> usize {
-        self.segs.iter().map(SegPyr::memory_bytes).sum()
-    }
-
-    /// Number of pyramid levels of the largest segment.
-    pub fn depth(&self) -> usize {
-        self.segs.iter().map(|s| s.levels.len()).max().unwrap_or(0)
     }
 
     fn in_sync(&self, buf: &TraceBuffer) -> bool {
@@ -929,12 +903,6 @@ impl MinMaxPyramid {
     pub fn view<'a>(&'a self, buf: &'a TraceBuffer) -> Option<PyramidView<'a>> {
         self.in_sync(buf).then_some(PyramidView { pyr: self, buf })
     }
-
-    /// Syncs with `buf` and returns a query view.
-    pub fn sync_view<'a>(&'a mut self, buf: &'a TraceBuffer) -> PyramidView<'a> {
-        self.sync(buf);
-        PyramidView { pyr: self, buf }
-    }
 }
 
 /// Finds the old segment that `s` continues: same rate, starting `d ≥ 0`
@@ -969,11 +937,6 @@ impl<'a> PyramidView<'a> {
     /// The pyramid.
     pub fn pyramid(&self) -> &'a MinMaxPyramid {
         self.pyr
-    }
-
-    /// The buffer.
-    pub fn buffer(&self) -> &'a TraceBuffer {
-        self.buf
     }
 
     /// Fills `out[i]` with column `k0 + i` of `grid`.
@@ -1026,24 +989,6 @@ impl<'a> PyramidView<'a> {
         }
     }
 
-    /// `n` columns evenly spanning `[t0, t1)` (not grid-aligned; convenient
-    /// for one-off queries).
-    pub fn envelope(&self, t0: Epoch, t1: Epoch, n: usize) -> Vec<Column> {
-        let n = n.min(MAX_COLUMNS);
-        let mut out = vec![Column::EMPTY; n];
-        if n > 0 && t1 > t0 {
-            self.columns(
-                ColumnGrid {
-                    origin: t0,
-                    dt: (t1 - t0) / n as f64,
-                },
-                0,
-                &mut out,
-            );
-        }
-        out
-    }
-
     /// Statistics of the samples with times in `[t0, t1)`.
     pub fn range_stats(&self, t0: Epoch, t1: Epoch) -> Option<RangeStats> {
         if t0.is_nan() || t1.is_nan() || t0 >= t1 {
@@ -1066,39 +1011,6 @@ impl<'a> PyramidView<'a> {
             count,
         })
     }
-
-    /// Statistics of every sample held.
-    pub fn full_stats(&self) -> Option<RangeStats> {
-        let mut acc = Acc::EMPTY;
-        let mut count = 0;
-        for (seg, sp) in self.buf.segments().iter().zip(&self.pyr.segs) {
-            sp.query(&seg.data, 0, seg.len(), &mut acc);
-            count += seg.len();
-        }
-        (acc.lo <= acc.hi).then_some(RangeStats {
-            min: acc.lo,
-            max: acc.hi,
-            sum: acc.sum,
-            count,
-        })
-    }
-
-    /// Sample runs for polyline drawing over `[t0, t1]`.
-    pub fn line_runs(&self, t0: Epoch, t1: Epoch) -> Vec<LineRun<'a>> {
-        line_runs(self.buf, t0, t1)
-    }
-
-    /// The linearly interpolated value at `t`, if a segment covers it.
-    pub fn value_at(&self, t: Epoch) -> Option<f32> {
-        value_at(self.buf, t)
-    }
-}
-
-/// The linearly interpolated value of `buf` at `t`, if a segment covers it.
-pub fn value_at(buf: &TraceBuffer, t: Epoch) -> Option<f32> {
-    buf.segments()
-        .iter()
-        .find_map(|s| s.value_at(t).filter(|v| v.is_finite()))
 }
 
 /// The segment layout a cache last saw, to tell which samples a buffer has
@@ -1401,6 +1313,14 @@ mod tests {
         out
     }
 
+    /// `n` columns evenly spanning `[t0, t1)`.
+    fn envelope(view: &PyramidView<'_>, t0: Epoch, t1: Epoch, n: usize) -> Vec<Column> {
+        let mut out = vec![Column::EMPTY; n];
+        let dt = (t1 - t0) / n as f64;
+        view.columns(ColumnGrid { origin: t0, dt }, 0, &mut out);
+        out
+    }
+
     fn assert_columns_eq(got: &[Column], want: &[Column], ctx: &str) {
         assert_eq!(got.len(), want.len(), "{ctx}");
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
@@ -1634,7 +1554,7 @@ mod tests {
         buf.insert(trace(0.0, 10.0, vec![1.0; 100])); // 0..10 s
         buf.insert(trace(20.0, 10.0, vec![2.0; 100])); // 20..30 s
         let pyr = MinMaxPyramid::build(&buf);
-        let env = pyr.view(&buf).unwrap().envelope(0.0, 30.0, 30);
+        let env = envelope(&pyr.view(&buf).unwrap(), 0.0, 30.0, 30);
         assert!(env[..10].iter().all(|c| c.lo == 1.0 && c.hi == 1.0));
         assert!(env[10..20].iter().all(Column::is_empty));
         assert!(env[20..].iter().all(|c| c.lo == 2.0 && c.count == 10));
@@ -1689,7 +1609,7 @@ mod tests {
             }
         }
         assert_eq!(pyr.sync(&buf), SyncOutcome::Unchanged);
-        assert!(pyr.depth() >= 4);
+        assert!(pyr.segs.iter().any(|s| s.levels.len() >= 4));
     }
 
     #[test]
@@ -1742,7 +1662,11 @@ mod tests {
                         &format!("packet {p}"),
                     );
                 }
-                let fs = pyr.view(&buf).unwrap().full_stats().unwrap();
+                let fs = pyr
+                    .view(&buf)
+                    .unwrap()
+                    .range_stats(f64::NEG_INFINITY, f64::INFINITY)
+                    .unwrap();
                 let (lo, hi) = buf
                     .segments()
                     .iter()
@@ -1753,7 +1677,9 @@ mod tests {
             }
         }
         // Memory stays bounded by the retained duration.
-        assert!(pyr.memory_bytes() < 120 * 50 * 2);
+        let levels = pyr.segs.iter().flat_map(|s| &s.levels);
+        let blocks: usize = levels.map(|l| l.blocks.len()).sum();
+        assert!(blocks * std::mem::size_of::<Block>() < 120 * 50 * 2);
     }
 
     #[test]
@@ -1786,20 +1712,18 @@ mod tests {
         assert!(pyr.view(&buf).is_none(), "never synced");
         pyr.sync(&buf);
         let v = pyr.view(&buf).unwrap();
-        assert!(v.full_stats().is_none());
+        assert!(v.range_stats(f64::NEG_INFINITY, f64::INFINITY).is_none());
         assert!(v.range_stats(0.0, 10.0).is_none());
-        assert!(v.envelope(0.0, 10.0, 5).iter().all(Column::is_empty));
-        assert!(v.line_runs(0.0, 10.0).is_empty());
+        assert!(envelope(&v, 0.0, 10.0, 5).iter().all(Column::is_empty));
+        assert!(line_runs(&buf, 0.0, 10.0).is_empty());
         buf.insert(trace(0.0, 1.0, vec![1.0, 2.0, 3.0]));
         assert!(pyr.view(&buf).is_none(), "stale view refused");
         pyr.sync(&buf);
         buf.clear();
         assert!(matches!(pyr.sync(&buf), SyncOutcome::Rebuilt));
-        assert_eq!(pyr.memory_bytes(), 0);
-        let view = pyr.sync_view(&buf);
-        assert!(std::ptr::eq(view.buffer(), &buf));
-        assert_eq!(view.buffer().total_samples(), 0);
-        assert!(view.full_stats().is_none());
+        assert!(pyr.segs.is_empty());
+        let view = pyr.view(&buf).unwrap();
+        assert!(view.range_stats(f64::NEG_INFINITY, f64::INFINITY).is_none());
     }
 
     #[test]
@@ -1812,7 +1736,7 @@ mod tests {
         buf.insert(trace(0.0, 10.0, data));
         let pyr = MinMaxPyramid::build(&buf);
         let v = pyr.view(&buf).unwrap();
-        let env = v.envelope(0.0, 10.0, 10);
+        let env = envelope(&v, 0.0, 10.0, 10);
         assert_eq!((env[1].lo, env[1].hi, env[1].count), (1.0, 1.0, 10));
         assert_eq!(env[5].hi, 9.0);
         // Column 6 is all NaN, but lo/hi still borrow the previous finite sample.
@@ -1823,7 +1747,7 @@ mod tests {
             "all-NaN column whose predecessor is NaN has no range"
         );
         assert!(env[7].is_empty());
-        let fs = v.full_stats().unwrap();
+        let fs = v.range_stats(f64::NEG_INFINITY, f64::INFINITY).unwrap();
         assert_eq!((fs.min, fs.max, fs.count), (1.0, 9.0, 100));
         assert!(fs.sum.is_finite());
     }
@@ -1922,8 +1846,7 @@ mod tests {
         assert!((run.time_at(100) - 10.055).abs() < 1e-9, "own piece time");
         assert!((run.time_at(200) - 20.055).abs() < 1e-9, "past the end");
         assert!((run.end_exclusive() - 20.055).abs() < 1e-9);
-        assert_eq!(run.value(100), 100.0);
-        assert!(run.value(200).is_nan());
+        assert_eq!(run.values().nth(100), Some(100.0));
         assert_eq!(run.values().count(), 200);
         assert_eq!(run.index_near(5.0), Some(50));
         assert_eq!(run.index_near(10.0), Some(100), "inside the tear");
@@ -1994,18 +1917,6 @@ mod tests {
         let mut out = [0.0; 2];
         assert!(!runs[0].copy_f64(0, &mut out));
         assert!(runs[0].copy_f64(2, &mut out[..1]));
-    }
-
-    #[test]
-    fn value_at_interpolates_across_segments() {
-        let mut buf = TraceBuffer::new(None);
-        buf.insert(trace(0.0, 1.0, vec![0.0, 10.0]));
-        buf.insert(trace(5.0, 1.0, vec![4.0, 6.0]));
-        let pyr = MinMaxPyramid::build(&buf);
-        let v = pyr.view(&buf).unwrap();
-        assert_eq!(v.value_at(0.5), Some(5.0));
-        assert_eq!(v.value_at(5.5), Some(5.0));
-        assert_eq!(v.value_at(3.0), None);
     }
 
     #[test]
@@ -2106,8 +2017,9 @@ mod tests {
         buf.insert(trace(0.0, 100.0, vec![1.0; 1000]));
         let pyr = MinMaxPyramid::build(&buf);
         let v = pyr.view(&buf).unwrap();
-        assert_eq!(v.envelope(0.0, 10.0, usize::MAX).len(), MAX_COLUMNS);
-        assert!(v.envelope(10.0, 0.0, 10).iter().all(Column::is_empty));
+        let grid = ColumnGrid::new(1e-6);
+        let mut cache = EnvelopeCache::new();
+        assert_eq!(cache.columns(&v, grid, 0, i64::MAX).len(), MAX_COLUMNS);
         let mut out = vec![Column::EMPTY; 4];
         v.columns(ColumnGrid::new(1e-12), i64::MAX - 2, &mut out);
         assert!(out.iter().all(Column::is_empty));

@@ -29,7 +29,7 @@ Read by the unit tests in `crates/qn-engine/src/sources.rs`
 - the value deserialises into `DataSourceConfig`;
 - it round-trips without losing `auto_connect`. Every stored field comes back
   equal, plus the Rust-only `streams`;
-- it is already normalised: `normalize_sources` returns it unchanged.
+- it is already normalised: normalising it changes nothing.
 
 If the stored format changes, update this file by hand to keep it a value that
 the app could have written.

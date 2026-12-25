@@ -3,16 +3,14 @@
 //!
 //! - [`SectionCodec`] is the object-safe interface the archive code
 //!   (`export` / `preview` / `apply`) drives, one codec per section.
-//! - [`JsonSection`] implements it for a section stored as one JSON document
-//!   in `settings`, described by a [`JsonDocument`] type.
+//! - [`JsonDocument`] describes a section stored as one JSON document in
+//!   `settings`; `qn-engine` builds its codecs on it.
 //! - [`merge_by_key`] / [`merge_maps`] and the `diff_*` functions implement
 //!   the keyed merge rule ("the file wins on conflicts") for list and map
 //!   sections.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::hash::Hash;
-use std::marker::PhantomData;
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
@@ -20,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{SectionError, StoreError};
-use crate::store::{WriteTx, read_section};
+use crate::store::WriteTx;
 
 /// How an incoming section is applied (docs/SETTINGS_FORMAT.md, section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,7 +145,8 @@ impl SectionDiff {
         }
     }
 
-    fn into_counts(self) -> ImportCounts {
+    /// The counts of applying it. A section without keys counts as one entry.
+    pub fn into_counts(self) -> ImportCounts {
         match self {
             SectionDiff::Keyed(c) => c,
             SectionDiff::Fields(f) if f.is_empty() => ImportCounts {
@@ -174,8 +173,7 @@ pub struct SectionPreview {
 /// One settings section: its name, data schema, validation and import rules.
 ///
 /// `S` is what [`SectionCodec::summary`] describes a section's data with.
-/// The crate only passes it through to the preview; the app picks the type
-/// (structured data its pages translate, or [`JsonSection`]'s plain text).
+/// The crate only passes it through to the preview; the app picks the type.
 ///
 /// Object-safe, so the archive code can take `&[&dyn SectionCodec<S>]`. (The
 /// sketch in docs/STATE.md uses associated consts for the name and schema;
@@ -222,10 +220,10 @@ pub trait SectionCodec<S>: Send + Sync {
     fn summary(&self, data: &Value) -> S;
 }
 
-/// A section stored as one JSON document in `settings`. Implement it on the
-/// section's typed struct and use [`JsonSection<T>`] as the codec.
+/// A section stored as one JSON document in `settings`, on the section's
+/// typed struct.
 ///
-/// Unknown fields are preserved at the top level of the document: writes lay
+/// Unknown fields are preserved at the top level of the document: a write lays
 /// the typed fields over the stored object. To keep unknown fields nested
 /// inside known ones, the type itself must capture them (for example with
 /// `#[serde(flatten)] extra: serde_json::Map<String, Value>`). Known fields
@@ -247,29 +245,12 @@ pub trait JsonDocument: Serialize + DeserializeOwned + Default + Send + Sync + '
         })
     }
 
-    /// Field rules beyond what deserializing checks.
-    fn check(&self) -> Result<(), Vec<Problem>> {
-        Ok(())
-    }
-
     /// The `merge` rule; only used when `MODES` lists [`ImportMode::Merge`].
     /// The default replaces the whole document.
     fn merge(local: Self, incoming: Self) -> Merged<Self> {
-        let same = serde_json::to_value(&local).ok() == serde_json::to_value(&incoming).ok();
-        let counts = if same {
-            ImportCounts {
-                unchanged: 1,
-                ..ImportCounts::default()
-            }
-        } else {
-            ImportCounts {
-                changed: 1,
-                ..ImportCounts::default()
-            }
-        };
         Merged {
+            counts: Self::diff(&local, &incoming).into_counts(),
             value: incoming,
-            counts,
         }
     }
 
@@ -280,342 +261,6 @@ pub trait JsonDocument: Serialize + DeserializeOwned + Default + Send + Sync + '
         let local = serde_json::to_value(local).unwrap_or(Value::Null);
         let incoming = serde_json::to_value(incoming).unwrap_or(Value::Null);
         SectionDiff::Fields(field_diff(&local, &incoming))
-    }
-
-    /// The plain-text summary [`JsonSection`] reports, e.g. "step 45 s".
-    fn summary(&self) -> String {
-        Self::NAME.to_owned()
-    }
-}
-
-/// The section as stored, interpreted for this build.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Loaded<T> {
-    /// The stored value, or the default when [`Loaded::fallback`] is set or
-    /// the section was never written.
-    pub value: T,
-    /// `settings.revision` of the row, `None` when there is no row.
-    pub revision: Option<u64>,
-    /// Why the stored data was not used.
-    pub fallback: Option<Fallback>,
-}
-
-impl<T> Loaded<T> {
-    /// The stored section comes from a newer build: show defaults, disable its
-    /// controls, never write it.
-    pub fn read_only(&self) -> bool {
-        matches!(self.fallback, Some(Fallback::NewerSchema { .. }))
-    }
-}
-
-/// Why [`Loaded::value`] is the default.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Fallback {
-    /// Written by a newer QuakeNeko; the stored JSON is kept untouched.
-    NewerSchema { found: u32 },
-    /// The stored data did not migrate or deserialize; the next save repairs it.
-    Invalid(String),
-}
-
-/// The [`SectionCodec`] of a [`JsonDocument`], plus typed `load` / `save`.
-pub struct JsonSection<T>(PhantomData<fn() -> T>);
-
-impl<T> JsonSection<T> {
-    pub const fn new() -> Self {
-        JsonSection(PhantomData)
-    }
-}
-
-impl<T> Default for JsonSection<T> {
-    fn default() -> Self {
-        JsonSection::new()
-    }
-}
-
-impl<T> Clone for JsonSection<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for JsonSection<T> {}
-
-impl<T: JsonDocument> fmt::Debug for JsonSection<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "JsonSection({})", T::NAME)
-    }
-}
-
-/// The stored row of a section, ready for this build.
-struct Current<T> {
-    /// The stored object (migrated), the base that keeps unknown fields.
-    raw: Map<String, Value>,
-    value: T,
-    revision: Option<u64>,
-    fallback: Option<Fallback>,
-}
-
-impl<T: JsonDocument> JsonSection<T> {
-    /// Read the section. Never fails on bad data: a newer schema or data that
-    /// does not migrate or deserialize gives the default with a [`Fallback`].
-    pub fn load(&self, conn: &Connection) -> Result<Loaded<T>, StoreError> {
-        let c = self.current(conn)?;
-        Ok(Loaded {
-            value: c.value,
-            revision: c.revision,
-            fallback: c.fallback,
-        })
-    }
-
-    /// Write `value` over the stored document, keeping its unknown top-level
-    /// fields. Refused when the stored section has a newer schema.
-    pub fn save(&self, tx: &mut WriteTx<'_>, value: &T) -> Result<(), StoreError> {
-        let c = self.writable(tx)?;
-        let data = overlay(c.raw, value)?;
-        tx.put_section(T::NAME, T::SCHEMA, &Value::Object(data))
-    }
-
-    /// Deserialize data at the current schema.
-    pub fn decode(&self, data: &Value) -> Result<T, StoreError> {
-        serde_json::from_value(data.clone())
-            .map_err(|e| StoreError::section(T::NAME, SectionError::Json(e)))
-    }
-
-    fn current(&self, conn: &Connection) -> Result<Current<T>, StoreError> {
-        let Some(row) = read_section(conn, T::NAME)? else {
-            return Ok(Current {
-                raw: Map::new(),
-                value: T::default(),
-                revision: None,
-                fallback: None,
-            });
-        };
-        let revision = Some(row.revision);
-        let fallback_to = |raw: Map<String, Value>, fallback: Fallback| Current {
-            raw,
-            value: T::default(),
-            revision,
-            fallback: Some(fallback),
-        };
-        if row.schema > T::SCHEMA {
-            return Ok(fallback_to(
-                into_object(row.data),
-                Fallback::NewerSchema { found: row.schema },
-            ));
-        }
-        let data = if row.schema < T::SCHEMA {
-            match T::migrate(row.schema, row.data) {
-                Ok(data) => data,
-                Err(e) => return Ok(fallback_to(Map::new(), Fallback::Invalid(e.to_string()))),
-            }
-        } else {
-            row.data
-        };
-        match serde_json::from_value::<T>(data.clone()) {
-            Ok(value) => Ok(Current {
-                raw: into_object(data),
-                value,
-                revision,
-                fallback: None,
-            }),
-            Err(e) => Ok(fallback_to(
-                into_object(data),
-                Fallback::Invalid(e.to_string()),
-            )),
-        }
-    }
-
-    /// [`JsonSection::current`], refusing a newer stored schema.
-    fn writable(&self, conn: &Connection) -> Result<Current<T>, StoreError> {
-        let c = self.current(conn)?;
-        if let Some(Fallback::NewerSchema { found }) = c.fallback {
-            return Err(StoreError::section(
-                T::NAME,
-                SectionError::NewerSchema {
-                    found,
-                    known: T::SCHEMA,
-                },
-            ));
-        }
-        Ok(c)
-    }
-
-    fn check_mode(&self, mode: ImportMode) -> Result<(), StoreError> {
-        if mode == ImportMode::Skip || T::MODES.contains(&mode) {
-            Ok(())
-        } else {
-            Err(StoreError::section(
-                T::NAME,
-                SectionError::Invalid(format!("import mode {mode:?} is not allowed")),
-            ))
-        }
-    }
-}
-
-impl<T: JsonDocument> SectionCodec<String> for JsonSection<T> {
-    fn name(&self) -> &'static str {
-        T::NAME
-    }
-
-    fn schema(&self) -> u32 {
-        T::SCHEMA
-    }
-
-    fn default_export(&self) -> bool {
-        T::DEFAULT_EXPORT
-    }
-
-    fn modes(&self) -> &'static [ImportMode] {
-        T::MODES
-    }
-
-    fn migrate(&self, from: u32, data: Value) -> Result<Value, SectionError> {
-        match from.cmp(&T::SCHEMA) {
-            std::cmp::Ordering::Equal => Ok(data),
-            std::cmp::Ordering::Less => T::migrate(from, data),
-            std::cmp::Ordering::Greater => Err(SectionError::NewerSchema {
-                found: from,
-                known: T::SCHEMA,
-            }),
-        }
-    }
-
-    fn validate(&self, data: &Value) -> Result<(), Vec<Problem>> {
-        if !data.is_object() {
-            return Err(vec![
-                Problem::new(ProblemCode::InvalidSection, "data must be an object")
-                    .with_section(T::NAME),
-            ]);
-        }
-        let value: T = serde_json::from_value(data.clone()).map_err(|e| {
-            vec![Problem::new(ProblemCode::InvalidValue, e.to_string()).with_section(T::NAME)]
-        })?;
-        value.check().map_err(|problems| {
-            problems
-                .into_iter()
-                .map(|mut p| {
-                    p.section.get_or_insert_with(|| T::NAME.to_owned());
-                    p
-                })
-                .collect()
-        })
-    }
-
-    fn export(&self, conn: &Connection, _opts: &ExportOptions) -> Result<Value, StoreError> {
-        let c = self.writable(conn)?;
-        Ok(Value::Object(overlay(c.raw, &c.value)?))
-    }
-
-    fn preview(
-        &self,
-        conn: &Connection,
-        incoming: &Value,
-        mode: ImportMode,
-    ) -> Result<SectionPreview, StoreError> {
-        let mut problems = self.validate(incoming).err().unwrap_or_default();
-        if self.check_mode(mode).is_err() {
-            problems.push(
-                Problem::new(
-                    ProblemCode::InvalidSection,
-                    format!("import mode {mode:?} is not allowed"),
-                )
-                .with_section(T::NAME),
-            );
-        }
-        let current = self.current(conn)?;
-        if current.read_only() {
-            problems.push(
-                Problem::new(
-                    ProblemCode::NewerSchema,
-                    "the stored section was written by a newer QuakeNeko",
-                )
-                .with_section(T::NAME),
-            );
-        }
-        let blocked = problems.iter().any(|p| !p.code.is_warning());
-        let diff = if blocked || mode == ImportMode::Skip {
-            SectionDiff::Fields(Vec::new())
-        } else {
-            let incoming = self.decode(incoming)?;
-            match mode {
-                ImportMode::Merge => SectionDiff::Keyed(T::merge(current.value, incoming).counts),
-                _ => T::diff(&current.value, &incoming),
-            }
-        };
-        Ok(SectionPreview {
-            mode,
-            diff,
-            problems,
-        })
-    }
-
-    fn import(
-        &self,
-        tx: &mut WriteTx<'_>,
-        incoming: Value,
-        mode: ImportMode,
-    ) -> Result<ImportCounts, StoreError> {
-        self.check_mode(mode)?;
-        if mode == ImportMode::Skip {
-            return Ok(ImportCounts::default());
-        }
-        let current = self.writable(tx)?;
-        let typed = self.decode(&incoming)?;
-        let Value::Object(incoming_raw) = incoming else {
-            return Err(StoreError::NotAnObject {
-                section: T::NAME.to_owned(),
-            });
-        };
-        let (data, counts) = match mode {
-            ImportMode::Merge => {
-                // Unknown fields: the file's win, local ones are kept.
-                let mut base = current.raw;
-                base.extend(incoming_raw);
-                let merged = T::merge(current.value, typed);
-                (overlay(base, &merged.value)?, merged.counts)
-            }
-            _ => {
-                let counts = T::diff(&current.value, &typed).into_counts();
-                (overlay(incoming_raw, &typed)?, counts)
-            }
-        };
-        tx.put_section(T::NAME, T::SCHEMA, &Value::Object(data))?;
-        Ok(counts)
-    }
-
-    fn summary(&self, data: &Value) -> String {
-        serde_json::from_value::<T>(data.clone())
-            .map(|v| v.summary())
-            .unwrap_or_else(|_| T::NAME.to_owned())
-    }
-}
-
-impl<T> Current<T> {
-    fn read_only(&self) -> bool {
-        matches!(self.fallback, Some(Fallback::NewerSchema { .. }))
-    }
-}
-
-/// `base` with the serialized fields of `value` laid over it.
-fn overlay<T: JsonDocument>(
-    mut base: Map<String, Value>,
-    value: &T,
-) -> Result<Map<String, Value>, StoreError> {
-    match serde_json::to_value(value)? {
-        Value::Object(known) => {
-            base.extend(known);
-            Ok(base)
-        }
-        _ => Err(StoreError::NotAnObject {
-            section: T::NAME.to_owned(),
-        }),
-    }
-}
-
-fn into_object(v: Value) -> Map<String, Value> {
-    match v {
-        Value::Object(m) => m,
-        _ => Map::new(),
     }
 }
 

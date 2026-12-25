@@ -16,7 +16,8 @@ use qn_engine::config::{
 use qn_engine::sources::{active_signature, builtin_sources};
 use qn_store::{
     ARCHIVE_FORMAT, ApplyError, Archive, ArchiveOptions, ImportMode, ImportPlan, ProblemCode,
-    SectionCodec, Store, StoreError, StoreOptions, apply, export, preview, read_archive,
+    SectionCodec, SectionDiff, Store, StoreError, StoreOptions, apply, export, preview,
+    read_archive,
 };
 use serde_json::{Map, Value, json};
 
@@ -583,7 +584,7 @@ fn values_are_normalised_after_validation() {
     let a = &list[0];
     assert_eq!(a["name"], "A");
     assert_eq!(a["endpoint"], "a.example:18000");
-    // `normalize_source`: poll clamped to 3 s, no paired FDSN → SeedLink only.
+    // `DataSourceConfig::normalize`: poll clamped to 3 s, no paired FDSN → SeedLink only.
     assert_eq!(a["poll_secs"], 3);
     assert_eq!(
         (a["use_seedlink"].as_bool(), a["use_fdsn"].as_bool()),
@@ -726,6 +727,84 @@ fn keyed_sections_merge_and_the_file_wins() {
         view.keybindings.overrides["wave.zoom_in"],
         json!({ "key": "+", "mod": true })
     );
+}
+
+#[test]
+fn fields_this_build_does_not_know_survive_an_import() {
+    let cs = store();
+    let seed = |section: &str, data: Value| {
+        cs.store()
+            .write(|tx| tx.put_section(section, 1, &data))
+            .expect("seed");
+    };
+    seed("channel_prefs", json!({ "channels": {}, "local_x": 1 }));
+    seed("general", json!({ "theme": "light", "local_x": 1 }));
+    let a = archive(json!({
+        "channel_prefs": env(json!({ "channels": {}, "file_x": 2 })),
+        "general": env(json!({ "theme": "dark", "file_x": 2 })),
+    }));
+    let modes = [
+        ("channel_prefs", ImportMode::Merge),
+        ("general", ImportMode::Overwrite),
+    ];
+    apply(cs.store(), &codecs(), &a, &plan(&modes)).expect("apply");
+    let merged = stored(&cs, "channel_prefs");
+    assert_eq!(
+        (&merged["local_x"], &merged["file_x"]),
+        (&json!(1), &json!(2))
+    );
+    let replaced = stored(&cs, "general");
+    assert_eq!(replaced["theme"], "dark");
+    assert_eq!(replaced["file_x"], 2);
+    assert!(
+        replaced.get("local_x").is_none(),
+        "an overwrite is the file's"
+    );
+}
+
+#[test]
+fn a_codec_refuses_a_mode_its_section_does_not_have() {
+    let cs = store();
+    let general = codec("general");
+    let data = json!({ "theme": "light" });
+    let previewed = cs
+        .store()
+        .read(|c| general.preview(c, &data, ImportMode::Merge))
+        .expect("preview");
+    assert_eq!(previewed.problems[0].code, ProblemCode::InvalidSection);
+    assert_eq!(previewed.diff, SectionDiff::Fields(Vec::new()));
+    let import = |mode| {
+        cs.store()
+            .write(|tx| general.import(tx, data.clone(), mode))
+    };
+    assert!(import(ImportMode::Merge).is_err());
+    assert!(import(ImportMode::Skip).expect("skip").is_noop());
+    assert_eq!(stored(&cs, "general"), Value::Null, "nothing was written");
+    assert_eq!(import(ImportMode::Overwrite).expect("import").changed, 1);
+    assert_eq!(import(ImportMode::Overwrite).expect("again").unchanged, 1);
+}
+
+/// A stored section that does not decode reads as the defaults, and the next
+/// write of it stores a whole valid one.
+#[test]
+fn a_damaged_section_reads_as_the_defaults_and_is_repaired_by_a_write() {
+    let cs = store();
+    cs.store()
+        .write(|tx| tx.put_section("general", 1, &json!({ "theme": 5, "added_later": 7 })))
+        .expect("seed");
+    let view = cs.view().expect("view");
+    assert!(view.read_only_sections.is_empty());
+    assert_eq!(view.section_revisions["general"], 1);
+    assert_same(
+        &serde_json::to_value(&view.general).expect("json"),
+        &default_sections()["general"],
+        "defaults",
+    );
+    set(&cs, "general", json!({ "locale": "en" })).expect("set");
+    let mut want = default_sections()["general"].clone();
+    want["locale"] = json!("en");
+    want["added_later"] = json!(7);
+    assert_same(&stored(&cs, "general"), &want, "repaired");
 }
 
 #[test]

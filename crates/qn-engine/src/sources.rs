@@ -8,7 +8,6 @@ use std::collections::HashSet;
 
 use qn_core::Nslc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::history::HistoryFallbackSource;
 
@@ -68,9 +67,9 @@ fn default_poll_secs() -> u64 {
 /// Poll interval when none is given, s.
 const DEFAULT_POLL_SECS: u64 = 10;
 /// Shortest poll interval normalisation keeps, s.
-const MIN_POLL_SECS: f64 = 3.0;
+const MIN_POLL_SECS: u64 = 3;
 /// Longest poll interval normalisation keeps, s.
-const MAX_POLL_SECS: f64 = 300.0;
+const MAX_POLL_SECS: u64 = 300;
 
 /// Configurable data source supporting SeedLink, FDSN Web Services, Winston
 /// Wave Server (WWS), and Earthworm WaveServerV. Multiple sources may be
@@ -164,10 +163,30 @@ impl DataSourceConfig {
         self.protocol == SourceProtocol::Seedlink && !self.seedlink_enabled()
     }
 
-    /// True when SeedLink and a paired FDSN URL can be toggled independently,
-    /// like the frontend's `hasDualTransports`.
-    pub fn has_dual_transports(&self) -> bool {
-        self.protocol == SourceProtocol::Seedlink && !self.fdsn.trim().is_empty()
+    /// Brings a source to its stored form: text trimmed, the poll interval
+    /// clamped to 3–300 s, and the transports a pair that works. A SeedLink
+    /// source without a paired FDSN streams SeedLink only, and never has both
+    /// off; an FDSN source uses FDSN only; Winston and Earthworm never stream
+    /// SeedLink.
+    pub fn normalize(&mut self) {
+        for text in [
+            &mut self.name,
+            &mut self.endpoint,
+            &mut self.fdsn,
+            &mut self.filter,
+        ] {
+            *text = text.trim().to_owned();
+        }
+        self.poll_secs = self.poll_secs.clamp(MIN_POLL_SECS, MAX_POLL_SECS);
+        let paired = !self.fdsn.is_empty();
+        (self.use_seedlink, self.use_fdsn) = match self.protocol {
+            SourceProtocol::Seedlink => (
+                self.use_seedlink || !self.use_fdsn || !paired,
+                self.use_fdsn && paired,
+            ),
+            SourceProtocol::Fdsn => (false, true),
+            SourceProtocol::Winston | SourceProtocol::Earthworm => (false, self.use_fdsn && paired),
+        };
     }
 
     /// Effective TCP `host:port` endpoint for SeedLink / Winston / Earthworm.
@@ -339,136 +358,6 @@ pub fn is_builtin_source(id: &str) -> bool {
     BUILTIN_SOURCE_IDS.contains(&id)
 }
 
-/// A trimmed string field, or `""` when it is missing or not a string.
-fn str_field<'a>(raw: &'a Value, key: &str) -> &'a str {
-    raw.get(key).and_then(Value::as_str).map_or("", str::trim)
-}
-
-/// JavaScript truthiness, for `Boolean(value)`.
-fn js_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => true,
-    }
-}
-
-/// Normalises one raw source object (for example the source of a
-/// `source_upsert`), like the frontend's `normalizeSource`.
-///
-/// Returns `None` without an endpoint. Fields of the wrong type take their
-/// defaults: protocol `seedlink`, name = endpoint, id = `fallback_id`, poll
-/// 10 s (rounded, clamped to 3–300 s), enabled and auto-connect on. The
-/// transports are forced to a usable pair: a SeedLink source without a paired
-/// FDSN streams SeedLink only, and never has both off; an FDSN source uses FDSN
-/// only; Winston and Earthworm never stream SeedLink. `streams`, which the
-/// frontend does not have, is kept when it parses.
-pub fn normalize_source(raw: &Value, fallback_id: &str) -> Option<DataSourceConfig> {
-    let protocol = raw
-        .get("protocol")
-        .and_then(Value::as_str)
-        .and_then(SourceProtocol::from_name)
-        .unwrap_or_default();
-    let endpoint = str_field(raw, "endpoint");
-    if endpoint.is_empty() {
-        return None;
-    }
-    let name = match str_field(raw, "name") {
-        "" => endpoint,
-        name => name,
-    };
-    let id = match str_field(raw, "id") {
-        "" => fallback_id,
-        id => id,
-    };
-    let fdsn = str_field(raw, "fdsn");
-    let filter = str_field(raw, "filter");
-    // `Math.round`: halves round up.
-    let poll = raw
-        .get("poll_secs")
-        .and_then(Value::as_f64)
-        .map_or(DEFAULT_POLL_SECS as f64, |x| (x + 0.5).floor());
-    let flag = |key: &str| raw.get(key).and_then(Value::as_bool);
-    let mut use_seedlink = flag("use_seedlink").unwrap_or(protocol == SourceProtocol::Seedlink);
-    let mut use_fdsn =
-        flag("use_fdsn").unwrap_or(protocol == SourceProtocol::Fdsn || !fdsn.is_empty());
-    match protocol {
-        SourceProtocol::Seedlink => {
-            if fdsn.is_empty() {
-                use_seedlink = true;
-                use_fdsn = false;
-            } else if !use_seedlink && !use_fdsn {
-                // An enabled SeedLink+FDSN source never has both transports
-                // off; disabling the whole source is `enabled: false`.
-                use_seedlink = true;
-            }
-        }
-        SourceProtocol::Fdsn => {
-            use_seedlink = false;
-            use_fdsn = true;
-        }
-        SourceProtocol::Winston | SourceProtocol::Earthworm => {
-            use_seedlink = false;
-            if fdsn.is_empty() {
-                use_fdsn = false;
-            }
-        }
-    }
-    let streams = raw
-        .get("streams")
-        .and_then(|v| serde_json::from_value::<Vec<Nslc>>(v.clone()).ok())
-        .unwrap_or_default();
-    Some(DataSourceConfig {
-        id: id.to_string(),
-        name: name.to_string(),
-        protocol,
-        enabled: flag("enabled").unwrap_or(true),
-        auto_connect: flag("auto_connect").unwrap_or(true),
-        endpoint: endpoint.to_string(),
-        fdsn: fdsn.to_string(),
-        discover_taiwan: js_truthy(raw.get("discover_taiwan")),
-        filter: filter.to_string(),
-        poll_secs: poll.clamp(MIN_POLL_SECS, MAX_POLL_SECS) as u64,
-        use_seedlink,
-        use_fdsn,
-        streams,
-    })
-}
-
-/// Normalises a whole raw source list.
-///
-/// - Anything but an array gives [`builtin_sources`].
-/// - Item `i` (counting from 0, skipped items included) is normalised with the
-///   fallback id `src-{i+1}`; items without an endpoint are dropped.
-/// - A repeated id becomes `{id}-{i+1}` (once, without a second check).
-/// - An empty result gives [`builtin_sources`]; otherwise
-///   [`ensure_builtin_sources`] adds or adopts the built-ins.
-pub fn normalize_sources(raw: &Value) -> Vec<DataSourceConfig> {
-    let Some(items) = raw.as_array() else {
-        return builtin_sources();
-    };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        // Non-objects have no `endpoint`, so they normalise to `None`.
-        let Some(mut norm) = normalize_source(item, &format!("src-{}", i + 1)) else {
-            continue;
-        };
-        if seen.contains(&norm.id) {
-            norm.id = format!("{}-{}", norm.id, i + 1);
-        }
-        seen.insert(norm.id.clone());
-        out.push(norm);
-    }
-    if out.is_empty() {
-        builtin_sources()
-    } else {
-        ensure_builtin_sources(out)
-    }
-}
-
 /// Guarantees every built-in source is in the list, like the frontend's
 /// `ensureBuiltinSources`. A missing built-in adopts the first non-built-in
 /// entry with the same protocol and endpoint (case-insensitive), so upgrades
@@ -490,75 +379,6 @@ pub fn ensure_builtin_sources(mut list: Vec<DataSourceConfig>) -> Vec<DataSource
         }
     }
     list
-}
-
-/// One transport of a dual-transport source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Transport {
-    Seedlink,
-    Fdsn,
-}
-
-/// Toggles SeedLink or FDSN on a dual-transport source without ever leaving
-/// both off: turning off the last active transport turns the other one on.
-/// Other sources are returned unchanged. Like `toggleSourceTransport`.
-pub fn toggle_transport(source: &DataSourceConfig, target: Transport) -> DataSourceConfig {
-    let mut out = source.clone();
-    if !source.has_dual_transports() {
-        return out;
-    }
-    match target {
-        Transport::Seedlink => {
-            if source.use_seedlink {
-                out.use_seedlink = false;
-                out.use_fdsn = true;
-            } else {
-                out.use_seedlink = true;
-            }
-        }
-        Transport::Fdsn => {
-            if source.use_fdsn {
-                out.use_fdsn = false;
-                out.use_seedlink = true;
-            } else {
-                out.use_fdsn = true;
-            }
-        }
-    }
-    out
-}
-
-/// Moves `from_id` to the position of `to_id` within the enabled subset,
-/// keeping disabled sources where they are. Unknown or disabled ids leave the
-/// list unchanged. Like `reorderEnabledSources`.
-pub fn reorder_enabled_sources(
-    sources: &[DataSourceConfig],
-    from_id: &str,
-    to_id: &str,
-) -> Vec<DataSourceConfig> {
-    if from_id == to_id {
-        return sources.to_vec();
-    }
-    let mut enabled: Vec<&DataSourceConfig> = sources.iter().filter(|s| s.enabled).collect();
-    let from = enabled.iter().position(|s| s.id == from_id);
-    let to = enabled.iter().position(|s| s.id == to_id);
-    let (Some(from), Some(to)) = (from, to) else {
-        return sources.to_vec();
-    };
-    let moved = enabled.remove(from);
-    enabled.insert(to, moved);
-    let mut next = enabled.into_iter();
-    sources
-        .iter()
-        .map(|s| {
-            if s.enabled {
-                next.next().unwrap_or(s).clone()
-            } else {
-                s.clone()
-            }
-        })
-        .collect()
 }
 
 /// The fields of an enabled source that its connection depends on, in the
@@ -767,17 +587,18 @@ pub(crate) fn same_fdsn_config(a: &DataSourceConfig, b: &DataSourceConfig) -> bo
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
     /// A realistic configured source list; see the fixture README.
     const FIXTURE: &str = include_str!("../tests/fixtures/sources/source-list.json");
 
-    /// [`normalize_sources`] over JSON text; text that does not parse is
-    /// not an array.
+    /// A stored list read back: normalised, with the built-ins.
     fn from_text(text: &str) -> Vec<DataSourceConfig> {
-        normalize_sources(&serde_json::from_str(text).unwrap_or(Value::Null))
+        let mut list: Vec<DataSourceConfig> = serde_json::from_str(text).expect("source list");
+        list.iter_mut().for_each(DataSourceConfig::normalize);
+        ensure_builtin_sources(list)
     }
 
     /// What the frontend's `writeSources` stores.
@@ -785,9 +606,13 @@ mod tests {
         serde_json::to_string(list).expect("source list serialises")
     }
 
-    fn norm(raw: Value) -> DataSourceConfig {
-        let fallback = raw["id"].as_str().unwrap_or("src-custom").to_string();
-        normalize_source(&raw, &fallback).expect("source has an endpoint")
+    fn norm(mut raw: Value) -> DataSourceConfig {
+        if raw["name"].is_null() {
+            raw["name"] = json!("Custom");
+        }
+        let mut source: DataSourceConfig = serde_json::from_value(raw).expect("source");
+        source.normalize();
+        source
     }
 
     fn ids(list: &[DataSourceConfig]) -> Vec<&str> {
@@ -813,14 +638,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_builtins_when_the_list_is_empty_or_invalid() {
-        assert_eq!(normalize_sources(&Value::Null), builtin_sources());
-        assert_eq!(from_text("{}"), builtin_sources());
+    fn an_empty_list_gets_the_built_ins() {
         assert_eq!(from_text("[]"), builtin_sources());
-        assert_eq!(
-            from_text(r#"[{"name":"no endpoint"}, 3, null]"#),
-            builtin_sources()
-        );
         assert!(is_builtin_source(EARTHSCOPE_SOURCE_ID));
         assert!(is_builtin_source(EXPTECH_SOURCE_ID));
         assert!(!is_builtin_source("src-custom"));
@@ -845,12 +664,9 @@ mod tests {
             assert_eq!(s.protocol, SourceProtocol::Seedlink);
             assert!(s.enabled && s.auto_connect && s.use_seedlink && s.use_fdsn);
             assert_eq!(s.poll_secs, 10);
-            // Already normalised.
-            assert_eq!(
-                normalize_source(&serde_json::to_value(s).expect("json"), "x").as_ref(),
-                Some(s)
-            );
         }
+        // Already normalised.
+        assert_eq!(from_text(&write(&builtin_sources())), builtin_sources());
     }
 
     // sources.test.ts: "adopts existing ExpTech Studio without duplicating and
@@ -958,61 +774,30 @@ mod tests {
     }
 
     #[test]
-    fn normalises_defaults_trims_and_rejects_missing_endpoints() {
-        assert_eq!(normalize_source(&json!({"name": "x"}), "f"), None);
-        assert_eq!(normalize_source(&json!({"endpoint": "   "}), "f"), None);
-        assert_eq!(normalize_source(&json!({"endpoint": 5}), "f"), None);
-        assert_eq!(normalize_source(&json!("host:1"), "f"), None);
-
-        let s = normalize_source(
-            &json!({
-                "id": "  ",
-                "name": "",
-                "protocol": "SeedLink",
-                "endpoint": "  host:18000 ",
-                "fdsn": "  https://f.example  ",
-                "filter": " TW.*.*.BHZ ",
-                "poll_secs": "fast",
-                "enabled": "yes",
-                "auto_connect": 0,
-                "discover_taiwan": "true",
-            }),
-            "src-7",
-        )
-        .expect("endpoint");
+    fn normalising_trims_text_clamps_the_poll_and_keeps_the_streams() {
+        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
+        let s = norm(json!({
+            "id": "src-7",
+            "name": " Mine ",
+            "endpoint": "  host:18000 ",
+            "fdsn": "  https://f.example  ",
+            "filter": " TW.*.*.BHZ ",
+            "streams": [nslc],
+        }));
         assert_eq!(s.id, "src-7");
-        assert_eq!(s.name, "host:18000");
-        assert_eq!(s.protocol, SourceProtocol::Seedlink, "unknown protocol");
+        assert_eq!(s.name, "Mine");
+        assert_eq!(s.protocol, SourceProtocol::Seedlink);
         assert_eq!(s.endpoint, "host:18000");
         assert_eq!(s.fdsn, "https://f.example");
         assert_eq!(s.filter, "TW.*.*.BHZ");
         assert_eq!(s.poll_secs, 10);
-        assert!(s.enabled && s.auto_connect, "non-booleans take the default");
-        assert!(s.discover_taiwan, "JavaScript truthiness");
-        assert!(s.use_seedlink && s.use_fdsn);
-        assert!(s.streams.is_empty());
+        assert!(s.enabled && s.auto_connect && s.use_seedlink && s.use_fdsn);
+        assert_eq!(s.streams, vec![nslc]);
+        assert_eq!(norm(json!({"endpoint": "h:1", "fdsn": "  "})).fdsn, "");
 
-        let poll = |p: Value| norm(json!({"endpoint": "h:1", "poll_secs": p})).poll_secs;
-        assert_eq!(poll(json!(2.5)), 3);
-        assert_eq!(poll(json!(10.4)), 10);
-        assert_eq!(poll(json!(10.5)), 11);
-        assert_eq!(poll(json!(-40)), 3);
-        assert_eq!(poll(json!(300.4)), 300);
-        assert_eq!(poll(json!(1e9)), 300);
-
-        let truthy =
-            |v: Value| norm(json!({"endpoint": "h:1", "discover_taiwan": v})).discover_taiwan;
-        assert!(!truthy(json!(0)));
-        assert!(!truthy(json!("")));
-        assert!(!truthy(Value::Null));
-        assert!(truthy(json!(1)));
-        assert!(truthy(json!([])));
-
-        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
-        let kept = norm(json!({"endpoint": "h:1", "streams": [nslc]}));
-        assert_eq!(kept.streams, vec![nslc]);
-        let bad = norm(json!({"endpoint": "h:1", "streams": "TW.NACB..BHZ"}));
-        assert!(bad.streams.is_empty());
+        let poll = |p: u64| norm(json!({"endpoint": "h:1", "poll_secs": p})).poll_secs;
+        assert_eq!([0, 2, 3, 10, 300, 301].map(poll), [3, 3, 3, 10, 300, 300]);
+        assert_eq!(poll(u64::MAX), 300);
     }
 
     #[test]
@@ -1059,36 +844,6 @@ mod tests {
             ),
             (false, false)
         );
-    }
-
-    #[test]
-    fn deduplicates_ids_with_the_raw_item_index() {
-        let back = normalize_sources(&json!([
-            {"id": "a", "endpoint": "h:1"},
-            {"endpoint": ""},
-            {"id": "a", "endpoint": "h:2"},
-            "junk",
-            {"endpoint": "h:3"},
-            {"id": "a", "endpoint": "h:4"},
-        ]));
-        assert_eq!(
-            ids(&back),
-            [
-                "a",
-                "a-3",
-                "src-5",
-                "a-6",
-                "earthscope-tw",
-                "exptech-studio"
-            ]
-        );
-        // The suffix is applied once, without a second check, as in the frontend.
-        let back = normalize_sources(&json!([
-            {"id": "b-2", "endpoint": "h:1"},
-            {"id": "b", "endpoint": "h:2"},
-            {"id": "b", "endpoint": "h:3"},
-        ]));
-        assert_eq!(&ids(&back)[..3], ["b-2", "b", "b-3"]);
     }
 
     // sources.test.ts: "extracts historical query sources from FDSN,
@@ -1288,47 +1043,10 @@ mod tests {
         assert!(picker.contains(&"earthscope-tw-fdsn".to_string()));
     }
 
-    // sources.test.ts: "toggles SeedLink/FDSN independently without ever
-    // turning both off".
-    #[test]
-    fn toggles_seedlink_and_fdsn_without_turning_both_off() {
-        let both = exptech_source();
-        assert!(both.use_seedlink && both.use_fdsn);
-
-        let fdsn_only = toggle_transport(&both, Transport::Seedlink);
-        assert!(!fdsn_only.use_seedlink && fdsn_only.use_fdsn);
-
-        // Turning off FDSN when SeedLink is already off flips to SeedLink only.
-        let sl_only = toggle_transport(&fdsn_only, Transport::Fdsn);
-        assert!(sl_only.use_seedlink && !sl_only.use_fdsn);
-
-        // Turning off SeedLink when FDSN is off flips back to FDSN only.
-        let back_fdsn = toggle_transport(&sl_only, Transport::Seedlink);
-        assert!(!back_fdsn.use_seedlink && back_fdsn.use_fdsn);
-
-        // Turning on SeedLink while FDSN is on re-enables both.
-        let both_again = toggle_transport(&back_fdsn, Transport::Seedlink);
-        assert!(both_again.use_seedlink && both_again.use_fdsn);
-
-        // Turning FDSN back on from SeedLink only.
-        let fdsn_on = toggle_transport(&sl_only, Transport::Fdsn);
-        assert!(fdsn_on.use_seedlink && fdsn_on.use_fdsn);
-
-        // Sources without dual transports are returned unchanged.
-        let single = DataSourceConfig {
-            fdsn: "  ".into(),
-            ..exptech_source()
-        };
-        assert!(!single.has_dual_transports());
-        assert_eq!(toggle_transport(&single, Transport::Seedlink), single);
-        let ws = winston("ws", "");
-        assert_eq!(toggle_transport(&ws, Transport::Fdsn), ws);
-    }
-
     // sources.test.ts: "reorders enabled sources for FDSN priority and ignores
     // disabled/auto_connect in active signature".
     #[test]
-    fn reorders_enabled_sources_and_signature_ignores_disabled_and_auto_connect() {
+    fn the_signature_follows_the_order_and_ignores_disabled_and_auto_connect() {
         let base = vec![
             earthscope_source(),
             exptech_source(),
@@ -1340,11 +1058,8 @@ mod tests {
                 "endpoint": "127.0.0.1:18000",
             })),
         ];
-        let reordered = reorder_enabled_sources(&base, "exptech-studio", "earthscope-tw");
-        assert_eq!(
-            ids(&reordered),
-            ["exptech-studio", "earthscope-tw", "disabled-one"]
-        );
+        let mut reordered = base.clone();
+        reordered.swap(0, 1);
         assert_ne!(active_signature(&reordered), active_signature(&base));
 
         // Editing a disabled source or toggling auto_connect does not alter it.
@@ -1369,32 +1084,6 @@ mod tests {
     }
 
     #[test]
-    fn reorder_keeps_disabled_positions_and_ignores_unknown_ids() {
-        let off = |id: &str| DataSourceConfig {
-            id: id.into(),
-            enabled: false,
-            ..winston(id, "")
-        };
-        let on = |id: &str| winston(id, "");
-        let list = vec![on("a"), off("x"), on("b"), on("c"), off("y")];
-        assert_eq!(
-            ids(&reorder_enabled_sources(&list, "c", "a")),
-            ["c", "x", "a", "b", "y"]
-        );
-        assert_eq!(
-            ids(&reorder_enabled_sources(&list, "a", "c")),
-            ["b", "x", "c", "a", "y"]
-        );
-        for (from, to) in [("a", "a"), ("a", "x"), ("nope", "b"), ("y", "a")] {
-            assert_eq!(
-                reorder_enabled_sources(&list, from, to),
-                list,
-                "{from}->{to}"
-            );
-        }
-    }
-
-    #[test]
     fn active_signature_is_the_frontend_string() {
         let expected = concat!(
             r#"[{"id":"earthscope-tw","protocol":"seedlink","endpoint":"rtserve.earthscope.org:18000","#,
@@ -1412,10 +1101,8 @@ mod tests {
         renamed[0].name = "Other".into();
         renamed[0].streams = vec![Nslc::new("TW", "NACB", "", "BHZ")];
         assert_eq!(active_signature(&renamed), expected);
-        let toggled = vec![
-            toggle_transport(&earthscope_source(), Transport::Seedlink),
-            exptech_source(),
-        ];
+        let mut toggled = builtin_sources();
+        toggled[0].use_seedlink = false;
         assert_ne!(active_signature(&toggled), expected);
     }
 
@@ -1461,7 +1148,8 @@ mod tests {
             ]
         );
         // Reordering the enabled sources reorders the priority.
-        let reordered = reorder_enabled_sources(&list, "geofon", "earthscope-tw");
+        let mut reordered = list.clone();
+        reordered.swap(0, 3);
         assert_eq!(
             fdsn_endpoints_in_priority(&reordered)[..2],
             ["https://geofon.example", "https://service.earthscope.org"]
@@ -1498,7 +1186,10 @@ mod tests {
         assert!(same_stream_config(&a, &fdsn_off));
         assert!(!same_fdsn_config(&a, &fdsn_off));
         // An FDSN-only SeedLink source ignores its SeedLink host.
-        let fdsn_only = toggle_transport(&a, Transport::Seedlink);
+        let fdsn_only = DataSourceConfig {
+            use_seedlink: false,
+            ..a.clone()
+        };
         assert!(fdsn_only.is_fdsn_only());
         let moved = DataSourceConfig {
             endpoint: "elsewhere:18000".into(),
@@ -1595,7 +1286,6 @@ mod tests {
 
         // The stored value is already normalised, with both built-ins.
         assert_eq!(from_text(FIXTURE), parsed);
-        assert_eq!(normalize_sources(&Value::Array(stored.clone())), parsed);
     }
 
     #[test]

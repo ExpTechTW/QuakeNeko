@@ -367,24 +367,31 @@ impl ResponseFills {
     /// was put back.
     pub(crate) fn strip(&self, stations: &mut [Station]) -> bool {
         let mut changed = false;
+        let mut by_station: HashMap<&StationId, Vec<&ResponseFill>> = HashMap::new();
         for fill in &self.0 {
-            let Some(st) = stations.iter_mut().find(|s| s.id == fill.id) else {
-                continue;
-            };
-            for ch in st.channels.iter_mut().filter(|c| {
-                c.loc == fill.loc && c.cha == fill.cha && c.start == fill.start && c.end == fill.end
-            }) {
-                if let Some(sens) = &fill.sensitivity
-                    && ch.sensitivity == Some(sens.filled)
-                {
-                    ch.sensitivity = sens.sensitivity;
-                    ch.sensitivity_freq = sens.sensitivity_freq;
-                    ch.units = sens.units.clone();
-                    changed = true;
-                }
-                if fill.paz.is_some() && ch.paz == fill.paz {
-                    ch.paz = None;
-                    changed = true;
+            by_station.entry(&fill.id).or_default().push(fill);
+        }
+        for st in stations {
+            // Taken out: only the first station of a repeated code is put back.
+            for fill in by_station.remove(&st.id).into_iter().flatten() {
+                for ch in st.channels.iter_mut().filter(|c| {
+                    c.loc == fill.loc
+                        && c.cha == fill.cha
+                        && c.start == fill.start
+                        && c.end == fill.end
+                }) {
+                    if let Some(sens) = &fill.sensitivity
+                        && ch.sensitivity == Some(sens.filled)
+                    {
+                        ch.sensitivity = sens.sensitivity;
+                        ch.sensitivity_freq = sens.sensitivity_freq;
+                        ch.units = sens.units.clone();
+                        changed = true;
+                    }
+                    if fill.paz.is_some() && ch.paz == fill.paz {
+                        ch.paz = None;
+                        changed = true;
+                    }
                 }
             }
         }
