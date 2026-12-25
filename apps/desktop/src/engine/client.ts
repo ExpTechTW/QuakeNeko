@@ -2525,15 +2525,17 @@ export interface ScaleReading {
 /** Every scale's reading at one station (`qn_engine::StationScales`). */
 export interface StationScales {
   cwa: ScaleReading
-  /** CWA pre-2020 (in force until 2019-12-31): classes `0`…`7` from PGA. */
+  /** CWA pre-2020 (in force until 2019-12-31): classes `0`…`7` from `pga_axis_gal`. */
   cwa_old: ScaleReading
   jma: ScaleReading
   lpgm: ScaleReading
   mmi: ScaleReading
   /** Null when the sample rate is too low for the GB/T 17742 band-pass. */
   csis: ScaleReading | null
-  /** CWA 2020 PGA, gal. */
+  /** CWA 2020 PGA (10 Hz low-passed vector), gal. */
   pga_gal: number
+  /** The largest single-axis PGA, unfiltered, gal: what CWA pre-2020 reads. */
+  pga_axis_gal: number
   /** CWA 2020 PGV, cm/s. */
   pgv_cm_s: number
 }

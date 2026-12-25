@@ -279,6 +279,7 @@ export function syntheticAnalysis(): GroundMotionAnalysis {
     v >= 100 ? 4 : v >= 50 ? 3 : v >= 15 ? 2 : v >= 5 ? 1 : 0
 
   const accPeaks = peaks(ns, ew, ud)
+  const pgaAxis = Math.max(accPeaks.ns, accPeaks.ew, accPeaks.ud)
   const velPeaks = peaks(vns, vew, vud)
   const dispPeaks = peaks(dns, dew, dud)
   const arias = ((Math.PI / (2 * 9.81)) * (total / 1e4)) / FS
@@ -303,9 +304,9 @@ export function syntheticAnalysis(): GroundMotionAnalysis {
       uses_pgv: pga >= 80,
     },
     cwa_old: {
-      intensity: Math.max(0, 2 * Math.log10(pga) + 0.7),
-      class_label: pga >= 80 ? "5" : "4",
-      pga_gal: pga,
+      intensity: Math.max(0, 2 * Math.log10(pgaAxis) + 0.7),
+      class_label: pgaAxis >= 80 ? "5" : "4",
+      pga_gal: pgaAxis,
     },
     jma: {
       intensity: jma,

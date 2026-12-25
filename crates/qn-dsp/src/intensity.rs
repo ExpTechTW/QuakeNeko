@@ -4,7 +4,7 @@
 //! - Taiwan CWA 2020 seismic intensity (causal 10 Hz LPF / 0.075 Hz HPF,
 //!   official PGA/PGV lookup table, continuous reference intensity, per-tier durations)
 //! - Taiwan CWA pre-2020 seismic intensity (in force until 2019-12-31): classes
-//!   `0`..`7` from the CWA 2020 path's PGA alone
+//!   `0`..`7` from PGA alone, the largest of the three axes' own unfiltered peaks
 //! - Japan JMA seismic intensity (FFT `FL·FH·FF` filter, 0.3 s cumulative
 //!   threshold, realtime intensity curve, official JMA displacement recurrence)
 //! - Japan JMA Long-Period Ground Motion (LPGM, classes 0–4 across 1.6–7.8 s)
@@ -38,7 +38,7 @@ pub const CWA_PGA_BOUNDS: [f64; 9] = [0.8, 2.5, 8.0, 25.0, 80.0, 140.0, 250.0, 4
 /// CWA 2020 PGV lower bounds (cm/s) for classes `1`..`7`.
 pub const CWA_PGV_BOUNDS: [f64; 9] = [0.2, 0.7, 1.9, 5.7, 15.0, 30.0, 50.0, 80.0, 140.0];
 /// CWA pre-2020 PGA lower bounds (gal) for classes `1`..`7`: the scale in
-/// force until 2019-12-31, read from PGA alone.
+/// force until 2019-12-31, read from PGA alone ([`cwa_old_pga`]).
 pub const CWA_OLD_PGA_BOUNDS: [f64; 7] = [0.8, 2.5, 8.0, 25.0, 80.0, 250.0, 400.0];
 /// JMA continuous intensity lower bounds for classes `0`..`7`.
 pub const JMA_LOWER_BOUNDS: [f64; 10] = [0.0, 0.5, 1.5, 2.5, 3.5, 4.5, 5.0, 5.5, 6.0, 6.5];
@@ -89,7 +89,7 @@ pub struct CwaAnalysis {
 }
 
 /// Taiwan CWA pre-2020 analysis result: the scale in force until 2019-12-31,
-/// read from the CWA 2020 path's vector PGA.
+/// read from the largest single-axis PGA, unfiltered ([`cwa_old_pga`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CwaOldAnalysis {
     /// Reference value only ([`cwa_old_intensity`]); the class comes from
@@ -97,6 +97,7 @@ pub struct CwaOldAnalysis {
     pub intensity: f64,
     /// `0`..`7` ([`cwa_old_class`]).
     pub class_label: String,
+    /// The largest of the three axes' own peaks, not their vector sum.
     pub pga_gal: f64,
 }
 
@@ -297,6 +298,17 @@ pub fn cwa_intensity(pga_gal: f64, pgv_cm_s: f64) -> f64 {
     (2.0 * pga_gal.log10() + 0.7).max(0.0)
 }
 
+/// The PGA (gal) the CWA pre-2020 scale reads: the largest of the three
+/// axes' own peaks, vertical included, of the unfiltered acceleration. The
+/// 10 Hz low-pass and the three-axis vector sum came with the 2020 scale.
+///
+/// CWA's reports list the axes' peaks but do not spell the rule out; it is
+/// read off the bureau's own old- and new-scale maps of one earthquake
+/// (report 109015, see `cwa_old_reads_the_bureau_s_old_scale_map`).
+pub fn cwa_old_pga(max_acc: &AxisPeaks) -> f64 {
+    max_acc.ew.max(max_acc.ns).max(max_acc.ud)
+}
+
 /// Taiwan CWA pre-2020 seismic intensity class (`0`..`7`) from PGA (gal)
 /// alone ([`CWA_OLD_PGA_BOUNDS`], lower bounds inclusive). Zero, negative or
 /// non-finite PGA is class `0`.
@@ -318,8 +330,10 @@ pub fn cwa_old_intensity(pga_gal: f64) -> f64 {
     (2.0 * pga_gal.log10() + 0.7).max(0.0)
 }
 
-/// The CWA pre-2020 reading of a vector PGA (gal).
-pub fn cwa_old_analysis(pga_gal: f64) -> CwaOldAnalysis {
+/// The CWA pre-2020 reading of the unfiltered acceleration's axis peaks
+/// (gal).
+pub fn cwa_old_analysis(max_acc: &AxisPeaks) -> CwaOldAnalysis {
+    let pga_gal = cwa_old_pga(max_acc);
     CwaOldAnalysis {
         intensity: cwa_old_intensity(pga_gal),
         class_label: cwa_old_class(pga_gal).to_string(),
@@ -984,8 +998,8 @@ pub fn analyze_intensity(
     let [raw_n, raw_e, raw_z] = demeaned_axes(ns_gal, ew_gal, ud_gal);
     let n = raw_n.len();
     let cwa = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate).analysis;
-    let cwa_old = cwa_old_analysis(cwa.pga_gal);
     let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let cwa_old = cwa_old_analysis(&nied.max_acc);
     let jma = jma_path(&raw_n, &raw_e, &raw_z, sample_rate, &nied).analysis;
     let lpgm = compute_lpgm(&raw_n, &raw_e, sample_rate);
     let csis = compute_csis(&raw_n, &raw_e, &raw_z, sample_rate);
@@ -1028,13 +1042,13 @@ pub fn analyze_ground_motion(
         disp: [disp_n, disp_e, disp_z],
         analysis: cwa,
     } = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate);
-    // Taiwan CWA pre-2020: the same vector PGA through the old table.
-    let cwa_old = cwa_old_analysis(cwa.pga_gal);
     let acc_vec = vector_mag(&acc_n, &acc_e, &acc_z);
     let vel_vec = vector_mag(&vel_n, &vel_e, &vel_z);
 
     // 2. NIED / JMA raw PGA + zero-phase HPF PGV.
     let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
+    // Taiwan CWA pre-2020: the largest raw axis peak through the old table.
+    let cwa_old = cwa_old_analysis(&nied.max_acc);
 
     // 3. JMA seismic intensity & realtime intensity curve & official displacement.
     let JmaPath {
@@ -1662,15 +1676,56 @@ mod tests {
         ];
         for (pga, class) in cases {
             assert_eq!(cwa_old_class(pga), class, "{pga} gal");
-            let reading = cwa_old_analysis(pga);
-            assert_eq!(reading.class_label, class.to_string(), "{pga} gal");
-            assert_eq!(reading.pga_gal, pga);
+            for (ew, ns, ud) in [(pga, 0.1, 0.2), (0.1, pga, 0.2), (0.1, 0.2, pga)] {
+                let reading = cwa_old_analysis(&AxisPeaks { ew, ns, ud });
+                assert_eq!(reading.class_label, class.to_string(), "{pga} gal");
+                assert_eq!(reading.pga_gal, pga);
+            }
         }
         for pga in [0.0, -3.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(cwa_old_class(pga), 0, "{pga}");
             assert_eq!(cwa_old_intensity(pga), 0.0, "{pga}");
-            assert_eq!(cwa_old_analysis(pga).class_label, "0", "{pga}");
         }
+        let still = AxisPeaks {
+            ew: 0.0,
+            ns: 0.0,
+            ud: 0.0,
+        };
+        assert_eq!(cwa_old_analysis(&still).class_label, "0");
+    }
+
+    /// The bureau drew report 109015 (2020-02-25, ML 5.0, Datong, Yilan) on
+    /// both scales: 蕭乃祺, 「我國新地震震度分級制度」, slide 13,
+    /// https://www.ncdr.nat.gov.tw/CEOCworkshop/cwb_2.pdf. The axis peaks and
+    /// `PGA(SUM)` (10 Hz low-passed vector) are the same report's station
+    /// file. At the stations where the readings of a PGA part, the old map
+    /// follows the largest raw axis, vertical included, and neither the
+    /// vector sum nor the larger horizontal.
+    #[test]
+    fn cwa_old_reads_the_bureau_s_old_scale_map() {
+        // (station, V, NS, EW, PGA(SUM), old map, new map)
+        let stations = [
+            ("NNS", 97.67, 423.33, 364.26, 411.98, 7, "5-"),
+            ("ETLH", 41.20, 47.03, 34.87, 41.75, 4, "4"),
+            ("ENA", 7.28, 20.88, 25.92, 14.35, 4, "3"),
+            ("NSK", 3.29, 8.68, 9.90, 6.02, 3, "2"),
+            ("ETM", 4.46, 8.49, 5.86, 5.72, 3, "2"),
+            ("TWC", 1.54, 2.57, 1.89, 2.21, 2, "1"),
+            ("TWQ1", 2.36, 2.16, 2.30, 3.26, 1, "2"),
+            ("TIPB", 1.15, 0.71, 0.64, 1.18, 1, "1"),
+            ("ELD", 0.43, 0.61, 0.65, 0.87, 0, "1"),
+        ];
+        for (code, ud, ns, ew, sum, old, new) in stations {
+            let reading = cwa_old_analysis(&AxisPeaks { ew, ns, ud });
+            assert_eq!(reading.class_label, old.to_string(), "{code}");
+            // NNS, over 80 gal, reads its PGV on the new scale.
+            let pgv = if code == "NNS" { 18.75 } else { 0.0 };
+            assert_eq!(cwa_class(sum, pgv), new, "{code}");
+        }
+        // The rules the map rules out: the vector sum and the horizontals.
+        assert_ne!(cwa_old_class(3.26), 1, "TWQ1's vector");
+        assert_ne!(cwa_old_class(0.87), 0, "ELD's vector");
+        assert_ne!(cwa_old_class(0.71), 1, "TIPB's larger horizontal");
     }
 
     /// The reference value is `2·log10(PGA) + 0.7`, at least 0; under 80 gal
@@ -1719,11 +1774,11 @@ mod tests {
         assert_eq!(res.lpgm.periods_s.len(), 32);
     }
 
-    /// The CWA pre-2020 reading of a full analysis is the CWA 2020 path's
-    /// vector PGA through the old table, and serialises as
+    /// The CWA pre-2020 reading of a full analysis is the largest raw axis
+    /// peak through the old table, and serialises as
     /// `{ intensity, class_label, pga_gal }`.
     #[test]
-    fn full_analysis_reads_cwa_old_from_the_cwa_vector_pga() {
+    fn full_analysis_reads_cwa_old_from_the_largest_axis_peak() {
         let fs = 100.0;
         let n = 100 * 30;
         for (amp, expected) in [
@@ -1736,17 +1791,28 @@ mod tests {
             let ns: Vec<f64> = (0..n)
                 .map(|i| amp * (2.0 * PI * 1.0 * i as f64 / fs).sin())
                 .collect();
-            let ew: Vec<f64> = (0..n)
-                .map(|i| 0.5 * amp * (2.0 * PI * 1.0 * i as f64 / fs).cos())
-                .collect();
+            let ew: Vec<f64> = ns.iter().map(|v| 0.9 * v).collect();
             let ud = vec![0.0; n];
             let res = analyze_ground_motion(&ns, &ew, &ud, fs, true);
-            let pga = res.cwa.pga_gal;
-            assert_eq!(res.cwa_old.pga_gal.to_bits(), pga.to_bits(), "{amp}");
+            let pga = res.cwa_old.pga_gal;
+            assert!((pga - amp).abs() <= 1e-9 * amp.max(1.0), "{amp}: {pga}");
+            // The in-phase vector is √1.81 ≈ 1.35 times the largest axis.
+            assert!(res.cwa.pga_gal >= 1.3 * pga, "{amp}");
             assert_eq!(res.cwa_old.intensity, cwa_old_intensity(pga), "{amp}");
             assert_eq!(res.cwa_old.class_label, cwa_old_class(pga).to_string());
             assert_eq!(res.cwa_old.class_label, expected, "{amp} gal: {pga}");
         }
+
+        // 20 Hz on the vertical: the old scale takes it whole, the 2020
+        // path's 10 Hz low-pass removes nearly all of it.
+        let zeros = vec![0.0; n];
+        let ud: Vec<f64> = (0..n)
+            .map(|i| 30.0 * (2.0 * PI * 20.0 * i as f64 / fs + 0.3).sin())
+            .collect();
+        let res = analyze_ground_motion(&zeros, &zeros, &ud, fs, true);
+        assert!(res.cwa_old.pga_gal > 28.0, "{}", res.cwa_old.pga_gal);
+        assert_eq!(res.cwa_old.class_label, "4");
+        assert!(res.cwa.pga_gal < 8.0, "{}", res.cwa.pga_gal);
 
         let res = analyze_ground_motion(&[3.0; 400], &[0.0; 400], &[0.0; 400], fs, false);
         let json = serde_json::to_value(&res.cwa_old).expect("serialises");

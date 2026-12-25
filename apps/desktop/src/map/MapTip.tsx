@@ -307,10 +307,15 @@ function IntensityTip({
       ) : null}
       {scales ? (
         <span className="font-mono text-muted-foreground">
-          {fill(t("map.tip_peaks"), {
-            pga: formatSignificant(scales.pga_gal),
-            pgv: formatSignificant(scales.pgv_cm_s),
-          })}
+          {scale === "cwa_old"
+            ? fill(t("map.tip_peaks_single_axis"), {
+                pga: formatSignificant(scales.pga_axis_gal),
+                pgv: formatSignificant(scales.pgv_cm_s),
+              })
+            : fill(t("map.tip_peaks"), {
+                pga: formatSignificant(scales.pga_gal),
+                pgv: formatSignificant(scales.pgv_cm_s),
+              })}
         </span>
       ) : null}
       <span className="font-mono text-ui-sm text-muted-foreground">

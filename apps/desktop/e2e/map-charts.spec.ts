@@ -220,6 +220,7 @@ function scales(cls: string, level: number, value: number): StationScales {
     mmi: reading(mmi, roman[mmi - 1] ?? "I", mmi),
     csis: reading(mmi, roman[mmi - 1] ?? "I", mmi),
     pga_gal: 2 ** level,
+    pga_axis_gal: 1.5 * 2 ** level,
     pgv_cm_s: 0.2 * 2 ** level,
   }
 }
@@ -301,6 +302,26 @@ for (const theme of THEMES) {
     await page
       .locator("[data-intensity-caption]")
       .screenshot({ path: `${SHOTS}/${theme}-intensity-caption.png` })
+    // The station tip prints the PGA its scale reads: the 2020 vector, or
+    // the largest single axis on the pre-2020 scale.
+    const tip = page.locator("[data-map-tip=intensity]")
+    // The map hit-tests the marks itself; they take no pointer events.
+    const hoverNacb = async () => {
+      const mark = page.locator('[data-intensity-station="TW.NACB"]')
+      const box = await mark.boundingBox()
+      if (!box) {
+        throw new Error("no mark for TW.NACB")
+      }
+      await page.mouse.move(0, 0)
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    }
+    await hoverNacb()
+    await expect(tip).toContainText("PGA 16.00 gal")
+    await expect(tip).not.toContainText("單軸")
+    await page.locator("[data-map-scale]").selectOption("cwa_old")
+    await mapIdle(page)
+    await hoverNacb()
+    await expect(tip).toContainText("單軸 PGA 24.00 gal")
     // MMI: the pale levels, which take the ring on the light basemap.
     await page.locator("[data-map-scale]").selectOption("mmi")
     await expect(page.locator("[data-intensity-legend]")).toHaveAttribute(

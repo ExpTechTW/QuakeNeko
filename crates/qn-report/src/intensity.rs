@@ -265,7 +265,9 @@ impl IntensityScale {
             Self::Cwa => {
                 "CWA 2020 新制：三軸合成 PGA 未達 80 gal 時依 PGA 分 0–4 級，達 80 gal 起依 PGV 分級"
             }
-            Self::CwaOld => "CWA 舊制（2020 年以前）：僅依三軸合成 PGA 分 0–7 級",
+            Self::CwaOld => {
+                "CWA 舊制（2020 年以前）：僅依三軸中最大的單軸 PGA（未濾波、不合成）分 0–7 級"
+            }
             Self::Jma => "JMA 計測震度：三軸加速度經 FL·FH·FF 濾波後合成，取累計 0.3 秒的值計算",
             Self::Lpgm => {
                 "JMA 長週期地震動階級：依水平向絕對速度反應譜 Sva（週期 1.6–7.8 秒）分 0–4 級"

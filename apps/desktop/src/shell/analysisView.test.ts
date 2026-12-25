@@ -12,7 +12,7 @@ import type {
   GroundMotionAnalysis,
 } from "@/engine/client.ts"
 import { localClock, localStamp } from "@/event/format.ts"
-import { LOCALES, translate } from "@/i18n/index.ts"
+import { fill, LOCALES, translate } from "@/i18n/index.ts"
 import {
   cwaOldStyle,
   INTENSITY_STEPS,
@@ -101,9 +101,9 @@ function fixtureAnalysis(
       uses_pgv: false,
     },
     cwa_old: {
-      intensity: 2.883,
+      intensity: 2.921,
       class_label: "3",
-      pga_gal: 12.3456,
+      pga_gal: 12.9,
     },
     jma: {
       intensity: 2.98,
@@ -347,8 +347,8 @@ describe("the analysis view model", () => {
       title: t("analysis.scale_cwa_old"),
       badge: "3",
       style: cwaOldStyle(3),
-      primary: "2.8",
-      sub: "PGA 12.35 gal",
+      primary: "2.9",
+      sub: fill(t("analysis.pga_single_axis"), { pga: "12.90" }),
     })
     expect(byId.jma).toMatchObject({
       style: intensityStepStyle("3"),
@@ -388,7 +388,7 @@ describe("the analysis view model", () => {
       badge: "6",
       style: intensityStepStyle("6-"),
       primary: "5.6",
-      sub: "PGA 301.2 gal",
+      sub: fill(t("analysis.pga_single_axis"), { pga: "301.2" }),
     })
     expect(s.cards[4]).toMatchObject({
       badge: "—",

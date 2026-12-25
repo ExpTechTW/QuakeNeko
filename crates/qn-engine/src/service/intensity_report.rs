@@ -194,7 +194,10 @@ fn intensity_input(
                 lat: s.lat,
                 lon: s.lon,
                 reading: reading_on(scales, context.scale)?,
-                pga_gal: scales.pga_gal,
+                pga_gal: match context.scale {
+                    IntensityScale::CwaOld => scales.pga_axis_gal,
+                    _ => scales.pga_gal,
+                },
                 pgv_cm_s: scales.pgv_cm_s,
             })
         })
@@ -576,6 +579,7 @@ mod tests {
             mmi: reading(6.8, "VII", 7),
             csis: None,
             pga_gal: 120.0,
+            pga_axis_gal: 96.0,
             pgv_cm_s: 19.1,
         };
         let station = |code: &str, status, scales: Option<StationScales>| StationIntensity {
@@ -617,6 +621,10 @@ mod tests {
         );
         assert_eq!((s.reading.class.as_str(), s.reading.level), ("VII", 7));
         assert_eq!((s.pga_gal, s.pgv_cm_s), (120.0, 19.1));
+        // The old scale's image prints the single-axis PGA it was read from.
+        let old = intensity_input(&view, &context(IntensityScale::CwaOld)).expect("an input");
+        let s = &old.stations[0];
+        assert_eq!((s.reading.class.as_str(), s.pga_gal), ("5", 96.0));
         assert_eq!((input.measured, input.total), (1, 2));
         assert_eq!(input.window_str, "2027-01-15 16:00:00 – 16:03:00 (UTC+8)");
         assert_eq!(

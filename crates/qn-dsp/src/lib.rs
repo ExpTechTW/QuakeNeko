@@ -57,7 +57,7 @@ pub use intensity::{
     IntensitySummary, JMA_LOWER_BOUNDS, JmaAnalysis, LpgmAnalysis, MmiAnalysis, NiedAnalysis,
     PlotSeries, ResponseSpectraData, ScalarSeries, TierDuration, analyze_ground_motion,
     analyze_intensity, cwa_class, cwa_intensity, cwa_old_analysis, cwa_old_class,
-    cwa_old_intensity, jma_class, lpgm_class,
+    cwa_old_intensity, cwa_old_pga, jma_class, lpgm_class,
 };
 pub use resample::resample;
 pub use response::{

@@ -51,6 +51,7 @@ mod labels {
     pub const COL_PGA: &str = "PGA (gal)";
     pub const COL_PGV: &str = "PGV (cm/s)";
     pub const PEAKS_NOTE: &str = "PGA、PGV 為 CWA 2020 濾波後三軸合成值";
+    pub const PEAKS_NOTE_CWA_OLD: &str = "PGA 為未濾波的最大單軸值，PGV 為 CWA 2020 三軸合成值";
     pub const METHOD: &str = "計算方式：";
     pub const NO_STATIONS: &str = "沒有測得震度的測站，無法產生震度分布圖";
 
@@ -117,6 +118,7 @@ mod labels {
         COL_PGA,
         COL_PGV,
         PEAKS_NOTE,
+        PEAKS_NOTE_CWA_OLD,
         METHOD,
         NO_STATIONS,
         "未達共依震度排序顯示另站未列出在圖外測得本分級有讀數資料時間窗內⁻⁺",
@@ -140,7 +142,8 @@ pub struct IntensityStationInput {
     pub lon: f64,
     /// Its reading on the image's scale.
     pub reading: ScaleReadingInput,
-    /// CWA 2020 PGA (vector, filtered), gal.
+    /// CWA 2020 PGA (vector, filtered), gal; on CWA pre-2020 the largest
+    /// single-axis PGA (unfiltered) that scale reads.
     pub pga_gal: f64,
     /// CWA 2020 PGV (vector, filtered), cm/s.
     pub pgv_cm_s: f64,
@@ -1235,7 +1238,10 @@ fn draw_table(
     );
     cx.fonts.draw(
         pixmap,
-        labels::PEAKS_NOTE,
+        match input.scale {
+            IntensityScale::CwaOld => labels::PEAKS_NOTE_CWA_OLD,
+            _ => labels::PEAKS_NOTE,
+        },
         CONTENT_R,
         y + 18.0,
         Align::Right,

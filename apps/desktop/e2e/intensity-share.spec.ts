@@ -52,6 +52,7 @@ function scales(cls: string, level: number, value: number): StationScales {
     mmi: reading(level + 1, "III", level + 1),
     csis: reading(level + 1, "III", level + 1),
     pga_gal: 2 ** level,
+    pga_axis_gal: 1.5 * 2 ** level,
     pgv_cm_s: 0.2 * 2 ** level,
   }
 }

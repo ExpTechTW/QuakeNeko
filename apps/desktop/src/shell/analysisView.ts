@@ -566,7 +566,9 @@ function intensityCards(
       badge: a.cwa_old.class_label,
       style: cwaOldStyle(Number(a.cwa_old.class_label)),
       primary: floor1(a.cwa_old.intensity),
-      sub: `PGA ${formatSignificant(a.cwa_old.pga_gal)} gal`,
+      sub: fill(t("analysis.pga_single_axis"), {
+        pga: formatSignificant(a.cwa_old.pga_gal),
+      }),
     },
     {
       id: "jma",

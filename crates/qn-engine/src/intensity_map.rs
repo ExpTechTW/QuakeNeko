@@ -91,15 +91,18 @@ pub struct ScaleReading {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StationScales {
     pub cwa: ScaleReading,
-    /// CWA pre-2020 (in force until 2019-12-31): classes `0`…`7` from PGA.
+    /// CWA pre-2020 (in force until 2019-12-31): classes `0`…`7` from the
+    /// largest single-axis PGA ([`Self::pga_axis_gal`]).
     pub cwa_old: ScaleReading,
     pub jma: ScaleReading,
     pub lpgm: ScaleReading,
     pub mmi: ScaleReading,
     /// `None` when the sample rate is too low for the GB/T 17742 band-pass.
     pub csis: Option<ScaleReading>,
-    /// CWA 2020 PGA, gal.
+    /// CWA 2020 PGA (10 Hz low-passed vector), gal.
     pub pga_gal: f64,
+    /// The largest single-axis PGA, unfiltered, gal: what CWA pre-2020 reads.
+    pub pga_axis_gal: f64,
     /// CWA 2020 PGV, cm/s.
     pub pgv_cm_s: f64,
 }
@@ -470,6 +473,7 @@ fn scales_of(summary: &IntensitySummary) -> StationScales {
             level: summary.csis.level,
         }),
         pga_gal: summary.cwa.pga_gal,
+        pga_axis_gal: summary.cwa_old.pga_gal,
         pgv_cm_s: summary.cwa.pgv_cm_s,
     }
 }
@@ -968,8 +972,9 @@ mod tests {
         assert_eq!(scales.cwa_old.level, 4);
         assert_eq!(
             scales.cwa_old.value.to_bits(),
-            qn_dsp::cwa_old_intensity(scales.pga_gal).to_bits()
+            qn_dsp::cwa_old_intensity(scales.pga_axis_gal).to_bits()
         );
+        assert!((scales.pga_axis_gal - 40.0).abs() < 2.0);
         assert_eq!(scales.jma.class, "4");
         assert!((scales.pga_gal - 40.0).abs() < 2.0, "{}", scales.pga_gal);
         assert!(scales.jma.value > 3.5 && scales.jma.value < 4.5);

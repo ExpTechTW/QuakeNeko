@@ -57,6 +57,7 @@ const QUIET: StationScales = {
   mmi: reading(0.4, "I", 1),
   csis: reading(0.2, "I", 1),
   pga_gal: 0,
+  pga_axis_gal: 0,
   pgv_cm_s: 0,
 }
 
