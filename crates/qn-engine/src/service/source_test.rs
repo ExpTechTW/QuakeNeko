@@ -463,8 +463,8 @@ mod tests {
         );
     }
 
-    /// SeedLink off: only the paired FDSN is probed, with the TW broadband
-    /// query since there are no streams to ask for.
+    /// SeedLink off: only the paired FDSN is probed — with the filter's own
+    /// stations, or the TW broadband default when the source has no filter.
     #[test]
     fn fdsn_only_seedlink_source_probes_the_paired_fdsn() {
         let (url, log) = mock_http(200, STATION_TEXT);
@@ -483,6 +483,29 @@ mod tests {
         );
         assert_eq!(*log.lock().unwrap(), [target(&url, &tw_bh())]);
 
+        let (url, log) = mock_http(200, STATION_TEXT);
+        src.fdsn = url.clone();
+        src.filter = "ES.686D0.00.SN?".into();
+        let got = test_source_connection(&src, TIMEOUT);
+        assert_eq!(
+            got,
+            result(
+                true,
+                SourceProtocol::Seedlink,
+                &url,
+                (0, 2),
+                "FDSN OK (2 stations)"
+            )
+        );
+        let asked = StationQuery {
+            network: Some("ES".into()),
+            station: Some("686D0".into()),
+            location: Some("00".into()),
+            channel: Some("SN?".into()),
+            ..Default::default()
+        };
+        assert_eq!(*log.lock().unwrap(), [target(&url, &asked)]);
+
         let (url, _) = mock_http(500, "down");
         src.fdsn = url.clone();
         let got = test_source_connection(&src, TIMEOUT);
@@ -496,6 +519,27 @@ mod tests {
                 &format!("FDSN ({url}): HTTP 500: down")
             )
         );
+    }
+
+    /// One station can answer several filter patterns; it is counted once.
+    #[test]
+    fn fdsn_only_seedlink_source_counts_each_station_once_across_filter_queries() {
+        let (url, log) = mock_http(200, STATION_TEXT);
+        let mut src = source(SourceProtocol::Seedlink, "seedlink.invalid:18000", &url);
+        src.use_seedlink = false;
+        src.filter = "TW.*.*.BH?, XX.TAO1.00.EHZ".into();
+        let got = test_source_connection(&src, TIMEOUT);
+        assert_eq!(
+            got,
+            result(
+                true,
+                SourceProtocol::Seedlink,
+                &url,
+                (0, 2),
+                "FDSN OK (2 stations)"
+            )
+        );
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     /// SeedLink off: a pattern for every network lists a whole archive, which
