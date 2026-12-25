@@ -406,6 +406,37 @@ test("the result shows for a moment, the bar collapses, and the message stays in
   ).toHaveText("Cancelled. Picks and the origin are unchanged.")
 })
 
+test("the result names the velocity models in the page's language, as the event panel does", async ({
+  page,
+}) => {
+  await openWave(page, {
+    locale: "zh-TW",
+    query: "&fixed&span=120",
+    manual: { t0: 0, t1: 120 },
+  })
+  await pushEvent(page, running("locating", 0, 0))
+  await pushEvent(
+    page,
+    eventView({
+      message: {
+        key: "event.global_model",
+        args: {
+          model: "AK135",
+          misfit: "0.81",
+          regional: "Taiwan H14 1-D + station terms",
+          regional_misfit: "1.31",
+        },
+      },
+    })
+  )
+  const text =
+    "改以全球走時表 AK135 定位，它更符合這些挑選：誤差 0.81 s（台灣 H14 1-D + 測站校正 1.31 s）"
+  await expect(page.locator("[data-job-message]")).toHaveText(text)
+  await expect(
+    page.locator("[data-event-panel] [data-event-message='event.global_model']")
+  ).toHaveText(text)
+})
+
 test("a job that ends at once still shows its stage before the result", async ({
   page,
 }) => {

@@ -3,8 +3,10 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { ProgressLabel, ProgressTrack } from "@/components/ProgressBar.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import type { EventView, MessageView } from "@/engine/client.ts"
-import { fill, translate, type Locale } from "@/i18n/index.ts"
+import { messageText } from "@/event/panel.ts"
+import { translate, type Locale } from "@/i18n/index.ts"
 import { useRootPx } from "@/lib/density.ts"
+import { useVelocityModels } from "@/state/config.ts"
 import { useSessionSelector } from "@/state/provider.tsx"
 import {
   jobText,
@@ -40,6 +42,7 @@ export function JobBar({
   onCancel: () => void
 }) {
   const t = (key: string) => translate(locale, key)
+  const models = useVelocityModels()
   const live = useSessionSelector((state) => state.jobProgress)
   const startedAt = useRef<number | null>(null)
   const lastProgress = useRef(live)
@@ -198,7 +201,7 @@ export function JobBar({
         data-job-message
         className="min-w-0 flex-1 truncate"
       >
-        {fill(t(hold.key), hold.args)}
+        {messageText(hold, t, models)}
       </span>
     )
   }
