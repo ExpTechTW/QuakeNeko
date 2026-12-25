@@ -365,7 +365,9 @@ fn replace(ws: &mut Workspace, picks: Vec<Pick>, window: &AutoWindow) -> Replace
         .filter(|id| ws.event_picks(id).next().is_none())
         .cloned()
         .collect();
-    ws.events_mut().retain(|e| !emptied.contains(&e.id));
+    if !emptied.is_empty() {
+        ws.events_mut().retain(|e| !emptied.contains(&e.id));
+    }
     let current_deleted = emptied.contains(&original);
     if current_deleted {
         let placeholder = ws.add_event(WsEvent::default());

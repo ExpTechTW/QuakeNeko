@@ -40,6 +40,25 @@ pub struct WsPick {
     pub pick: Pick,
 }
 
+/// Whether two events are equal, a NaN counted as equal to itself: the
+/// locator writes one for an error it could not determine, a magnitude for
+/// one not measured. Those are found equal by their `Debug` text, read only
+/// where `==` says no.
+pub(crate) fn same_event(a: &WsEvent, b: &WsEvent) -> bool {
+    let text = |event: &WsEvent| {
+        let arrivals = Arc::default();
+        format!(
+            "{:?}",
+            WsEvent {
+                arrivals,
+                ..event.clone()
+            }
+        )
+    };
+    let same_arrivals = Arc::ptr_eq(&a.arrivals, &b.arrivals) || a.arrivals == b.arrivals;
+    same_arrivals && (a == b || text(a) == text(b))
+}
+
 /// One event of the workspace. Its picks are the workspace picks whose
 /// `event_id` is this `id`, in workspace order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -303,10 +322,16 @@ impl Workspace {
         list.into_iter().map(|(_, e)| e).collect()
     }
 
-    /// Whether the picks, events and current event are the same (the id
-    /// counters are not compared).
+    /// Whether the picks, events ([`same_event`]) and current event are the
+    /// same (the id counters are not compared).
     pub fn same_content(&self, other: &Workspace) -> bool {
-        self.current == other.current && self.picks == other.picks && self.events == other.events
+        let same_events = |a: &[WsEvent], b: &[WsEvent]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_event(a, b))
+        };
+        self.current == other.current
+            && (Arc::ptr_eq(&self.picks, &other.picks) || self.picks == other.picks)
+            && (Arc::ptr_eq(&self.events, &other.events)
+                || same_events(&self.events, &other.events))
     }
 
     /// Adds `template` as a new event with the next id; returns the id.

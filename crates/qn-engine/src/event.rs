@@ -22,7 +22,7 @@ use qn_pipeline::magnitude::{
 use serde::{Deserialize, Serialize};
 
 use crate::frame::{ArrivalMark, XyEvent};
-use crate::workspace::{Workspace, WsEvent, WsPick};
+use crate::workspace::{Workspace, WsEvent, WsPick, same_event};
 
 const UNDO_DEPTH: usize = 200;
 const RMS_UNRELIABLE_S: f64 = 3.0;
@@ -1946,7 +1946,7 @@ fn adopt_history(ws: &mut Workspace, live: &Workspace) {
             .iter()
             .map(|event| match live.event(&event.id) {
                 Some(old) => {
-                    let same = plain(event) == plain(old)
+                    let same = same_event(&plain(event), &plain(old))
                         && live_picks.get(event.id.as_str())
                             == restored_picks.get(event.id.as_str());
                     (
@@ -3019,6 +3019,93 @@ mod tests {
         }
         assert!(session.workspace().same_content(&after));
         assert!(!session.redo());
+    }
+
+    /// An error the locator could not determine is NaN, which is not equal
+    /// to itself. An edit that changes nothing is still none: no undo step,
+    /// and what can be redone stays.
+    #[test]
+    fn an_edit_that_changes_nothing_is_none_beside_an_undetermined_error() {
+        let mut event = Event {
+            id: "saved".into(),
+            origin: Some(Origin {
+                erh_km: f64::NAN,
+                ..located(0.2)
+            }),
+            ..Event::default()
+        };
+        event.picks.push(Pick::manual(nslc("A"), Phase::P, 1.0));
+        let mut session = EventSession::default();
+        assert!(session.add_opened(event, SavedState::default(), "a.json".into()));
+        let id = pick_id(&session, "A", Phase::P, Some(session.current_id()));
+        session.move_pick(&id, 2.0);
+        assert!(session.undo());
+        let (revision, dirty) = (session.revision(), session.view().dirty);
+
+        session.move_pick(&id, 1.0);
+        let weight = session.workspace().picks()[0].pick.weight;
+        session.set_weight(&id, weight);
+        assert_eq!(
+            (session.revision(), session.view().dirty),
+            (revision, dirty)
+        );
+        assert!(session.redo(), "the move can be made again");
+        assert_eq!(session.workspace().picks()[0].pick.time, 2.0);
+    }
+
+    /// Undoing the edit of one event leaves another as saved as it was,
+    /// undetermined error or not.
+    #[test]
+    fn undo_leaves_a_saved_event_with_an_undetermined_error_clean() {
+        let mut session = EventSession::default();
+        for (sta, file) in [("A", "a.json"), ("B", "b.json")] {
+            let mut event = Event {
+                id: file.into(),
+                origin: Some(Origin {
+                    erh_km: f64::NAN,
+                    ..located(0.2)
+                }),
+                ..Event::default()
+            };
+            event.picks.push(Pick::manual(nslc(sta), Phase::P, 1.0));
+            assert!(session.add_opened(event, SavedState::default(), file.into()));
+        }
+        let dirty = |session: &EventSession| -> Vec<bool> {
+            let opened = |e: &&WsEvent| e.path.is_some();
+            let events = session.workspace().events().iter().filter(opened);
+            events.map(|e| e.dirty).collect()
+        };
+        assert_eq!(dirty(&session), [false, false]);
+        let id = pick_id(&session, "B", Phase::P, Some(session.current_id()));
+        session.move_pick(&id, 2.0);
+        assert_eq!(dirty(&session), [false, true]);
+        assert!(session.undo());
+        assert_eq!(dirty(&session), [false, true], "only the one undone");
+    }
+
+    /// An automatic result with nothing new is no step either, though it
+    /// comes with its own copy of the events.
+    #[test]
+    fn an_auto_result_without_news_keeps_what_can_be_redone() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        let undetermined = Origin {
+            erh_km: f64::NAN,
+            ..located(0.2)
+        };
+        session.set_origin(undetermined, Vec::new(), false);
+        session.place(nslc("B"), Phase::P, 2.0);
+        assert!(session.undo());
+        let mut workspace = session.workspace().clone();
+        workspace.events_mut();
+        session.apply_auto(
+            AutoOutcome {
+                workspace,
+                summary: AutoSummary::default(),
+            },
+            &[],
+        );
+        assert!(session.redo());
     }
 
     /// The predicted arrivals hang off the events: an edit of an event
