@@ -396,6 +396,8 @@ struct Search<'a> {
     picks: &'a [FarPick],
     units: Vec<[f64; 3]>,
     cap: f64,
+    /// Each pick's distance from the epicentre being tried, degrees.
+    arcs: Vec<f64>,
     scratch: Vec<f64>,
 }
 
@@ -406,30 +408,44 @@ impl<'a> Search<'a> {
             picks,
             units: picks.iter().map(|p| unit(p.lat, p.lon)).collect(),
             cap,
+            arcs: Vec::with_capacity(picks.len()),
             scratch: Vec::with_capacity(picks.len()),
         }
     }
 
-    /// The L1 misfit (residuals about their median, capped; a station out
-    /// of the table's range counts as the cap) of a source.
-    fn trial(&mut self, lat: f64, lon: f64, depth_km: f64) -> Trial {
+    /// Offers `keep` a trial at (`lat`, `lon`) for each of `depths`, in
+    /// their order.
+    fn trials(&mut self, lat: f64, lon: f64, depths: &[f64], mut keep: impl FnMut(Trial)) {
         let u = unit(lat, lon);
+        self.arcs.clear();
+        self.arcs
+            .extend(self.units.iter().map(|su| arc_deg(&u, su)));
+        for &depth_km in depths {
+            let (misfit, origin_time) = self.misfit(depth_km);
+            keep(Trial {
+                misfit,
+                origin_time,
+                lat,
+                lon,
+                depth_km,
+            });
+        }
+    }
+
+    /// The L1 misfit (residuals about their median, capped; a station out
+    /// of the table's range counts as the cap) and the origin time of a
+    /// source `depth_km` deep, `arcs` away from the picks' stations.
+    fn misfit(&mut self, depth_km: f64) -> (f64, Epoch) {
         self.scratch.clear();
         let mut missing = 0usize;
-        for (p, su) in self.picks.iter().zip(&self.units) {
-            match self.table.p(arc_deg(&u, su), depth_km) {
+        for (p, &arc) in self.picks.iter().zip(&self.arcs) {
+            match self.table.p(arc, depth_km) {
                 Some(tt) => self.scratch.push(p.time - tt),
                 None => missing += 1,
             }
         }
         if self.scratch.is_empty() {
-            return Trial {
-                misfit: f64::INFINITY,
-                origin_time: f64::NAN,
-                lat,
-                lon,
-                depth_km,
-            };
+            return (f64::INFINITY, f64::NAN);
         }
         self.scratch.sort_by(f64::total_cmp);
         let t0 = self.scratch[self.scratch.len() / 2];
@@ -439,13 +455,7 @@ impl<'a> Search<'a> {
             .map(|r| (r - t0).abs().min(self.cap))
             .sum::<f64>()
             + missing as f64 * self.cap;
-        Trial {
-            misfit,
-            origin_time: t0,
-            lat,
-            lon,
-            depth_km,
-        }
+        (misfit, t0)
     }
 
     /// The best trial on a lat/lon grid of `step` degrees within `half`
@@ -457,12 +467,11 @@ impl<'a> Search<'a> {
             let la = (lat + i as f64 * step).clamp(-90.0, 90.0);
             for j in -n..=n {
                 let lo = qn_core::geo::normalize_lon(lon + j as f64 * step);
-                for &z in depths {
-                    let t = self.trial(la, lo, z);
+                self.trials(la, lo, depths, |t| {
                     if best.as_ref().is_none_or(|b| t.misfit < b.misfit) {
                         best = Some(t);
                     }
-                }
+                });
             }
         }
         best.expect("a grid of at least one node")
@@ -488,6 +497,27 @@ fn depths_near(table: &GlobalTravelTimes, z: f64, k: usize) -> Vec<f64> {
     d[i.saturating_sub(k)..(i + k + 1).min(d.len())].to_vec()
 }
 
+/// The trials to refine, best first: each the least misfit (the first of
+/// equals) more than [`SEED_SPACING_DEG`] from those before it.
+fn seeds(coarse: &[Trial]) -> Vec<&Trial> {
+    let mut seeds: Vec<&Trial> = Vec::new();
+    while seeds.len() < SEEDS {
+        let mut next: Option<&Trial> = None;
+        for t in coarse {
+            if next.is_none_or(|b| t.misfit < b.misfit)
+                && seeds
+                    .iter()
+                    .all(|s| delta_deg(s.lat, s.lon, t.lat, t.lon) > SEED_SPACING_DEG)
+            {
+                next = Some(t);
+            }
+        }
+        let Some(t) = next else { break };
+        seeds.push(t);
+    }
+    seeds
+}
+
 /// Grid-searches a source for distant P `picks`: the globe at 2° over six
 /// depths, then the best minima (at least 6° apart) at 0.5° over every
 /// depth node of the table, 0.1° and 0.02°. `None` with fewer than
@@ -509,30 +539,16 @@ pub(crate) fn locate(
         let lat = (-90.0 + i as f64 * COARSE_STEP).clamp(-88.0, 88.0);
         for j in 0..cols {
             let lon = -180.0 + j as f64 * COARSE_STEP;
-            for &z in COARSE_DEPTHS {
-                let t = search.trial(lat, lon, z);
+            search.trials(lat, lon, COARSE_DEPTHS, |t| {
                 if t.misfit.is_finite() {
                     coarse.push(t);
                 }
-            }
-        }
-    }
-    coarse.sort_by(|a, b| a.misfit.total_cmp(&b.misfit));
-    let mut seeds: Vec<&Trial> = Vec::new();
-    for t in &coarse {
-        if seeds
-            .iter()
-            .all(|s| delta_deg(s.lat, s.lon, t.lat, t.lon) > SEED_SPACING_DEG)
-        {
-            seeds.push(t);
-            if seeds.len() == SEEDS {
-                break;
-            }
+            });
         }
     }
     let all_depths = table.depths_km().to_vec();
     let mut best: Option<Trial> = None;
-    for seed in seeds {
+    for seed in seeds(&coarse) {
         let a = search.around(seed.lat, seed.lon, 3.0, 0.5, &all_depths);
         let b = search.around(a.lat, a.lon, 0.6, 0.1, &depths_near(table, a.depth_km, 2));
         let c = search.around(b.lat, b.lon, 0.12, 0.02, &depths_near(table, b.depth_km, 1));
@@ -568,14 +584,16 @@ pub(crate) fn locate(
     // Least squares on the inliers about the L1 source: their mean residual
     // is the origin time, their spread about it the RMS.
     let inliers: Vec<FarPick> = chosen.iter().map(|(i, _)| picks[*i].clone()).collect();
-    let l2 = |lat: f64, lon: f64, z: f64| -> Option<(f64, f64)> {
+    let units: Vec<[f64; 3]> = inliers.iter().map(|p| unit(p.lat, p.lon)).collect();
+    let arcs = |lat: f64, lon: f64| -> Vec<f64> {
+        let u = unit(lat, lon);
+        units.iter().map(|su| arc_deg(&u, su)).collect()
+    };
+    let l2 = |arcs: &[f64], z: f64| -> Option<(f64, f64)> {
         let r: Vec<f64> = inliers
             .iter()
-            .map(|p| {
-                table
-                    .p(delta_deg(lat, lon, p.lat, p.lon), z)
-                    .map(|tt| p.time - tt)
-            })
+            .zip(arcs)
+            .map(|(p, &arc)| table.p(arc, z).map(|tt| p.time - tt))
             .collect::<Option<_>>()?;
         let n = r.len() as f64;
         let t0 = r.iter().sum::<f64>() / n;
@@ -583,18 +601,22 @@ pub(crate) fn locate(
         Some((t0, rms))
     };
     let mut fit = (best.lat, best.lon, best.depth_km);
-    let (mut t0, mut rms) = l2(fit.0, fit.1, fit.2)?;
+    let (mut t0, mut rms) = l2(&arcs(fit.0, fit.1), fit.2)?;
     let n = 15i64;
+    let mut nodes = Vec::new();
+    for i in -n..=n {
+        let la = (best.lat + i as f64 * 0.02).clamp(-90.0, 90.0);
+        for j in -n..=n {
+            let lo = qn_core::geo::normalize_lon(best.lon + j as f64 * 0.02);
+            nodes.push((la, lo, arcs(la, lo)));
+        }
+    }
     for z in depths_near(table, best.depth_km, 2) {
-        for i in -n..=n {
-            let la = (best.lat + i as f64 * 0.02).clamp(-90.0, 90.0);
-            for j in -n..=n {
-                let lo = qn_core::geo::normalize_lon(best.lon + j as f64 * 0.02);
-                if let Some((t, r)) = l2(la, lo, z)
-                    && r < rms
-                {
-                    (fit, t0, rms) = ((la, lo, z), t, r);
-                }
+        for (la, lo, arcs) in &nodes {
+            if let Some((t, r)) = l2(arcs, z)
+                && r < rms
+            {
+                (fit, t0, rms) = ((*la, *lo, z), t, r);
             }
         }
     }
@@ -1320,6 +1342,109 @@ mod tests {
             assert!(dh < 50.0 && dt.abs() < 2.0, "{fit:?}");
             assert_eq!(fit.stations.len(), 7);
             assert!(fit.rms_s <= if noise.len() > 1 { 2.0 } else { 0.2 });
+        }
+    }
+
+    /// Random numbers in 0–1.
+    fn random(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed;
+        move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        }
+    }
+
+    /// The located source, to the bit, for stations and sources anywhere,
+    /// several picks per station, wild picks, picks at whole seconds, and
+    /// stations out of the P's reach: the fits of 2026-12-24, whose search
+    /// timed every trial on its own and sorted all of them. The last bits
+    /// of `sin` and `cos` are the platform's.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn located_sources_are_pinned_to_the_bit() {
+        let t = table();
+        let mut rnd = random(7);
+        let mut got = Vec::new();
+        for round in 0..10 {
+            let src = (170.0 * rnd() - 85.0, 360.0 * rnd() - 180.0, 600.0 * rnd());
+            let spread = [20.0, 60.0, 180.0][round % 3];
+            let mut picks = Vec::new();
+            for k in 0..5 + (12.0 * rnd()) as usize {
+                let lat = (src.0 + 30.0 + spread * (rnd() - 0.5)).clamp(-89.0, 89.0);
+                let lon = qn_core::geo::normalize_lon(src.1 + 2.0 * spread * (rnd() - 0.5));
+                let tt = t.p(delta_deg(src.0, src.1, lat, lon), src.2);
+                for _ in 0..1 + (1.4 * rnd()) as usize {
+                    let wild = rnd() < 0.2;
+                    let dt = if wild {
+                        600.0 * rnd()
+                    } else {
+                        3.0 * rnd() - 1.5
+                    };
+                    let time = T0 + tt.unwrap_or(700.0) + dt;
+                    picks.push(FarPick {
+                        station: StationId::parse(&format!("XX.R{k}")).unwrap(),
+                        lat,
+                        lon,
+                        time: if round % 4 == 3 { time.round() } else { time },
+                    });
+                }
+            }
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in format!("{:?}", locate(&t, &picks, &TeleConfig::default())).bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            got.push(h);
+        }
+        assert_eq!(
+            got,
+            [
+                0xa574_dbfa_2e20_e176,
+                0x314e_3681_e2c7_93f2,
+                0x6215_33e0_81b5_9ba5,
+                0x9aea_e275_1385_e401,
+                0xf2e4_9d11_31ee_0a71,
+                0x9b2b_bc4a_4567_390a,
+                0x73aa_9f27_2f5f_2881,
+                0x125f_18d1_f7ff_f00d,
+                0x0fe1_b5b9_2c06_7ea9,
+                0x1c96_ea99_662b_68e4,
+            ],
+            "{got:#018x?}"
+        );
+    }
+
+    /// The seeds are those of going through the trials sorted by misfit,
+    /// equal misfits in their order.
+    #[test]
+    fn seeds_equal_going_through_the_sorted_trials() {
+        let mut rnd = random(11);
+        for round in 0..200 {
+            let trials: Vec<Trial> = (0..round)
+                .map(|_| Trial {
+                    misfit: (20.0 * rnd()).floor(),
+                    origin_time: 0.0,
+                    lat: (30.0 * rnd()).floor(),
+                    lon: (20.0 * rnd()).floor(),
+                    depth_km: 10.0,
+                })
+                .collect();
+            let mut sorted: Vec<&Trial> = trials.iter().collect();
+            sorted.sort_by(|a, b| a.misfit.total_cmp(&b.misfit));
+            let mut want: Vec<&Trial> = Vec::new();
+            for t in sorted {
+                if want.len() < SEEDS
+                    && want
+                        .iter()
+                        .all(|s| delta_deg(s.lat, s.lon, t.lat, t.lon) > SEED_SPACING_DEG)
+                {
+                    want.push(t);
+                }
+            }
+            let got = seeds(&trials);
+            assert_eq!(got.len(), want.len());
+            assert!(got.iter().zip(&want).all(|(a, b)| std::ptr::eq(*a, *b)));
         }
     }
 

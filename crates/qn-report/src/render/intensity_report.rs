@@ -19,15 +19,16 @@
 
 use qn_core::DepthSource;
 use serde::{Deserialize, Serialize};
-use tiny_skia::{Color, FillRule, LineJoin, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, LineJoin, Path, PathBuilder, Pixmap, Stroke};
 
 use super::{
-    CONTENT_R, CONTENT_W, CONTENT_X, Ctx, H, HERO_H, HERO_Y, MAP_H, MAP_W, MagnitudeInput,
-    MapViewport, PANEL_X, Palette, SECTION_TITLE_PX, TABLE_HEADER_H, TABLE_ROW_H, TABLE_TITLE_H,
-    Theme, W, alpha, depth_class, depth_source_note, distance_text, draw_badge, draw_basemap,
-    draw_graticule_labels, draw_graticule_lines, draw_hline, draw_neko_logo, draw_scale_bar,
-    draw_vline, fill_rect, fill_rounded_rect, format_lat, format_lon, haversine_km, magnitude_text,
-    paint, plan_graticule, rounded_rect_path, words,
+    CONTENT_R, CONTENT_W, CONTENT_X, Column, Ctx, H, HERO_H, HERO_Y, MAP_H, MAP_W, MagnitudeInput,
+    MapViewport, Palette, SECTION_TITLE_PX, TABLE_HEADER_H, TABLE_ROW_H, TABLE_TITLE_H, Theme,
+    alpha, brand_line, depth_class, depth_source_note, distance_text, draw_badge, draw_basemap,
+    draw_brand_and_title, draw_depth, draw_graticule_labels, draw_graticule_lines, draw_grounds,
+    draw_hline, draw_scale_bar, draw_section_title, draw_table_head, fill_path, fill_rect,
+    fill_rounded_rect, haversine_km, magnitude_note, magnitude_text, place_name, plan_graticule,
+    rounded_rect_path, stroke_path, table_rows, words,
 };
 use crate::basemap::{Basemap, lonlat_to_world, world_to_lonlat};
 use crate::intensity::{
@@ -226,10 +227,7 @@ pub fn render_intensity_report(
     draw_graticule_labels(&mut pixmap, &cx, &graticule);
 
     // 2. Panel and legend band.
-    fill_rect(&mut pixmap, PANEL_X, 0.0, W - PANEL_X, H, pal.panel);
-    fill_rect(&mut pixmap, 0.0, MAP_H, MAP_W, H - MAP_H, pal.panel);
-    draw_vline(&mut pixmap, PANEL_X + 0.5, 0.0, H, pal.border, 1.0);
-    draw_hline(&mut pixmap, 0.0, MAP_W, MAP_H + 0.5, pal.border, 1.0);
+    draw_grounds(&mut pixmap, &pal);
     draw_legend_band(&mut pixmap, &cx, input.scale, &plan);
     draw_panel(&mut pixmap, &cx, input, &plan, basemap);
 
@@ -533,13 +531,7 @@ fn draw_mark(
     };
     let fill_shape = |grow: f32, dy: f32, c: Color, pixmap: &mut Pixmap| {
         if let Some(path) = pill(x, y + dy, w, h, grow) {
-            pixmap.fill_path(
-                &path,
-                &paint(c),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            fill_path(pixmap, &path, c);
         }
     };
     // Drop shadow: `0 1px 2px rgb(0 0 0 / 0.45)`.
@@ -629,24 +621,17 @@ fn draw_star(pixmap: &mut Pixmap, x: f32, y: f32, outer: f32, pal: &Palette) {
     pb.close();
     if let Some(path) = pb.finish() {
         let width = (outer / 9.0 * 1.5).max(1.5);
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &path,
-            &paint(pal.background),
+            pal.background,
             &Stroke {
                 width: width * 2.0,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
-        pixmap.fill_path(
-            &path,
-            &paint(pal.accent),
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        fill_path(pixmap, &path, pal.accent);
     }
 }
 
@@ -763,17 +748,11 @@ fn draw_panel(
 /// event's own), else the area of the station with the maximum, else
 /// coordinates.
 fn title_place(input: &IntensityReportInput, plan: &Plan, basemap: &Basemap) -> String {
-    let coords = |lat: f64, lon: f64| format!("{}  {}", format_lat(lat), format_lon(lon));
     if let Some(ev) = &input.event {
-        return basemap
-            .describe_taiwan_place(ev.lon, ev.lat)
-            .or_else(|| ev.place_override.clone().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| coords(ev.lat, ev.lon));
+        return place_name(basemap, ev.lat, ev.lon, ev.place_override.as_deref());
     }
     match plan.ranked.first().map(|&i| &input.stations[i]) {
-        Some(s) => basemap
-            .describe_taiwan_place(s.lon, s.lat)
-            .unwrap_or_else(|| coords(s.lat, s.lon)),
+        Some(s) => place_name(basemap, s.lat, s.lon, None),
         None => String::new(),
     }
 }
@@ -810,30 +789,7 @@ fn draw_header(
         x += draw_badge(pixmap, cx, x, 22.0, 28.0, label) + 8.0;
     }
 
-    // Brand, as the location report draws it.
-    let brand = Style::new(20.0, pal.fg).bold();
-    let brand_w = cx.fonts.measure(words::BRAND, &brand);
-    cx.fonts
-        .draw_mid(pixmap, words::BRAND, CONTENT_R, 36.0, Align::Right, &brand);
-    draw_neko_logo(
-        pixmap,
-        CONTENT_R - brand_w - 34.0,
-        36.0 - 14.0,
-        28.0,
-        pal.fg,
-        pal.accent,
-    );
-
-    let title = Style::new(34.0, pal.fg).bold();
-    cx.fonts.draw(
-        pixmap,
-        &cx.fonts
-            .fit_text(&title_place(input, plan, basemap), CONTENT_W, &title),
-        CONTENT_X,
-        96.0,
-        Align::Left,
-        &title,
-    );
+    draw_brand_and_title(pixmap, cx, &title_place(input, plan, basemap));
 
     let (label, value) = match &input.event {
         Some(ev) => (words::ORIGIN_TIME, ev.origin_time_str.as_str()),
@@ -996,31 +952,6 @@ fn draw_hero(
     }
 }
 
-/// The note under the headline magnitude (the location report's).
-fn magnitude_note(m: Option<&MagnitudeInput>) -> String {
-    let Some(m) = m else {
-        return words::NO_MAGNITUDE.into();
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if m.lower_bound {
-        parts.push(words::LOWER_BOUND.into());
-    }
-    if m.inaccurate {
-        parts.push(words::INACCURATE.into());
-    }
-    if let Some(err) = m.uncertainty.filter(|e| e.is_finite() && *e > 0.0) {
-        parts.push(format!("±{err:.2}"));
-    }
-    if let Some(n) = m.stations.filter(|n| *n > 0) {
-        parts.push(words::stations(n));
-    }
-    if parts.is_empty() {
-        words::PREFERRED.into()
-    } else {
-        parts.join(words::SEP)
-    }
-}
-
 /// The event's magnitude and depth in the hero's right half.
 fn draw_event(pixmap: &mut Pixmap, cx: &Ctx, ev: &IntensityEventInput) {
     let pal = cx.pal;
@@ -1068,7 +999,10 @@ fn draw_event(pixmap: &mut Pixmap, cx: &Ctx, ev: &IntensityEventInput) {
     };
     cx.fonts.draw(
         pixmap,
-        &magnitude_note(magnitude),
+        &magnitude.map_or_else(
+            || words::NO_MAGNITUDE.to_string(),
+            |m| magnitude_note(true, m.lower_bound, m.inaccurate, m.uncertainty, m.stations),
+        ),
         x,
         y + 106.0,
         Align::Left,
@@ -1076,33 +1010,14 @@ fn draw_event(pixmap: &mut Pixmap, cx: &Ctx, ev: &IntensityEventInput) {
     );
 
     let x = (CONTENT_X + 700.0).max(mag_end + 36.0);
-    cx.fonts
-        .draw(pixmap, words::DEPTH, x, y + 18.0, Align::Left, &label);
     let depth = if ev.depth_fixed {
         format!("{:.0}", ev.depth_km)
     } else {
         format!("{:.1}", ev.depth_km)
     };
-    let vw = cx.fonts.draw(
-        pixmap,
-        &depth,
-        x,
-        y + 80.0,
-        Align::Left,
-        &Style::new(52.0, pal.fg).bold(),
-    );
-    cx.fonts.draw(
-        pixmap,
-        words::KM,
-        x + vw + 8.0,
-        y + 80.0,
-        Align::Left,
-        &Style::new(22.0, pal.muted),
-    );
     let depth_note = depth_source_note(ev.depth_fixed, ev.depth_source)
         .unwrap_or_else(|| depth_class(ev.depth_km));
-    cx.fonts
-        .draw(pixmap, depth_note, x, y + 106.0, Align::Left, &note);
+    draw_depth(pixmap, cx, x, &depth, depth_note);
 }
 
 /// The per-class counts: one chip per class (the grey dot's first, then
@@ -1174,15 +1089,6 @@ fn draw_counts(pixmap: &mut Pixmap, cx: &Ctx, scale: IntensityScale, plan: &Plan
     chip_y + chip_h + 34.0
 }
 
-/// A column of the stations table.
-#[derive(Clone, Copy)]
-struct Column {
-    title: &'static str,
-    /// Anchor as a fraction of the content width.
-    at: f32,
-    align: Align,
-}
-
 /// The table's columns: with the epicentral distance when located.
 fn table_columns(scale: IntensityScale, located: bool) -> Vec<Column> {
     let col = |title, at, align| Column { title, at, align };
@@ -1203,13 +1109,6 @@ fn table_columns(scale: IntensityScale, located: bool) -> Vec<Column> {
     out
 }
 
-/// How many station rows fit between `y` and `bottom`.
-fn table_rows(y: f32, bottom: f32) -> usize {
-    ((bottom - y - TABLE_TITLE_H - TABLE_HEADER_H) / TABLE_ROW_H)
-        .floor()
-        .max(1.0) as usize
-}
-
 /// The stations by intensity, as many as fit from `y` to `bottom`.
 #[allow(clippy::too_many_arguments)]
 fn draw_table(
@@ -1222,27 +1121,17 @@ fn draw_table(
     bottom: f32,
 ) {
     let pal = cx.pal;
-    let rows = table_rows(y, bottom);
+    let rows = table_rows(bottom - y).max(1);
     let total = plan.ranked.len();
     let overflow = total > rows;
     let shown = if overflow { rows - 1 } else { total };
 
-    let w = cx.fonts.draw(
+    draw_section_title(
         pixmap,
+        cx,
+        y,
         labels::TABLE,
-        CONTENT_X,
-        y + 18.0,
-        Align::Left,
-        &Style::new(SECTION_TITLE_PX, pal.fg).bold(),
-    );
-    let small = Style::new(13.0, pal.muted);
-    cx.fonts.draw(
-        pixmap,
         &labels::table_count(shown, total),
-        CONTENT_X + w + 14.0,
-        y + 18.0,
-        Align::Left,
-        &small,
     );
     cx.fonts.draw(
         pixmap,
@@ -1253,28 +1142,17 @@ fn draw_table(
         CONTENT_R,
         y + 18.0,
         Align::Right,
-        &small,
+        &Style::new(13.0, pal.muted),
     );
 
     let located = input.event.is_some();
     let columns = table_columns(input.scale, located);
     let header_y = y + TABLE_TITLE_H;
     let body_y = header_y + TABLE_HEADER_H;
-    let head = Style::new(13.0, pal.muted);
     let body = Style::new(14.0, pal.fg);
     let dim = Style::new(14.0, pal.muted);
     let at = |c: &Column| CONTENT_X + c.at * CONTENT_W;
-    for c in &columns {
-        cx.fonts.draw_mid(
-            pixmap,
-            c.title,
-            at(c),
-            header_y + TABLE_HEADER_H * 0.5,
-            c.align,
-            &head,
-        );
-    }
-    draw_hline(pixmap, CONTENT_X, CONTENT_R, body_y - 0.5, pal.border, 1.0);
+    draw_table_head(pixmap, cx, &columns, CONTENT_X, CONTENT_W, header_y);
     // The name column runs to the next column's text.
     let name_w = (columns[2].at - columns[1].at) * CONTENT_W - 84.0;
     let code_w = (columns[1].at - columns[0].at) * CONTENT_W - 10.0;
@@ -1284,14 +1162,8 @@ fn draw_table(
         let ry = body_y + r as f32 * TABLE_ROW_H;
         let mid = ry + TABLE_ROW_H * 0.5;
         if r % 2 == 1 {
-            fill_rect(
-                pixmap,
-                CONTENT_X,
-                ry,
-                CONTENT_W,
-                TABLE_ROW_H,
-                alpha(pal.background, 0.55),
-            );
+            let stripe = alpha(pal.background, 0.55);
+            fill_rect(pixmap, CONTENT_X, ry, CONTENT_W, TABLE_ROW_H, stripe);
         }
         for c in &columns {
             let x = at(c);
@@ -1406,19 +1278,8 @@ fn draw_footer(pixmap: &mut Pixmap, cx: &Ctx, input: &IntensityReportInput) {
     );
     let st = Style::new(13.0, pal.muted);
     let credit_w = cx.fonts.measure(words::BASEMAP_CREDIT, &st);
-    let brand = if input.app_version.trim().is_empty() {
-        format!("{}{}{}", words::BRAND, words::SEP, labels::REPORT)
-    } else {
-        format!(
-            "{} {}{}{}",
-            words::BRAND,
-            input.app_version.trim(),
-            words::SEP,
-            labels::REPORT
-        )
-    };
     let left = [
-        brand,
+        brand_line(input.app_version.trim(), labels::REPORT),
         format!("{} {}", labels::WINDOW, input.window_str),
         labels::measured(input.measured, input.total),
     ]

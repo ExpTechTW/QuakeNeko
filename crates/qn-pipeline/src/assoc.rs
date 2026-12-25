@@ -441,12 +441,9 @@ struct Node {
 #[derive(Clone, Debug)]
 pub struct AssocGrid {
     cfg: AssocConfig,
-    nodes: Vec<Node>,
     n_sta: usize,
-    tt_p: Vec<f32>,
-    tt_s: Vec<f32>,
-    /// Per station: ascending node indices whose P travel time is ≤ `cfg.seed_reach`.
-    reachable: Vec<Vec<u32>>,
+    /// The box.
+    inner: Grid,
     /// Per station: its site, the lowest station index of its site
     /// ([`AssocConfig::site_radius_km`]; itself when sites are off).
     site: Vec<usize>,
@@ -454,15 +451,11 @@ pub struct AssocGrid {
     outer: Option<Box<Outer>>,
 }
 
-/// The out-of-network grid's nodes and times ([`AssocGrid::add_outer`]).
+/// The out-of-network grid ([`AssocGrid::add_outer`]).
 #[derive(Clone, Debug)]
 struct Outer {
     cfg: OuterConfig,
-    nodes: Vec<Node>,
-    tt_p: Vec<f32>,
-    tt_s: Vec<f32>,
-    /// Per station: ascending node indices whose P time is ≤ `cfg.seed_reach`.
-    reachable: Vec<Vec<u32>>,
+    grid: Grid,
     /// The area the nodes stand for, km².
     area_km2: f64,
 }
@@ -473,8 +466,8 @@ struct Outer {
 struct Rules {
     seed_reach: f64,
     max_tt: f64,
-    tol_p: f64,
-    tol_s: f64,
+    /// P and S tolerances at zero travel time.
+    tol: [f64; 2],
     /// Tolerance growth per second of travel time (0 in the box).
     frac: f64,
     min_p: usize,
@@ -484,13 +477,149 @@ struct Rules {
     outer: bool,
 }
 
-/// One grid as the search reads it.
-struct View<'a> {
-    nodes: &'a [Node],
-    tt_p: &'a [f32],
-    tt_s: &'a [f32],
-    reachable: &'a [Vec<u32>],
+/// Where a phase's times, tolerance and votes are.
+const P: usize = 0;
+const S: usize = 1;
+
+/// How many members a box has, which are worked out side by side.
+const WIDE: usize = 16;
+
+/// A value for each member of a box.
+type Lanes = [f32; WIDE];
+
+/// One node set with its travel times, and a tree of boxes over the nodes
+/// that leads the search to the best one. The members of a box follow each
+/// other: nodes in [`Grid::order`], or boxes of the level below.
+#[derive(Clone, Debug)]
+struct Grid {
+    /// Column by column, each at every depth.
+    nodes: Vec<Node>,
+    /// The nodes in the order the boxes hold them ([`neighbours`]).
+    order: Vec<u32>,
+    /// Per box of nodes and station, the P times to its members, then the S
+    /// times; infinite when there is none.
+    tt: Vec<Lanes>,
+    /// Level by level, per box of boxes and station, the lowest and the
+    /// highest P and then S time over each member; +∞ and −∞ when none is in
+    /// use. The last level is one box.
+    spans: Vec<Vec<[Lanes; 2]>>,
     rules: Rules,
+}
+
+impl Grid {
+    /// The nodes `columns` × `depths`. `times(column, station, z, at)` puts
+    /// the station's (P, S) times at the column in `at`, a pair per depth of
+    /// `z`, in place of infinities.
+    fn new(
+        columns: &[(f64, f64)],
+        depths: &[f64],
+        n_sta: usize,
+        rules: Rules,
+        times: impl Fn((f64, f64), usize, &[f64], &mut [(f64, f64)]) + Sync,
+    ) -> Self {
+        let nodes: Vec<Node> = columns
+            .iter()
+            .flat_map(|&(lat, lon)| depths.iter().map(move |&z| Node { lat, lon, z }))
+            .collect();
+        let order = neighbours(&nodes);
+        let column = |n: u32| n as usize / depths.len();
+        let row = 2 * n_sta;
+        let mut tt = vec![[f32::INFINITY; WIDE]; order.len().div_ceil(WIDE) * row];
+        // Many boxes at a time: a column's depths are spread over neighbouring
+        // boxes, and its distances are worked out once for all of them.
+        const TOGETHER: usize = WIDE * WIDE;
+        tt.par_chunks_mut((TOGETHER * row).max(1))
+            .zip(order.par_chunks(TOGETHER * WIDE))
+            .for_each(|(tt, all)| {
+                let mut by_column: Vec<(u32, usize)> = all.iter().copied().zip(0..).collect();
+                by_column.sort_unstable();
+                let (mut z, mut at) = (Vec::new(), Vec::new());
+                for one in by_column.chunk_by(|a, b| column(a.0) == column(b.0)) {
+                    z.clear();
+                    z.extend(one.iter().map(|n| nodes[n.0 as usize].z));
+                    for si in 0..n_sta {
+                        at.clear();
+                        at.resize(z.len(), (f64::INFINITY, f64::INFINITY));
+                        times(columns[column(one[0].0)], si, &z, &mut at);
+                        for (&(_, k), &(p, s)) in one.iter().zip(&at) {
+                            let time = k / WIDE * row + 2 * si;
+                            tt[time + P][k % WIDE] = p as f32;
+                            tt[time + S][k % WIDE] = s as f32;
+                        }
+                    }
+                }
+            });
+        // Every time a seed or a match can use.
+        let limit = rules.max_tt.max(rules.seed_reach);
+        let used = |t: f32| t.is_finite() && f64::from(t) <= limit;
+        let lowest = |v: &Lanes| v.iter().copied().fold(f32::INFINITY, f32::min);
+        let highest = |v: &Lanes| v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut spans: Vec<Vec<[Lanes; 2]>> = Vec::new();
+        let mut boxes = order.len().div_ceil(WIDE);
+        while boxes > 1 {
+            let above = boxes.div_ceil(WIDE);
+            let none = [[f32::INFINITY; WIDE], [f32::NEG_INFINITY; WIDE]];
+            let mut level = vec![none; above * row];
+            for i in 0..boxes * row {
+                let (number, time) = (i / row, i % row);
+                let [lo, hi] = match spans.last() {
+                    Some(below) => below[i],
+                    None => none.map(|[no, ..]| tt[i].map(|t| if used(t) { t } else { no })),
+                };
+                let at = &mut level[number / WIDE * row + time];
+                at[0][number % WIDE] = lowest(&lo);
+                at[1][number % WIDE] = highest(&hi);
+            }
+            spans.push(level);
+            boxes = above;
+        }
+        Self {
+            nodes,
+            order,
+            tt,
+            spans,
+            rules,
+        }
+    }
+}
+
+/// The numbers of `nodes` with neighbours together: halved across the
+/// longest side again and again, at a whole number of the largest boxes that
+/// fit, so that every box of every level is compact.
+fn neighbours(nodes: &[Node]) -> Vec<u32> {
+    use qn_core::geo::KM_PER_DEG;
+    // km, on a flat map.
+    let at: Vec<[f64; 3]> = nodes
+        .iter()
+        .map(|n| {
+            let east = n.lon * n.lat.to_radians().cos();
+            [n.lat * KM_PER_DEG, east * KM_PER_DEG, n.z]
+        })
+        .collect();
+    let mut order: Vec<u32> = (0..nodes.len() as u32).collect();
+    let mut parts = vec![&mut order[..]];
+    while let Some(part) = parts.pop() {
+        if part.len() <= WIDE {
+            part.sort_unstable();
+            continue;
+        }
+        let length = |d: usize| {
+            let v = part.iter().map(|&n| at[n as usize][d]);
+            v.clone().fold(f64::NEG_INFINITY, f64::max) - v.fold(f64::INFINITY, f64::min)
+        };
+        let length = [length(0), length(1), length(2)];
+        let d = (0..3).fold(0, |a, b| if length[b] > length[a] { b } else { a });
+        let mut unit = WIDE;
+        while unit * WIDE < part.len() {
+            unit *= WIDE;
+        }
+        let half = (part.len() / 2).next_multiple_of(unit);
+        let side = |n: &u32| at[*n as usize][d];
+        part.select_nth_unstable_by(half, |a, b| side(a).total_cmp(&side(b)).then(a.cmp(b)));
+        let (a, b) = part.split_at_mut(half);
+        parts.extend([a, b]);
+    }
+    order
 }
 
 /// The most node × station entries a grid may hold.
@@ -620,84 +749,66 @@ impl AssocGrid {
             )));
         }
         let mut columns = Vec::new();
-        let mut nodes = Vec::new();
         let mut lat = cfg.lat_min;
         while lat <= cfg.lat_max + 1e-9 {
             let mut lon = cfg.lon_min;
             while lon <= cfg.lon_max + 1e-9 {
                 columns.push((lat, lon));
-                for &z in &cfg.depths {
-                    nodes.push(Node { lat, lon, z });
-                }
                 lon += cfg.step;
             }
             lat += cfg.step;
         }
         let max_z = cfg.depths.last().copied().unwrap_or(0.0) + 5.0;
         let tab = layered_table(model, max_z.max(1.0))?;
-        let n_sta = stations.len();
-        let n_z = cfg.depths.len();
-        let mut tt_p = vec![0f32; nodes.len() * n_sta];
-        let mut tt_s = vec![0f32; nodes.len() * n_sta];
         let sta_tables: Vec<_> = stations
             .iter()
             .map(|s| tables.and_then(|t| t.lookup(&s.code)))
             .collect();
-        if n_sta > 0 && n_z > 0 {
-            let col_stride = n_z * n_sta;
-            tt_p.par_chunks_mut(col_stride)
-                .zip(tt_s.par_chunks_mut(col_stride))
-                .zip(columns.par_iter())
-                .for_each(|((cp, cs), &(lat, lon))| {
-                    for (si, s) in stations.iter().enumerate() {
-                        let d = dist_km(lat, lon, s.lat, s.lon);
-                        let proj = sta_tables[si].map(|st| (st, st.project(lat, lon)));
-                        for (zi, &z0) in cfg.depths.iter().enumerate() {
-                            let off = zi * n_sta + si;
-                            let (p3, s3) = match proj {
-                                Some((st, (x, y))) => st.at_depth_both(x, y, z0),
-                                None => (None, None),
-                            };
-                            let z = z0 + s.elev_km;
-                            let far = d > TABLE_MAX_KM;
-                            let one_d = |phase| {
-                                if far {
-                                    f64::INFINITY
-                                } else {
-                                    tab.lookup(phase, d, z)
-                                }
-                            };
-                            cp[off] = p3.unwrap_or_else(|| one_d(Phase::P)) as f32;
-                            cs[off] = s3.unwrap_or_else(|| one_d(Phase::S)) as f32;
-                        }
+        let rules = Rules {
+            // Finite: a time that is missing is infinite.
+            seed_reach: cfg.seed_reach.min(f64::MAX),
+            max_tt: cfg.max_tt.min(f64::MAX),
+            tol: [cfg.tol_p, cfg.tol_s],
+            frac: 0.0,
+            min_p: cfg.min_p,
+            min_picks: cfg.min_picks,
+            min_sta: cfg.min_sta,
+            min_prob: cfg.min_prob,
+            outer: false,
+        };
+        let times = |(lat, lon): (f64, f64), si: usize, z: &[f64], at: &mut [(f64, f64)]| {
+            let s = &stations[si];
+            let d = dist_km(lat, lon, s.lat, s.lon);
+            let proj = sta_tables[si].map(|st| (st, st.project(lat, lon)));
+            for (at, &z0) in at.iter_mut().zip(z) {
+                let (p3, s3) = match proj {
+                    Some((st, (x, y))) => st.at_depth_both(x, y, z0),
+                    None => (None, None),
+                };
+                let z = z0 + s.elev_km;
+                let one_d = |phase| {
+                    if d > TABLE_MAX_KM {
+                        f64::INFINITY
+                    } else {
+                        tab.lookup(phase, d, z)
                     }
-                });
-        }
-        let reach = cfg.seed_reach;
-        let reachable: Vec<Vec<u32>> = (0..n_sta)
-            .into_par_iter()
-            .map(|si| {
-                let mut v = Vec::new();
-                for ni in 0..nodes.len() {
-                    if f64::from(tt_p[ni * n_sta + si]) <= reach {
-                        v.push(ni as u32);
-                    }
-                }
-                v
-            })
-            .collect();
+                };
+                *at = (
+                    p3.unwrap_or_else(|| one_d(Phase::P)),
+                    s3.unwrap_or_else(|| one_d(Phase::S)),
+                );
+            }
+        };
+        let inner = Grid::new(&columns, &cfg.depths, stations.len(), rules, times);
         let positions: Vec<(f64, f64, f64)> = stations
             .iter()
             .map(|s| (s.lat, s.lon, s.elev_km * 1000.0))
             .collect();
         let site = crate::stations::site_groups(&positions, cfg.site_radius_km, cfg.site_elev_m);
         Ok(Self {
+            n_sta: stations.len(),
             cfg,
-            nodes,
-            n_sta,
-            tt_p,
-            tt_s,
-            reachable,
+            inner,
             site,
             outer: None,
         })
@@ -761,88 +872,54 @@ impl AssocGrid {
                 elev_km: s.elev_km,
             })
             .collect();
-        let mut nodes = Vec::with_capacity(columns.len() * n_z);
-        for &(lat, lon) in &columns {
-            for &z in &cfg.depths {
-                nodes.push(Node { lat, lon, z });
+        let rules = Rules {
+            seed_reach: cfg.seed_reach,
+            max_tt: cfg.max_tt,
+            tol: [cfg.tol_p, cfg.tol_s],
+            frac: cfg.frac,
+            min_p: cfg.min_p,
+            min_picks: cfg.min_picks,
+            min_sta: cfg.min_sta,
+            min_prob: self.cfg.min_prob,
+            outer: true,
+        };
+        let times = |(lat, lon): (f64, f64), si: usize, z: &[f64], at: &mut [(f64, f64)]| {
+            let s = &stations[si];
+            let d = qn_core::geo::distance_km(lat, lon, s.lat, s.lon);
+            if d.is_nan() || d > cfg.max_station_km {
+                return;
             }
-        }
-        let mut tt_p = vec![f32::INFINITY; nodes.len() * n_sta];
-        let mut tt_s = vec![f32::INFINITY; nodes.len() * n_sta];
-        let col_stride = n_z * n_sta;
-        tt_p.par_chunks_mut(col_stride)
-            .zip(tt_s.par_chunks_mut(col_stride))
-            .zip(columns.par_iter())
-            .for_each(|((cp, cs), &(lat, lon))| {
-                for (si, s) in stations.iter().enumerate() {
-                    let d = qn_core::geo::distance_km(lat, lon, s.lat, s.lon);
-                    if d.is_nan() || d > cfg.max_station_km {
-                        continue;
-                    }
-                    for (zi, &z0) in cfg.depths.iter().enumerate() {
-                        let off = zi * n_sta + si;
-                        let (p, sv) = if d <= regional_km {
-                            let z = z0 + s.elev_km;
-                            (tab.lookup(Phase::P, d, z), tab.lookup(Phase::S, d, z))
-                        } else {
-                            let src = Source {
-                                lat,
-                                lon,
-                                depth_km: z0,
-                            };
-                            let at = |phase| {
-                                global
-                                    .travel_time(phase, &src, &receivers[si])
-                                    .map_or(f64::INFINITY, |t| t.time)
-                            };
-                            (at(Phase::P), at(Phase::S))
-                        };
-                        cp[off] = p as f32;
-                        cs[off] = sv as f32;
-                    }
-                }
-            });
-        let reach = cfg.seed_reach;
-        let reachable: Vec<Vec<u32>> = (0..n_sta)
-            .into_par_iter()
-            .map(|si| {
-                (0..nodes.len())
-                    .filter(|&ni| f64::from(tt_p[ni * n_sta + si]) <= reach)
-                    .map(|ni| ni as u32)
-                    .collect()
-            })
-            .collect();
+            for (at, &z0) in at.iter_mut().zip(z) {
+                *at = if d <= regional_km {
+                    let z = z0 + s.elev_km;
+                    (tab.lookup(Phase::P, d, z), tab.lookup(Phase::S, d, z))
+                } else {
+                    let src = Source {
+                        lat,
+                        lon,
+                        depth_km: z0,
+                    };
+                    let time = |phase| {
+                        global
+                            .travel_time(phase, &src, &receivers[si])
+                            .map_or(f64::INFINITY, |t| t.time)
+                    };
+                    (time(Phase::P), time(Phase::S))
+                };
+            }
+        };
         self.outer = Some(Box::new(Outer {
             cfg: cfg.clone(),
-            nodes,
-            tt_p,
-            tt_s,
-            reachable,
+            grid: Grid::new(&columns, &cfg.depths, n_sta, rules, times),
             area_km2,
         }));
         Ok(())
-    }
-
-    /// The number of out-of-network nodes (0 without that grid).
-    pub fn outer_nodes(&self) -> usize {
-        self.outer.as_ref().map_or(0, |o| o.nodes.len())
     }
 
     /// The out-of-network grid's settings and the area its nodes stand
     /// for, km² (the Occam factor's prior there), when it was added.
     pub fn outer(&self) -> Option<(&OuterConfig, f64)> {
         self.outer.as_ref().map(|o| (&o.cfg, o.area_km2))
-    }
-
-    /// The tabulated (P, S) travel times from out-of-network node `node`
-    /// to station `sta`.
-    pub fn outer_travel_times(&self, node: usize, sta: usize) -> Option<(f32, f32)> {
-        let o = self.outer.as_ref()?;
-        if node >= o.nodes.len() || sta >= self.n_sta {
-            return None;
-        }
-        let i = node * self.n_sta + sta;
-        Some((o.tt_p[i], o.tt_s[i]))
     }
 
     /// The out-of-network grid's best candidate seeded by pick `seed`
@@ -860,55 +937,8 @@ impl AssocGrid {
         if seed >= picks.len() || assigned.len() != picks.len() || picks[seed].phase != Phase::P {
             return None;
         }
-        let view = self.outer_view(o);
         let mut sc = Scratch::new(self.n_sta);
-        self.try_seed(&view, picks, assigned, seed, &mut sc)
-    }
-
-    /// The box's grid as the search reads it.
-    fn inner_view(&self) -> View<'_> {
-        let c = &self.cfg;
-        View {
-            nodes: &self.nodes,
-            tt_p: &self.tt_p,
-            tt_s: &self.tt_s,
-            reachable: &self.reachable,
-            rules: Rules {
-                seed_reach: c.seed_reach,
-                max_tt: c.max_tt,
-                tol_p: c.tol_p,
-                tol_s: c.tol_s,
-                frac: 0.0,
-                min_p: c.min_p,
-                min_picks: c.min_picks,
-                min_sta: c.min_sta,
-                min_prob: c.min_prob,
-                outer: false,
-            },
-        }
-    }
-
-    /// The out-of-network grid as the search reads it.
-    fn outer_view<'a>(&'a self, o: &'a Outer) -> View<'a> {
-        let c = &o.cfg;
-        View {
-            nodes: &o.nodes,
-            tt_p: &o.tt_p,
-            tt_s: &o.tt_s,
-            reachable: &o.reachable,
-            rules: Rules {
-                seed_reach: c.seed_reach,
-                max_tt: c.max_tt,
-                tol_p: c.tol_p,
-                tol_s: c.tol_s,
-                frac: c.frac,
-                min_p: c.min_p,
-                min_picks: c.min_picks,
-                min_sta: c.min_sta,
-                min_prob: self.cfg.min_prob,
-                outer: true,
-            },
-        }
+        self.try_seed(&o.grid, picks, assigned, seed, &mut sc)
     }
 
     /// Each station's site: the lowest station index of its site (itself
@@ -919,7 +949,7 @@ impl AssocGrid {
 
     /// The number of grid nodes.
     pub fn nodes(&self) -> usize {
-        self.nodes.len()
+        self.inner.nodes.len()
     }
 
     /// The number of stations.
@@ -930,15 +960,6 @@ impl AssocGrid {
     /// The effective configuration.
     pub fn config(&self) -> &AssocConfig {
         &self.cfg
-    }
-
-    /// The tabulated (P, S) travel times from node `node` to station `sta`.
-    pub fn travel_times(&self, node: usize, sta: usize) -> Option<(f32, f32)> {
-        if node >= self.nodes.len() || sta >= self.n_sta {
-            return None;
-        }
-        let i = node * self.n_sta + sta;
-        Some((self.tt_p[i], self.tt_s[i]))
     }
 
     fn check_picks(&self, picks: &[AssocPick]) -> Result<()> {
@@ -985,21 +1006,8 @@ impl AssocGrid {
         self.check_picks(picks)?;
         let mut assigned = vec![false; picks.len()];
         let mut accepted = Vec::new();
-        self.pass(
-            &self.inner_view(),
-            picks,
-            &mut assigned,
-            &mut consume,
-            &mut accepted,
-        );
-        if let Some(o) = &self.outer {
-            self.pass(
-                &self.outer_view(o),
-                picks,
-                &mut assigned,
-                &mut consume,
-                &mut accepted,
-            );
+        for grid in std::iter::once(&self.inner).chain(self.outer.as_ref().map(|o| &o.grid)) {
+            self.pass(grid, picks, &mut assigned, &mut consume, &mut accepted);
         }
         Ok(accepted)
     }
@@ -1007,7 +1015,7 @@ impl AssocGrid {
     /// One grid's best-first search over the picks not `assigned`.
     fn pass<F>(
         &self,
-        view: &View<'_>,
+        grid: &Grid,
         picks: &[AssocPick],
         assigned: &mut [bool],
         consume: &mut F,
@@ -1015,7 +1023,7 @@ impl AssocGrid {
     ) where
         F: FnMut(&Candidate) -> Option<(Vec<usize>, Vec<usize>)>,
     {
-        let rules = &view.rules;
+        let rules = &grid.rules;
         let seeds: Vec<usize> = picks
             .iter()
             .enumerate()
@@ -1028,7 +1036,7 @@ impl AssocGrid {
                 .par_iter()
                 .map_init(
                     || Scratch::new(self.n_sta),
-                    |sc, &si| self.try_seed(view, picks, assigned, si, sc),
+                    |sc, &si| self.try_seed(grid, picks, assigned, si, sc),
                 )
                 .collect()
         };
@@ -1039,7 +1047,7 @@ impl AssocGrid {
                 continue;
             }
             if ev.picks.iter().any(|&k| assigned[k]) {
-                if let Some(ev2) = self.try_seed(view, picks, assigned, ev.seed, &mut sc) {
+                if let Some(ev2) = self.try_seed(grid, picks, assigned, ev.seed, &mut sc) {
                     heap.push(Ranked(ev2));
                 }
                 continue;
@@ -1061,13 +1069,13 @@ impl AssocGrid {
     /// Stations are counted by site.
     fn try_seed(
         &self,
-        view: &View<'_>,
+        grid: &Grid,
         picks: &[AssocPick],
         assigned: &[bool],
         si: usize,
         sc: &mut Scratch,
     ) -> Option<Candidate> {
-        let rules = &view.rules;
+        let rules = &grid.rules;
         let seed = picks[si];
         let lo = picks.partition_point(|p| p.t < seed.t - rules.seed_reach);
         sc.cand.clear();
@@ -1098,172 +1106,119 @@ impl AssocGrid {
         {
             return None;
         }
-        if rules.outer {
-            self.search::<true>(view, picks, si, sc)
-        } else {
-            self.search::<false>(view, picks, si, sc)
-        }
+        self.search(grid, picks, si, sc)
     }
 
-    /// Scans the grid for the seed and returns the best-supported candidate.
-    /// Votes and station counts are per site (the best vote of a site's
-    /// stations per phase); the candidate keeps the closest pick of every
-    /// station and phase. With `GROW` the tolerances grow with the travel
-    /// time ([`Rules::frac`]); without, they are the box's constants, and
-    /// the arithmetic is gdms-eq's.
-    fn search<const GROW: bool>(
+    /// The seed's best node, the lowest-numbered of equals, and the picks it
+    /// explains. Votes and station counts are per site (the best vote of a
+    /// site's stations per phase); the candidate keeps the closest pick of
+    /// every station and phase. The scores are gdms-eq's.
+    ///
+    /// Branch and bound: what the picks can add at most to any node of a box
+    /// follows from the box's range of travel times, and the box with the
+    /// highest such bound is always the next to be looked into. Once that
+    /// bound is below a node's score, no node left can beat it.
+    fn search(
         &self,
-        view: &View<'_>,
+        grid: &Grid,
         picks: &[AssocPick],
         si: usize,
         sc: &mut Scratch,
     ) -> Option<Candidate> {
-        let rules = &view.rules;
+        /// More than the bounds' sums can lose to rounding.
+        const MARGIN: f64 = 1.0 + 1e-3;
+        let rules = &grid.rules;
         let seed = picks[si];
-        let n = self.n_sta;
-        let (mut b_score, mut b_node, mut b_t0) = (-1.0f64, 0usize, 0.0f64);
-        let (mut b_np, mut b_ns, mut b_nsta) = (0usize, 0usize, 0usize);
-        // Flatten candidate picks once per seed into separate P and S arrays
-        // and precompute the maximum possible S score for exact upper-bound
-        // pruning (preserving strict `score > b_score` and tie-breaking).
-        sc.cand_p.clear();
-        sc.cand_s.clear();
-        sc.s_mark += 1;
-        let sm = sc.s_mark;
-        sc.touch.clear();
-        for &ci in &sc.cand {
-            let p = picks[ci];
-            let site = self.site[p.sta];
-            let fp = FlatPick {
-                sta: p.sta,
-                site,
-                t: p.t,
-                prob: p.prob,
-            };
-            match p.phase {
-                Phase::P => sc.cand_p.push(fp),
-                Phase::S => {
-                    sc.cand_s.push(fp);
-                    if sc.stamp[site] != sm {
-                        sc.stamp[site] = sm;
-                        sc.bs[site] = p.prob;
-                        sc.touch.push(site);
-                    } else {
-                        sc.bs[site] = go_max(sc.bs[site], p.prob);
+        sc.take_votes(rules, picks, &self.site, &seed);
+        let row = 2 * self.n_sta;
+        let own = 2 * seed.sta + P;
+        let mut best = Best {
+            score: -1.0,
+            place: 0,
+            t0: 0.0,
+            counts: (0, 0, 0),
+        };
+        sc.open.clear();
+        if !grid.nodes.is_empty() {
+            sc.open.push(Open {
+                bound: f32::INFINITY,
+                level: grid.spans.len(),
+                number: 0,
+            });
+        }
+        while let Some(o) = sc.open.pop() {
+            if f64::from(o.bound) * MARGIN < best.score {
+                break;
+            }
+            // The picks one of its nodes can match.
+            sc.near.clear();
+            match grid.spans.get(o.level) {
+                Some(level) => {
+                    let spans = &level[o.number / WIDE * row..][..row];
+                    let span = |i: u32| {
+                        let [lo, hi] = &spans[i as usize];
+                        [lo[o.number % WIDE], hi[o.number % WIDE]]
+                    };
+                    let own = span(own as u32);
+                    let near = sc
+                        .bounds
+                        .iter()
+                        .filter(|v| v.most(rules, own, span(v.time)) > 0.0);
+                    sc.near.extend(near);
+                }
+                None => sc.near.extend(&sc.bounds),
+            }
+            let first = o.number * WIDE;
+            if o.level > 0 {
+                let spans = &grid.spans[o.level - 1][o.number * row..][..row];
+                let most = most(rules, &sc.near, own, |i| spans[i].each_ref());
+                for (lane, &bound) in most.iter().enumerate() {
+                    if f64::from(bound) * MARGIN >= best.score {
+                        sc.open.push(Open {
+                            bound,
+                            level: o.level - 1,
+                            number: first + lane,
+                        });
                     }
                 }
+                continue;
+            }
+            let tt = &grid.tt[o.number * row..][..row];
+            let most = most(rules, &sc.near, own, |i| [&tt[i]; 2]);
+            for (lane, &bound) in most.iter().enumerate() {
+                if f64::from(bound) * MARGIN < best.score {
+                    continue;
+                }
+                let place = first + lane;
+                let t0 = seed.t - f64::from(tt[own][lane]);
+                let (score, counts) = sc.score(rules, t0, |i| f64::from(tt[i][lane]));
+                if score > best.score
+                    || (score == best.score && grid.order[place] < grid.order[best.place])
+                {
+                    best = Best {
+                        score,
+                        place,
+                        t0,
+                        counts,
+                    };
+                }
             }
         }
-        let max_s_score: f64 = sc.touch.iter().map(|&s| sc.bs[s]).sum();
-        let tol_p = rules.tol_p;
-        let tol_s = rules.tol_s;
-        let frac = rules.frac;
-        let half_inv_tol_p = 0.5 / tol_p;
-        let half_inv_tol_s = 0.5 / tol_s;
-        // The tolerance at travel time `tt` and half its inverse.
-        let tol_at = |tol: f64, half_inv: f64, tt: f64| {
-            if GROW {
-                let t = tol + frac * tt;
-                (t, 0.5 / t)
-            } else {
-                (tol, half_inv)
-            }
-        };
-        let max_tt = rules.max_tt;
-        for &ni_u32 in &view.reachable[seed.sta] {
-            let ni = ni_u32 as usize;
-            let base = ni * n;
-            let tp = f64::from(view.tt_p[base + seed.sta]);
-            let t0 = seed.t - tp;
-            sc.s_mark += 1;
-            let mark = sc.s_mark;
-            sc.touch.clear();
-            let row_p = &view.tt_p[base..base + n];
-            for fp in &sc.cand_p {
-                let tt = f64::from(row_p[fp.sta]);
-                if tt > max_tt {
-                    continue;
-                }
-                let (tol, half_inv) = tol_at(tol_p, half_inv_tol_p, tt);
-                let r = (fp.t - t0 - tt).abs();
-                if r > tol {
-                    continue;
-                }
-                if sc.stamp[fp.site] != mark {
-                    sc.stamp[fp.site] = mark;
-                    sc.bp[fp.site] = 0.0;
-                    sc.bs[fp.site] = 0.0;
-                    sc.touch.push(fp.site);
-                }
-                let v = fp.prob * (1.0 - r * half_inv);
-                sc.bp[fp.site] = go_max(sc.bp[fp.site], v);
-            }
-            if b_score >= 0.0 {
-                let p_score: f64 = sc.touch.iter().map(|&s| sc.bp[s]).sum();
-                if p_score + max_s_score <= b_score {
-                    continue;
-                }
-            }
-            let row_s = &view.tt_s[base..base + n];
-            for fp in &sc.cand_s {
-                let tt = f64::from(row_s[fp.sta]);
-                if tt > max_tt {
-                    continue;
-                }
-                let (tol, half_inv) = tol_at(tol_s, half_inv_tol_s, tt);
-                let r = (fp.t - t0 - tt).abs();
-                if r > tol {
-                    continue;
-                }
-                if sc.stamp[fp.site] != mark {
-                    sc.stamp[fp.site] = mark;
-                    sc.bp[fp.site] = 0.0;
-                    sc.bs[fp.site] = 0.0;
-                    sc.touch.push(fp.site);
-                }
-                let v = fp.prob * (1.0 - r * half_inv);
-                sc.bs[fp.site] = go_max(sc.bs[fp.site], v);
-            }
-            let (mut score, mut np, mut ns) = (0.0, 0, 0);
-            for &s in &sc.touch {
-                score += sc.bp[s] + sc.bs[s];
-                if sc.bp[s] > 0.0 {
-                    np += 1;
-                }
-                if sc.bs[s] > 0.0 {
-                    ns += 1;
-                }
-            }
-            if score > b_score {
-                (b_score, b_node, b_t0) = (score, ni, t0);
-                (b_np, b_ns, b_nsta) = (np, ns, sc.touch.len());
-            }
-        }
-        if b_score < 0.0
-            || b_np < rules.min_p
-            || b_np + b_ns < rules.min_picks
-            || b_nsta < rules.min_sta
+        let (np, ns, nsta) = best.counts;
+        if best.score < 0.0 || np < rules.min_p || np + ns < rules.min_picks || nsta < rules.min_sta
         {
             return None;
         }
-        let nd = view.nodes[b_node];
-        let base = b_node * n;
         // The picks the node explains: the closest in time per station and phase.
         let mut chosen: HashMap<(usize, Phase), (usize, f64)> = HashMap::new();
         for &ci in &sc.cand {
             let p = picks[ci];
-            let (tt, tol) = match p.phase {
-                Phase::P => (f64::from(view.tt_p[base + p.sta]), tol_p),
-                Phase::S => (f64::from(view.tt_s[base + p.sta]), tol_s),
+            let phase = if p.phase == Phase::P { P } else { S };
+            let times = &grid.tt[best.place / WIDE * row + 2 * p.sta + phase];
+            let tt = f64::from(times[best.place % WIDE]);
+            let Some((r, _)) = rules.misfit(rules.tol[phase], p.t - best.t0, tt) else {
+                continue;
             };
-            if tt > max_tt {
-                continue;
-            }
-            let tol = if GROW { tol + frac * tt } else { tol };
-            let r = (p.t - b_t0 - tt).abs();
-            if r > tol {
-                continue;
-            }
             let e = chosen.entry((p.sta, p.phase)).or_insert((ci, r));
             if r < e.1 {
                 *e = (ci, r);
@@ -1271,16 +1226,67 @@ impl AssocGrid {
         }
         let mut idx: Vec<usize> = chosen.into_values().map(|(k, _)| k).collect();
         idx.sort_unstable();
+        let nd = grid.nodes[grid.order[best.place] as usize];
         Some(Candidate {
             lat: nd.lat,
             lon: nd.lon,
             depth: nd.z,
-            t0: b_t0,
+            t0: best.t0,
             seed: si,
             picks: idx,
-            score: b_score,
+            score: best.score,
             outer: rules.outer,
         })
+    }
+}
+
+impl Rules {
+    /// How far a pick `t` after the origin is from the travel time `tt`,
+    /// and the tolerance there, `tol` at zero; `None` when it does not match.
+    fn misfit(&self, tol: f64, t: f64, tt: f64) -> Option<(f64, f64)> {
+        if tt > self.max_tt {
+            return None;
+        }
+        let tol = tol + self.frac * tt;
+        let r = (t - tt).abs();
+        if r > tol { None } else { Some((r, tol)) }
+    }
+}
+
+/// A seed's best node so far.
+struct Best {
+    score: f64,
+    /// Its place in [`Grid::order`].
+    place: usize,
+    t0: f64,
+    /// P votes, S votes, sites.
+    counts: (usize, usize, usize),
+}
+
+/// A box still to be looked into: the highest bound first.
+struct Open {
+    /// No node of it has a higher score.
+    bound: f32,
+    /// Its members' level: 0 for nodes, `k` for the boxes of
+    /// [`Grid::spans`]`[k - 1]`.
+    level: usize,
+    number: usize,
+}
+
+impl PartialEq for Open {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Open {}
+impl PartialOrd for Open {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Open {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.bound.total_cmp(&o.bound)
     }
 }
 
@@ -1289,28 +1295,105 @@ fn go_max(a: f64, b: f64) -> f64 {
     if a > b { a } else { b }
 }
 
-#[derive(Clone, Copy)]
-struct FlatPick {
-    /// The station (its travel times).
-    sta: usize,
-    /// Its site (where it votes).
-    site: usize,
+/// A candidate pick as the score reads it.
+struct Vote {
+    /// Where its travel time is among a node's: P and S by station.
+    time: u32,
+    /// Its site and phase, numbered the same way.
+    of: u32,
+    /// Its tolerance at zero travel time.
+    tol: f64,
     t: f64,
     prob: f64,
+}
+
+/// A [`Vote`] as the bounds read it.
+#[derive(Clone, Copy)]
+struct Bound {
+    time: u32,
+    of: u32,
+    /// How long after the seed the pick is, less and plus a little: more
+    /// than the times lose in `f32`.
+    dt: [f32; 2],
+    tol: f32,
+    prob: f32,
+}
+
+impl Bound {
+    /// The most the pick can vote for a node whose time to the seed's
+    /// station is within `own` and to its own within `span`: 0 when it
+    /// matches none.
+    #[inline(always)]
+    fn most(&self, rules: &Rules, own: [f32; 2], [lo, hi]: [f32; 2]) -> f32 {
+        // Comparisons and no branches: the members of a box are worked out
+        // in vector registers.
+        let max = |a: f32, b: f32| if a > b { a } else { b };
+        let r = max(lo - (own[1] + self.dt[1]), own[0] + self.dt[0] - hi);
+        let tol = self.tol + rules.frac as f32 * hi;
+        let vote = self.prob * (1.0 - max(r, 0.0) * (0.5 / tol));
+        if (r <= tol) & (lo <= rules.max_tt as f32) {
+            vote
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The most the picks `near` add up to at any node of each member of a box:
+/// per site and phase the best vote counts. `span(i)` are the members'
+/// lowest and highest times `i`, `own` is the seed's. −∞ for a member out of
+/// the seed's reach.
+fn most<'a>(
+    rules: &Rules,
+    near: &[Bound],
+    own: usize,
+    span: impl Fn(usize) -> [&'a Lanes; 2],
+) -> Lanes {
+    let own = span(own);
+    let (mut sum, mut top, mut of) = ([0.0; WIDE], [0.0; WIDE], u32::MAX);
+    for v in near {
+        if v.of != of {
+            for l in 0..WIDE {
+                sum[l] += top[l];
+            }
+            (top, of) = ([0.0; WIDE], v.of);
+        }
+        let [lo, hi] = span(v.time as usize);
+        for l in 0..WIDE {
+            let vote = v.most(rules, [own[0][l], own[1][l]], [lo[l], hi[l]]);
+            top[l] = if vote > top[l] { vote } else { top[l] };
+        }
+    }
+    for l in 0..WIDE {
+        let within = f64::from(own[0][l]) <= rules.seed_reach;
+        sum[l] = if within {
+            sum[l] + top[l]
+        } else {
+            f32::NEG_INFINITY
+        };
+    }
+    sum
 }
 
 /// One thread's working memory.
 struct Scratch {
     cand: Vec<usize>,
-    cand_p: Vec<FlatPick>,
-    cand_s: Vec<FlatPick>,
     seen_p: Vec<u64>,
     seen_any: Vec<u64>,
     mark: u64,
-    bp: Vec<f64>,
-    bs: Vec<f64>,
+    /// The candidate picks as the score reads them: P before S, the order
+    /// the sites get their votes in, and so the order a score is summed in.
+    votes: Vec<Vote>,
+    /// The same as the bounds read them, by site and phase.
+    bounds: Vec<Bound>,
+    /// Those a node of the box at hand can match.
+    near: Vec<Bound>,
+    open: BinaryHeap<Open>,
+    /// Each site's best P and S vote, valid where `stamp` is `s_mark`.
+    best: Vec<[f64; 2]>,
     stamp: Vec<u64>,
     s_mark: u64,
+    /// The sites with a vote, in the order they got it.
     touch: Vec<usize>,
 }
 
@@ -1318,17 +1401,84 @@ impl Scratch {
     fn new(n: usize) -> Self {
         Self {
             cand: Vec::new(),
-            cand_p: Vec::new(),
-            cand_s: Vec::new(),
             seen_p: vec![0; n],
             seen_any: vec![0; n],
             mark: 0,
-            bp: vec![0.0; n],
-            bs: vec![0.0; n],
+            votes: Vec::new(),
+            bounds: Vec::new(),
+            near: Vec::new(),
+            open: BinaryHeap::new(),
+            best: vec![[0.0; 2]; n],
             stamp: vec![0; n],
             s_mark: 0,
             touch: Vec::new(),
         }
+    }
+
+    /// Fills [`Self::votes`] and [`Self::bounds`] from the candidate picks.
+    fn take_votes(&mut self, rules: &Rules, picks: &[AssocPick], site: &[usize], seed: &AssocPick) {
+        self.votes.clear();
+        for (phase, ph) in [(Phase::P, P), (Phase::S, S)] {
+            let of_phase = self
+                .cand
+                .iter()
+                .map(|&k| &picks[k])
+                .filter(|p| p.phase == phase);
+            self.votes.extend(of_phase.map(|p| Vote {
+                time: (2 * p.sta + ph) as u32,
+                of: (2 * site[p.sta] + ph) as u32,
+                tol: rules.tol[ph],
+                t: p.t,
+                prob: p.prob,
+            }));
+        }
+        self.bounds.clear();
+        self.bounds.extend(self.votes.iter().map(|v| {
+            let dt = v.t - seed.t;
+            let slack = 1e-3 + 1e-6 * dt.abs();
+            Bound {
+                time: v.time,
+                of: v.of,
+                dt: [(dt - slack) as f32, (dt + slack) as f32],
+                tol: v.tol as f32,
+                prob: v.prob as f32,
+            }
+        }));
+        self.bounds.sort_by_key(|v| v.of);
+    }
+
+    /// The score of a node, `time(i)` from the stations, with the origin at
+    /// `t0`, and its P votes, S votes and sites. Per site and phase the best
+    /// vote counts.
+    fn score(
+        &mut self,
+        rules: &Rules,
+        t0: f64,
+        time: impl Fn(usize) -> f64,
+    ) -> (f64, (usize, usize, usize)) {
+        self.s_mark += 1;
+        self.touch.clear();
+        for v in &self.votes {
+            let Some((r, tol)) = rules.misfit(v.tol, v.t - t0, time(v.time as usize)) else {
+                continue;
+            };
+            let (site, phase) = (v.of as usize / 2, v.of as usize % 2);
+            if self.stamp[site] != self.s_mark {
+                self.stamp[site] = self.s_mark;
+                self.best[site] = [0.0; 2];
+                self.touch.push(site);
+            }
+            let best = &mut self.best[site][phase];
+            *best = go_max(*best, v.prob * (1.0 - r * (0.5 / tol)));
+        }
+        let (mut score, mut np, mut ns) = (0.0, 0, 0);
+        for &s in &self.touch {
+            let [p, s] = self.best[s];
+            score += p + s;
+            np += usize::from(p > 0.0);
+            ns += usize::from(s > 0.0);
+        }
+        (score, (np, ns, self.touch.len()))
     }
 }
 
@@ -1505,6 +1655,7 @@ mod tests {
     use super::*;
     use qn_core::{Nslc, Station};
     use qn_velocity::Layer;
+    use std::collections::HashSet;
 
     fn model() -> LayeredModel {
         LayeredModel::new(
@@ -1611,9 +1762,6 @@ mod tests {
         assert_eq!(g.nodes(), 16 * 16 * 3);
         assert_eq!(g.stations(), 6);
         assert_eq!(g.config(), &small_cfg().effective());
-        assert!(g.travel_times(0, 0).is_some());
-        assert!(g.travel_times(g.nodes(), 0).is_none());
-        assert!(g.travel_times(0, 6).is_none());
         let bad = AssocConfig {
             lat_min: 25.0,
             lat_max: 24.0,
@@ -1642,14 +1790,24 @@ mod tests {
         assert!(g.run(&[], |_| None).unwrap().is_empty());
     }
 
-    /// A station farther than the table's 900 km from a node has no time
-    /// to it (the table would clamp to its 900 km column, so its picks
-    /// would match a node any distance away): the node neither seeds from
-    /// nor matches that station. Nearer nodes keep the table's times.
+    /// Node by node, every station's P and S times.
+    fn times(g: &Grid) -> Vec<Vec<[f32; 2]>> {
+        let mut all = vec![Vec::new(); g.nodes.len()];
+        let row = g.tt.len() / g.nodes.len().div_ceil(WIDE);
+        for (place, &node) in g.order.iter().enumerate() {
+            let tt = &g.tt[place / WIDE * row..][..row];
+            let one = tt.chunks(2).map(|t| [P, S].map(|ph| t[ph][place % WIDE]));
+            all[node as usize] = one.collect();
+        }
+        all
+    }
+
     /// FNV-1a over the bits of every node's P and S times to every station.
     fn tt_hash(g: &AssocGrid) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for v in g.tt_p.iter().chain(&g.tt_s) {
+        let all = times(&g.inner);
+        let tt = |ph: usize| all.iter().flatten().map(move |t| t[ph]);
+        for v in tt(P).chain(tt(S)) {
             for byte in v.to_bits().to_le_bytes() {
                 h ^= u64::from(byte);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1711,6 +1869,10 @@ mod tests {
         );
     }
 
+    /// A station farther than the table's 900 km from a node has no time
+    /// to it (the table would clamp to its 900 km column, so its picks
+    /// would match a node any distance away): the node neither seeds from
+    /// nor matches that station. Nearer nodes keep the table's times.
     #[test]
     fn nodes_beyond_the_table_have_no_time_to_a_station() {
         let m = model();
@@ -1724,9 +1886,9 @@ mod tests {
         });
         let g = AssocGrid::new(&m, &sts, &small_cfg(), None).unwrap();
         let (mut beyond, mut within) = (0, 0);
-        for (ni, n) in g.nodes.iter().enumerate() {
+        for (n, tt) in g.inner.nodes.iter().zip(times(&g.inner)) {
             let d = dist_km(n.lat, n.lon, 32.0, 121.0);
-            let (tp, ts) = g.travel_times(ni, 6).unwrap();
+            let [tp, ts] = tt[6];
             if d > TABLE_MAX_KM {
                 beyond += 1;
                 assert!(tp.is_infinite() && ts.is_infinite(), "{n:?} {d}");
@@ -1738,7 +1900,11 @@ mod tests {
             }
         }
         assert!(beyond > 0 && within > 0);
-        assert!(g.reachable[6].is_empty());
+        assert!(
+            times(&g.inner)
+                .iter()
+                .all(|tt| f64::from(tt[6][P]) > g.config().seed_reach)
+        );
         // An event in the grid's south: its picks at the six near stations
         // and a P at FAR at the time its table would clamp to make one
         // candidate, without FAR's pick.
@@ -1755,6 +1921,17 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].picks.len(), 12);
         assert!(got[0].picks.iter().all(|&i| picks[i].sta != 6));
+        // With an endless reach, a seed at a station without a single time
+        // still has no node.
+        sts[6].lat = 40.0;
+        let endless = AssocConfig {
+            seed_reach: f64::INFINITY,
+            ..small_cfg()
+        };
+        let g = AssocGrid::new(&m, &sts, &endless, None).unwrap();
+        let again = g.run(&picks, |c| Some((c.picks.clone(), vec![]))).unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].picks, got[0].picks);
     }
 
     /// With sites on, a station 0.2 km from another is the same site: a
@@ -1872,6 +2049,329 @@ mod tests {
         let mut nan = picks.clone();
         nan[0].prob = f64::NAN;
         assert!(g.run(&nan, |_| None).is_err());
+    }
+
+    /// [`AssocGrid::try_seed`] by scoring every node in turn: the first with
+    /// the highest score, and whether others have it too.
+    fn scan(
+        g: &AssocGrid,
+        grid: &Grid,
+        tt: &[Vec<[f32; 2]>],
+        picks: &[AssocPick],
+        assigned: &[bool],
+        si: usize,
+    ) -> (Option<Candidate>, bool) {
+        let (rules, seed) = (&grid.rules, picks[si]);
+        let cand: Vec<usize> = (0..picks.len())
+            .filter(|&k| {
+                let p = &picks[k];
+                !assigned[k]
+                    && p.prob >= rules.min_prob
+                    && p.t >= seed.t - rules.seed_reach
+                    && p.t <= seed.t + rules.max_tt
+            })
+            .collect();
+        let sites = |only_p: bool| {
+            let v = cand.iter().map(|&k| picks[k]);
+            let v = v.filter(|p| !only_p || p.phase == Phase::P);
+            v.map(|p| g.site[p.sta]).collect::<HashSet<_>>().len()
+        };
+        if cand.len() < rules.min_picks || sites(true) < rules.min_p || sites(false) < rules.min_sta
+        {
+            return (None, false);
+        }
+        // A pick's misfit at a node and the tolerance there. A time that is
+        // no number passes both limits and spoils the score.
+        let misfit = |node: usize, t0: f64, p: &AssocPick| {
+            let phase = if p.phase == Phase::P { P } else { S };
+            let tt = f64::from(tt[node][p.sta][phase]);
+            let tol = if rules.frac > 0.0 {
+                rules.tol[phase] + rules.frac * tt
+            } else {
+                rules.tol[phase]
+            };
+            let r = (p.t - t0 - tt).abs();
+            if tt > rules.max_tt || r > tol {
+                return None;
+            }
+            Some((r, tol))
+        };
+        let mut best = (-1.0, 0, 0.0, (0, 0, 0));
+        let mut tied = false;
+        for (node, times) in tt.iter().enumerate() {
+            let tp = f64::from(times[seed.sta][P]);
+            if tp.is_nan() || tp > rules.seed_reach {
+                continue;
+            }
+            let t0 = seed.t - tp;
+            // The sites in the order of their first vote, all P first.
+            let mut votes: Vec<(usize, [f64; 2])> = Vec::new();
+            for (ph, phase) in [Phase::P, Phase::S].into_iter().enumerate() {
+                for p in cand.iter().map(|&k| &picks[k]).filter(|p| p.phase == phase) {
+                    let Some((r, tol)) = misfit(node, t0, p) else {
+                        continue;
+                    };
+                    let site = g.site[p.sta];
+                    let at = votes.iter().position(|v| v.0 == site).unwrap_or_else(|| {
+                        votes.push((site, [0.0; 2]));
+                        votes.len() - 1
+                    });
+                    let v = p.prob * (1.0 - r * (0.5 / tol));
+                    votes[at].1[ph] = go_max(votes[at].1[ph], v);
+                }
+            }
+            let score = votes.iter().fold(0.0, |sum, (_, [p, s])| sum + (p + s));
+            let count = |ph: usize| votes.iter().filter(|v| v.1[ph] > 0.0).count();
+            tied = score == best.0 || (tied && score < best.0);
+            if score > best.0 {
+                best = (score, node, t0, (count(P), count(S), votes.len()));
+            }
+        }
+        let (score, node, t0, (np, ns, nsta)) = best;
+        if score < 0.0 || np < rules.min_p || np + ns < rules.min_picks || nsta < rules.min_sta {
+            return (None, false);
+        }
+        let mut chosen: Vec<(usize, f64)> = Vec::new();
+        for &k in &cand {
+            let Some((r, _)) = misfit(node, t0, &picks[k]) else {
+                continue;
+            };
+            let same = |&(j, _): &(usize, f64)| {
+                (picks[j].sta, picks[j].phase) == (picks[k].sta, picks[k].phase)
+            };
+            match chosen.iter_mut().find(|c| same(c)) {
+                Some(c) if r < c.1 => *c = (k, r),
+                Some(_) => {}
+                None => chosen.push((k, r)),
+            }
+        }
+        let mut idx: Vec<usize> = chosen.into_iter().map(|c| c.0).collect();
+        idx.sort_unstable();
+        let nd = grid.nodes[node];
+        let found = Candidate {
+            lat: nd.lat,
+            lon: nd.lon,
+            depth: nd.z,
+            t0,
+            seed: si,
+            picks: idx,
+            score,
+            outer: rules.outer,
+        };
+        (Some(found), tied)
+    }
+
+    /// The search divides boxes and drops most of them; it finds what
+    /// scoring every node finds, to the bit: in the box and beyond it (the
+    /// tolerances growing), with sites, picks already taken, stations out
+    /// of reach, equal times and equal scores, short and long limits, and
+    /// times like epoch seconds.
+    #[test]
+    fn the_search_equals_scoring_every_node() {
+        let mut state = 20_261_225u64;
+        let mut rnd = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let m = model();
+        let global = qn_core::traveltime::Homogeneous::new(8.0, 4.6);
+        let (mut found, mut found_outer, mut none, mut ties) = (0, 0, 0, 0);
+        for round in 0..72 {
+            let mut sts = net();
+            for k in 0..(rnd() * 8.0) as usize {
+                sts.push(AssocStation {
+                    code: format!("R{k}"),
+                    lat: 22.5 + 2.5 * rnd(),
+                    lon: 120.0 + 2.5 * rnd(),
+                    elev_km: 2.0 * rnd(),
+                });
+            }
+            // A neighbour of the first station, and one the box cannot reach.
+            sts.push(AssocStation {
+                lat: 23.5018,
+                ..sts[0].clone()
+            });
+            sts.push(AssocStation {
+                lat: 31.8,
+                ..sts[1].clone()
+            });
+            let cfg = AssocConfig {
+                step: [0.1, 0.17, 0.4][round % 3],
+                depths: vec![3.0, 8.0, 18.0, 35.0, 90.0],
+                site_radius_km: [0.0, 1.0][round % 2],
+                seed_reach: [40.0, 12.0, 60.0][round / 3 % 3],
+                max_tt: [120.0, 30.0][round / 9 % 2],
+                min_p: 1 + round % 4,
+                min_picks: 1 + round % 6,
+                min_sta: 1 + round % 3,
+                min_prob: 0.2,
+                ..small_cfg()
+            };
+            let mut g = AssocGrid::new(&m, &sts, &cfg, None).unwrap();
+            let outer = OuterConfig {
+                reach_km: 500.0,
+                min_step_deg: 0.7,
+                depths: vec![10.0, 70.0],
+                frac: [0.04, 0.0, 0.3][round % 3],
+                min_p: 2,
+                min_picks: 3,
+                min_sta: 2,
+                ..OuterConfig::default()
+            };
+            g.add_outer(&sts, &m, &global, &outer).unwrap();
+            let t_ref = [0.0, 1.79e9][round % 2];
+            let mut picks = Vec::new();
+            // Now and then a few lone picks, which most nodes fit as well.
+            let few = round % 12 == 0;
+            for _ in 0..if few { 0 } else { (rnd() * 4.0) as usize } {
+                let (lat, lon) = (22.5 + 2.5 * rnd(), 120.0 + 3.5 * rnd());
+                picks.extend(event_picks(&m, &sts, lat, lon, 80.0 * rnd(), 60.0 * rnd()));
+            }
+            for p in &mut picks {
+                p.t += 2.0 * rnd() - 1.0;
+            }
+            for _ in 0..if few { 12 } else { (rnd() * 60.0) as usize } {
+                picks.push(AssocPick {
+                    sta: (rnd() * sts.len() as f64) as usize,
+                    phase: if rnd() < 0.6 { Phase::P } else { Phase::S },
+                    t: if few { 2000.0 } else { 120.0 } * rnd(),
+                    prob: 0.0,
+                });
+            }
+            picks.retain(|_| rnd() < 0.8);
+            for p in &mut picks {
+                p.prob = rnd();
+                if round % 4 == 0 {
+                    // Whole seconds, whose sums with the times are exact,
+                    // and few probabilities: equal scores.
+                    p.t = p.t.round();
+                    p.prob = (p.prob * 3.0).ceil() / 3.0;
+                }
+                p.t += t_ref;
+            }
+            picks.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let assigned: Vec<bool> = picks.iter().map(|_| rnd() < 0.1).collect();
+            let mut sc = Scratch::new(sts.len());
+            let grids = [&g.inner, &g.outer.as_ref().unwrap().grid].map(|g| (g, times(g)));
+            for si in (0..picks.len()).filter(|&i| picks[i].phase == Phase::P) {
+                for (grid, tt) in &grids {
+                    let (want, tied) = scan(&g, grid, tt, &picks, &assigned, si);
+                    let got = g.try_seed(grid, &picks, &assigned, si, &mut sc);
+                    assert_eq!(got, want, "round {round}, seed {si}");
+                    match want {
+                        Some(c) if c.outer => found_outer += 1,
+                        Some(_) => found += 1,
+                        None => none += 1,
+                    }
+                    ties += usize::from(tied);
+                }
+            }
+        }
+        assert!(
+            found > 300 && found_outer > 200 && none > 300 && ties > 10,
+            "{found} {found_outer} {none} {ties}"
+        );
+    }
+
+    /// Where a bound is as low as it can be, the best node is not lost:
+    /// picks exactly at the tolerance of one node, and exactly on one of
+    /// many nodes that score the same (the times do not tell the depths
+    /// apart), whose lowest-numbered wins. Times that are no number or
+    /// missing do not hide a node beside them, and a node with one is
+    /// passed over as when every node is scored.
+    #[test]
+    fn the_bounds_keep_the_best_node() {
+        let mut state = 20_261_226u64;
+        let mut rnd = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let sts = net();
+        let n = sts.len();
+        let mut g = AssocGrid::new(&model(), &sts, &small_cfg(), None).unwrap();
+        let columns: Vec<(f64, f64)> = (0..100)
+            .map(|k| {
+                (
+                    23.0 + 0.1 * f64::from(k / 10),
+                    120.6 + 0.1 * f64::from(k % 10),
+                )
+            })
+            .collect();
+        let depths: Vec<f64> = (0..40).map(|z| 10.0 * f64::from(z)).collect();
+        let (mut at_gate, mut ties, mut spoilt) = (0, 0, 0);
+        for round in 0..300 {
+            let (gate, broken) = (round % 2 == 0, round % 3 == 0);
+            let rules = Rules {
+                frac: [0.0, 0.04][round / 2 % 2],
+                min_p: 1,
+                min_picks: 1,
+                min_sta: 1,
+                ..g.inner.rules
+            };
+            // Bad times by column and station: none, not a number, missing.
+            let bad: Vec<f64> = (0..columns.len() * n)
+                .map(|_| match (rnd() * 40.0) as usize {
+                    0 if broken => f64::NAN,
+                    1 if broken => f64::INFINITY,
+                    _ => 0.0,
+                })
+                .collect();
+            let number = |at: (f64, f64)| columns.iter().position(|&c| c == at).unwrap();
+            let grid = Grid::new(&columns, &depths, n, rules, |at, si, z, tt| {
+                for (tt, z) in tt.iter_mut().zip(z) {
+                    let deep = if gate { z / 50.0 } else { 0.0 };
+                    let p = dist_km(at.0, at.1, sts[si].lat, sts[si].lon) / 6.0 + deep;
+                    *tt = (p + bad[number(at) * n + si], 1.7 * p);
+                }
+            });
+            let tt = times(&grid);
+            let node = &tt[(rnd() * tt.len() as f64) as usize];
+            let mut picks = Vec::new();
+            for (sta, times) in node.iter().enumerate() {
+                for (ph, phase) in [Phase::P, Phase::S].into_iter().enumerate() {
+                    let time = f64::from(times[ph]);
+                    let tol = rules.tol[ph] + rules.frac * time;
+                    let off = match (rnd() * 4.0) as usize {
+                        _ if !gate || (sta, ph) == (0, P) => 0.0,
+                        0 => tol,
+                        1 => -tol,
+                        _ => 0.0,
+                    };
+                    picks.push(AssocPick {
+                        sta,
+                        phase,
+                        t: 1000.0 + time + off,
+                        prob: 0.5 + 0.5 * rnd(),
+                    });
+                }
+            }
+            picks.retain(|p| p.t.is_finite());
+            picks.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let assigned = vec![false; picks.len()];
+            let mut sc = Scratch::new(n);
+            for si in (0..picks.len()).filter(|&i| picks[i].phase == Phase::P) {
+                let (want, tied) = scan(&g, &grid, &tt, &picks, &assigned, si);
+                let got = g.try_seed(&grid, &picks, &assigned, si, &mut sc);
+                assert_eq!(got, want, "round {round}, seed {si}");
+                let whole = want.is_some_and(|c| c.picks.len() == picks.len());
+                at_gate += usize::from(gate && whole);
+                ties += usize::from(!gate && tied);
+            }
+            spoilt += tt.iter().flatten().filter(|t| t[P].is_nan()).count();
+        }
+        assert!(
+            at_gate > 15 && ties > 100 && spoilt > 1000,
+            "{at_gate} {ties} {spoilt}"
+        );
+        // A grid without nodes finds nothing.
+        g.inner = Grid::new(&[], &depths, n, g.inner.rules, |_, _, _, _| {});
+        let mut picks = event_picks(&model(), &sts, 23.5, 121.2, 10.0, 0.0);
+        picks.sort_by(|a, b| a.t.total_cmp(&b.t));
+        assert!(g.run(&picks, |_| None).unwrap().is_empty());
     }
 
     #[test]
@@ -2014,8 +2514,8 @@ mod tests {
         // The disc within reach of the stations, less the box.
         let disc = std::f64::consts::PI * 1100.0f64.powi(2);
         assert!(area > 0.8 * disc && area < 1.3 * disc, "{area}");
-        let o = g.outer.as_ref().unwrap();
-        assert_eq!(o.nodes.len(), g.outer_nodes());
+        let o = &g.outer.as_ref().unwrap().grid;
+        let tt = times(o);
         let box_cfg = g.config().clone();
         let (mut regional, mut far) = (0, 0);
         for (ni, n) in o.nodes.iter().enumerate() {
@@ -2033,7 +2533,7 @@ mod tests {
             assert!(near <= cfg.reach_km);
             for (si, s) in sts.iter().enumerate() {
                 let d = qn_core::geo::distance_km(n.lat, n.lon, s.lat, s.lon);
-                let (tp, ts) = g.outer_travel_times(ni, si).unwrap();
+                let [tp, ts] = tt[ni][si];
                 let want = if d <= crate::magnitude::REGIONAL_TT_MAX_KM {
                     regional += 1;
                     m.travel(Phase::P, d, n.z, 0.0).time
@@ -2054,12 +2554,9 @@ mod tests {
                 };
                 assert!((f64::from(tp) - want).abs() < 0.05, "{n:?} {d} {tp} {want}");
                 assert!(ts > tp);
-                let seeds = o.reachable[si].contains(&(ni as u32));
-                assert_eq!(seeds, f64::from(tp) <= cfg.seed_reach);
             }
         }
         assert!(regional > 0 && far > 0);
-        assert!(g.outer_travel_times(o.nodes.len(), 0).is_none());
         // Too fine a grid: an error, the grid kept.
         let fine = OuterConfig {
             min_step_deg: 0.01,
@@ -2074,7 +2571,7 @@ mod tests {
             ..cfg
         };
         g.add_outer(&sts, &m, &global, &off).unwrap();
-        assert!(g.outer().is_none() && g.outer_nodes() == 0);
+        assert!(g.outer().is_none());
     }
 
     /// A quake 400 km east of the stations (P only, from one side): the box

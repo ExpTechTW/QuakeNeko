@@ -1,8 +1,10 @@
 //! Pure-Rust TrueType glyph outline renderer onto [`tiny_skia::Pixmap`] using
 //! a fallback chain of `ttf-parser` faces (no C dependencies).
 
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, Path, PathBuilder, Pixmap, Stroke};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
+
+use crate::render::{fill_path, stroke_path};
 
 /// Owned TrueType / OpenType font bytes (`Send + Sync`) with one fallback
 /// chain per [`Weight`]: a character is drawn from the first face of the
@@ -130,15 +132,8 @@ impl Fonts {
 
     pub fn measure(&self, text: &str, style: &Style) -> f32 {
         let faces = self.parse_faces();
-        walk(
-            &faces,
-            self.chain(style.weight),
-            text,
-            0.0,
-            0.0,
-            style,
-            None,
-        )
+        let chain = self.chain(style.weight);
+        walk(&faces, chain, text, 0.0, 0.0, style, None)
     }
 
     /// Truncates `text` with `…` so its rendered width does not exceed `max_w`.
@@ -160,6 +155,36 @@ impl Fonts {
         out
     }
 
+    /// The width of `text` and its outline placed at `x`, on a baseline or,
+    /// with `mid`, centred on the middle line `y`.
+    fn place(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        mid: bool,
+        align: Align,
+        style: &Style,
+    ) -> (f32, Option<Path>) {
+        let faces = self.parse_faces();
+        let chain = self.chain(style.weight);
+        let baseline = if mid {
+            y + cap_height_of(&faces, chain, style) * 0.5
+        } else {
+            y
+        };
+        let width = walk(&faces, chain, text, 0.0, 0.0, style, None);
+        let left = match align {
+            Align::Left => x,
+            Align::Center => x - width * 0.5,
+            Align::Right => x - width,
+        };
+        let mut pb = PathBuilder::new();
+        walk(&faces, chain, text, left, baseline, style, Some(&mut pb));
+        (width, pb.finish())
+    }
+
+    /// Draws `text` on a baseline and returns its width.
     pub fn draw(
         &self,
         pixmap: &mut Pixmap,
@@ -169,38 +194,14 @@ impl Fonts {
         align: Align,
         style: &Style,
     ) -> f32 {
-        let faces = self.parse_faces();
-        let width = walk(
-            &faces,
-            self.chain(style.weight),
-            text,
-            0.0,
-            0.0,
-            style,
-            None,
-        );
-        if let Some(path) = outline_at(
-            &faces,
-            self.chain(style.weight),
-            text,
-            anchor_x(x, width, align),
-            baseline,
-            style,
-        ) {
-            let mut paint = Paint::default();
-            paint.set_color(style.color);
-            paint.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+        let (width, path) = self.place(text, x, baseline, false, align, style);
+        if let Some(path) = path {
+            fill_path(pixmap, &path, style.color);
         }
         width
     }
 
+    /// Draws `text` with its capitals centred on `mid_y` and returns its width.
     pub fn draw_mid(
         &self,
         pixmap: &mut Pixmap,
@@ -210,36 +211,9 @@ impl Fonts {
         align: Align,
         style: &Style,
     ) -> f32 {
-        let faces = self.parse_faces();
-        let cap = cap_height_of(&faces, self.chain(style.weight), style);
-        let baseline = mid_y + cap * 0.5;
-        let width = walk(
-            &faces,
-            self.chain(style.weight),
-            text,
-            0.0,
-            0.0,
-            style,
-            None,
-        );
-        if let Some(path) = outline_at(
-            &faces,
-            self.chain(style.weight),
-            text,
-            anchor_x(x, width, align),
-            baseline,
-            style,
-        ) {
-            let mut paint = Paint::default();
-            paint.set_color(style.color);
-            paint.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+        let (width, path) = self.place(text, x, mid_y, true, align, style);
+        if let Some(path) = path {
+            fill_path(pixmap, &path, style.color);
         }
         width
     }
@@ -255,19 +229,8 @@ impl Fonts {
         align: Align,
         style: &Style,
     ) -> Option<(Path, f32)> {
-        let faces = self.parse_faces();
-        let chain = self.chain(style.weight);
-        let cap = cap_height_of(&faces, chain, style);
-        let width = walk(&faces, chain, text, 0.0, 0.0, style, None);
-        let path = outline_at(
-            &faces,
-            chain,
-            text,
-            anchor_x(x, width, align),
-            mid_y + cap * 0.5,
-            style,
-        )?;
-        Some((path, width))
+        let (width, path) = self.place(text, x, mid_y, true, align, style);
+        Some((path?, width))
     }
 
     /// Draws text with a crisp halo stroke underneath (great for map station labels).
@@ -283,49 +246,18 @@ impl Fonts {
         halo: Color,
         halo_width: f32,
     ) -> f32 {
-        let faces = self.parse_faces();
-        let width = walk(
-            &faces,
-            self.chain(style.weight),
-            text,
-            0.0,
-            0.0,
-            style,
-            None,
-        );
-        if let Some(path) = outline_at(
-            &faces,
-            self.chain(style.weight),
-            text,
-            anchor_x(x, width, align),
-            baseline,
-            style,
-        ) {
-            let mut hp = Paint::default();
-            hp.set_color(halo);
-            hp.anti_alias = true;
+        let (width, path) = self.place(text, x, baseline, false, align, style);
+        if let Some(path) = path {
             let stroke = Stroke {
                 width: halo_width,
                 line_join: tiny_skia::LineJoin::Round,
                 line_cap: tiny_skia::LineCap::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&path, &hp, &stroke, Transform::identity(), None);
-
-            let mut fp = Paint::default();
-            fp.set_color(style.color);
-            fp.anti_alias = true;
-            pixmap.fill_path(&path, &fp, FillRule::Winding, Transform::identity(), None);
+            stroke_path(pixmap, &path, halo, &stroke);
+            fill_path(pixmap, &path, style.color);
         }
         width
-    }
-}
-
-fn anchor_x(x: f32, width: f32, align: Align) -> f32 {
-    match align {
-        Align::Left => x,
-        Align::Center => x - width * 0.5,
-        Align::Right => x - width,
     }
 }
 
@@ -360,19 +292,6 @@ fn cap_height_of(faces: &[Option<Face<'_>>], chain: &[usize], style: &Style) -> 
         return f32::from(h) * scale;
     }
     style.size * 0.72
-}
-
-fn outline_at(
-    faces: &[Option<Face<'_>>],
-    chain: &[usize],
-    text: &str,
-    left: f32,
-    baseline: f32,
-    style: &Style,
-) -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    let _ = walk(faces, chain, text, left, baseline, style, Some(&mut pb));
-    pb.finish()
 }
 
 fn walk(

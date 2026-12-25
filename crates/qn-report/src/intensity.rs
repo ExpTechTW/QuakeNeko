@@ -419,19 +419,21 @@ fn floor1(v: f64) -> String {
     format!("{tenths:.1}")
 }
 
-/// `v` with `sig` significant digits in plain decimals (`formatSignificant`
-/// in lib/significant.ts).
+/// `v` with `sig` significant digits in plain decimals: the Rust twin of
+/// `formatSignificant` (`lib/significant.ts`). 512.3, 12.34, 0.003400; a
+/// value of `sig` or more integer digits whole (12345); `0`; `—`.
 pub(crate) fn significant(v: f64, sig: usize) -> String {
     if !v.is_finite() {
-        return "—".into();
+        return "—".to_string();
     }
     if v == 0.0 {
-        return "0".into();
+        return "0".to_string();
     }
     let digits = sig.max(1);
     if v.abs() >= 10f64.powi(digits as i32 - 1) {
         return format!("{v:.0}");
     }
+    // Round first, so 999.96 becomes 1000 and takes no decimals.
     let sci = format!("{:.*e}", digits - 1, v);
     let rounded: f64 = sci.parse().unwrap_or(v);
     let exponent: i32 = sci

@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use qn_core::{Epoch, Nslc, StationId, Trace, TraceBuffer};
+use qn_core::{Epoch, Nslc, StationId, Trace, TraceBuffer, same_rate};
 use qn_picker::ThreeComponent;
 use serde::{Deserialize, Serialize};
 
@@ -136,25 +136,28 @@ fn finite_count(t: &Trace) -> usize {
     t.data.iter().filter(|v| v.is_finite()).count()
 }
 
-fn same_rate(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
-}
-
-/// Every instrument in `buffers` (keyed by channel), cut to `window`
-/// (`None`: each channel's whole extent), ordered by station and then by
-/// preference (see the module docs). Instruments below
+/// Every instrument in `traces` (several segments of one channel are merged
+/// first), cut to `window` (`None`: each channel's whole extent), ordered by
+/// station and then by preference (see the module docs). Instruments below
 /// [`GroupConfig::min_coverage`] are left out. Errors only on an empty or
 /// non-finite window.
-pub fn instruments_from_buffers<'a>(
-    buffers: impl IntoIterator<Item = (&'a Nslc, &'a TraceBuffer)>,
+fn instruments_from_traces(
+    traces: &[Trace],
     window: Option<(Epoch, Epoch)>,
     cfg: &GroupConfig,
 ) -> Result<Vec<Instrument>> {
     check_window(window)?;
+    let mut buffers: HashMap<Nslc, TraceBuffer> = HashMap::new();
+    for t in traces {
+        buffers
+            .entry(t.nslc.clone())
+            .or_insert_with(|| TraceBuffer::new(None))
+            .insert(t.clone());
+    }
     // (station, loc, band) → component letter → buffer
     type Key = (StationId, String, String);
     let mut groups: BTreeMap<Key, BTreeMap<char, &TraceBuffer>> = BTreeMap::new();
-    for (nslc, buf) in buffers {
+    for (nslc, buf) in &buffers {
         if nslc.cha.chars().count() != 3 || buf.is_empty() {
             continue;
         }
@@ -211,23 +214,6 @@ pub fn instruments_from_buffers<'a>(
     Ok(out)
 }
 
-/// [`instruments_from_buffers`] for loose traces (several segments of one
-/// channel are merged first).
-pub fn instruments_from_traces(
-    traces: &[Trace],
-    window: Option<(Epoch, Epoch)>,
-    cfg: &GroupConfig,
-) -> Result<Vec<Instrument>> {
-    let mut buffers: HashMap<Nslc, TraceBuffer> = HashMap::new();
-    for t in traces {
-        buffers
-            .entry(t.nslc.clone())
-            .or_insert_with(|| TraceBuffer::new(None))
-            .insert(t.clone());
-    }
-    instruments_from_buffers(&buffers, window, cfg)
-}
-
 fn band_rank(cfg: &GroupConfig, band: &str) -> usize {
     cfg.bands
         .iter()
@@ -255,7 +241,7 @@ fn sort_by_preference(v: &mut [Instrument], cfg: &GroupConfig) {
 }
 
 /// The preferred instrument of each station (input in any order), by station.
-pub fn best_per_station(mut instruments: Vec<Instrument>, cfg: &GroupConfig) -> Vec<Instrument> {
+fn best_per_station(mut instruments: Vec<Instrument>, cfg: &GroupConfig) -> Vec<Instrument> {
     sort_by_preference(&mut instruments, cfg);
     instruments.dedup_by(|b, a| a.station == b.station);
     instruments
@@ -270,19 +256,6 @@ pub fn group_traces(
 ) -> Result<Vec<Instrument>> {
     Ok(best_per_station(
         instruments_from_traces(traces, window, cfg)?,
-        cfg,
-    ))
-}
-
-/// One instrument per station from the application's live buffers, cut to
-/// `window`.
-pub fn group_buffers(
-    buffers: &HashMap<Nslc, TraceBuffer>,
-    window: (Epoch, Epoch),
-    cfg: &GroupConfig,
-) -> Result<Vec<Instrument>> {
-    Ok(best_per_station(
-        instruments_from_buffers(buffers, Some(window), cfg)?,
         cfg,
     ))
 }
@@ -362,7 +335,7 @@ mod tests {
     #[test]
     fn window_cut_gaps_and_coverage() {
         // Z: 0–10 s and 15–20 s at 100 Hz; N/E whole.
-        let mut t = vec![
+        let t = vec![
             tr("AAA", "", "HHZ", 0.0, 100.0, 1000),
             tr("AAA", "", "HHZ", 15.0, 100.0, 500),
             tr("AAA", "", "HHN", 0.0, 100.0, 2000),
@@ -403,15 +376,6 @@ mod tests {
         };
         let g = group_traces(&t, Some((-1e12, 1e12)), &any).unwrap();
         assert_eq!(g[0].components.z.len(), 2000);
-        // buffers API
-        t.truncate(1);
-        let mut m = HashMap::new();
-        let mut b = TraceBuffer::new(None);
-        b.insert(t[0].clone());
-        m.insert(t[0].nslc.clone(), b);
-        let g = group_buffers(&m, (0.0, 9.99), &cfg).unwrap();
-        assert_eq!(g.len(), 1);
-        assert!((g[0].coverage - 1.0).abs() < 1e-12);
     }
 
     #[test]

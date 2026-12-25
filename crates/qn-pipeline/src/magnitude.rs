@@ -41,24 +41,6 @@ pub fn source_place(hypocentre: Option<&Hypocenter>) -> SourcePlace {
     })
 }
 
-/// The flags of `magnitudes` that can be told from their values alone
-/// ([`qn_magnitude::qualify_value`]): for magnitudes whose measurements are
-/// gone (read from a file, or from the monitor). `hypocentre` decides the
-/// region and depth notes ([`source_place`]; none without one). Flagged
-/// magnitudes only.
-pub fn value_qualifiers(
-    magnitudes: &[Magnitude],
-    hypocentre: Option<&Hypocenter>,
-    cfg: &MagnitudeConfig,
-) -> Vec<MagnitudeQualifier> {
-    let place = source_place(hypocentre);
-    magnitudes
-        .iter()
-        .map(|m| qn_magnitude::qualify_value(m.mag_type, m.value, cfg, &place))
-        .filter(MagnitudeQualifier::is_flagged)
-        .collect()
-}
-
 /// Whether `mag` is a lower bound, out of its calibration region or deeper
 /// than its formula: the flags `measured` with it (found by type), plus
 /// those its value and `hypocentre` tell ([`qn_magnitude::qualify_value`]
@@ -652,6 +634,14 @@ mod tests {
         );
     }
 
+    /// The flags of `mags` told from their values alone, flagged ones only.
+    fn flags_by_value(mags: &[Magnitude], hypo: Option<&Hypocenter>) -> Vec<MagnitudeQualifier> {
+        mags.iter()
+            .map(|m| magnitude_flags(m, hypo, &[]))
+            .filter(MagnitudeQualifier::is_flagged)
+            .collect()
+    }
+
     /// The full outcome carries the same magnitudes as
     /// [`compute_magnitudes`], and flags ML and ML* out of region for an
     /// epicentre off Hokkaido (the 2026-12-18 M7.1); none in Taiwan.
@@ -682,10 +672,10 @@ mod tests {
         // The same flags from the values alone.
         let hypo = e.origin.as_ref().map(|o| o.hypo);
         assert_eq!(
-            value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
+            flags_by_value(&full.magnitudes, hypo.as_ref()),
             full.qualifiers
         );
-        assert!(value_qualifiers(&full.magnitudes, None, &cfg).is_empty());
+        assert!(flags_by_value(&full.magnitudes, None).is_empty());
     }
 
     /// With Mj on, the same records off Hokkaido give an Mj inside its
@@ -719,7 +709,7 @@ mod tests {
         assert!(!full.qualifiers[2].lower_bound && !full.qualifiers[2].out_of_region);
         let hypo = e.origin.as_ref().map(|o| o.hypo);
         assert_eq!(
-            value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
+            flags_by_value(&full.magnitudes, hypo.as_ref()),
             unwarned(&full.qualifiers)
         );
         let (e, stations, traces) = synthetic_records(23.5, 121.0);
@@ -728,14 +718,14 @@ mod tests {
         assert!(full.qualifiers[0].out_of_region && !full.qualifiers[0].deep_source);
         let hypo = e.origin.as_ref().map(|o| o.hypo);
         assert_eq!(
-            value_qualifiers(&full.magnitudes, hypo.as_ref(), &cfg),
+            flags_by_value(&full.magnitudes, hypo.as_ref()),
             unwarned(&full.qualifiers)
         );
         let deep = Hypocenter {
             depth_km: 80.0,
             ..hypo.unwrap()
         };
-        let q = value_qualifiers(&full.magnitudes, Some(&deep), &cfg);
+        let q = flags_by_value(&full.magnitudes, Some(&deep));
         let mj = q.iter().find(|q| q.mag_type == "Mj").unwrap();
         assert!(mj.deep_source && mj.out_of_region);
         assert_eq!(source_place(None), SourcePlace::UNKNOWN);
@@ -885,8 +875,7 @@ mod tests {
     /// Value rules: Mpd 6.30 and Mw 6.58 are lower bounds, Md and Mw* carry
     /// none; nothing is flagged below the limits.
     #[test]
-    fn value_qualifiers_flag_saturated_values() {
-        let cfg = MagnitudeConfig::default();
+    fn saturated_values_are_lower_bounds() {
         let mag = |t: MagType, v: f64| Magnitude {
             mag_type: t,
             value: v,
@@ -906,7 +895,7 @@ mod tests {
             lon: 121.0,
             depth_km: 10.0,
         };
-        let q = value_qualifiers(&mags, Some(&taiwan), &cfg);
+        let q = flags_by_value(&mags, Some(&taiwan));
         let got: Vec<(&str, Option<BoundReason>)> = q
             .iter()
             .map(|q| (q.mag_type.as_str(), q.bound_reason))
@@ -918,7 +907,7 @@ mod tests {
                 ("Mpd", Some(BoundReason::PdSaturation))
             ]
         );
-        assert!(value_qualifiers(&mags[2..], Some(&taiwan), &cfg).is_empty());
+        assert!(flags_by_value(&mags[2..], Some(&taiwan)).is_empty());
     }
 
     /// A magnitude from `n` used stations.

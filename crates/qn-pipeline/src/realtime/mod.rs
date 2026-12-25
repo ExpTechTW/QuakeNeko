@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use qn_core::traveltime::{Source, TravelTimeModel};
-use qn_core::{Epoch, Event, Magnitude, Origin, Phase, Pick, StationId, Trace};
+use qn_core::{Epoch, Event, MagType, Magnitude, Origin, Phase, Pick, StationId, Trace};
 use qn_magnitude::{GfStore, MagnitudeConfig, MagnitudeInput, measure_cmt};
 use qn_picker::{PhaseNet, StreamState};
 use rayon::prelude::*;
@@ -73,7 +73,7 @@ pub use tracker::Tracker;
 pub use xml::{auto_event_xml, parse_auto_event_xml};
 
 use crate::assoc::{AssocGrid, AssocStation};
-use crate::autopick::{AutoPickConfig, PickControl, QC_EXCLUDED};
+use crate::autopick::{AutoPickConfig, PickControl, QC_EXCLUDED, excluded, flood};
 use crate::error::{PipelineError, Result};
 use crate::grouping::{GroupConfig, Instrument, group_traces};
 use crate::likelihood::EvidenceSource;
@@ -341,46 +341,15 @@ pub struct StepReport {
     pub teleseismic_rejected: Vec<TeleRejection>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GridKey {
-    lat_min: u64,
-    lat_max: u64,
-    lon_min: u64,
-    lon_max: u64,
-    step: u64,
-    max_tt: u64,
-    depths: Vec<u64>,
-    site_radius_km: u64,
-    site_elev_m: u64,
-    /// The out-of-network grid's settings, when the model has far models.
-    outer: Option<String>,
-}
-
-impl GridKey {
-    fn from_cfg(cfg: &AutoLocateConfig, far: bool) -> Self {
-        let outer = (far && cfg.outer.enabled).then(|| format!("{:?}", cfg.outer));
-        let cfg = &cfg.assoc;
-        Self {
-            lat_min: cfg.lat_min.to_bits(),
-            lat_max: cfg.lat_max.to_bits(),
-            lon_min: cfg.lon_min.to_bits(),
-            lon_max: cfg.lon_max.to_bits(),
-            step: cfg.step.to_bits(),
-            max_tt: cfg.max_tt.to_bits(),
-            depths: cfg.depths.iter().map(|d| d.to_bits()).collect(),
-            site_radius_km: cfg.site_radius_km.to_bits(),
-            site_elev_m: cfg.site_elev_m.to_bits(),
-            outer,
-        }
-    }
-}
-
+/// The association grid and what it was built from, besides the monitor's
+/// settings, which never change.
 #[derive(Clone, Debug)]
 struct CachedGrid {
     stations: Vec<AssocStation>,
     model_name: String,
     tables_ready: usize,
-    grid_key: GridKey,
+    /// The model had far models, so there may be an out-of-network grid.
+    far: bool,
     grid: AssocGrid,
 }
 
@@ -460,13 +429,6 @@ fn segments(inst: &Instrument) -> Vec<(Epoch, Epoch)> {
     common
 }
 
-/// The latest contiguous data of every component, `[start, end]` (sample
-/// times): the latest finite run of each, and their common part.
-#[cfg(test)]
-fn segment(inst: &Instrument) -> Option<(Epoch, Epoch)> {
-    segments(inst).into_iter().last()
-}
-
 /// One instrument's PhaseNet stream over its live data: the committed picks
 /// (empty after a flood, see [`AutoPickConfig::max_p_per_station`]), the
 /// windows run, and the error if it failed. Reports progress to `control`
@@ -482,15 +444,11 @@ fn stream_one(
     inst: &Instrument,
     state: &mut StreamState,
     cfg: &AutoPickConfig,
-    control: Option<&PickControl<'_>>,
+    control: &PickControl<'_>,
 ) -> (Vec<Pick>, usize, Option<String>) {
     let station = &inst.station;
-    if inst.components.z.rate >= PhaseNet::MIN_RATE
-        && let Some(issue) = crate::qc::check_instrument_qc(inst)
-        && issue.excludes_picks()
-    {
-        let error = format!("{QC_EXCLUDED}: {}", issue.label());
-        if let Some(callback) = control.and_then(|c| c.on_failure) {
+    if let Some(error) = excluded(inst) {
+        if let Some(callback) = control.on_failure {
             callback(station, &error);
         }
         return (Vec::new(), 0, Some(error));
@@ -498,42 +456,26 @@ fn stream_one(
     let started = std::cell::Cell::new(false);
     let on_start = || {
         started.set(true);
-        if let Some(callback) = control.and_then(|c| c.on_start) {
+        if let Some(callback) = control.on_start {
             callback(station);
         }
     };
     let on_progress = |t: Epoch| {
-        if let Some(callback) = control.and_then(|c| c.on_position) {
+        if let Some(callback) = control.on_position {
             callback(station, t);
         }
     };
     let (picks, windows, error) =
         match pn.pick_stream(state, &inst.components, &on_start, &on_progress) {
-            Ok(out) => {
-                let n_p = out.picks.iter().filter(|p| p.phase == Phase::P).count();
-                if cfg.max_p_per_station > 0 && n_p > cfg.max_p_per_station {
-                    let error = format!(
-                        "{n_p} P picks (more than {}): dropped as a flood",
-                        cfg.max_p_per_station
-                    );
-                    (Vec::new(), out.windows, Some(error))
-                } else {
-                    (out.picks, out.windows, None)
-                }
-            }
+            Ok(out) => match flood(&out.picks, cfg) {
+                Some(error) => (Vec::new(), out.windows, Some(error)),
+                None => (out.picks, out.windows, None),
+            },
             Err(e) => (Vec::new(), 0, Some(e.to_string())),
         };
-    match (&error, control) {
-        (Some(e), Some(c)) => {
-            if let Some(callback) = c.on_failure {
-                callback(station, e);
-            }
-        }
-        (None, Some(c)) if started.get() => {
-            if let Some(callback) = c.on_finish {
-                callback(station);
-            }
-        }
+    match (&error, control.on_finish, control.on_failure) {
+        (Some(e), _, Some(callback)) => callback(station, e),
+        (None, Some(callback), _) if started.get() => callback(station),
         _ => {}
     }
     (picks, windows, error)
@@ -643,7 +585,8 @@ impl Monitor {
         }
 
         // 1. Pick.
-        let picked = self.pick(now, traces, picker, control)?;
+        let silent = PickControl::default();
+        let picked = self.pick(now, traces, picker, control.unwrap_or(&silent))?;
         self.note_data(now, picked.first_data);
         let new_teleseisms = self.sentinel.update(
             now,
@@ -694,7 +637,7 @@ impl Monitor {
         now: Epoch,
         traces: &[Trace],
         picker: &PhaseNet,
-        control: Option<&PickControl<'_>>,
+        control: &PickControl<'_>,
     ) -> Result<PickPhase> {
         let cfg = &self.cfg;
         let instruments = group_traces(traces, None, &cfg.group)?;
@@ -726,8 +669,9 @@ impl Monitor {
                 (None, Some(_)) => "ZE",
                 (None, None) => "Z",
             };
-            let key = format!("{}.{}.{}.{kind}", inst.station, inst.location, inst.band);
-            if !seen.insert(format!("{}.{}.{}", inst.station, inst.location, inst.band)) {
+            let id = format!("{}.{}.{}", inst.station, inst.location, inst.band);
+            let key = format!("{id}.{kind}");
+            if !seen.insert(id) {
                 continue;
             }
             let state = self.streams.remove(&key).unwrap_or_default();
@@ -742,7 +686,7 @@ impl Monitor {
             .into_par_iter()
             .map(|(key, inst, mut state)| {
                 let cancelled = control
-                    .and_then(|c| c.cancel)
+                    .cancel
                     .is_some_and(|flag| flag.load(Ordering::Acquire));
                 let one = if cancelled {
                     (Vec::new(), 0, None)
@@ -750,7 +694,7 @@ impl Monitor {
                     stream_one(picker, inst, &mut state, &cfg.pick, control)
                 };
                 let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                if let Some(callback) = control.and_then(|c| c.on_station) {
+                if let Some(callback) = control.on_station {
                     callback(done, total);
                 }
                 (key, inst, state, one)
@@ -994,21 +938,15 @@ impl Measure<'_> {
                 }
             }
             if let Some(store) = self.gf_cache.as_deref() {
-                let mw_v = e
-                    .magnitudes
-                    .iter()
-                    .find(|m| m.mag_type == qn_core::MagType::Mw)
-                    .map_or(f64::NAN, |m| m.value);
-                let ml_v = e
-                    .magnitudes
-                    .iter()
-                    .find(|m| m.mag_type == qn_core::MagType::ML)
-                    .map_or(f64::NAN, |m| m.value);
-                let mpd_v = e
-                    .magnitudes
-                    .iter()
-                    .find(|m| m.mag_type == qn_core::MagType::Mpd)
-                    .map_or(f64::NAN, |m| m.value);
+                let value = |kind: MagType| {
+                    let found = e.magnitudes.iter().find(|m| m.mag_type == kind);
+                    found.map_or(f64::NAN, |m| m.value)
+                };
+                let known = [
+                    ("Mw", value(MagType::Mw)),
+                    ("ML", value(MagType::ML)),
+                    ("Mpd", value(MagType::Mpd)),
+                ];
                 let input = MagnitudeInput {
                     event: e,
                     stations: stations.stations(),
@@ -1016,12 +954,8 @@ impl Measure<'_> {
                     travel_times: Some(model),
                     later_events: &others,
                 };
-                if let Some(cmt) = measure_cmt(
-                    store,
-                    &input,
-                    &self.cfg.borehole_locations,
-                    &[("Mw", mw_v), ("ML", ml_v), ("Mpd", mpd_v)],
-                ) {
+                if let Some(cmt) = measure_cmt(store, &input, &self.cfg.borehole_locations, &known)
+                {
                     if let Some(mag) = cmt.to_magnitude() {
                         e.magnitudes.push(mag);
                     }
@@ -1053,12 +987,12 @@ fn cached_grid_for<'a>(
     assoc_list.dedup_by(|a, b| a.code == b.code);
     let model_name = model.layered.name();
     let tables_ready = model.tables_ready();
-    let grid_key = GridKey::from_cfg(cfg, model.far.is_some());
+    let far = model.far.is_some();
     let cache_hit = slot.as_ref().is_some_and(|c| {
         c.stations == assoc_list
             && c.model_name == model_name
             && c.tables_ready == tables_ready
-            && c.grid_key == grid_key
+            && c.far == far
     });
     if !cache_hit {
         let grid = crate::workflow::association_grid(&assoc_list, model, cfg)?;
@@ -1066,7 +1000,7 @@ fn cached_grid_for<'a>(
             stations: assoc_list,
             model_name: model_name.to_owned(),
             tables_ready,
-            grid_key,
+            far,
             grid,
         });
     }
@@ -1182,6 +1116,101 @@ mod tests {
         assert_eq!(back, c);
     }
 
+    /// The kept association grid is the one a fresh build gives, whatever
+    /// changes between two cycles: a station moves, comes or goes, another
+    /// 1-D model, far models, a 3-D table that has become ready.
+    #[test]
+    fn the_kept_grid_follows_the_stations_and_the_model() {
+        use crate::models::{FarModels, ResolvedModel};
+        use qn_velocity::tt3d::build_station;
+        use qn_velocity::{BuildParams, Domain, Homogeneous, LayeredModel, Station3D};
+        use qn_velocity::{TableSet, VelocityGrid};
+        use std::sync::Arc;
+
+        let mut cfg = AutoLocateConfig::default();
+        (cfg.assoc.lat_min, cfg.assoc.lat_max) = (23.5, 24.0);
+        (cfg.assoc.lon_min, cfg.assoc.lon_max) = (120.8, 121.2);
+        (cfg.assoc.step, cfg.assoc.depths) = (0.1, vec![5.0, 20.0]);
+        (cfg.outer.min_step_deg, cfg.outer.reach_km) = (0.5, 200.0);
+        let list = |all: &[(&str, f64)]| {
+            let one = |&(sta, lat): &(&str, f64)| qn_core::Station::new("TW", sta, lat, 121.0, 0.0);
+            StationIndex::new(all.iter().map(one).collect::<Vec<_>>())
+        };
+        let layered = |name: &str, vp: f64| {
+            let text = format!("0 {vp} {}\n", vp / 1.7);
+            ResolvedModel::layered_only(LayeredModel::from_vel_str(name, &text).unwrap())
+        };
+        let far = Arc::new(FarModels {
+            global: Arc::new(Homogeneous::new(8.0, 4.6)),
+            others: vec![],
+        });
+        // One station's table, through a crust faster than the 1-D model.
+        let crust = VelocityGrid::new(
+            "crust",
+            vec![120.0, 122.0],
+            vec![23.0, 24.5],
+            vec![-5.0, 50.0],
+            vec![7.0; 8],
+            vec![4.0; 8],
+        );
+        let domain = Domain {
+            lat_min: 23.5,
+            lat_max: 24.0,
+            lon_min: 120.8,
+            lon_max: 121.2,
+            max_depth: 40.0,
+            margin: 10.0,
+        };
+        let march = BuildParams {
+            domain,
+            march_h: 2.0,
+        };
+        let site = Station3D::new("TW.A", 23.6, 121.0, 0.0);
+        let mut tables = TableSet::new("crust");
+        tables.insert(
+            "TW.A",
+            Arc::new(build_station(&crust.unwrap(), &site, &march).unwrap()),
+        );
+        let with_tables = |tables: TableSet| ResolvedModel {
+            tables: Some(tables),
+            ..layered("slow", 5.0)
+        };
+
+        let (ab, moved) = (
+            list(&[("A", 23.6), ("B", 23.9)]),
+            list(&[("A", 23.6), ("B", 23.8)]),
+        );
+        let abc = list(&[("A", 23.6), ("B", 23.9), ("C", 23.7)]);
+        let steps = [
+            ("first", &ab, layered("slow", 5.0)),
+            ("the same", &ab, layered("slow", 5.0)),
+            ("a station moved", &moved, layered("slow", 5.0)),
+            ("one more station", &abc, layered("slow", 5.0)),
+            ("one less", &ab, layered("slow", 5.0)),
+            ("another model", &ab, layered("fast", 6.0)),
+            ("far models", &ab, layered("fast", 6.0).with_far(Some(far))),
+            ("no far models", &ab, layered("fast", 6.0)),
+            ("no table ready", &ab, with_tables(TableSet::new("crust"))),
+            ("a table ready", &ab, with_tables(tables)),
+        ];
+        let mut kept = None;
+        let mut seen: Vec<String> = Vec::new();
+        for (what, stations, model) in &steps {
+            let (list, grid) = cached_grid_for(&mut kept, stations, model, &cfg).unwrap();
+            let fresh = crate::workflow::association_grid(list, model, &cfg).unwrap();
+            let grid = format!("{grid:?}");
+            assert_eq!(list.len(), stations.stations().len(), "{what}");
+            assert!(
+                grid == format!("{fresh:?}"),
+                "{what}: not the grid of a fresh build"
+            );
+            // Only what changes nothing gives the grid of the step before.
+            let same = seen.last() == Some(&grid);
+            assert_eq!(same, *what == "the same", "{what}");
+            seen.push(grid);
+        }
+    }
+
     fn tr(cha: &str, start: f64, data: Vec<f32>) -> Trace {
         Trace::new(Nslc::new("TW", "A", "", cha), start, 100.0, data)
     }
@@ -1193,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn segment_is_the_common_latest_run() {
+    fn the_last_segment_is_the_common_latest_run() {
         // Z has a gap at samples 300..400; N ends 1 s early; E starts late.
         let mut z: Vec<f32> = vec![1.0; 1000];
         for v in &mut z[300..400] {
@@ -1204,7 +1233,7 @@ mod tests {
             tr("HHN", 0.0, vec![1.0; 900]),
             tr("HHE", 1.0, vec![1.0; 900]),
         );
-        let (s, e) = segment(&i).unwrap();
+        let (s, e) = *segments(&i).last().unwrap();
         assert!((s - 4.0).abs() < 1e-9, "{s}");
         assert!((e - 8.99).abs() < 1e-9, "{e}");
         // A component without data after the others: no common part.
@@ -1213,6 +1242,6 @@ mod tests {
             tr("HHN", 5.0, vec![1.0; 100]),
             tr("HHE", 0.0, vec![1.0; 100]),
         );
-        assert_eq!(segment(&late), None);
+        assert_eq!(segments(&late), []);
     }
 }

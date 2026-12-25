@@ -31,6 +31,7 @@ use tiny_skia::{
 
 use crate::basemap::{Basemap, Ring, is_seam, lonlat_to_world, world_to_lonlat};
 use crate::beachball::{BeachballColors, draw_beachball};
+use crate::intensity::significant;
 use crate::text::{Align, Fonts, Style};
 
 mod intensity_report;
@@ -662,11 +663,8 @@ pub fn render_location_report(
     draw_map_marks(&mut pixmap, &cx, &plan);
     draw_graticule_labels(&mut pixmap, &cx, &graticule);
 
-    // 2. Panel and legend band, over whatever of the map lies beneath.
-    fill_rect(&mut pixmap, PANEL_X, 0.0, W - PANEL_X, H, pal.panel);
-    fill_rect(&mut pixmap, 0.0, MAP_H, MAP_W, H - MAP_H, pal.panel);
-    draw_vline(&mut pixmap, PANEL_X + 0.5, 0.0, H, pal.border, 1.0);
-    draw_hline(&mut pixmap, 0.0, MAP_W, MAP_H + 0.5, pal.border, 1.0);
+    // 2. Panel and legend band.
+    draw_grounds(&mut pixmap, &pal);
     draw_legend_band(&mut pixmap, &cx, &legend_entries(&plan), &view);
     draw_panel(&mut pixmap, &cx, input, basemap);
 
@@ -678,6 +676,15 @@ pub fn render_location_report(
     pixmap
         .encode_png()
         .map_err(|e| format!("failed to encode PNG: {e}"))
+}
+
+/// The panel and the legend band, blank, over whatever of the map lies
+/// beneath.
+fn draw_grounds(pixmap: &mut Pixmap, pal: &Palette) {
+    fill_rect(pixmap, PANEL_X, 0.0, W - PANEL_X, H, pal.panel);
+    fill_rect(pixmap, 0.0, MAP_H, MAP_W, H - MAP_H, pal.panel);
+    draw_vline(pixmap, PANEL_X + 0.5, 0.0, H, pal.border, 1.0);
+    draw_hline(pixmap, 0.0, MAP_W, MAP_H + 0.5, pal.border, 1.0);
 }
 
 /// The epicentre's ink: `--accent`, `--muted-foreground` (grey) on a
@@ -830,13 +837,7 @@ fn draw_basemap(pixmap: &mut Pixmap, map: &Basemap, view: &MapViewport, pal: &Pa
         (&map.counties, pal.coast, 1.25),
     ] {
         if let Some(path) = build_border_path(rings, view) {
-            pixmap.stroke_path(
-                &path,
-                &paint(color),
-                &round(width),
-                Transform::identity(),
-                None,
-            );
+            stroke_path(pixmap, &path, color, &round(width));
         }
     }
 }
@@ -1017,15 +1018,14 @@ fn draw_graticule_lines(pixmap: &mut Pixmap, g: &Graticule, pal: &Palette) {
         pb.line_to(MAP_W, y);
     }
     if let Some(path) = pb.finish() {
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &path,
-            &paint(alpha(pal.fg, 0.14)),
+            alpha(pal.fg, 0.14),
             &Stroke {
                 width: 1.0,
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
 }
@@ -1326,15 +1326,14 @@ fn draw_map_marks(pixmap: &mut Pixmap, cx: &Ctx, plan: &MapPlan) {
         pb.line_to(sx, sy);
     }
     if let Some(path) = pb.finish() {
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &path,
-            &paint(raypath_color(pal)),
+            raypath_color(pal),
             &Stroke {
                 width: 1.0,
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
 
@@ -1391,24 +1390,17 @@ fn raypath_color(pal: &Palette) -> Color {
 fn draw_error_circle(pixmap: &mut Pixmap, x: f32, y: f32, r: f32, pal: &Palette, fill: bool) {
     if let Some(circle) = PathBuilder::from_circle(x, y, r) {
         if fill {
-            pixmap.fill_path(
-                &circle,
-                &paint(alpha(pal.accent, 0.14)),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            fill_path(pixmap, &circle, alpha(pal.accent, 0.14));
         }
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &circle,
-            &paint(pal.accent),
+            pal.accent,
             &Stroke {
                 width: 1.5,
                 dash: StrokeDash::new(vec![4.0, 3.0], 0.0),
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
 }
@@ -1435,36 +1427,12 @@ fn draw_triangle(pixmap: &mut Pixmap, cx: f32, cy: f32, style: &TriangleStyle, p
     };
     match style.fill {
         Some(fill) => {
-            pixmap.stroke_path(
-                &path,
-                &paint(style.stroke),
-                &round(4.0),
-                Transform::identity(),
-                None,
-            );
-            pixmap.fill_path(
-                &path,
-                &paint(fill),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            stroke_path(pixmap, &path, style.stroke, &round(4.0));
+            fill_path(pixmap, &path, fill);
         }
         None => {
-            pixmap.stroke_path(
-                &path,
-                &paint(alpha(pal.panel, 0.8)),
-                &round(3.6),
-                Transform::identity(),
-                None,
-            );
-            pixmap.stroke_path(
-                &path,
-                &paint(style.stroke),
-                &round(1.6),
-                Transform::identity(),
-                None,
-            );
+            stroke_path(pixmap, &path, alpha(pal.panel, 0.8), &round(3.6));
+            stroke_path(pixmap, &path, style.stroke, &round(1.6));
         }
     }
 }
@@ -1480,16 +1448,15 @@ fn draw_epicentre(pixmap: &mut Pixmap, cx: f32, cy: f32, arm: f32, pal: &Palette
     if let Some(path) = pb.finish() {
         let width = (arm * 0.42).max(2.6);
         for (color, w) in [(pal.panel, width + 4.0), (ink, width)] {
-            pixmap.stroke_path(
+            stroke_path(
+                pixmap,
                 &path,
-                &paint(color),
+                color,
                 &Stroke {
                     width: w,
                     line_cap: LineCap::Round,
                     ..Stroke::default()
                 },
-                Transform::identity(),
-                None,
             );
         }
     }
@@ -1648,13 +1615,7 @@ fn draw_scale_bar(pixmap: &mut Pixmap, cx: &Ctx, view: &MapViewport, right: f32,
     pb.line_to(ax - 7.0, y + 8.0);
     pb.close();
     if let Some(path) = pb.finish() {
-        pixmap.fill_path(
-            &path,
-            &paint(pal.fg),
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        fill_path(pixmap, &path, pal.fg);
     }
     cx.fonts.draw(
         pixmap,
@@ -1718,39 +1679,13 @@ fn draw_header(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, basem
         x += w + 8.0;
     }
 
-    // Brand.
-    let brand = Style::new(20.0, pal.fg).bold();
-    let brand_w = cx.fonts.measure(words::BRAND, &brand);
-    cx.fonts
-        .draw_mid(pixmap, words::BRAND, CONTENT_R, 36.0, Align::Right, &brand);
-    draw_neko_logo(
-        pixmap,
-        CONTENT_R - brand_w - 34.0,
-        36.0 - 14.0,
-        28.0,
-        pal.fg,
-        pal.accent,
+    let place = place_name(
+        basemap,
+        input.lat,
+        input.lon,
+        input.place_override.as_deref(),
     );
-
-    // Place.
-    let place = basemap
-        .describe_taiwan_place(input.lon, input.lat)
-        .or_else(|| {
-            input
-                .place_override
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| format!("{}  {}", format_lat(input.lat), format_lon(input.lon)));
-    let title = Style::new(34.0, pal.fg).bold();
-    cx.fonts.draw(
-        pixmap,
-        &cx.fonts.fit_text(&place, CONTENT_W, &title),
-        CONTENT_X,
-        96.0,
-        Align::Left,
-        &title,
-    );
+    draw_brand_and_title(pixmap, cx, &place);
 
     // Origin time.
     let lbl = Style::new(15.0, pal.muted);
@@ -1770,6 +1705,31 @@ fn draw_header(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, basem
         Align::Left,
         &Style::new(18.0, pal.fg),
     );
+}
+
+/// The place at `lat`, `lon`: the basemap's name, else the event's own, else
+/// the coordinates.
+fn place_name(basemap: &Basemap, lat: f64, lon: f64, own: Option<&str>) -> String {
+    basemap
+        .describe_taiwan_place(lon, lat)
+        .or_else(|| own.filter(|s| !s.trim().is_empty()).map(str::to_string))
+        .unwrap_or_else(|| format!("{}  {}", format_lat(lat), format_lon(lon)))
+}
+
+/// The brand at the panel's top right and the report's title under it.
+fn draw_brand_and_title(pixmap: &mut Pixmap, cx: &Ctx, title: &str) {
+    let pal = cx.pal;
+    let brand = Style::new(20.0, pal.fg).bold();
+    let brand_w = cx
+        .fonts
+        .draw_mid(pixmap, words::BRAND, CONTENT_R, 36.0, Align::Right, &brand);
+    let logo_x = CONTENT_R - brand_w - 34.0;
+    draw_neko_logo(pixmap, logo_x, 36.0 - 14.0, 28.0, pal.fg, pal.accent);
+
+    let st = Style::new(34.0, pal.fg).bold();
+    let title = cx.fonts.fit_text(title, CONTENT_W, &st);
+    cx.fonts
+        .draw(pixmap, &title, CONTENT_X, 96.0, Align::Left, &st);
 }
 
 /// A neutral badge (no status colour): its width.
@@ -1921,35 +1881,21 @@ fn draw_hero(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
     }
     cx.fonts.draw(
         pixmap,
-        &magnitude_note(input),
+        &magnitude_note(
+            input.preferred_mag_value.is_some(),
+            input.preferred_mag_lower_bound,
+            input.preferred_mag_inaccurate,
+            input.preferred_mag_err,
+            input.preferred_mag_stations,
+        ),
         x,
         y + 106.0,
         Align::Left,
         &note,
     );
 
-    // Depth: value, unit, and its error or held flag.
     let x = CONTENT_X + 300.0;
-    cx.fonts
-        .draw(pixmap, words::DEPTH, x, y + 18.0, Align::Left, &label);
-    let vw = cx.fonts.draw(
-        pixmap,
-        &depth_value_text(input),
-        x,
-        y + 80.0,
-        Align::Left,
-        &Style::new(52.0, pal.fg).bold(),
-    );
-    cx.fonts.draw(
-        pixmap,
-        words::KM,
-        x + vw + 8.0,
-        y + 80.0,
-        Align::Left,
-        &Style::new(22.0, pal.muted),
-    );
-    cx.fonts
-        .draw(pixmap, &depth_note(input), x, y + 106.0, Align::Left, &note);
+    draw_depth(pixmap, cx, x, &depth_value_text(input), &depth_note(input));
 
     // CMT.
     if let Some(cmt) = &input.cmt {
@@ -1957,32 +1903,49 @@ fn draw_hero(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
     }
 }
 
-/// The note under the headline magnitude.
-fn magnitude_note(input: &LocationReportInput) -> String {
+/// The headline depth at `x`: its value, the unit and the note under it.
+fn draw_depth(pixmap: &mut Pixmap, cx: &Ctx, x: f32, value: &str, note: &str) {
+    let pal = cx.pal;
+    let y = HERO_Y;
+    let small = Style::new(14.0, pal.muted);
+    let big = Style::new(52.0, pal.fg).bold();
+    let unit = Style::new(22.0, pal.muted);
+    cx.fonts
+        .draw(pixmap, words::DEPTH, x, y + 18.0, Align::Left, &small);
+    let w = cx.fonts.draw(pixmap, value, x, y + 80.0, Align::Left, &big);
+    let unit_x = x + w + 8.0;
+    cx.fonts
+        .draw(pixmap, words::KM, unit_x, y + 80.0, Align::Left, &unit);
+    cx.fonts
+        .draw(pixmap, note, x, y + 106.0, Align::Left, &small);
+}
+
+/// The note under the headline magnitude: what limits it, its error and its
+/// stations, or that there is none (`some` false).
+fn magnitude_note(
+    some: bool,
+    lower_bound: bool,
+    inaccurate: bool,
+    error: Option<f64>,
+    stations: Option<usize>,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if input.preferred_mag_lower_bound && input.preferred_mag_value.is_some() {
+    if some && lower_bound {
         parts.push(words::LOWER_BOUND.into());
     }
-    if input.preferred_mag_inaccurate && input.preferred_mag_value.is_some() {
+    if some && inaccurate {
         parts.push(words::INACCURATE.into());
     }
-    if let Some(err) = input
-        .preferred_mag_err
-        .filter(|e| e.is_finite() && *e > 0.0)
-    {
+    if let Some(err) = error.filter(|e| e.is_finite() && *e > 0.0) {
         parts.push(format!("±{err:.2}"));
     }
-    if let Some(n) = input.preferred_mag_stations.filter(|n| *n > 0) {
+    if let Some(n) = stations.filter(|n| *n > 0) {
         parts.push(words::stations(n));
     }
-    if parts.is_empty() {
-        if input.preferred_mag_value.is_some() {
-            words::PREFERRED.into()
-        } else {
-            words::NO_MAGNITUDE.into()
-        }
-    } else {
-        parts.join(words::SEP)
+    match parts.is_empty() {
+        true if some => words::PREFERRED.into(),
+        true => words::NO_MAGNITUDE.into(),
+        false => parts.join(words::SEP),
     }
 }
 
@@ -2235,13 +2198,7 @@ fn draw_parameters(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y
         let mut vx = x;
         if let Some(status) = c.status {
             if let Some(dot) = PathBuilder::from_circle(x + 5.0, top + 30.0, 5.0) {
-                pixmap.fill_path(
-                    &dot,
-                    &paint(status),
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
+                fill_path(pixmap, &dot, status);
             }
             vx += 16.0;
         }
@@ -2306,11 +2263,23 @@ fn strip_count(input: &LocationReportInput, y: f32, bottom: f32) -> usize {
     n
 }
 
-/// Rows of the arrivals table in `h` px.
+/// Rows of a table in `h` px.
 fn table_rows(h: f32) -> usize {
     ((h - TABLE_TITLE_H - TABLE_HEADER_H) / TABLE_ROW_H)
         .floor()
         .max(0.0) as usize
+}
+
+/// A panel section's title at `y` with a small remark beside it.
+fn draw_section_title(pixmap: &mut Pixmap, cx: &Ctx, y: f32, title: &str, remark: &str) {
+    let base = y + 18.0;
+    let st = Style::new(SECTION_TITLE_PX, cx.pal.fg).bold();
+    let w = cx
+        .fonts
+        .draw(pixmap, title, CONTENT_X, base, Align::Left, &st);
+    let x = CONTENT_X + w + 14.0;
+    let st = Style::new(13.0, cx.pal.muted);
+    cx.fonts.draw(pixmap, remark, x, base, Align::Left, &st);
 }
 
 /// A phase mark on a strip.
@@ -2493,16 +2462,6 @@ fn draw_waveforms(
         v
     };
     let uniform_band = bands.len() == 1 && strips.iter().all(|s| s.bandpass_hz.is_some());
-    let title_base = y + 18.0;
-    let mut x = CONTENT_X;
-    x += cx.fonts.draw(
-        pixmap,
-        words::WAVEFORMS,
-        x,
-        title_base,
-        Align::Left,
-        &Style::new(SECTION_TITLE_PX, pal.fg).bold(),
-    ) + 14.0;
     let mut meta: Vec<String> = Vec::new();
     if uniform_band {
         meta.push(format!("{} {}", words::BANDPASS, band_text(bands[0])));
@@ -2510,14 +2469,7 @@ fn draw_waveforms(
         meta.push(words::BANDPASS_PER_TRACE.into());
     }
     meta.push(words::NORMALISED.into());
-    cx.fonts.draw(
-        pixmap,
-        &meta.join(words::SEP),
-        x,
-        title_base,
-        Align::Left,
-        &Style::new(13.0, pal.muted),
-    );
+    draw_section_title(pixmap, cx, y, words::WAVEFORMS, &meta.join(words::SEP));
 
     // Phase legend (right): the marks drawn.
     let has_pred = strips.iter().any(|s| {
@@ -2532,6 +2484,7 @@ fn draw_waveforms(
             words::THEORETICAL,
         ));
     }
+    let base = y + 18.0;
     let legend_text = Style::new(13.0, pal.fg);
     let chip_w = |label: &str| cx.fonts.measure(label, &chip_style(pal)) + 8.0;
     let group_w = |kinds: &[PhaseKind], text: &str| {
@@ -2547,13 +2500,13 @@ fn draw_waveforms(
     for (kinds, text) in &groups {
         for &kind in *kinds {
             let st = phase_style(kind, pal);
-            draw_phase_line(pixmap, lx + 1.0, title_base - 16.0, title_base + 5.0, &st);
+            draw_phase_line(pixmap, lx + 1.0, base - 16.0, base + 5.0, &st);
             lx += 5.0;
-            lx += draw_phase_chip(pixmap, cx, lx, title_base - 12.0, &st) + 6.0;
+            lx += draw_phase_chip(pixmap, cx, lx, base - 12.0, &st) + 6.0;
         }
         lx += cx
             .fonts
-            .draw(pixmap, text, lx, title_base, Align::Left, &legend_text)
+            .draw(pixmap, text, lx, base, Align::Left, &legend_text)
             + 18.0;
     }
 
@@ -2618,9 +2571,9 @@ fn draw_waveforms(
         if let Some(peak) = s.peak_amplitude.filter(|p| p.is_finite() && *p > 0.0) {
             let unit = s.amplitude_unit.trim();
             line2.push(if unit.is_empty() {
-                format!("{} {}", words::PEAK, format_significant(peak, 4))
+                format!("{} {}", words::PEAK, significant(peak, 4))
             } else {
-                format!("{} {} {unit}", words::PEAK, format_significant(peak, 4))
+                format!("{} {} {unit}", words::PEAK, significant(peak, 4))
             });
         }
         if !uniform_band && let Some(band) = s.bandpass_hz {
@@ -2654,16 +2607,15 @@ fn draw_waveforms(
                 }
             }
             if let Some(path) = pb.finish() {
-                pixmap.stroke_path(
+                stroke_path(
+                    pixmap,
                     &path,
-                    &paint(pal.trace),
+                    pal.trace,
                     &Stroke {
                         width: 1.2,
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     },
-                    Transform::identity(),
-                    None,
                 );
             }
         }
@@ -2754,9 +2706,10 @@ fn draw_phase_line(pixmap: &mut Pixmap, x: f32, y0: f32, y1: f32, st: &PhaseStyl
     pb.move_to(x, y0);
     pb.line_to(x, y1);
     if let Some(path) = pb.finish() {
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &path,
-            &paint(st.color),
+            st.color,
             &Stroke {
                 width: 1.5,
                 dash: if st.dashed {
@@ -2766,8 +2719,6 @@ fn draw_phase_line(pixmap: &mut Pixmap, x: f32, y0: f32, y1: f32, st: &PhaseStyl
                 },
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
 }
@@ -2793,13 +2744,26 @@ fn draw_phase_chip(pixmap: &mut Pixmap, cx: &Ctx, x: f32, y: f32, st: &PhaseStyl
 // Arrivals
 // =============================================================================
 
-/// A column of the arrivals table.
+/// A column of a table.
 #[derive(Clone, Copy)]
 struct Column {
     title: &'static str,
-    /// Anchor as a fraction of the group width.
+    /// Anchor as a fraction of the table's width.
     at: f32,
     align: Align,
+}
+
+/// The titles of `columns` over the rule that starts the body, for a table
+/// `w` wide at `x`.
+fn draw_table_head(pixmap: &mut Pixmap, cx: &Ctx, columns: &[Column], x: f32, w: f32, y: f32) {
+    let st = Style::new(13.0, cx.pal.muted);
+    let mid = y + TABLE_HEADER_H * 0.5;
+    for c in columns {
+        cx.fonts
+            .draw_mid(pixmap, c.title, x + c.at * w, mid, c.align, &st);
+    }
+    let rule = y + TABLE_HEADER_H - 0.5;
+    draw_hline(pixmap, x, x + w, rule, cx.pal.border, 1.0);
 }
 
 /// The columns: with the arrival time when the table is one wide group.
@@ -2859,32 +2823,15 @@ fn draw_arrivals(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y: 
     let overflow = total > capacity;
     let shown = if overflow { capacity - 1 } else { total };
 
-    // Title.
-    let base = y + 18.0;
-    let w = cx.fonts.draw(
-        pixmap,
-        words::ARRIVALS,
-        CONTENT_X,
-        base,
-        Align::Left,
-        &Style::new(SECTION_TITLE_PX, pal.fg).bold(),
-    );
-    let small = Style::new(13.0, pal.muted);
-    cx.fonts.draw(
-        pixmap,
-        &words::arrivals_count(shown, total, input.used_stations),
-        CONTENT_X + w + 14.0,
-        base,
-        Align::Left,
-        &small,
-    );
+    let count = words::arrivals_count(shown, total, input.used_stations);
+    draw_section_title(pixmap, cx, y, words::ARRIVALS, &count);
     cx.fonts.draw(
         pixmap,
         words::RESIDUAL_DEFINITION,
         CONTENT_R,
-        base,
+        y + 18.0,
         Align::Right,
-        &small,
+        &Style::new(13.0, pal.muted),
     );
 
     let gap = 24.0;
@@ -2893,7 +2840,6 @@ fn draw_arrivals(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y: 
     let columns = arrival_columns(with_time);
     let header_y = y + TABLE_TITLE_H;
     let body_y = header_y + TABLE_HEADER_H;
-    let head = Style::new(13.0, pal.muted);
     let body = Style::new(14.0, pal.fg);
     let body_dim = Style::new(14.0, pal.muted);
     let res_col = columns
@@ -2902,31 +2848,15 @@ fn draw_arrivals(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y: 
         .unwrap_or(0);
     for g in 0..groups {
         let gx = CONTENT_X + g as f32 * (group_w + gap);
-        for c in &columns {
-            cx.fonts.draw_mid(
-                pixmap,
-                c.title,
-                gx + c.at * group_w,
-                header_y + TABLE_HEADER_H * 0.5,
-                c.align,
-                &head,
-            );
-        }
-        draw_hline(pixmap, gx, gx + group_w, body_y - 0.5, pal.border, 1.0);
+        draw_table_head(pixmap, cx, &columns, gx, group_w, header_y);
         let start = g * rows;
         let end = (start + rows).min(shown);
         for (r, a) in input.arrivals[start.min(shown)..end].iter().enumerate() {
             let ry = body_y + r as f32 * TABLE_ROW_H;
             let mid = ry + TABLE_ROW_H * 0.5;
             if r % 2 == 1 {
-                fill_rect(
-                    pixmap,
-                    gx,
-                    ry,
-                    group_w,
-                    TABLE_ROW_H,
-                    alpha(pal.background, 0.55),
-                );
+                let stripe = alpha(pal.background, 0.55);
+                fill_rect(pixmap, gx, ry, group_w, TABLE_ROW_H, stripe);
             }
             let st = if a.used { &body } else { &body_dim };
             for (c, text) in columns.iter().zip(arrival_cells(a, with_time)) {
@@ -2963,6 +2893,18 @@ fn draw_arrivals(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput, y: 
     }
 }
 
+/// The footer's `QuakeNeko 1.2.3 · report`, without the version when there
+/// is none.
+fn brand_line(version: &str, report: &str) -> String {
+    let brand = words::BRAND;
+    let sep = words::SEP;
+    if version.trim().is_empty() {
+        format!("{brand}{sep}{report}")
+    } else {
+        format!("{brand} {version}{sep}{report}")
+    }
+}
+
 fn draw_footer(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
     let pal = cx.pal;
     draw_hline(
@@ -2975,17 +2917,7 @@ fn draw_footer(pixmap: &mut Pixmap, cx: &Ctx, input: &LocationReportInput) {
     );
     let st = Style::new(13.0, pal.muted);
     let base = FOOTER_RULE_Y + 25.0;
-    let left = if input.app_version.trim().is_empty() {
-        format!("{}{}{}", words::BRAND, words::SEP, words::REPORT)
-    } else {
-        format!(
-            "{} {}{}{}",
-            words::BRAND,
-            input.app_version,
-            words::SEP,
-            words::REPORT
-        )
-    };
+    let left = brand_line(&input.app_version, words::REPORT);
     cx.fonts
         .draw(pixmap, &left, CONTENT_X, base, Align::Left, &st);
     cx.fonts.draw(
@@ -3114,32 +3046,6 @@ fn distance_text(km: f64) -> String {
     }
 }
 
-/// `v` with `sig` significant digits in plain decimals: the Rust twin of
-/// `formatSignificant` (`lib/significant.ts`). 512.3, 12.34, 0.003400; a
-/// value of `sig` or more integer digits whole (12345); `0`; `—`.
-fn format_significant(v: f64, sig: usize) -> String {
-    if !v.is_finite() {
-        return words::NONE.to_string();
-    }
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    let digits = sig.max(1);
-    if v.abs() >= 10f64.powi(digits as i32 - 1) {
-        return format!("{v:.0}");
-    }
-    // Round first, so 999.96 becomes 1000 and takes no decimals.
-    let sci = format!("{:.*e}", digits - 1, v);
-    let rounded: f64 = sci.parse().unwrap_or(v);
-    let exponent: i32 = sci
-        .split('e')
-        .nth(1)
-        .and_then(|e| e.parse().ok())
-        .unwrap_or(0);
-    let decimals = (digits as i32 - 1 - exponent).clamp(0, 100) as usize;
-    format!("{rounded:.decimals$}")
-}
-
 fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
@@ -3163,6 +3069,15 @@ fn paint(color: Color) -> Paint<'static> {
     p
 }
 
+pub(crate) fn fill_path(pixmap: &mut Pixmap, path: &Path, color: Color) {
+    let (paint, at) = (paint(color), Transform::identity());
+    pixmap.fill_path(path, &paint, FillRule::Winding, at, None);
+}
+
+pub(crate) fn stroke_path(pixmap: &mut Pixmap, path: &Path, color: Color, stroke: &Stroke) {
+    pixmap.stroke_path(path, &paint(color), stroke, Transform::identity(), None);
+}
+
 fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
     if let Some(rect) = Rect::from_xywh(x, y, w, h) {
         let mut p = paint(color);
@@ -3173,15 +3088,14 @@ fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) 
 
 fn stroke_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
     if let Some(rect) = Rect::from_xywh(x, y, w, h) {
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &PathBuilder::from_rect(rect),
-            &paint(color),
+            color,
             &Stroke {
                 width,
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
 }
@@ -3191,15 +3105,14 @@ fn draw_line(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, color: Col
     pb.move_to(x0, y0);
     pb.line_to(x1, y1);
     if let Some(path) = pb.finish() {
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &path,
-            &paint(color),
+            color,
             &Stroke {
                 width,
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
 }
@@ -3236,13 +3149,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 
 fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        pixmap.fill_path(
-            &path,
-            &paint(color),
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        fill_path(pixmap, &path, color);
     }
 }
 
@@ -3258,26 +3165,16 @@ fn stroke_rounded_rect(
     width: f32,
 ) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        pixmap.stroke_path(
+        stroke_path(
+            pixmap,
             &path,
-            &paint(color),
+            color,
             &Stroke {
                 width,
                 ..Stroke::default()
             },
-            Transform::identity(),
-            None,
         );
     }
-}
-
-fn with_alpha(c: Color, alpha: u8) -> Color {
-    Color::from_rgba8(
-        (c.red() * 255.0).round() as u8,
-        (c.green() * 255.0).round() as u8,
-        (c.blue() * 255.0).round() as u8,
-        alpha,
-    )
 }
 
 // =============================================================================
@@ -3286,7 +3183,23 @@ fn with_alpha(c: Color, alpha: u8) -> Color {
 
 fn draw_neko_logo(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, fg: Color, accent: Color) {
     let s = size / 32.0;
-    let tf = Transform::from_scale(s, s).post_translate(x, y);
+    let at = Transform::from_scale(s, s).post_translate(x, y);
+    let fill = |pixmap: &mut Pixmap, path: Option<Path>, color: Color| {
+        if let Some(path) = path {
+            pixmap.fill_path(&path, &paint(color), FillRule::Winding, at, None);
+        }
+    };
+    let stroke = |pixmap: &mut Pixmap, path: Option<Path>, color: Color, width: f32| {
+        let line = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        if let Some(path) = path {
+            pixmap.stroke_path(&path, &paint(color), &line, at, None);
+        }
+    };
 
     // Cat head silhouette
     let mut pb = PathBuilder::new();
@@ -3304,33 +3217,11 @@ fn draw_neko_logo(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, fg: Color, acc
     pb.cubic_to(9.2, 27.8, 4.0, 24.4, 4.0, 19.3);
     pb.cubic_to(4.0, 17.5, 4.5, 15.8, 5.5, 14.2);
     pb.close();
-    if let Some(path) = pb.finish() {
-        let mut fp = Paint::default();
-        fp.set_color(with_alpha(fg, 32));
-        fp.anti_alias = true;
-        pixmap.fill_path(&path, &fp, FillRule::Winding, tf, None);
-
-        let mut sp = Paint::default();
-        sp.set_color(fg);
-        sp.anti_alias = true;
-        pixmap.stroke_path(
-            &path,
-            &sp,
-            &Stroke {
-                width: 1.85,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            },
-            tf,
-            None,
-        );
-    }
+    let head = pb.finish();
+    fill(pixmap, head.clone(), alpha(fg, 32.0 / 255.0));
+    stroke(pixmap, head, fg, 1.85);
 
     // Inner ears + seismic pulse across lower face
-    let mut ap = Paint::default();
-    ap.set_color(accent);
-    ap.anti_alias = true;
-
     let mut ears = PathBuilder::new();
     ears.move_to(7.8, 11.4);
     ears.line_to(7.8, 8.5);
@@ -3338,29 +3229,11 @@ fn draw_neko_logo(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, fg: Color, acc
     ears.move_to(24.2, 11.4);
     ears.line_to(24.2, 8.5);
     ears.line_to(21.6, 10.6);
-    if let Some(p) = ears.finish() {
-        pixmap.stroke_path(
-            &p,
-            &ap,
-            &Stroke {
-                width: 1.5,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            },
-            tf,
-            None,
-        );
-    }
+    stroke(pixmap, ears.finish(), accent, 1.5);
 
     // Eyes
-    let mut ep = Paint::default();
-    ep.set_color(fg);
-    ep.anti_alias = true;
     for ex in [11.8_f32, 20.2_f32] {
-        if let Some(c) = PathBuilder::from_circle(ex, 15.8, 1.45) {
-            pixmap.fill_path(&c, &ep, FillRule::Winding, tf, None);
-        }
+        fill(pixmap, PathBuilder::from_circle(ex, 15.8, 1.45), fg);
     }
 
     // Nose
@@ -3369,9 +3242,7 @@ fn draw_neko_logo(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, fg: Color, acc
     nose.line_to(17.1, 18.2);
     nose.line_to(16.0, 19.5);
     nose.close();
-    if let Some(p) = nose.finish() {
-        pixmap.fill_path(&p, &ap, FillRule::Winding, tf, None);
-    }
+    fill(pixmap, nose.finish(), accent);
 
     // Seismic pulse
     let mut pulse = PathBuilder::new();
@@ -3395,20 +3266,7 @@ fn draw_neko_logo(pixmap: &mut Pixmap, x: f32, y: f32, size: f32, fg: Color, acc
             pulse.line_to(px, py);
         }
     }
-    if let Some(p) = pulse.finish() {
-        pixmap.stroke_path(
-            &p,
-            &ap,
-            &Stroke {
-                width: 1.75,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            },
-            tf,
-            None,
-        );
-    }
+    stroke(pixmap, pulse.finish(), accent, 1.75);
 }
 
 #[cfg(test)]
@@ -3808,6 +3666,17 @@ mod tests {
             && u32::from_be_bytes([png[20], png[21], png[22], png[23]]) == HEIGHT
     }
 
+    /// The note `draw_hero` draws under the headline magnitude.
+    fn headline_note(r: &LocationReportInput) -> String {
+        magnitude_note(
+            r.preferred_mag_value.is_some(),
+            r.preferred_mag_lower_bound,
+            r.preferred_mag_inaccurate,
+            r.preferred_mag_err,
+            r.preferred_mag_stations,
+        )
+    }
+
     /// A lower bound reads `≥6.6`, a value `6.6`; both render.
     #[test]
     fn lower_bounds_are_drawn_with_a_sign() {
@@ -3818,7 +3687,7 @@ mod tests {
         report.preferred_mag_value = Some(6.58);
         report.preferred_mag_lower_bound = true;
         report.magnitudes[2].lower_bound = true;
-        assert_eq!(magnitude_note(&report), "飽和下限 · ±0.16 · 14 站");
+        assert_eq!(headline_note(&report), "飽和下限 · ±0.16 · 14 站");
         let png = render_location_report(&report, Theme::Dark, &test_fonts()).expect("render");
         assert!(is_png_1920x1080(&png));
     }
@@ -3835,13 +3704,13 @@ mod tests {
         let before = render_location_report(&plain, Theme::Dark, &fonts).expect("render");
         let mut report = sample_report();
         report.preferred_mag_inaccurate = true;
-        assert_eq!(magnitude_note(&report), "*可能不準確 · ±0.16 · 14 站");
+        assert_eq!(headline_note(&report), "*可能不準確 · ±0.16 · 14 站");
         let headline = render_location_report(&report, Theme::Dark, &fonts).expect("render");
         assert!(is_png_1920x1080(&headline));
         assert_ne!(headline, before);
         report.preferred_mag_lower_bound = true;
         assert_eq!(
-            magnitude_note(&report),
+            headline_note(&report),
             "飽和下限 · *可能不準確 · ±0.16 · 14 站"
         );
         let mut other = sample_report();
@@ -4467,13 +4336,13 @@ mod tests {
     /// distances with one decimal under 100 km.
     #[test]
     fn numbers_read_like_the_app() {
-        assert_eq!(format_significant(512.34, 4), "512.3");
-        assert_eq!(format_significant(12.344, 4), "12.34");
-        assert_eq!(format_significant(0.0034, 4), "0.003400");
-        assert_eq!(format_significant(182_340.0, 4), "182340");
-        assert_eq!(format_significant(999.96, 4), "1000");
-        assert_eq!(format_significant(0.0, 4), "0");
-        assert_eq!(format_significant(f64::NAN, 4), "—");
+        assert_eq!(significant(512.34, 4), "512.3");
+        assert_eq!(significant(12.344, 4), "12.34");
+        assert_eq!(significant(0.0034, 4), "0.003400");
+        assert_eq!(significant(182_340.0, 4), "182340");
+        assert_eq!(significant(999.96, 4), "1000");
+        assert_eq!(significant(0.0, 4), "0");
+        assert_eq!(significant(f64::NAN, 4), "—");
         assert_eq!(signed(0.324, 2), "+0.32");
         assert_eq!(signed(-0.18, 2), "−0.18");
         assert_eq!(signed(-0.001, 2), "+0.00");

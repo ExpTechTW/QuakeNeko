@@ -107,52 +107,6 @@ impl PickPool {
     }
 }
 
-/// What one instrument's cursor says to pick this cycle.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Span {
-    /// The cursor after this cycle: the end of the data picked so far, or
-    /// the start of the segment while nothing of it has been picked.
-    pub cursor: Epoch,
-    /// The span to pick, `[from, to]`, or `None`.
-    pub span: Option<(Epoch, Epoch)>,
-}
-
-/// The next span to pick on an instrument whose latest contiguous data are
-/// `segment` (`[start, end]`, the components' common part), given its
-/// cursor. A missing cursor, a cursor before the segment (a gap after it)
-/// or after its end (time went backwards) restarts at the segment's start.
-/// The span starts `lead_s` before the cursor (not before the segment) and
-/// ends at the segment's end; it is `None` when there is no new data or the
-/// span is shorter than `min_span_s` (the picker's window), in which case
-/// the cursor stays where it is so that the data are picked once there are
-/// enough of them. `tol` absorbs sub-sample jitter (about a sample).
-#[cfg(test)]
-pub(crate) fn next_span(
-    cursor: Option<Epoch>,
-    segment: (Epoch, Epoch),
-    lead_s: f64,
-    min_span_s: f64,
-    tol: f64,
-) -> Span {
-    let (start, end) = segment;
-    let c = match cursor {
-        Some(c) if c >= start - tol && c <= end + tol => c.max(start),
-        _ => start,
-    };
-    let from = (c - lead_s).max(start);
-    if end - c <= tol && c > start || end - from < min_span_s - 1e-6 || end <= from {
-        return Span {
-            cursor: c,
-            span: None,
-        };
-    }
-    Span {
-        cursor: end,
-        span: Some((from, end)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,58 +201,5 @@ mod tests {
         assert!(pool.within(161.0, 169.0).is_empty());
         assert_eq!(pool.evict_before(1e9), 7);
         assert!(pool.is_empty());
-    }
-
-    const TOL: f64 = 0.015;
-
-    #[test]
-    fn cursor_follows_the_data() {
-        // A new instrument: everything it has, once there is a window of it.
-        let s = next_span(None, (1000.0, 1015.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, None);
-        assert_eq!(s.cursor, 1000.0, "kept at the start until 30 s are there");
-        let s = next_span(Some(s.cursor), (1000.0, 1040.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, Some((1000.0, 1040.0)));
-        assert_eq!(s.cursor, 1040.0);
-        // Next cycle: from 30 s before the cursor to the new end.
-        let s = next_span(Some(s.cursor), (1000.0, 1055.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, Some((1010.0, 1055.0)));
-        assert_eq!(s.cursor, 1055.0);
-        // No new data: nothing to pick, the cursor stays.
-        let n = next_span(Some(1055.0), (1000.0, 1055.0), 30.0, 30.0, TOL);
-        assert_eq!(n.span, None);
-        assert_eq!(n.cursor, 1055.0);
-        // Within a sample of the cursor still counts as no new data.
-        let n = next_span(Some(1055.0), (1000.0, 1055.01), 30.0, 30.0, TOL);
-        assert_eq!(n.span, None);
-        // The caller's cut may move the segment's start past cursor − lead.
-        let s = next_span(Some(1055.0), (1040.0, 1070.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, Some((1040.0, 1070.0)));
-        // Without a minimum span, a short span is picked at once.
-        let s = next_span(None, (1000.0, 1005.0), 30.0, 0.0, TOL);
-        assert_eq!(s.span, Some((1000.0, 1005.0)));
-    }
-
-    #[test]
-    fn cursor_resets_on_a_gap() {
-        // Data stopped at 1055 and resumed at 1100: the cursor restarts at
-        // the new data, which are picked once they span a window.
-        let s = next_span(Some(1055.0), (1100.0, 1120.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, None);
-        assert_eq!(s.cursor, 1100.0);
-        let s = next_span(Some(s.cursor), (1100.0, 1135.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, Some((1100.0, 1135.0)));
-        assert_eq!(s.cursor, 1135.0);
-    }
-
-    #[test]
-    fn cursor_resets_when_time_goes_backwards() {
-        // A replay restarted earlier: the data end before the cursor.
-        let s = next_span(Some(5000.0), (1000.0, 1060.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, Some((1000.0, 1060.0)));
-        assert_eq!(s.cursor, 1060.0);
-        let s = next_span(Some(5000.0), (1000.0, 1020.0), 30.0, 30.0, TOL);
-        assert_eq!(s.span, None);
-        assert_eq!(s.cursor, 1000.0);
     }
 }

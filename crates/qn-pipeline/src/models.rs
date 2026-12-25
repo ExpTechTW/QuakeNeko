@@ -59,8 +59,8 @@ use crate::stations::receiver_id;
 pub enum ModelId {
     /// A model of the bundled travel-time catalogue (`assets/traveltime`).
     Bundled(BundledModel),
-    /// A 1-D model registered under this name
-    /// ([`ModelRegistry::register_layered`]).
+    /// A 1-D model given by the caller ([`ResolvedModel::layered_only`]); a
+    /// registry has none.
     Custom(String),
 }
 
@@ -138,26 +138,17 @@ impl ModelChoice {
     }
 }
 
-/// How far beyond a regional model's box a station still belongs to the
-/// network the model describes, degrees of latitude and longitude
-/// ([`Validity::of_grid`]): for the Taiwan models, the reach of the 3-D
-/// table builder, beyond which a station never gets tables.
-pub const VALIDITY_STATION_MARGIN_DEG: f64 = 1.0;
-
-/// A source farther than this from a regional model's box is beyond the
-/// model's reach, km ([`Validity::of_grid`]): the associator's
-/// ([`crate::assoc::TABLE_MAX_KM`], the reach of the 1-D tables), which the
-/// monitor's teleseismic sentinel also takes as the edge of a local event.
-pub const VALIDITY_SOURCE_REACH_KM: f64 = crate::assoc::TABLE_MAX_KM;
-
 /// Where a regional model holds: a latitude–longitude box, how far beyond
 /// it a station still belongs to the network the model describes, and how
 /// far beyond it a source may lie. A model without one (a global table,
 /// Swarm's default model, a custom model) holds everywhere.
 ///
 /// Each regional model brings its own, in its catalogue entry
-/// ([`ModelRegistry::validity`]): the Taiwan models' is TW-PS-H14's grid
-/// ([`Validity::of_grid`]).
+/// ([`ModelRegistry::validity`]): the Taiwan models' is TW-PS-H14's grid, a
+/// margin of 1°, the reach of the 3-D table builder, beyond which a station
+/// never gets tables, and a reach of [`crate::assoc::TABLE_MAX_KM`], which
+/// the monitor's teleseismic sentinel also takes as the edge of a local
+/// event.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Validity {
     /// Southern edge, degrees.
@@ -184,22 +175,6 @@ impl Validity {
             lon_max: v.lon[1],
             station_margin_deg: v.station_margin_deg,
             source_reach_km: v.source_reach_km,
-        }
-    }
-
-    /// The box of `grid`'s latitude and longitude axes, with
-    /// [`VALIDITY_STATION_MARGIN_DEG`] and [`VALIDITY_SOURCE_REACH_KM`].
-    pub fn of_grid(grid: &qn_velocity::VelocityGrid) -> Self {
-        let edge = |a: &[f64]| (a[0], a[a.len() - 1]);
-        let (lat_min, lat_max) = edge(grid.lat());
-        let (lon_min, lon_max) = edge(grid.lon());
-        Self {
-            lat_min,
-            lat_max,
-            lon_min,
-            lon_max,
-            station_margin_deg: VALIDITY_STATION_MARGIN_DEG,
-            source_reach_km: VALIDITY_SOURCE_REACH_KM,
         }
     }
 
@@ -407,10 +382,13 @@ impl fmt::Debug for ResolvedModel {
 impl ResolvedModel {
     /// A resolved model around a 1-D model alone (no tables, no terms).
     pub fn layered_only(model: LayeredModel) -> Self {
-        let layered = Arc::new(model);
+        Self::of(Arc::new(model))
+    }
+
+    fn of(layered: Arc<LayeredModel>) -> Self {
         Self {
             choice: ModelChoice::new(ModelId::Custom(layered.name().to_owned())),
-            model: Arc::new(ArcModel(layered.clone())),
+            model: layered.clone(),
             layered,
             tables: None,
             terms: None,
@@ -447,51 +425,15 @@ impl TravelTimeModel for ResolvedModel {
     }
 }
 
-/// A shared 1-D model as a travel-time model.
-struct ArcModel(Arc<LayeredModel>);
+/// A shared model where one is needed by value.
+struct Shared<M: ?Sized>(Arc<M>);
 
-impl TravelTimeModel for ArcModel {
+impl<M: TravelTimeModel + ?Sized> TravelTimeModel for Shared<M> {
     fn name(&self) -> &str {
         self.0.name()
     }
     fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
         self.0.travel_time(phase, src, rcv)
-    }
-}
-
-/// A shared first-arrival table as a travel-time model.
-struct ArcTable(Arc<GlobalTravelTimes>);
-
-impl TravelTimeModel for ArcTable {
-    fn name(&self) -> &str {
-        TravelTimeModel::name(self.0.as_ref())
-    }
-    fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
-        self.0.travel_time(phase, src, rcv)
-    }
-}
-
-/// The model under the station terms, by the model's catalogue [`Kind`].
-enum Base {
-    Layered(ArcModel),
-    Table(ArcTable),
-    ThreeD(Model3D<ArcModel>),
-}
-
-impl TravelTimeModel for Base {
-    fn name(&self) -> &str {
-        match self {
-            Base::Layered(m) => m.name(),
-            Base::Table(m) => m.name(),
-            Base::ThreeD(m) => m.name(),
-        }
-    }
-    fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
-        match self {
-            Base::Layered(m) => m.travel_time(phase, src, rcv),
-            Base::Table(m) => m.travel_time(phase, src, rcv),
-            Base::ThreeD(m) => m.travel_time(phase, src, rcv),
-        }
     }
 }
 
@@ -866,11 +808,9 @@ impl Drop for RegistryTables {
 /// stops when the last user of its service is dropped.
 pub struct ModelRegistry {
     velocity_dir: PathBuf,
-    layered: Mutex<HashMap<ModelId, Arc<LayeredModel>>>,
+    layered: Mutex<HashMap<BundledModel, Arc<LayeredModel>>>,
     /// Station terms by catalogue file.
     terms: Mutex<HashMap<String, Arc<StationTerms>>>,
-    /// [`Self::set_station_terms`]'s, for every model.
-    terms_override: Mutex<Option<Arc<StationTerms>>>,
     first_arrival: Mutex<HashMap<BundledModel, Arc<GlobalTravelTimes>>>,
     /// [`Self::far_models`]'s, once built.
     far: Mutex<Option<Arc<FarModels>>>,
@@ -899,7 +839,6 @@ impl ModelRegistry {
             velocity_dir: velocity_dir.into(),
             layered: Mutex::default(),
             terms: Mutex::default(),
-            terms_override: Mutex::default(),
             first_arrival: Mutex::default(),
             far: Mutex::default(),
             tables: None,
@@ -940,59 +879,30 @@ impl ModelRegistry {
         &self.velocity_dir
     }
 
-    /// Registers a 1-D model under `name` (replacing one of that name).
-    pub fn register_layered(&self, name: &str, model: LayeredModel) -> ModelId {
-        let id = ModelId::Custom(name.to_owned());
-        self.layered
-            .lock()
-            .insert(id.clone(), Arc::new(model.with_name(name)));
-        id
-    }
-
-    /// Every model a locate can use: the bundled ones (but the global
-    /// tables, [`BundledModel::locatable`]) and those registered.
-    pub fn available(&self) -> Vec<ModelId> {
-        let mut v: Vec<ModelId> = BundledModel::locatable().map(ModelId::Bundled).collect();
-        let mut custom: Vec<ModelId> = self
-            .layered
-            .lock()
-            .keys()
-            .filter(|k| matches!(k, ModelId::Custom(_)))
-            .cloned()
-            .collect();
-        custom.sort_by_key(|k| k.to_string());
-        v.extend(custom);
-        v
-    }
-
     /// The 1-D model of `id` (for a 3-D or table model, its fallback),
     /// loaded once and shared.
     pub fn layered(&self, id: &ModelId) -> Result<Arc<LayeredModel>> {
+        let b = match id {
+            ModelId::Bundled(b) => b,
+            ModelId::Custom(name) => {
+                return Err(PipelineError::InvalidInput(format!(
+                    "no velocity model named {name:?}"
+                )));
+            }
+        };
         let mut m = self.layered.lock();
-        if let Some(l) = m.get(id) {
+        if let Some(l) = m.get(b) {
             return Ok(l.clone());
         }
-        match id {
-            ModelId::Bundled(b) => {
-                let l = Arc::new(b.load_layered(&self.velocity_dir)?);
-                m.insert(id.clone(), l.clone());
-                Ok(l)
-            }
-            ModelId::Custom(name) => Err(PipelineError::InvalidInput(format!(
-                "no velocity model named {name:?}"
-            ))),
-        }
+        let l = Arc::new(b.load_layered(&self.velocity_dir)?);
+        m.insert(*b, l.clone());
+        Ok(l)
     }
 
-    /// The station terms `model` adds when they are on: those
-    /// [`Self::set_station_terms`] gave, else the model's own (its catalogue
-    /// entry's `station_terms`, loaded once per file and shared); `None` for
-    /// a model without any (Swarm's default, a global table, a custom
-    /// model).
+    /// The station terms `model` adds when they are on: its catalogue
+    /// entry's `station_terms`, loaded once per file and shared; `None` for a
+    /// model without any (Swarm's default, a global table, a custom model).
     pub fn station_terms(&self, model: &ModelId) -> Result<Option<Arc<StationTerms>>> {
-        if let Some(t) = self.terms_override.lock().as_ref() {
-            return Ok(Some(t.clone()));
-        }
         let ModelId::Bundled(b) = model else {
             return Ok(None);
         };
@@ -1009,11 +919,6 @@ impl ModelRegistry {
         let t = Arc::new(t);
         cache.insert(file.to_owned(), t.clone());
         Ok(Some(t))
-    }
-
-    /// Uses `terms` instead of the bundled station terms, for every model.
-    pub fn set_station_terms(&self, terms: StationTerms) {
-        *self.terms_override.lock() = Some(Arc::new(terms));
     }
 
     /// The models for earthquakes beyond the stations ([`FarModels`]): the
@@ -1034,10 +939,7 @@ impl ModelRegistry {
                 Err(err) => log::warn!("{} left out of the far models: {err}", b.name()),
             }
         }
-        let far = Arc::new(FarModels {
-            global: Arc::new(ArcTable(global)),
-            others,
-        });
+        let far = Arc::new(FarModels { global, others });
         *self.far.lock() = Some(Arc::clone(&far));
         Ok(far)
     }
@@ -1076,13 +978,9 @@ impl ModelRegistry {
         let global = self.table(model)?;
         Ok(ResolvedModel {
             choice: choice.clone(),
-            layered,
-            tables: None,
-            terms: None,
-            model: Arc::new(ArcTable(global)),
+            model: global,
             global: true,
-            validity: None,
-            far: None,
+            ..ResolvedModel::of(layered)
         })
     }
 
@@ -1097,13 +995,8 @@ impl ModelRegistry {
         let validity = self.validity(&choice.model);
         Ok(ResolvedModel {
             choice,
-            layered: layered.clone(),
-            tables: None,
-            terms: None,
-            model: Arc::new(Base::Layered(ArcModel(layered))),
-            global: false,
             validity,
-            far: None,
+            ..ResolvedModel::of(layered)
         })
     }
 
@@ -1141,33 +1034,29 @@ impl ModelRegistry {
         } else {
             None
         };
-        let kind = match &choice.model {
-            ModelId::Bundled(b) => b.kind(),
-            ModelId::Custom(_) => Kind::Layers,
-        };
-        let (base, tables) = match (kind, &choice.model) {
-            (Kind::Grid3d, ModelId::Bundled(b)) => {
-                let t = self.tables_of(*b);
-                let m = Model3D::new(b.name(), t.clone(), ArcModel(layered.clone()));
-                (Base::ThreeD(m), Some(t))
+        let mut tables = None;
+        let mut model: Arc<dyn TravelTimeModel> = layered.clone();
+        if let ModelId::Bundled(b) = choice.model {
+            match b.kind() {
+                Kind::Layers | Kind::DepthPhaseTable => {}
+                Kind::Table => model = self.table(b)?,
+                Kind::Grid3d => {
+                    let ready = tables.insert(self.tables_of(b)).clone();
+                    let fallback = Shared(layered.clone());
+                    model = Arc::new(Model3D::new(b.name(), ready, fallback));
+                }
             }
-            (Kind::Table, ModelId::Bundled(b)) => (Base::Table(ArcTable(self.table(*b)?)), None),
-            _ => (Base::Layered(ArcModel(layered.clone())), None),
-        };
-        let model: Arc<dyn TravelTimeModel> = match &terms {
-            Some(t) => Arc::new(WithStationTerms::new(base, t.clone())),
-            None => Arc::new(base),
-        };
-        let validity = self.validity(&choice.model);
+        }
+        if let Some(t) = &terms {
+            model = Arc::new(WithStationTerms::new(Shared(model), t.clone()));
+        }
         Ok(ResolvedModel {
             choice: choice.clone(),
-            layered,
             tables,
             terms,
             model,
-            global: false,
-            validity,
-            far: None,
+            validity: self.validity(&choice.model),
+            ..ResolvedModel::of(layered)
         })
     }
 
@@ -1309,7 +1198,9 @@ mod tests {
         assert_eq!(taiwan(&r), v, "read once, the same");
         // The catalogue's box is the grid's, bit for bit.
         let grid = bundled("tw_ps_h14").load_grid(&assets()).unwrap();
-        assert_eq!(Validity::of_grid(&grid), v);
+        let edges = |a: &[f64]| (a[0], a[a.len() - 1]);
+        assert_eq!(edges(grid.lat()), (v.lat_min, v.lat_max));
+        assert_eq!(edges(grid.lon()), (v.lon_min, v.lon_max));
         // A station counts within 1° of the box.
         assert!(v.holds_station(23.5, 121.0));
         assert!(v.holds_station(27.0, 126.0));
@@ -1780,13 +1671,11 @@ mod tests {
     #[test]
     fn custom_models_and_choices() {
         let r = ModelRegistry::new(assets());
-        let m = LayeredModel::from_vel_str("x", "0 5.0 3.0\n20 7.0 4.0\n").unwrap();
-        let id = r.register_layered("My model", m);
+        let id = ModelId::Custom("My model".into());
         assert_eq!(id.to_string(), "My model");
-        assert!(r.available().contains(&id));
-        assert_eq!(r.available().len(), BundledModel::locatable().count() + 1);
-        let res = r.resolve(&ModelChoice::new(id.clone())).unwrap();
-        assert_eq!(res.name(), "My model");
+        let none = r.resolve(&ModelChoice::new(id.clone())).unwrap_err();
+        assert!(none.to_string().contains("My model"), "{none}");
+        assert!(r.station_terms(&id).unwrap().is_none());
         assert!(!ModelChoice::new(id).is_3d());
         assert!(ModelChoice::new(bundled("tw_ps_h14")).is_3d());
         assert_eq!(
@@ -1796,17 +1685,6 @@ mod tests {
         let lo =
             ResolvedModel::layered_only(LayeredModel::from_vel_str("lo", "0 6.0 3.5\n").unwrap());
         assert_eq!(lo.name(), "lo");
-        let t = StationTerms::from_static_csv("station,p,s\nALS,1.0,2.0\n", "test").unwrap();
-        r.set_station_terms(t);
-        let mine = ModelId::Custom("My model".into());
-        for model in [
-            mine,
-            bundled("taiwan_1d").into(),
-            bundled("swarm_default").into(),
-        ] {
-            let terms = r.station_terms(&model).unwrap().expect("the given terms");
-            assert_eq!(terms.len(), 1);
-        }
         let s = serde_json::to_string(&ModelChoice::new(bundled("taiwan_1d"))).unwrap();
         assert!(s.contains(r#"{"Bundled":"Taiwan 1-D"}"#), "{s}");
         assert!(serde_json::from_str::<ModelId>(r#"{"Bundled":"nope"}"#).is_err());

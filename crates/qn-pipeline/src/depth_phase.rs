@@ -171,6 +171,8 @@
 //! B. L. N., Engdahl, E. R. & Buland, R. (1995), Constraints on seismic
 //! velocities in the Earth from traveltimes, *GJI* 122, 108–124 (AK135).
 
+use std::ops::Range;
+
 use qn_core::{Epoch, Trace, geo};
 use qn_dsp::{
     Band, DspError, TaperKind, butter, demean, detrend_linear, envelope, sosfiltfilt, taper,
@@ -832,10 +834,14 @@ fn usable(ds: [Option<f64>; 2], cfg: &DepthPhaseConfig) -> [Option<f64>; 2] {
 
 fn median(v: &[f64]) -> f64 {
     let mut v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    v.sort_by(f64::total_cmp);
+    median_sorted(&v)
+}
+
+fn median_sorted(v: &[f64]) -> f64 {
     if v.is_empty() {
         return f64::NAN;
     }
-    v.sort_by(f64::total_cmp);
     let m = v.len() / 2;
     if v.len().is_multiple_of(2) {
         0.5 * (v[m - 1] + v[m])
@@ -1001,20 +1007,38 @@ fn characteristic(
     Characteristic { i_ref, i_first, c }
 }
 
-/// The stack `s` (over depths `h`) less its background: at each depth the
-/// median of `s` over the depths within `max(background_km,
-/// background_fraction·h)` of it.
-fn excess_over_background(s: &[f64], h: &[f64], cfg: &DepthPhaseConfig) -> Vec<f64> {
-    let mut buf = Vec::with_capacity(s.len());
+/// The depths each depth of `h` takes its background from: those within
+/// `max(background_km, background_fraction·h)` of it, as index ranges.
+fn background_ranges(h: &[f64], cfg: &DepthPhaseConfig) -> Vec<Range<usize>> {
     h.iter()
-        .zip(s)
-        .map(|(&hk, &sk)| {
+        .map(|&hk| {
             let w = cfg.background_km.max(cfg.background_fraction * hk);
-            let lo = h.partition_point(|&x| x < hk - w);
-            let hi = h.partition_point(|&x| x <= hk + w);
-            buf.clear();
-            buf.extend_from_slice(&s[lo..hi]);
-            sk - median(&buf)
+            h.partition_point(|&x| x < hk - w)..h.partition_point(|&x| x <= hk + w)
+        })
+        .collect()
+}
+
+/// The stack `s` less its background: at each depth the median of its
+/// finite values over that depth's range ([`background_ranges`]). One
+/// sorted window slides over the stack, so a depth costs the values that
+/// enter and leave its range, not a sort of all of it.
+fn excess_over_background(s: &[f64], ranges: &[Range<usize>]) -> Vec<f64> {
+    let mut window: Vec<f64> = Vec::with_capacity(s.len());
+    let (mut lo, mut hi) = (0, 0);
+    let place = |window: &[f64], v: f64| window.partition_point(|x| x.total_cmp(&v).is_lt());
+    let finite = |r: Range<usize>| s[r].iter().copied().filter(|v| v.is_finite());
+    s.iter()
+        .zip(ranges)
+        .map(|(&sk, r)| {
+            // Grown before it is cut, so that what leaves is always there.
+            for v in finite(hi..r.end.max(hi)).chain(finite(r.start.min(lo)..lo)) {
+                window.insert(place(&window, v), v);
+            }
+            for v in finite(lo.min(r.start)..r.start).chain(finite(r.end..hi.max(r.end))) {
+                window.remove(place(&window, v));
+            }
+            (lo, hi) = (r.start, r.end);
+            sk - median_sorted(&window)
         })
         .collect()
 }
@@ -1224,7 +1248,8 @@ pub fn measure_depth(
     let stack = mean(&mut |i| i);
 
     // Step 6: the decision, on the stack's excess over its background.
-    let excess = excess_over_background(&stack, &depths, cfg);
+    let ranges = background_ranges(&depths, cfg);
+    let excess = excess_over_background(&stack, &ranges);
     let (k, depth_km, half_width) = peak_extent(&excess, &depths, cfg.peak_level);
     let peak = stack[k];
     let back = stack[k] - excess[k];
@@ -1290,7 +1315,7 @@ pub fn measure_depth(
             let draw: Vec<usize> = (0..n).map(|_| rng.below(n)).collect();
             let s = mean(&mut |i| draw[i]);
             peak_extent(
-                &excess_over_background(&s, &depths, cfg),
+                &excess_over_background(&s, &ranges),
                 &depths,
                 cfg.peak_level,
             )
@@ -1442,7 +1467,7 @@ mod tests {
         // A spike on a flat level stands out by its height above it.
         let mut s = vec![0.2; h.len()];
         s[50] = 1.0;
-        let e = excess_over_background(&s, &h, &cfg);
+        let e = excess_over_background(&s, &background_ranges(&h, &cfg));
         assert!((e[50] - 0.8).abs() < 1e-12);
         assert!(
             e.iter()
@@ -1452,13 +1477,54 @@ mod tests {
         // A level rising with depth leaves none where the window (max(10
         // km, h/2) either side) fits in the grid.
         let s: Vec<f64> = h.iter().map(|&x| 0.01 * x).collect();
-        let e = excess_over_background(&s, &h, &cfg);
+        let e = excess_over_background(&s, &background_ranges(&h, &cfg));
         for (i, &x) in h.iter().enumerate() {
             if x + cfg.background_km.max(cfg.background_fraction * x) <= 100.0
                 && x >= cfg.background_km
             {
                 assert!(e[i].abs() < 1e-12, "{x} km: {}", e[i]);
             }
+        }
+    }
+
+    /// The sliding window gives the excess of a sort of every range, bit
+    /// for bit: over random stacks with ties, zeros of both signs, NaN and
+    /// infinities, uneven and repeated depths, and ranges that grow, shrink
+    /// and (a fraction above 1) move back.
+    #[test]
+    fn the_sliding_background_equals_sorting_every_range() {
+        let mut rng = SplitMix64(17);
+        let mut uniform = move || rng.next_u64() as f64 / u64::MAX as f64;
+        for round in 0..400 {
+            let n = [0, 1, 2, 7, 60, 300][round % 6];
+            let mut h: Vec<f64> = (0..n)
+                .map(|_| (700.0 * uniform()).round() / [1.0, 7.0][round % 2])
+                .collect();
+            h.sort_by(f64::total_cmp);
+            let s: Vec<f64> = (0..n)
+                .map(|_| match (uniform() * 12.0) as u32 {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    2 => -0.0,
+                    3 => 0.0,
+                    4..=7 => (uniform() * 4.0).round() / 4.0,
+                    _ => uniform(),
+                })
+                .collect();
+            let cfg = DepthPhaseConfig {
+                background_km: 40.0 * uniform(),
+                background_fraction: 1.6 * uniform(),
+                ..DepthPhaseConfig::default()
+            };
+            let ranges = background_ranges(&h, &cfg);
+            let got = excess_over_background(&s, &ranges);
+            let want: Vec<f64> = s
+                .iter()
+                .zip(&ranges)
+                .map(|(&v, r)| v - median(&s[r.clone()]))
+                .collect();
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "round {round}, {n} depths");
         }
     }
 

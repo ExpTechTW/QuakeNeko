@@ -147,6 +147,27 @@ fn s_channel(i: &Instrument) -> Nslc {
         .map_or_else(|| c.z.nslc.clone(), |t| t.nslc.clone())
 }
 
+/// Why the picker does not run on `inst`: a dead or clipped vertical
+/// ([`crate::qc::QcIssue::excludes_picks`]). One recording a distant
+/// earthquake's long-period waves is healthy, and one the QC reads as
+/// drifting is picked too (a near quake's shaking reads so). Below
+/// [`PhaseNet::MIN_RATE`] the picker itself reports the error.
+pub(crate) fn excluded(inst: &Instrument) -> Option<String> {
+    let readable = inst.components.z.rate >= PhaseNet::MIN_RATE;
+    let issue = readable.then(|| crate::qc::check_instrument_qc(inst))??;
+    issue
+        .excludes_picks()
+        .then(|| format!("{QC_EXCLUDED}: {}", issue.label()))
+}
+
+/// Why `picks` are dropped: more P picks than
+/// [`AutoPickConfig::max_p_per_station`].
+pub(crate) fn flood(picks: &[Pick], cfg: &AutoPickConfig) -> Option<String> {
+    let max = cfg.max_p_per_station;
+    let n_p = picks.iter().filter(|p| p.phase == Phase::P).count();
+    (max > 0 && n_p > max).then(|| format!("{n_p} P picks (more than {max}): dropped as a flood"))
+}
+
 fn pick_one(
     picker: &PhaseNet,
     inst: &Instrument,
@@ -174,12 +195,8 @@ fn pick_one(
         Ok(p) => (p, None),
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
-    let n_p = picks.iter().filter(|p| p.phase == Phase::P).count();
-    if cfg.max_p_per_station > 0 && n_p > cfg.max_p_per_station {
-        error = Some(format!(
-            "{n_p} P picks (more than {}): dropped as a flood",
-            cfg.max_p_per_station
-        ));
+    if let Some(flood) = flood(&picks, cfg) {
+        error = Some(flood);
         picks.clear();
     }
     StationPicks {
@@ -225,7 +242,7 @@ pub fn auto_pick_with(
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             {
                 skipped.store(true, Ordering::Release);
-                return skipped_station(inst);
+                return unpicked(inst);
             }
             let station = &inst.station;
             if let Some(callback) = control.on_start {
@@ -236,25 +253,12 @@ pub fn auto_pick_with(
                     callback(station, t);
                 }
             };
-            let rate_supported = inst.components.z.rate >= 20.0;
-            // Only a dead or clipped vertical is left out
-            // (`QcIssue::excludes_picks`): one recording a distant
-            // earthquake's long-period waves is healthy, and one the QC reads
-            // as drifting is picked too (a near quake's shaking reads so).
-            let one = if rate_supported
-                && let Some(issue) = crate::qc::check_instrument_qc(inst)
-                && issue.excludes_picks()
-            {
-                StationPicks {
-                    station: inst.station.clone(),
-                    instrument: inst.id(),
-                    picks: Vec::new(),
-                    error: Some(format!("{QC_EXCLUDED}: {}", issue.label())),
-                    seconds: 0.0,
-                    curves: None,
-                }
-            } else {
-                pick_one(picker, inst, cfg, &on_position)
+            let one = match excluded(inst) {
+                Some(error) => StationPicks {
+                    error: Some(error),
+                    ..unpicked(inst)
+                },
+                None => pick_one(picker, inst, cfg, &on_position),
             };
             match (&one.error, control.on_finish, control.on_failure) {
                 (Some(error), _, Some(callback)) => callback(station, error),
@@ -286,7 +290,7 @@ pub fn auto_pick_with(
     }
 }
 
-fn skipped_station(inst: &Instrument) -> StationPicks {
+fn unpicked(inst: &Instrument) -> StationPicks {
     StationPicks {
         station: inst.station.clone(),
         instrument: inst.id(),

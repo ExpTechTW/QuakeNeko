@@ -13,8 +13,6 @@
 //! NaN the same way. A bare event object or a bare array of events (version
 //! 0, what `serde_json` writes for the types directly) is read too.
 
-use std::path::Path;
-
 use qn_core::Event;
 use serde::de::{
     self, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
@@ -114,19 +112,6 @@ fn one_event(mut v: Vec<Event>) -> Result<Event> {
         )));
     }
     Ok(v.remove(0))
-}
-
-/// Saves events to a file.
-pub fn save_events(path: impl AsRef<Path>, events: &[Event]) -> Result<()> {
-    let p = path.as_ref();
-    std::fs::write(p, events_to_json(events)?).map_err(|e| PipelineError::io(p, e))
-}
-
-/// Loads events from a file.
-pub fn load_events(path: impl AsRef<Path>) -> Result<Vec<Event>> {
-    let p = path.as_ref();
-    let text = std::fs::read_to_string(p).map_err(|e| PipelineError::io(p, e))?;
-    events_from_json(&text)
 }
 
 // ---------------------------------------------------------------------------
@@ -589,17 +574,5 @@ mod tests {
         assert!(
             event_from_json(r#"{"format":"quakeneko.events","version":1,"events":[]}"#).is_err()
         );
-    }
-
-    #[test]
-    fn files() {
-        let dir = std::env::temp_dir().join(format!("qnp-json-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("e.json");
-        save_events(&p, &[sample()]).unwrap();
-        same(&load_events(&p).unwrap()[0], &sample());
-        assert!(load_events(dir.join("missing.json")).is_err());
-        assert!(save_events(dir.join("no/such/dir.json"), &[]).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

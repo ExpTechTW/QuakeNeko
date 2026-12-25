@@ -13,6 +13,7 @@
 //!   station magnitude / contribution details with lossless round-trip.
 
 use std::fmt::Write as _;
+use std::str::FromStr;
 
 use qn_core::{
     Arrival, CmtSolution, DepthSource, Detection, Epoch, Event, Hypocenter, MagType, Magnitude,
@@ -219,21 +220,13 @@ fn write_origin_xml(out: &mut String, o: &Origin, ctx: &OriginXmlCtx<'_>) {
     }
     simple(out, I2, "depthType", depth_type(o));
     simple(out, I2, "qn:depthSource", o.depth_source);
-    if !o.method.is_empty() {
-        simple(
-            out,
-            I2,
-            "methodID",
-            format!("smi:local/quakeneko/method/{}", rid(&o.method)),
-        );
+    let method = if o.method.is_empty() {
+        "hypo71_geiger".to_string()
     } else {
-        simple(
-            out,
-            I2,
-            "methodID",
-            "smi:local/quakeneko/method/hypo71_geiger",
-        );
-    }
+        rid(&o.method)
+    };
+    let method = format!("smi:local/quakeneko/method/{method}");
+    simple(out, I2, "methodID", method);
     let _ = write!(
         out,
         "{I2}<qn:solver converged=\"{}\" iterations=\"{}\"",
@@ -254,57 +247,37 @@ fn write_origin_xml(out: &mut String, o: &Origin, ctx: &OriginXmlCtx<'_>) {
     }
 
     let _ = writeln!(out, "{I2}<quality>");
+    let mut stations: Vec<(&str, &str)> = Vec::new();
+    let mut dists: Vec<f64> = Vec::new();
     if include_arrivals {
-        // Distance summary stats (associated stations, max/median distance in deg).
-        let mut assoc_stations: Vec<(&str, &str)> = o
-            .arrivals
-            .iter()
-            .map(|a| (a.nslc.net.as_str(), a.nslc.sta.as_str()))
-            .collect();
-        assoc_stations.sort_unstable();
-        assoc_stations.dedup();
-        let mut dists: Vec<f64> = o
-            .arrivals
-            .iter()
-            .filter(|a| a.used && a.distance_km.is_finite())
-            .map(|a| a.distance_km)
-            .collect();
+        let of = o.arrivals.iter().map(|a| &a.nslc);
+        stations.extend(of.map(|n| (n.net.as_str(), n.sta.as_str())));
+        stations.sort_unstable();
+        stations.dedup();
+        let used = o.arrivals.iter().filter(|a| a.used);
+        dists.extend(used.map(|a| a.distance_km).filter(|d| d.is_finite()));
         dists.sort_by(f64::total_cmp);
-
         simple(out, I3, "associatedPhaseCount", o.arrivals.len());
-        simple(out, I3, "usedPhaseCount", o.n_phases());
-        simple(out, I3, "associatedStationCount", assoc_stations.len());
-        simple(out, I3, "usedStationCount", o.n_stations);
-        if o.rms.is_finite() {
-            simple(out, I3, "standardError", fmt_f64(o.rms));
-        }
-        if o.gap_deg.is_finite() {
-            simple(out, I3, "azimuthalGap", fmt_f64(o.gap_deg));
-        }
-        if o.dmin_km.is_finite() {
-            simple(out, I3, "minimumDistance", fmt_f64(o.dmin_km / km_deg));
-            simple(out, I3, "qn:dminKm", fmt_f64(o.dmin_km));
-        }
-        if let Some(&dmax) = dists.last() {
-            simple(out, I3, "maximumDistance", fmt_f64(dmax / km_deg));
-        }
-        if !dists.is_empty() {
-            let med = dists[dists.len() / 2];
-            simple(out, I3, "medianDistance", fmt_f64(med / km_deg));
-        }
-    } else {
-        simple(out, I3, "usedPhaseCount", o.n_phases());
-        simple(out, I3, "usedStationCount", o.n_stations);
-        if o.rms.is_finite() {
-            simple(out, I3, "standardError", fmt_f64(o.rms));
-        }
-        if o.gap_deg.is_finite() {
-            simple(out, I3, "azimuthalGap", fmt_f64(o.gap_deg));
-        }
-        if o.dmin_km.is_finite() {
-            simple(out, I3, "minimumDistance", fmt_f64(o.dmin_km / km_deg));
-            simple(out, I3, "qn:dminKm", fmt_f64(o.dmin_km));
-        }
+    }
+    simple(out, I3, "usedPhaseCount", o.n_phases());
+    if include_arrivals {
+        simple(out, I3, "associatedStationCount", stations.len());
+    }
+    simple(out, I3, "usedStationCount", o.n_stations);
+    if o.rms.is_finite() {
+        simple(out, I3, "standardError", fmt_f64(o.rms));
+    }
+    if o.gap_deg.is_finite() {
+        simple(out, I3, "azimuthalGap", fmt_f64(o.gap_deg));
+    }
+    if o.dmin_km.is_finite() {
+        simple(out, I3, "minimumDistance", fmt_f64(o.dmin_km / km_deg));
+        simple(out, I3, "qn:dminKm", fmt_f64(o.dmin_km));
+    }
+    if let Some(&dmax) = dists.last() {
+        let median = dists[dists.len() / 2];
+        simple(out, I3, "maximumDistance", fmt_f64(dmax / km_deg));
+        simple(out, I3, "medianDistance", fmt_f64(median / km_deg));
     }
     simple(out, I3, "qn:nP", o.n_p);
     simple(out, I3, "qn:nS", o.n_s);
@@ -435,11 +408,10 @@ pub fn auto_event_xml(e: &AutoEvent) -> String {
     };
     let base = format!("smi:local/quakeneko/{id}");
     let rev_tag = format!("r{}", e.revision);
-    let pref_origin_id = format!("{base}/origin/{rev_tag}");
     let ids = DocIds {
+        pref_origin_id: format!("{base}/origin/{rev_tag}"),
         base,
         rev_tag,
-        pref_origin_id,
     };
     let DocIds {
         base,
@@ -1032,20 +1004,18 @@ fn attr_str(el: &BytesStart<'_>, name: &str) -> Option<String> {
     None
 }
 
-fn attr_f64(el: &BytesStart<'_>, name: &str) -> Option<f64> {
-    attr_str(el, name).and_then(|s| s.parse::<f64>().ok())
+fn attr<T: FromStr>(el: &BytesStart<'_>, name: &str) -> Option<T> {
+    attr_str(el, name)?.parse().ok()
 }
 
-fn attr_u32(el: &BytesStart<'_>, name: &str) -> Option<u32> {
-    attr_str(el, name).and_then(|s| s.parse::<u32>().ok())
+/// A number, NaN when it is missing or unreadable.
+fn attr_f64(el: &BytesStart<'_>, name: &str) -> f64 {
+    attr(el, name).unwrap_or(f64::NAN)
 }
 
-fn attr_usize(el: &BytesStart<'_>, name: &str) -> Option<usize> {
-    attr_str(el, name).and_then(|s| s.parse::<usize>().ok())
-}
-
-fn attr_bool(el: &BytesStart<'_>, name: &str) -> Option<bool> {
-    attr_str(el, name).and_then(|s| s.parse::<bool>().ok())
+/// A time: `{name}Epoch` (exact), else the ISO time `name`.
+fn attr_time(el: &BytesStart<'_>, name: &str) -> Option<Epoch> {
+    attr(el, &format!("{name}Epoch")).or_else(|| attr_str(el, name).and_then(|s| parse_iso_utc(&s)))
 }
 
 fn attr_char(el: &BytesStart<'_>, name: &str) -> Option<char> {
@@ -1085,36 +1055,76 @@ fn empty_origin() -> Origin {
     }
 }
 
-#[derive(Default)]
+/// A `<pick>` being read: the pick, and what must be told apart from its
+/// defaults.
 struct PickBuilder {
-    nslc: Nslc,
+    pick: Pick,
     phase: Option<Phase>,
-    time: f64,
-    uncertainty: f64,
-    onset: Onset,
-    polarity: Polarity,
     source: Option<PickSource>,
-    probability: Option<f32>,
-    weight: u8,
 }
 
 impl PickBuilder {
     fn new() -> Self {
         Self {
-            nslc: Nslc::new("", "", "", ""),
+            pick: Pick {
+                nslc: Nslc::new("", "", "", ""),
+                phase: Phase::P,
+                time: f64::NAN,
+                uncertainty: f64::NAN,
+                weight: 0,
+                polarity: Polarity::Unknown,
+                onset: Onset::Impulsive,
+                source: PickSource::Manual,
+                probability: None,
+                snr: None,
+            },
             phase: None,
-            time: f64::NAN,
-            uncertainty: f64::NAN,
-            onset: Onset::Impulsive,
-            polarity: Polarity::Unknown,
             source: None,
-            probability: None,
-            weight: 0,
         }
+    }
+
+    /// The text of the element at `at`.
+    fn text(&mut self, at: Place<'_>, text: &str) {
+        let p = &mut self.pick;
+        match at {
+            ("pick", "time", "value") => fill(&mut p.time, parse_iso_utc(text)),
+            ("pick", "time", "qn:epoch") => set(&mut p.time, text.parse().ok()),
+            ("pick", "time", "uncertainty") => set(&mut p.uncertainty, text.parse().ok()),
+            (_, "pick", "onset") => {
+                p.onset = match text {
+                    "emergent" => Onset::Emergent,
+                    "questionable" => Onset::Questionable,
+                    _ => Onset::Impulsive,
+                };
+            }
+            (_, "pick", "phaseHint") => self.phase = parse_phase(text),
+            (_, "pick", "polarity") => {
+                p.polarity = match text {
+                    "positive" => Polarity::Up,
+                    "negative" => Polarity::Down,
+                    _ => Polarity::Unknown,
+                };
+            }
+            (_, "pick", "evaluationMode") if self.source.is_none() => {
+                self.source = Some(match text {
+                    "manual" => PickSource::Manual,
+                    _ => PickSource::Ml("auto".into()),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Result<Pick> {
+        let missing = || PipelineError::Format("pick missing valid phaseHint".into());
+        Ok(Pick {
+            phase: self.phase.ok_or_else(missing)?,
+            source: self.source.unwrap_or(PickSource::Manual),
+            ..self.pick
+        })
     }
 }
 
-#[derive(Default)]
 struct ArrivalBuilder {
     pick_index: Option<usize>,
     nslc: Option<Nslc>,
@@ -1145,38 +1155,118 @@ impl ArrivalBuilder {
             used: None,
         }
     }
-}
 
-#[derive(Default)]
-struct StationMagBuilder {
-    mag_index: Option<usize>,
-    station: StationId,
-    channel: String,
-    mag_type: Option<MagType>,
-    value: f64,
-    amplitude: f64,
-    period: Option<f64>,
-    distance_km: f64,
-    used: bool,
-}
+    /// The text of the element at `at`.
+    fn text(&mut self, at: Place<'_>, text: &str) {
+        let num = || text.parse::<f64>().ok();
+        match at {
+            (_, "arrival", "phase") => self.phase = parse_phase(text),
+            (_, "arrival", "azimuth") => set(&mut self.azimuth, num()),
+            (_, "arrival", "distance") => {
+                fill(&mut self.distance_km, num().map(|v| v * geo::KM_PER_DEG));
+            }
+            (_, "arrival", "qn:distanceKm") => set(&mut self.distance_km, num()),
+            ("arrival", "takeoffAngle", "value") => set(&mut self.takeoff, num()),
+            (_, "arrival", "qn:travelTimeSec") => fill(&mut self.travel_time, num()),
+            (_, "arrival", "timeResidual") => set(&mut self.residual, num()),
+            (_, "arrival", "timeWeight") => fill(&mut self.weight, num()),
+            _ => {}
+        }
+    }
 
-impl StationMagBuilder {
-    fn new() -> Self {
-        Self {
-            mag_index: None,
-            station: StationId::new("", ""),
-            channel: String::new(),
-            mag_type: None,
-            value: f64::NAN,
-            amplitude: f64::NAN,
-            period: None,
-            distance_km: f64::NAN,
-            used: true,
+    /// The arrival; without a channel of its own it takes its pick's.
+    fn finish(self, picks: &[Pick]) -> Arrival {
+        let pick_index = self.pick_index.unwrap_or(0);
+        let of_pick = || picks.get(pick_index).map(|p| p.nslc.clone());
+        Arrival {
+            pick_index,
+            nslc: self
+                .nslc
+                .or_else(of_pick)
+                .unwrap_or_else(|| Nslc::new("", "", "", "")),
+            phase: self.explicit_phase.or(self.phase),
+            distance_km: self.distance_km,
+            azimuth: self.azimuth,
+            takeoff: self.takeoff,
+            travel_time: self.travel_time,
+            residual: self.residual,
+            weight: if self.weight.is_finite() {
+                self.weight
+            } else {
+                0.0
+            },
+            used: self.used.unwrap_or(self.weight > 0.0),
         }
     }
 }
 
+/// A `<stationMagnitude>` being read, and the magnitude it belongs to.
+struct StationMagBuilder {
+    mag_index: Option<usize>,
+    mag_type: Option<MagType>,
+    sm: StationMagnitude,
+}
+
+/// Where a closing element stands: its grandparent, its parent, its name.
+type Place<'a> = (&'a str, &'a str, &'a str);
+
+/// `to` becomes `v`, when there is one.
+fn set<T>(to: &mut T, v: Option<T>) {
+    if let Some(v) = v {
+        *to = v;
+    }
+}
+
+/// `to` becomes `v`, when there is one and `to` has no value yet: the exact
+/// `qn:` elements win over the standard ones, which are rounded or in other
+/// units.
+fn fill(to: &mut f64, v: Option<f64>) {
+    if !to.is_finite() {
+        set(to, v);
+    }
+}
+
+/// The text of the element at `at`, inside an `<origin>`.
+fn origin_text(o: &mut Origin, at: Place<'_>, text: &str) {
+    let num = || text.parse::<f64>().ok();
+    let count = || text.parse::<usize>().ok();
+    let letter = || text.chars().next();
+    match at {
+        ("origin", "time", "value") => fill(&mut o.hypo.time, parse_iso_utc(text)),
+        ("origin", "time", "qn:epoch") => set(&mut o.hypo.time, num()),
+        ("origin", "latitude", "value") => set(&mut o.hypo.lat, num()),
+        ("origin", "longitude", "value") => set(&mut o.hypo.lon, num()),
+        ("origin", "depth", "value") => fill(&mut o.hypo.depth_km, num().map(|v| v / 1000.0)),
+        ("origin", "depth", "uncertainty") => fill(&mut o.erz_km, num().map(|v| v / 1000.0)),
+        (_, "origin", "qn:depthKm") => set(&mut o.hypo.depth_km, num()),
+        (_, "origin", "depthType") => o.depth_fixed = text == "operator assigned",
+        (_, "origin", "qn:depthSource") => {
+            o.depth_source = DepthSource::from_name(text).unwrap_or_default();
+        }
+        (_, "origin", "qn:velocityModel") => o.velocity_model = text.to_string(),
+        (_, "quality", "usedStationCount") => set(&mut o.n_stations, count()),
+        (_, "quality", "standardError") => set(&mut o.rms, num()),
+        (_, "quality", "azimuthalGap") => set(&mut o.gap_deg, num()),
+        (_, "quality", "minimumDistance") => {
+            fill(&mut o.dmin_km, num().map(|v| v * geo::KM_PER_DEG));
+        }
+        (_, "quality", "qn:dminKm") => set(&mut o.dmin_km, num()),
+        (_, "quality", "qn:nP") => set(&mut o.n_p, count()),
+        (_, "quality", "qn:nS") => set(&mut o.n_s, count()),
+        (_, "quality", "qn:hypo71Quality") => set(&mut o.quality, letter()),
+        (_, "quality", "qn:qualityFit") => set(&mut o.quality_fit, letter()),
+        (_, "quality", "qn:qualityGeometry") => set(&mut o.quality_geometry, letter()),
+        (_, "originUncertainty", "horizontalUncertainty") => {
+            fill(&mut o.erh_km, num().map(|v| v / 1000.0));
+        }
+        (_, "originUncertainty", "qn:erhKm") => set(&mut o.erh_km, num()),
+        (_, "originUncertainty", "qn:erzKm") => set(&mut o.erz_km, num()),
+        _ => {}
+    }
+}
+
 /// What [`parse_auto_event_xml`] has read so far.
+#[derive(Default)]
 struct Parser {
     path: Vec<String>,
     saw_monitor: bool,
@@ -1202,699 +1292,249 @@ struct Parser {
 }
 
 impl Parser {
-    fn new() -> Self {
-        Self {
-            path: Vec::new(),
-            saw_monitor: false,
-            event_id: String::new(),
-            status: None,
-            revision: None,
-            created_at: f64::NAN,
-            updated_at: f64::NAN,
-            comment: String::new(),
-            preferred_origin_id: None,
-            revisions: Vec::new(),
-            cur_report: None,
-            picks: Vec::new(),
-            cur_pick: None,
-            origins: Vec::new(),
-            cur_origin: None,
-            cur_arrival: None,
-            magnitudes: Vec::new(),
-            cur_mag: None,
-            station_mags: Vec::new(),
-            cur_sm: None,
-            plane_wave: None,
-        }
-    }
-
     /// An opening (or empty, `is_empty`) element.
     fn start(&mut self, el: &BytesStart<'_>, is_empty: bool) -> Result<()> {
-        let Parser {
-            path,
-            saw_monitor,
-            event_id,
-            status,
-            revision,
-            created_at,
-            updated_at,
-            cur_report,
-            cur_pick,
-            cur_origin,
-            cur_arrival,
-            cur_mag,
-            cur_sm,
-            plane_wave,
-            ..
-        } = self;
         let name = String::from_utf8_lossy(el.name().as_ref()).into_owned();
-        let parent = path.last().map(String::as_str).unwrap_or("");
+        let in_event = self.path.last().is_some_and(|p| p == "event");
+        let num = |k: &str| attr_f64(el, k);
+        let text = |k: &str| attr_str(el, k).unwrap_or_default();
+        let count = |k: &str| attr::<usize>(el, k).unwrap_or(0);
+        let yes = |k: &str| attr::<bool>(el, k).unwrap_or(false);
+        let letter = |k: &str| attr_char(el, k).unwrap_or(' ');
         match name.as_str() {
             "qn:planeWave" => {
-                let num = |k: &str| attr_f64(el, k).unwrap_or(f64::NAN);
-                *plane_wave = Some(PlaneWave {
+                self.plane_wave = Some(PlaneWave {
                     apparent_velocity_km_s: num("apparentVelocityKmS"),
                     back_azimuth_deg: num("backAzimuthDeg"),
                     rms_s: num("rmsS"),
-                    n_stations: attr_usize(el, "nStations").unwrap_or(0),
-                    suspect: attr_bool(el, "suspect").unwrap_or(false),
+                    n_stations: count("nStations"),
+                    suspect: yes("suspect"),
                 });
             }
             "qn:monitor" => {
-                *saw_monitor = true;
-                if let Some(id) = attr_str(el, "eventId") {
-                    *event_id = id;
-                }
-                *status = attr_str(el, "status").and_then(|s| parse_status(&s));
-                *revision = attr_u32(el, "revision");
-                if let Some(t) = attr_f64(el, "createdAtEpoch")
-                    .or_else(|| attr_str(el, "createdAt").and_then(|s| parse_iso_utc(&s)))
-                {
-                    *created_at = t;
-                }
-                if let Some(t) = attr_f64(el, "updatedAtEpoch")
-                    .or_else(|| attr_str(el, "updatedAt").and_then(|s| parse_iso_utc(&s)))
-                {
-                    *updated_at = t;
-                }
+                self.saw_monitor = true;
+                set(&mut self.event_id, attr_str(el, "eventId"));
+                self.status = parse_status(&text("status"));
+                self.revision = attr(el, "revision");
+                set(&mut self.created_at, attr_time(el, "createdAt"));
+                set(&mut self.updated_at, attr_time(el, "updatedAt"));
             }
             "qn:report" => {
-                let rev = attr_u32(el, "revision").ok_or_else(|| {
-                    PipelineError::Format("qn:report missing revision attribute".into())
-                })?;
-                let st = attr_str(el, "status")
-                    .and_then(|s| parse_status(&s))
-                    .ok_or_else(|| {
-                        PipelineError::Format("qn:report missing valid status attribute".into())
-                    })?;
-                let kind = attr_str(el, "kind")
-                    .and_then(|s| parse_report_kind(&s))
-                    .ok_or_else(|| {
-                        PipelineError::Format("qn:report missing valid kind attribute".into())
-                    })?;
-                let reported_at = attr_f64(el, "reportedAtEpoch")
-                    .or_else(|| attr_str(el, "reportedAt").and_then(|s| parse_iso_utc(&s)))
-                    .unwrap_or(f64::NAN);
-                let n_picks = attr_usize(el, "nPicks").unwrap_or(0);
-                *cur_report = Some(RevisionRecord {
-                    revision: rev,
-                    status: st,
-                    kind,
-                    reported_at,
+                let missing = |what: &str| {
+                    PipelineError::Format(format!("qn:report missing {what} attribute"))
+                };
+                self.cur_report = Some(RevisionRecord {
+                    revision: attr(el, "revision").ok_or_else(|| missing("revision"))?,
+                    status: parse_status(&text("status")).ok_or_else(|| missing("valid status"))?,
+                    kind: parse_report_kind(&text("kind")).ok_or_else(|| missing("valid kind"))?,
+                    reported_at: attr_time(el, "reportedAt").unwrap_or(f64::NAN),
                     origin: None,
                     magnitudes: Vec::new(),
-                    n_picks,
+                    n_picks: count("nPicks"),
                 });
             }
             "qn:origin" => {
-                if let Some(rep) = cur_report.as_mut() {
-                    let time = attr_f64(el, "timeEpoch")
-                        .or_else(|| attr_str(el, "time").and_then(|s| parse_iso_utc(&s)))
-                        .unwrap_or(f64::NAN);
+                if let Some(rep) = &mut self.cur_report {
                     rep.origin = Some(Origin {
                         hypo: Hypocenter {
-                            time,
-                            lat: attr_f64(el, "lat").unwrap_or(f64::NAN),
-                            lon: attr_f64(el, "lon").unwrap_or(f64::NAN),
-                            depth_km: attr_f64(el, "depthKm").unwrap_or(f64::NAN),
+                            time: attr_time(el, "time").unwrap_or(f64::NAN),
+                            lat: num("lat"),
+                            lon: num("lon"),
+                            depth_km: num("depthKm"),
                         },
-                        depth_fixed: attr_bool(el, "depthFixed").unwrap_or(false),
-                        depth_source: attr_str(el, "depthSource")
-                            .and_then(|s| DepthSource::from_name(&s))
+                        depth_fixed: yes("depthFixed"),
+                        depth_source: DepthSource::from_name(&text("depthSource"))
                             .unwrap_or_default(),
-                        rms: attr_f64(el, "rms").unwrap_or(f64::NAN),
-                        erh_km: attr_f64(el, "erhKm").unwrap_or(f64::NAN),
-                        erz_km: attr_f64(el, "erzKm").unwrap_or(f64::NAN),
-                        gap_deg: attr_f64(el, "gapDeg").unwrap_or(f64::NAN),
-                        dmin_km: attr_f64(el, "dminKm").unwrap_or(f64::NAN),
-                        quality: attr_char(el, "quality").unwrap_or(' '),
-                        quality_fit: attr_char(el, "qualityFit").unwrap_or(' '),
-                        quality_geometry: attr_char(el, "qualityGeometry").unwrap_or(' '),
-                        n_stations: attr_usize(el, "nStations").unwrap_or(0),
-                        n_p: attr_usize(el, "nP").unwrap_or(0),
-                        n_s: attr_usize(el, "nS").unwrap_or(0),
-                        iterations: attr_usize(el, "iterations").unwrap_or(0),
-                        converged: attr_bool(el, "converged").unwrap_or(false),
-                        velocity_model: attr_str(el, "velocityModel").unwrap_or_default(),
-                        method: attr_str(el, "method").unwrap_or_default(),
+                        rms: num("rms"),
+                        erh_km: num("erhKm"),
+                        erz_km: num("erzKm"),
+                        gap_deg: num("gapDeg"),
+                        dmin_km: num("dminKm"),
+                        quality: letter("quality"),
+                        quality_fit: letter("qualityFit"),
+                        quality_geometry: letter("qualityGeometry"),
+                        n_stations: count("nStations"),
+                        n_p: count("nP"),
+                        n_s: count("nS"),
+                        iterations: count("iterations"),
+                        converged: yes("converged"),
+                        velocity_model: text("velocityModel"),
+                        method: text("method"),
                         arrivals: Vec::new(),
                     });
                 }
             }
             "qn:solver" => {
-                if let Some((_, o)) = cur_origin.as_mut() {
-                    if let Some(c) = attr_bool(el, "converged") {
-                        o.converged = c;
-                    }
-                    if let Some(it) = attr_usize(el, "iterations") {
-                        o.iterations = it;
-                    }
-                    if let Some(m) = attr_str(el, "method") {
-                        o.method = m;
-                    }
+                if let Some((_, o)) = &mut self.cur_origin {
+                    set(&mut o.converged, attr(el, "converged"));
+                    set(&mut o.iterations, attr(el, "iterations"));
+                    set(&mut o.method, attr_str(el, "method"));
                 }
             }
             "qn:magnitude" => {
-                if let Some(rep) = cur_report.as_mut()
-                    && let Some(mt) = attr_str(el, "type").and_then(|s| parse_mag_type(&s))
+                if let Some(rep) = &mut self.cur_report
+                    && let Some(mag_type) = parse_mag_type(&text("type"))
                 {
                     rep.magnitudes.push(Magnitude {
-                        mag_type: mt,
-                        value: attr_f64(el, "value").unwrap_or(f64::NAN),
-                        uncertainty: attr_f64(el, "uncertainty").unwrap_or(f64::NAN),
+                        mag_type,
+                        value: num("value"),
+                        uncertainty: num("uncertainty"),
                         station_magnitudes: Vec::new(),
                     });
                 }
             }
             "qn:stationMag" => {
-                if let Some(rep) = cur_report.as_mut()
+                if let Some(rep) = &mut self.cur_report
                     && let Some(m) = rep.magnitudes.last_mut()
                 {
-                    let net = attr_str(el, "network").unwrap_or_default();
-                    let sta = attr_str(el, "station").unwrap_or_default();
                     m.station_magnitudes.push(StationMagnitude {
-                        station: StationId::new(&net, &sta),
-                        channel: attr_str(el, "channel").unwrap_or_default(),
+                        station: StationId::new(&text("network"), &text("station")),
+                        channel: text("channel"),
                         mag_type: m.mag_type,
-                        value: attr_f64(el, "value").unwrap_or(f64::NAN),
-                        amplitude: attr_f64(el, "amplitude").unwrap_or(f64::NAN),
-                        period: attr_f64(el, "period"),
-                        distance_km: attr_f64(el, "distanceKm").unwrap_or(f64::NAN),
-                        used: attr_bool(el, "used").unwrap_or(true),
+                        value: num("value"),
+                        amplitude: num("amplitude"),
+                        period: attr(el, "period"),
+                        distance_km: num("distanceKm"),
+                        used: attr(el, "used").unwrap_or(true),
                     });
                 }
             }
-            "pick" if parent == "event" => {
-                *cur_pick = Some(PickBuilder::new());
-            }
+            "pick" if in_event => self.cur_pick = Some(PickBuilder::new()),
             "waveformID" => {
-                if let Some(p) = cur_pick.as_mut() {
-                    let net = attr_str(el, "networkCode").unwrap_or_default();
-                    let sta = attr_str(el, "stationCode").unwrap_or_default();
-                    let loc = attr_str(el, "locationCode").unwrap_or_default();
-                    let cha = attr_str(el, "channelCode").unwrap_or_default();
-                    p.nslc = Nslc::new(&net, &sta, &loc, &cha);
-                } else if let Some(sm) = cur_sm.as_mut() {
-                    let net = attr_str(el, "networkCode").unwrap_or_default();
-                    let sta = attr_str(el, "stationCode").unwrap_or_default();
-                    sm.station = StationId::new(&net, &sta);
-                    sm.channel = attr_str(el, "channelCode").unwrap_or_default();
+                let (net, sta) = (text("networkCode"), text("stationCode"));
+                let cha = text("channelCode");
+                if let Some(p) = &mut self.cur_pick {
+                    p.pick.nslc = Nslc::new(&net, &sta, &text("locationCode"), &cha);
+                } else if let Some(b) = &mut self.cur_sm {
+                    b.sm.station = StationId::new(&net, &sta);
+                    b.sm.channel = cha;
                 }
             }
             "qn:pickMeta" => {
-                if let Some(p) = cur_pick.as_mut() {
+                if let Some(p) = &mut self.cur_pick {
                     if let Some(s) = attr_str(el, "source") {
                         p.source = Some(parse_source(&s));
                     }
-                    if let Some(w) = attr_u32(el, "weightCode") {
-                        p.weight = w as u8;
+                    if let Some(w) = attr::<u32>(el, "weightCode") {
+                        p.pick.weight = w as u8;
                     }
-                    p.probability = attr_f64(el, "probability").map(|v| v as f32);
+                    p.pick.probability = attr::<f64>(el, "probability").map(|v| v as f32);
                 }
             }
-            "origin" if parent == "event" => {
-                let oid = attr_str(el, "publicID").unwrap_or_default();
-                *cur_origin = Some((oid, empty_origin()));
-            }
-            "arrival" if parent == "origin" => {
-                *cur_arrival = Some(ArrivalBuilder::new());
+            "origin" if in_event => self.cur_origin = Some((text("publicID"), empty_origin())),
+            "arrival" if self.path.last().is_some_and(|p| p == "origin") => {
+                self.cur_arrival = Some(ArrivalBuilder::new());
             }
             "qn:arrivalMeta" => {
-                if let Some(a) = cur_arrival.as_mut() {
-                    a.pick_index = attr_usize(el, "pickIndex");
-                    if let Some(nslc) = attr_str(el, "nslc").and_then(|s| Nslc::parse(&s)) {
-                        a.nslc = Some(nslc);
-                    }
-                    a.used = attr_bool(el, "used");
-                    if let Some(w) = attr_f64(el, "weight") {
-                        a.weight = w;
-                    }
-                    if let Some(tt) = attr_f64(el, "travelTime") {
-                        a.travel_time = tt;
-                    }
-                    if let Some(ph) = attr_str(el, "explicitPhase").and_then(|s| parse_phase(&s)) {
-                        a.explicit_phase = Some(ph);
-                    }
+                if let Some(a) = &mut self.cur_arrival {
+                    a.pick_index = attr(el, "pickIndex");
+                    a.nslc = Nslc::parse(&text("nslc")).or(a.nslc.take());
+                    a.used = attr(el, "used");
+                    set(&mut a.weight, attr(el, "weight"));
+                    set(&mut a.travel_time, attr(el, "travelTime"));
+                    a.explicit_phase = parse_phase(&text("explicitPhase")).or(a.explicit_phase);
                 }
             }
-            "magnitude" if parent == "event" => {
-                *cur_mag = Some(Magnitude {
+            "magnitude" if in_event => {
+                self.cur_mag = Some(Magnitude {
                     mag_type: MagType::ML,
                     value: f64::NAN,
                     uncertainty: f64::NAN,
                     station_magnitudes: Vec::new(),
                 });
             }
-            "stationMagnitude" if parent == "event" => {
-                *cur_sm = Some(StationMagBuilder::new());
+            "stationMagnitude" if in_event => {
+                self.cur_sm = Some(StationMagBuilder {
+                    mag_index: None,
+                    mag_type: None,
+                    sm: StationMagnitude {
+                        station: StationId::new("", ""),
+                        channel: String::new(),
+                        mag_type: MagType::ML,
+                        value: f64::NAN,
+                        amplitude: f64::NAN,
+                        period: None,
+                        distance_km: f64::NAN,
+                        used: true,
+                    },
+                });
             }
             "qn:stationMagMeta" => {
-                if let Some(sm) = cur_sm.as_mut() {
-                    sm.mag_index = attr_usize(el, "magIndex");
-                    if let Some(u) = attr_bool(el, "used") {
-                        sm.used = u;
-                    }
-                    if let Some(amp) = attr_f64(el, "amplitude") {
-                        sm.amplitude = amp;
-                    }
-                    sm.period = attr_f64(el, "period");
-                    if let Some(d) = attr_f64(el, "distanceKm") {
-                        sm.distance_km = d;
-                    }
+                if let Some(b) = &mut self.cur_sm {
+                    b.mag_index = attr(el, "magIndex");
+                    set(&mut b.sm.used, attr(el, "used"));
+                    set(&mut b.sm.amplitude, attr(el, "amplitude"));
+                    b.sm.period = attr(el, "period");
+                    set(&mut b.sm.distance_km, attr(el, "distanceKm"));
                 }
             }
             _ => {}
         }
         if !is_empty {
-            path.push(name);
+            self.path.push(name);
         }
         Ok(())
     }
 
     /// A closing element `name`, with the text read since the last opening one.
-    fn end(&mut self, name: String, text_buf: &str) -> Result<()> {
-        let Parser {
-            path,
-            comment,
-            preferred_origin_id,
-            revisions,
-            cur_report,
-            picks,
-            cur_pick,
-            origins,
-            cur_origin,
-            cur_arrival,
-            magnitudes,
-            cur_mag,
-            station_mags,
-            cur_sm,
-            ..
-        } = self;
-        let popped = path.pop();
-        if popped.as_deref() != Some(name.as_str()) {
+    fn end(&mut self, name: &str, text: &str) -> Result<()> {
+        if self.path.pop().as_deref() != Some(name) {
             return Err(PipelineError::Format(format!(
                 "mismatched closing tag </{name}>"
             )));
         }
-        let parent = path.last().map(String::as_str).unwrap_or("");
-        let grand = if path.len() >= 2 {
-            path[path.len() - 2].as_str()
-        } else {
-            ""
-        };
-        let val = text_buf.trim();
-
-        match name.as_str() {
-            "preferredOriginID" if parent == "event" => {
-                if !val.is_empty() {
-                    *preferred_origin_id = Some(val.to_string());
+        let above = |k: usize| self.path.iter().rev().nth(k).map_or("", String::as_str);
+        let at = (above(1), above(0), name);
+        let text = text.trim();
+        if let Some(p) = &mut self.cur_pick {
+            p.text(at, text);
+        }
+        if let Some((_, o)) = &mut self.cur_origin {
+            origin_text(o, at, text);
+        }
+        if let Some(a) = &mut self.cur_arrival {
+            a.text(at, text);
+        }
+        if let Some(m) = &mut self.cur_mag {
+            match at {
+                ("magnitude", "mag", "value") => set(&mut m.value, text.parse().ok()),
+                ("magnitude", "mag", "uncertainty") => {
+                    set(&mut m.uncertainty, text.parse().ok());
+                }
+                (_, "magnitude", "type") => set(&mut m.mag_type, parse_mag_type(text)),
+                _ => {}
+            }
+        }
+        if let Some(b) = &mut self.cur_sm {
+            match at {
+                ("stationMagnitude", "mag", "value") => set(&mut b.sm.value, text.parse().ok()),
+                (_, "stationMagnitude", "type") => {
+                    b.mag_type = parse_mag_type(text).or(b.mag_type);
+                }
+                _ => {}
+            }
+        }
+        match at {
+            (_, "event", "preferredOriginID") if !text.is_empty() => {
+                self.preferred_origin_id = Some(text.to_string());
+            }
+            ("event", "comment", "text") => self.comment = text.to_string(),
+            (_, _, "qn:report") => self.revisions.extend(self.cur_report.take()),
+            (_, "event", "pick") => {
+                if let Some(p) = self.cur_pick.take() {
+                    self.picks.push(p.finish()?);
                 }
             }
-            "text" if parent == "comment" && grand == "event" => {
-                *comment = val.to_string();
-            }
-            "qn:report" => {
-                if let Some(rep) = cur_report.take() {
-                    revisions.push(rep);
-                }
-            }
-            // Pick sub-elements
-            "value" if parent == "time" && grand == "pick" => {
-                if let Some(p) = cur_pick.as_mut()
-                    && !p.time.is_finite()
-                    && let Some(t) = parse_iso_utc(val)
+            (_, "origin", "arrival") => {
+                if let Some(a) = self.cur_arrival.take()
+                    && let Some((_, o)) = &mut self.cur_origin
                 {
-                    p.time = t;
+                    o.arrivals.push(a.finish(&self.picks));
                 }
             }
-            "qn:epoch" if parent == "time" && grand == "pick" => {
-                if let Some(p) = cur_pick.as_mut()
-                    && let Ok(t) = val.parse::<f64>()
-                {
-                    p.time = t;
-                }
-            }
-            "uncertainty" if parent == "time" && grand == "pick" => {
-                if let Some(p) = cur_pick.as_mut()
-                    && let Ok(u) = val.parse::<f64>()
-                {
-                    p.uncertainty = u;
-                }
-            }
-            "onset" if parent == "pick" => {
-                if let Some(p) = cur_pick.as_mut() {
-                    p.onset = match val {
-                        "impulsive" => Onset::Impulsive,
-                        "emergent" => Onset::Emergent,
-                        "questionable" => Onset::Questionable,
-                        _ => Onset::Impulsive,
-                    };
-                }
-            }
-            "phaseHint" if parent == "pick" => {
-                if let Some(p) = cur_pick.as_mut() {
-                    p.phase = parse_phase(val);
-                }
-            }
-            "polarity" if parent == "pick" => {
-                if let Some(p) = cur_pick.as_mut() {
-                    p.polarity = match val {
-                        "positive" => Polarity::Up,
-                        "negative" => Polarity::Down,
-                        _ => Polarity::Unknown,
-                    };
-                }
-            }
-            "evaluationMode" if parent == "pick" => {
-                if let Some(p) = cur_pick.as_mut()
-                    && p.source.is_none()
-                {
-                    p.source = Some(if val == "manual" {
-                        PickSource::Manual
-                    } else {
-                        PickSource::Ml("auto".into())
-                    });
-                }
-            }
-            "pick" if parent == "event" => {
-                if let Some(pb) = cur_pick.take() {
-                    let phase = pb.phase.ok_or_else(|| {
-                        PipelineError::Format("pick missing valid phaseHint".into())
-                    })?;
-                    picks.push(Pick {
-                        nslc: pb.nslc,
-                        phase,
-                        time: pb.time,
-                        uncertainty: pb.uncertainty,
-                        weight: pb.weight,
-                        polarity: pb.polarity,
-                        onset: pb.onset,
-                        source: pb.source.unwrap_or(PickSource::Manual),
-                        probability: pb.probability,
-                        snr: None,
-                    });
-                }
-            }
-            // Origin sub-elements
-            "value" if parent == "time" && grand == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && !o.hypo.time.is_finite()
-                    && let Some(t) = parse_iso_utc(val)
-                {
-                    o.hypo.time = t;
-                }
-            }
-            "qn:epoch" if parent == "time" && grand == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(t) = val.parse::<f64>()
-                {
-                    o.hypo.time = t;
-                }
-            }
-            "value" if parent == "latitude" && grand == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.hypo.lat = v;
-                }
-            }
-            "value" if parent == "longitude" && grand == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.hypo.lon = v;
-                }
-            }
-            "value" if parent == "depth" && grand == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && !o.hypo.depth_km.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.hypo.depth_km = v / 1000.0;
-                }
-            }
-            "uncertainty" if parent == "depth" && grand == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && !o.erz_km.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.erz_km = v / 1000.0;
-                }
-            }
-            "qn:depthKm" if parent == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.hypo.depth_km = v;
-                }
-            }
-            "depthType" if parent == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut() {
-                    o.depth_fixed = val == "operator assigned";
-                }
-            }
-            "qn:depthSource" if parent == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut() {
-                    o.depth_source = DepthSource::from_name(val).unwrap_or_default();
-                }
-            }
-            "qn:velocityModel" if parent == "origin" => {
-                if let Some((_, o)) = cur_origin.as_mut() {
-                    o.velocity_model = val.to_string();
-                }
-            }
-            "usedStationCount" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(n) = val.parse::<usize>()
-                {
-                    o.n_stations = n;
-                }
-            }
-            "standardError" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.rms = v;
-                }
-            }
-            "azimuthalGap" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.gap_deg = v;
-                }
-            }
-            "minimumDistance" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && !o.dmin_km.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.dmin_km = v * geo::KM_PER_DEG;
-                }
-            }
-            "qn:dminKm" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.dmin_km = v;
-                }
-            }
-            "qn:nP" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(n) = val.parse::<usize>()
-                {
-                    o.n_p = n;
-                }
-            }
-            "qn:nS" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(n) = val.parse::<usize>()
-                {
-                    o.n_s = n;
-                }
-            }
-            "qn:hypo71Quality" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Some(c) = val.chars().next()
-                {
-                    o.quality = c;
-                }
-            }
-            "qn:qualityFit" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Some(c) = val.chars().next()
-                {
-                    o.quality_fit = c;
-                }
-            }
-            "qn:qualityGeometry" if parent == "quality" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Some(c) = val.chars().next()
-                {
-                    o.quality_geometry = c;
-                }
-            }
-            "horizontalUncertainty" if parent == "originUncertainty" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && !o.erh_km.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.erh_km = v / 1000.0;
-                }
-            }
-            "qn:erhKm" if parent == "originUncertainty" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.erh_km = v;
-                }
-            }
-            "qn:erzKm" if parent == "originUncertainty" => {
-                if let Some((_, o)) = cur_origin.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    o.erz_km = v;
-                }
-            }
-            // Arrival sub-elements
-            "phase" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut() {
-                    a.phase = parse_phase(val);
-                }
-            }
-            "azimuth" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.azimuth = v;
-                }
-            }
-            "distance" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && !a.distance_km.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.distance_km = v * geo::KM_PER_DEG;
-                }
-            }
-            "qn:distanceKm" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.distance_km = v;
-                }
-            }
-            "value" if parent == "takeoffAngle" && grand == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.takeoff = v;
-                }
-            }
-            "qn:travelTimeSec" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && !a.travel_time.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.travel_time = v;
-                }
-            }
-            "timeResidual" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.residual = v;
-                }
-            }
-            "timeWeight" if parent == "arrival" => {
-                if let Some(a) = cur_arrival.as_mut()
-                    && !a.weight.is_finite()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    a.weight = v;
-                }
-            }
-            "arrival" if parent == "origin" => {
-                if let Some(ab) = cur_arrival.take()
-                    && let Some((_, o)) = cur_origin.as_mut()
-                {
-                    let idx = ab.pick_index.unwrap_or(0);
-                    let nslc = ab.nslc.unwrap_or_else(|| {
-                        picks
-                            .get(idx)
-                            .map_or_else(|| Nslc::new("", "", "", ""), |p| p.nslc.clone())
-                    });
-                    let used = ab.used.unwrap_or(ab.weight > 0.0);
-                    o.arrivals.push(Arrival {
-                        pick_index: idx,
-                        nslc,
-                        phase: ab.explicit_phase.or(ab.phase),
-                        distance_km: ab.distance_km,
-                        azimuth: ab.azimuth,
-                        takeoff: ab.takeoff,
-                        travel_time: ab.travel_time,
-                        residual: ab.residual,
-                        weight: if ab.weight.is_finite() {
-                            ab.weight
-                        } else {
-                            0.0
-                        },
-                        used,
-                    });
-                }
-            }
-            "origin" if parent == "event" => {
-                if let Some(o) = cur_origin.take() {
-                    origins.push(o);
-                }
-            }
-            // Magnitude sub-elements
-            "value" if parent == "mag" && grand == "magnitude" => {
-                if let Some(m) = cur_mag.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    m.value = v;
-                }
-            }
-            "uncertainty" if parent == "mag" && grand == "magnitude" => {
-                if let Some(m) = cur_mag.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    m.uncertainty = v;
-                }
-            }
-            "type" if parent == "magnitude" => {
-                if let Some(m) = cur_mag.as_mut()
-                    && let Some(mt) = parse_mag_type(val)
-                {
-                    m.mag_type = mt;
-                }
-            }
-            "magnitude" if parent == "event" => {
-                if let Some(m) = cur_mag.take() {
-                    magnitudes.push(m);
-                }
-            }
-            // StationMagnitude sub-elements
-            "value" if parent == "mag" && grand == "stationMagnitude" => {
-                if let Some(sm) = cur_sm.as_mut()
-                    && let Ok(v) = val.parse::<f64>()
-                {
-                    sm.value = v;
-                }
-            }
-            "type" if parent == "stationMagnitude" => {
-                if let Some(sm) = cur_sm.as_mut()
-                    && let Some(mt) = parse_mag_type(val)
-                {
-                    sm.mag_type = Some(mt);
-                }
-            }
-            "stationMagnitude" if parent == "event" => {
-                if let Some(sm) = cur_sm.take() {
-                    station_mags.push(sm);
-                }
-            }
+            (_, "event", "origin") => self.origins.extend(self.cur_origin.take()),
+            (_, "event", "magnitude") => self.magnitudes.extend(self.cur_mag.take()),
+            (_, "event", "stationMagnitude") => self.station_mags.extend(self.cur_sm.take()),
             _ => {}
         }
         Ok(())
@@ -1903,110 +1543,72 @@ impl Parser {
     /// The event, once the whole document is read.
     fn finish(self) -> Result<AutoEvent> {
         let Parser {
-            path,
-            saw_monitor,
-            event_id,
-            status,
-            revision,
-            created_at,
-            updated_at,
-            comment,
-            preferred_origin_id,
-            revisions,
-            picks,
             mut origins,
             mut magnitudes,
-            station_mags,
-            plane_wave,
             ..
         } = self;
-
-        if !path.is_empty() {
-            return Err(PipelineError::Format(format!(
-                "unclosed XML element <{}>",
-                path.last().unwrap()
-            )));
+        let fail = |what: &str| PipelineError::Format(what.into());
+        if let Some(open) = self.path.last() {
+            return Err(fail(&format!("unclosed XML element <{open}>")));
         }
-        if !saw_monitor {
-            return Err(PipelineError::Format(
-                "no qn:monitor element: not an automatic event XML".into(),
-            ));
+        if !self.saw_monitor {
+            return Err(fail("no qn:monitor element: not an automatic event XML"));
         }
-        let status = status.ok_or_else(|| {
-            PipelineError::Format("qn:monitor missing valid status attribute".into())
-        })?;
-        let revision = revision.ok_or_else(|| {
-            PipelineError::Format("qn:monitor missing valid revision attribute".into())
-        })?;
-        if event_id.is_empty() {
-            return Err(PipelineError::Format(
-                "qn:monitor missing eventId attribute".into(),
-            ));
+        let status = self
+            .status
+            .ok_or_else(|| fail("qn:monitor missing valid status attribute"))?;
+        let revision = self
+            .revision
+            .ok_or_else(|| fail("qn:monitor missing valid revision attribute"))?;
+        if self.event_id.is_empty() {
+            return Err(fail("qn:monitor missing eventId attribute"));
         }
 
         // Attach station magnitudes back onto their parent Magnitude.
-        for sm in station_mags {
-            let Some(mt) = sm.mag_type else {
+        for b in self.station_mags {
+            let Some(mag_type) = b.mag_type else {
                 continue;
             };
-            let idx = sm
+            let parent = b
                 .mag_index
                 .filter(|&k| k < magnitudes.len())
-                .or_else(|| magnitudes.iter().position(|m| m.mag_type == mt));
-            if let Some(k) = idx {
-                let m = &mut magnitudes[k];
-                m.station_magnitudes.push(StationMagnitude {
-                    station: sm.station,
-                    channel: sm.channel,
-                    mag_type: mt,
-                    value: sm.value,
-                    amplitude: sm.amplitude,
-                    period: sm.period,
-                    distance_km: sm.distance_km,
-                    used: sm.used,
-                });
+                .or_else(|| magnitudes.iter().position(|m| m.mag_type == mag_type));
+            if let Some(k) = parent {
+                magnitudes[k]
+                    .station_magnitudes
+                    .push(StationMagnitude { mag_type, ..b.sm });
             }
         }
 
-        // Pick preferred origin (else the first origin).
-        let origin = preferred_origin_id
-            .as_deref()
-            .and_then(|pref| {
-                origins
-                    .iter()
-                    .position(|(oid, _)| oid == pref)
-                    .map(|i| origins.remove(i).1)
-            })
-            .or_else(|| {
-                if origins.is_empty() {
-                    None
-                } else {
-                    Some(origins.remove(0).1)
-                }
-            });
+        // The preferred origin, else the first.
+        let preferred = self
+            .preferred_origin_id
+            .and_then(|id| origins.iter().position(|(oid, _)| *oid == id))
+            .unwrap_or(0);
+        let origin = (preferred < origins.len()).then(|| origins.swap_remove(preferred).1);
 
         Ok(AutoEvent {
-            id: event_id.clone(),
+            id: self.event_id.clone(),
             status,
             revision,
-            created_at,
-            updated_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
             event: Event {
-                id: event_id,
-                picks,
+                id: self.event_id,
+                picks: self.picks,
                 origin,
                 magnitudes,
                 cmt: None,
                 wphase: None,
-                comment,
+                comment: self.comment,
                 // Only the plane wave of the verdict is written.
-                detection: plane_wave.map(|plane| Detection {
+                detection: self.plane_wave.map(|plane| Detection {
                     llr: f64::NAN,
                     plane_wave: Some(plane),
                     ..Detection::default()
                 }),
             },
-            revisions,
+            revisions: self.revisions,
         })
     }
 }
@@ -2017,7 +1619,11 @@ pub fn parse_auto_event_xml(text: &str) -> Result<AutoEvent> {
     reader.config_mut().trim_text(false);
 
     let mut text_buf = String::new();
-    let mut parser = Parser::new();
+    let mut parser = Parser {
+        created_at: f64::NAN,
+        updated_at: f64::NAN,
+        ..Parser::default()
+    };
 
     let mut buf = Vec::new();
     loop {
@@ -2059,7 +1665,7 @@ pub fn parse_auto_event_xml(text: &str) -> Result<AutoEvent> {
             }
             Ok(XmlEvent::End(ref el)) => {
                 let name = String::from_utf8_lossy(el.name().as_ref()).into_owned();
-                parser.end(name, &text_buf)?;
+                parser.end(&name, &text_buf)?;
                 text_buf.clear();
             }
             Ok(XmlEvent::Eof) => break,
