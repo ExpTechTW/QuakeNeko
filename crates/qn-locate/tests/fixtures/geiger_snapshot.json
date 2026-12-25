@@ -27,31 +27,7 @@
         "digest": "5ddfcf21bbe5d718"
       },
       {
-        "name": "parity/offshore_hualien_noisy/parallel",
-        "result": "ok",
-        "time": "4023f7c212dbb74c",
-        "lat": "4037bfdb22400c4e",
-        "lon": "405e766fc4ed8a66",
-        "depth_km": "4030b513579b7e0f",
-        "misfit": "3fcc8c8301015717",
-        "iterations": 6,
-        "starts": 12,
-        "digest": "5ddfcf21bbe5d718"
-      },
-      {
         "name": "parity/deep_slab_noisy",
-        "result": "ok",
-        "time": "40241b31cc90b724",
-        "lat": "403898c5514c9756",
-        "lon": "405e7ff53b73faaf",
-        "depth_km": "40516b32ca8cbdb8",
-        "misfit": "3fc04cefea9d0b7c",
-        "iterations": 6,
-        "starts": 12,
-        "digest": "7b06c7e4937eea15"
-      },
-      {
-        "name": "parity/deep_slab_noisy/parallel",
         "result": "ok",
         "time": "40241b31cc90b724",
         "lat": "403898c5514c9756",
@@ -339,7 +315,7 @@
         "digest": "e464de5b5c55d999"
       },
       {
-        "name": "epoch-parallel",
+        "name": "epoch",
         "result": "ok",
         "time": "41dad2748007e6b4",
         "lat": "4037ccccccc944b3",
@@ -483,28 +459,16 @@
         "digest": "7eadf2eba8162668"
       },
       {
-        "name": "max-distances",
-        "result": "ok",
-        "time": "41d954fc40000000",
-        "lat": "4037b33333301e80",
-        "lon": "405e40000001d412",
-        "depth_km": "4023fffff6f249bd",
-        "misfit": "403f800000000016",
-        "iterations": 1,
-        "starts": 12,
-        "digest": "058a0ee3190c73ad"
-      },
-      {
         "name": "distance-window",
         "result": "ok",
         "time": "41d954fc40000000",
-        "lat": "4037b3333330f426",
-        "lon": "405e3fffffffb8c1",
-        "depth_km": "402400000895d4c3",
-        "misfit": "3d4a6651e6d78b04",
-        "iterations": 5,
+        "lat": "4037b3333332a8e2",
+        "lon": "405e400000008e67",
+        "depth_km": "4023fffffb93a8d7",
+        "misfit": "3d49d381dd808364",
+        "iterations": 7,
         "starts": 12,
-        "digest": "2ed694213b27bddf"
+        "digest": "a0d69e85f9295d53"
       },
       {
         "name": "disabled-picks",
@@ -701,31 +665,7 @@
         "digest": "5ddfcf21bbe5d718"
       },
       {
-        "name": "parity/offshore_hualien_noisy/parallel",
-        "result": "ok",
-        "time": "4023f7c212dbb74c",
-        "lat": "4037bfdb22400c4e",
-        "lon": "405e766fc4ed8a66",
-        "depth_km": "4030b513579b7e0f",
-        "misfit": "3fcc8c8301015717",
-        "iterations": 6,
-        "starts": 12,
-        "digest": "5ddfcf21bbe5d718"
-      },
-      {
         "name": "parity/deep_slab_noisy",
-        "result": "ok",
-        "time": "40241b31cc90b724",
-        "lat": "403898c5514c9756",
-        "lon": "405e7ff53b73faaf",
-        "depth_km": "40516b32ca8cbdb8",
-        "misfit": "3fc04cefea9d0b7c",
-        "iterations": 6,
-        "starts": 12,
-        "digest": "7b06c7e4937eea15"
-      },
-      {
-        "name": "parity/deep_slab_noisy/parallel",
         "result": "ok",
         "time": "40241b31cc90b724",
         "lat": "403898c5514c9756",
@@ -1013,7 +953,7 @@
         "digest": "e464de5b5c55d999"
       },
       {
-        "name": "epoch-parallel",
+        "name": "epoch",
         "result": "ok",
         "time": "41dad2748007e6b4",
         "lat": "4037ccccccc944b3",
@@ -1157,28 +1097,16 @@
         "digest": "7eadf2eba8162668"
       },
       {
-        "name": "max-distances",
-        "result": "ok",
-        "time": "41d954fc40000000",
-        "lat": "4037b33333301e80",
-        "lon": "405e40000001d412",
-        "depth_km": "4023fffff6f249bd",
-        "misfit": "403f800000000016",
-        "iterations": 1,
-        "starts": 12,
-        "digest": "058a0ee3190c73ad"
-      },
-      {
         "name": "distance-window",
         "result": "ok",
         "time": "41d954fc40000000",
-        "lat": "4037b3333330f426",
-        "lon": "405e3fffffffb8c1",
-        "depth_km": "402400000895d4c3",
-        "misfit": "3d4a6651e6d78b04",
-        "iterations": 5,
+        "lat": "4037b3333332a8e2",
+        "lon": "405e400000008e67",
+        "depth_km": "4023fffffb93a8d7",
+        "misfit": "3d49d381dd808364",
+        "iterations": 7,
         "starts": 12,
-        "digest": "2ed694213b27bddf"
+        "digest": "a0d69e85f9295d53"
       },
       {
         "name": "disabled-picks",

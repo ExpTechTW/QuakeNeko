@@ -10,7 +10,7 @@ use crate::tt3d::{TableSet, flatten};
 
 /// The half-width of the central differences that give the tables'
 /// derivatives, km (HypoGo's `FieldStep`).
-pub const DEFAULT_FD_STEP_KM: f64 = 0.5;
+const FD_STEP_KM: f64 = 0.5;
 
 /// Travel times from each station's own 3-D tables, falling back to another
 /// model (normally the 1-D model the tables were checked against) for
@@ -18,19 +18,17 @@ pub const DEFAULT_FD_STEP_KM: f64 = 0.5;
 /// `Config.Times` set, as HypoGo evaluates it.
 ///
 /// Derivatives are central differences of the interpolated table with step
-/// [`fd_step_km`](Self::fd_step_km) (0.5 km): east and north by moving the
-/// source along the local azimuthal-equidistant axes, down by changing its
-/// depth. When the source or any of those six neighbours is outside the
-/// table, the whole answer comes from the fallback, as in HypoGo. The
-/// take-off angle is that of the time gradient. The receiver's elevation is
-/// the one the station's table was built for (`Receiver::elev_km` is not
-/// used by the tables).
+/// 0.5 km: east and north by moving the source along the local
+/// azimuthal-equidistant axes, down by changing its depth. When the source
+/// or any of those six neighbours is outside the table, the whole answer
+/// comes from the fallback, as in HypoGo. The take-off angle is that of the
+/// time gradient. The receiver's elevation is the one the station's table
+/// was built for (`Receiver::elev_km` is not used by the tables).
 #[derive(Clone, Debug)]
 pub struct Model3D<F: TravelTimeModel = LayeredModel> {
     name: String,
     tables: TableSet,
     fallback: F,
-    fd_step_km: f64,
 }
 
 impl<F: TravelTimeModel> Model3D<F> {
@@ -40,35 +38,7 @@ impl<F: TravelTimeModel> Model3D<F> {
             name: name.into(),
             tables,
             fallback,
-            fd_step_km: DEFAULT_FD_STEP_KM,
         }
-    }
-
-    /// Uses central differences of half-width `km` for the derivatives.
-    pub fn with_fd_step(mut self, km: f64) -> Self {
-        self.fd_step_km = km;
-        self
-    }
-
-    /// The derivative step, km.
-    pub fn fd_step_km(&self) -> f64 {
-        self.fd_step_km
-    }
-
-    /// The per-station tables.
-    pub fn tables(&self) -> &TableSet {
-        &self.tables
-    }
-
-    /// Replaces the tables (e.g. after a [`crate::TableCache::ensure`] for
-    /// new stations).
-    pub fn set_tables(&mut self, tables: TableSet) {
-        self.tables = tables;
-    }
-
-    /// The fallback model.
-    pub fn fallback(&self) -> &F {
-        &self.fallback
     }
 
     /// The answer from the tables alone: `None` when the receiver has no
@@ -84,7 +54,7 @@ impl<F: TravelTimeModel> Model3D<F> {
         let lv = tab.level(zf)?;
         let (x0, y0) = tab.fr.forward(src.lat, src.lon);
         let t = tab.at_level(x0, y0, zf, lv)?;
-        let h = self.fd_step_km;
+        let h = FD_STEP_KM;
         // The neighbours go through `LocalProjection` itself: a local copy
         // of its trigonometry is not bit-identical across crates (in a debug
         // build qn-core and this crate lower `sin_cos` differently).

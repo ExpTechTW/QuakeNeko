@@ -70,7 +70,9 @@ use crate::mwp::{
     integral_peak, mwp_of, record,
 };
 use crate::network::median;
-use crate::teleseismic::{SkipReason, TeleReading, TeleResult, TeleScale, TeleSite, windows};
+use crate::teleseismic::{
+    NM_PER_M, SkipReason, TeleReading, TeleResult, TeleScale, TeleSite, visible, windows,
+};
 
 /// The high-frequency band, Hz (Early-est `filter_bp_bu_co_1_5_n_4`).
 pub const T0_BAND_HZ: (f64, f64) = (1.0, 5.0);
@@ -134,9 +136,6 @@ pub const MWPD_DEPTH_CORRECTION: [(f64, f64); 11] = [
     (571.0, 0.18),
     (600.0, 0.22),
 ];
-
-/// nm per metre.
-const NM_PER_M: f64 = 1e9;
 
 /// Eq. B1: T0 from the times (s after P) the envelope last fell to 90, 80,
 /// 50 and 20 % of its peak; at least [`T0_MIN_S`].
@@ -227,14 +226,6 @@ fn band_passed(x: &[f64], fs: f64) -> Result<Vec<f64>, qn_dsp::DspError> {
 /// · fs)) + 1, Early-est's.
 fn envelope_width(fs: f64) -> usize {
     2 * (1 + (T0_SMOOTHING_HALF_WIDTH_S * fs).round() as usize) + 1
-}
-
-/// The high-frequency envelope of counts `x` (sampled at `fs`): the causal
-/// [`T0_BAND_HZ`] band-pass (from the steady state of the first sample),
-/// squared, averaged over each sample and those of the preceding 10 s
-/// (fewer at the start).
-pub fn hf_envelope(x: &[f64], fs: f64) -> Result<Vec<f64>, qn_dsp::DspError> {
-    Ok(causal_mean(&band_passed(x, fs)?, envelope_width(fs)))
 }
 
 /// The mean square of `y` over each sample and the `width − 1` before it
@@ -526,14 +517,7 @@ pub(crate) fn mwpd_one(
         (integral_peak(&v[s0..s1], dt).map_or(0.0, |p| p.value), 0.0),
         |(c, n)| (c.value, n.value),
     );
-    let snr = if noise > 0.0 {
-        peak / noise
-    } else {
-        f64::INFINITY
-    };
-    if area.is_nan() || area <= 0.0 || snr < cfg.min_snr {
-        return Err(SkipReason::LowSnr(if snr.is_finite() { snr } else { 0.0 }));
-    }
+    let snr = visible(area, peak, noise, cfg.min_snr)?;
     let value = mwp_of(area, site.delta_deg, site.delta_km, hypo.depth_km);
     if !value.is_finite() {
         return Err(SkipReason::Failed("no moment".into()));
@@ -671,10 +655,11 @@ mod tests {
                 .map(|i| 100.0 * (2.0 * PI * f * i as f64 / fs).sin())
                 .collect()
         };
-        let env = hf_envelope(&sine(2.2), fs).unwrap();
+        let envelope = |x: &[f64]| causal_mean(&band_passed(x, fs).unwrap(), envelope_width(fs));
+        let env = envelope(&sine(2.2));
         let last = *env.last().unwrap();
         assert!((last / 5000.0 - 1.0).abs() < 0.02, "{last}");
-        let low = hf_envelope(&sine(0.1), fs).unwrap();
+        let low = envelope(&sine(0.1));
         assert!(*low.last().unwrap() < 5.0, "{}", low.last().unwrap());
     }
 

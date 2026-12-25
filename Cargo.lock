@@ -3658,7 +3658,6 @@ version = "26.1.0-26w50a"
 dependencies = [
  "approx",
  "qn-core",
- "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

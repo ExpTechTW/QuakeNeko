@@ -52,19 +52,49 @@ pub mod model3d;
 pub mod profile;
 pub mod registry;
 pub mod terms;
+mod text;
 pub mod tt3d;
+
+use qn_core::geo;
 
 pub use catalog::{Catalog, Format, Kind, ModelEntry, Role, Scope};
 pub use depth_phases::{DepthPhase, DepthPhaseTable, DepthPhaseTimes};
 pub use error::VelocityError;
 pub use global::{GlobalTravelTimes, IASP91_SURFACE_VP, IASP91_SURFACE_VS, Interpolated};
 pub use layered::{Arrival, Layer, LayeredModel, LayeredTable, SWARM_DEFAULT_VPVS};
-pub use model3d::{DEFAULT_FD_STEP_KM, Model3D};
+pub use model3d::Model3D;
 pub use profile::{ProfileFormat, VelocityProfile};
 pub use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTime, TravelTimeModel};
 pub use registry::{BundledModel, table_cache};
 pub use terms::{StationTerms, WithStationTerms};
 pub use tt3d::{BuildParams, Domain, Station3D, StationTables, TableCache, TableSet, VelocityGrid};
+
+/// The epicentral distance (km) from `src` to `rcv` and the sine and cosine
+/// of the azimuth; `None` when a coordinate, the depth or the elevation is
+/// not finite.
+fn epicentral(src: &Source, rcv: &Receiver) -> Option<(f64, f64, f64)> {
+    let inputs = [
+        src.lat,
+        src.lon,
+        src.depth_km,
+        rcv.lat,
+        rcv.lon,
+        rcv.elev_km,
+    ];
+    (inputs.iter().all(|v| v.is_finite()))
+        .then(|| geo::distance_and_azimuth_unit(src.lat, src.lon, rcv.lat, rcv.lon))
+}
+
+/// ∂t/∂x and ∂t/∂y (east, north; s/km) of a time that grows by `p` s/km with
+/// the distance to a receiver at `(dist, sin az, cos az)`: −p·(sin az, cos az),
+/// as HypoGo's Geiger uses them.
+fn horizontal_partials(p: f64, (dist, saz, caz): (f64, f64, f64)) -> (f64, f64) {
+    if dist > 0.0 {
+        (-p * saz, -p * caz)
+    } else {
+        (0.0, 0.0)
+    }
+}
 
 /// The keys a receiver id is looked up under in per-station data (3-D
 /// tables, station terms): the full id first, then — gdms-eq keys stations

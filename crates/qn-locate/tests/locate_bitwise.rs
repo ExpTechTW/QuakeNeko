@@ -22,10 +22,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const T0: f64 = 1_700_000_000.0;
 
-/// `travel_time` calls of the whole scenario set before the per-point memo
-/// in the locator's evaluator (commit 6aa399c; the same in both profiles).
-/// The memo must save at least a quarter of them.
-const CALLS_BEFORE_MEMO: usize = 291_776;
+/// The most `travel_time` calls the whole scenario set may need (it needs
+/// 186 749 in both profiles): each arrival's is asked once per point, and a
+/// dropped arrival's only at a round's last point.
+const MAX_CALLS: usize = 190_000;
 
 /// The snapshot section for this build.
 const PROFILE: &str = if cfg!(debug_assertions) {
@@ -270,23 +270,6 @@ fn parity_scenarios() -> Vec<Scenario> {
             start,
             c.config.clone(),
         ));
-        // The same case with the trial starts in parallel.
-        if c.name.contains("noisy") {
-            let model: Box<dyn TravelTimeModel> =
-                Box::new(Homogeneous::new(fx.model.vp, fx.model.vs));
-            let obs = out.last().unwrap().obs.clone();
-            let cfg = LocateConfig {
-                parallel: true,
-                ..c.config.clone()
-            };
-            out.push(sc(
-                format!("parity/{}/parallel", c.name),
-                model,
-                obs,
-                start,
-                cfg,
-            ));
-        }
     }
     out
 }
@@ -344,19 +327,10 @@ fn synthetic_scenarios() -> Vec<Scenario> {
     let ev5 = hypo(23.70, 121.00, 15.0, T0);
     let obs = synth(&hom(), &ev5, &few, &[Phase::P], 0.0, None, 250.0);
     out.push(sc("five-p", Box::new(hom()), obs, start_near(&ev5), cfg()));
-    // Absolute epoch, parallel trials.
+    // Absolute epoch.
     let ev = hypo(23.80, 121.20, 8.0, 1.8e9 + 0.123_456);
     let obs = synth(&hom(), &ev, &net, &PS, 0.0, None, 250.0);
-    out.push(sc(
-        "epoch-parallel",
-        Box::new(hom()),
-        obs,
-        start_near(&ev),
-        LocateConfig {
-            parallel: true,
-            ..cfg()
-        },
-    ));
+    out.push(sc("epoch", Box::new(hom()), obs, start_near(&ev), cfg()));
     // Noise, with and without the reading-error floor; the layered model too.
     let raw = LocateConfig {
         min_reading_err: 1e-9,
@@ -440,20 +414,9 @@ fn synthetic_scenarios() -> Vec<Scenario> {
         start_near(&ev),
         cfg(),
     ));
-    // Distance weighting and phase distance limits.
+    // Distance weighting.
     let evd = hypo(23.70, 121.00, 10.0, T0);
     let obs = synth(&hom(), &evd, &net, &PS, 0.0, None, 400.0);
-    out.push(sc(
-        "max-distances",
-        Box::new(hom()),
-        obs.clone(),
-        start_near(&evd),
-        LocateConfig {
-            max_dist_p: 120.0,
-            max_dist_s: 60.0,
-            ..cfg()
-        },
-    ));
     out.push(sc(
         "distance-window",
         Box::new(hom()),
@@ -463,7 +426,6 @@ fn synthetic_scenarios() -> Vec<Scenario> {
             x_near: 20.0,
             x_far: 60.0,
             near_stations: 3,
-            far_factor: 4.0,
             s_weight: 1.0,
             ..cfg()
         },
@@ -802,10 +764,7 @@ fn locations_are_bit_identical_to_the_snapshot() {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    assert!(
-        4 * calls <= 3 * CALLS_BEFORE_MEMO,
-        "{calls} travel_time calls, {CALLS_BEFORE_MEMO} before the memo"
-    );
+    assert!(calls <= MAX_CALLS, "{calls} travel_time calls");
     // The snapshot went through the platform libm (`sin`, `cos`, `atan2`, …),
     // whose last bits differ between macOS and glibc: it pins the platform it
     // was captured on (Apple Silicon macOS) and is skipped elsewhere, e.g. CI.

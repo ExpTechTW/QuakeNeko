@@ -7,8 +7,8 @@
 //! envelope falls back to a multiple of the pre-P noise.
 
 use crate::config::MdConfig;
-use crate::input::{Instrument3C, index_of};
-use crate::network::{combine_values, spread};
+use crate::input::{Instrument3C, beyond, index_of};
+use crate::network::{combine_readings, spread};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude, Trace};
 use serde::{Deserialize, Serialize};
 
@@ -123,11 +123,12 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Result<f64, CodaFa
         return Err(CodaFailure::Gaps);
     }
     let base = noise.iter().map(|&v| f64::from(v)).sum::<f64>() / noise.len() as f64;
-    let level = noise
-        .iter()
-        .map(|&v| (f64::from(v) - base).abs())
-        .sum::<f64>()
-        / noise.len() as f64;
+    // The envelope over a window.
+    let envelope = |x: &[f32]| {
+        let sum: f64 = x.iter().map(|&v| (f64::from(v) - base).abs()).sum();
+        sum / x.len() as f64
+    };
+    let level = envelope(noise);
     if level.is_nan() || level <= 0.0 {
         return Err(CodaFailure::NoSignal);
     }
@@ -149,12 +150,7 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Result<f64, CodaFa
         if win.iter().any(|v| !v.is_finite()) {
             return Err(CodaFailure::Gaps);
         }
-        env.push(
-            win.iter()
-                .map(|&v| (f64::from(v) - base).abs())
-                .sum::<f64>()
-                / w as f64,
-        );
+        env.push(envelope(win));
     }
     let Some(kp) = (0..env.len()).max_by(|&a, &b| env[a].total_cmp(&env[b])) else {
         return Err(CodaFailure::CodaNotEnded);
@@ -300,8 +296,7 @@ pub fn measure_md(sites: &[MdSite<'_>], depth_km: f64, cfg: &MdConfig) -> MdResu
     let mut skipped = Vec::new();
     let mut record_limited = 0usize;
     for s in sites {
-        if s.delta_km > cfg.max_dist_km {
-            skipped.push(format!("{}: beyond {:.0} km", s.station, cfg.max_dist_km));
+        if beyond(&s.station, s.delta_km, cfg.max_dist_km, &mut skipped) {
             continue;
         }
         let mut first_failure: Option<CodaFailure> = None;
@@ -345,16 +340,8 @@ pub fn measure_md(sites: &[MdSite<'_>], depth_km: f64, cfg: &MdConfig) -> MdResu
             }
         }
     }
-    let values: Vec<f64> = stations.iter().map(|r| r.md).collect();
-    let (used, md) = combine_values(&values, cfg.combine);
-    let mut uv = Vec::new();
-    for (r, u) in stations.iter_mut().zip(&used) {
-        r.used = *u;
-        if *u {
-            uv.push(r.md);
-        }
-    }
-    let ok = uv.len() >= cfg.min_stations.max(1) && md.is_finite();
+    let (md, used) = combine_readings(&mut stations, cfg.combine, |r| r.md, |r| &mut r.used);
+    let ok = used.len() >= cfg.min_stations.max(1) && md.is_finite();
     let withheld = if !ok {
         None
     } else if md > MD_MAX {
@@ -373,8 +360,8 @@ pub fn measure_md(sites: &[MdSite<'_>], depth_km: f64, cfg: &MdConfig) -> MdResu
         } else {
             f64::NAN
         },
-        sd: spread(&uv),
-        n: uv.len(),
+        sd: spread(&used),
+        n: used.len(),
         stations,
         skipped,
         record_limited,

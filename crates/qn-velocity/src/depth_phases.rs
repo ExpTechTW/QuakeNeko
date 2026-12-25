@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::catalog::{Catalog, Role};
 use crate::error::VelocityError;
+use crate::text::{content_lines, finite};
 
 /// A phase of a [`DepthPhaseTable`], by its seismological name.
 #[allow(non_camel_case_types)] // pP and sP are what seismologists call them.
@@ -192,22 +193,11 @@ impl DepthPhaseTable {
         let mut times: [Vec<f64>; 3] = Default::default();
         let mut rows = [0usize; 3];
         let mut grid: Option<(Axis, Axis)> = None;
-        let mut last_line = 0;
-        for (i, raw) in text.lines().enumerate() {
-            let line_no = i + 1;
-            last_line = line_no;
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
+        let last_line = text.lines().count();
+        for (line_no, line) in content_lines(text) {
             let mut fields = line.split_whitespace();
             let key = fields.next().unwrap_or_default();
-            let number = |f: &str| -> Result<f64, VelocityError> {
-                f.parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| err(line_no, format!("{f:?} is not a finite number")))
-            };
+            let number = |f: &str| finite(origin, line_no, f);
             if key == "name" {
                 name = Some(fields.collect::<Vec<_>>().join(" "));
                 continue;
@@ -354,11 +344,6 @@ impl DepthPhaseTable {
         (0..self.depth.n).map(|k| self.depth.value(k)).collect()
     }
 
-    /// The distances covered, degrees: the first and last node.
-    pub fn delta_range_deg(&self) -> (f64, f64) {
-        (self.delta.first, self.delta.last())
-    }
-
     /// The source depths covered, km: the first and last node.
     pub fn depth_range_km(&self) -> (f64, f64) {
         (self.depth.first, self.depth.last())
@@ -440,7 +425,6 @@ mod tests {
         assert_eq!(t.name(), "Toy depth phases");
         assert_eq!(t.distances_deg(), [10.0, 12.0, 14.0]);
         assert_eq!(t.depths_km(), [0.0, 100.0]);
-        assert_eq!(t.delta_range_deg(), (10.0, 14.0));
         assert_eq!(t.depth_range_km(), (0.0, 100.0));
         assert_eq!(t.node(DepthPhase::P, 2, 1), Some(150.0));
         assert_eq!(t.node(DepthPhase::sP, 0, 1), Some(160.0));

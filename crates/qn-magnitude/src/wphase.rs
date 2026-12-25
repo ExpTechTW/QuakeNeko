@@ -66,7 +66,7 @@ pub use greens::{
     geocentric_geometry, geocentric_lat, geographic_lat,
 };
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 use num_complex::Complex64;
@@ -734,9 +734,9 @@ fn jacobi<const N: usize>(mut a: [[f64; N]; N]) -> ([f64; N], [[f64; N]; N]) {
 
 /// The band operator shared by data and Green's functions: the digital
 /// Butterworth band-pass's frequency response at the Green's functions'
-/// rate, a cosine taper at 0.1–0.2 Hz above it, zero from that rate's
-/// Nyquist frequency up. Causal but for the taper (whose impulse response
-/// lasts seconds, where the band-pass is 10⁻⁴ of its peak).
+/// rate, a cosine taper at 0.1–0.2 Hz above it (lower where that rate's
+/// Nyquist frequency needs it). Causal but for the taper (whose impulse
+/// response lasts seconds, where the band-pass is 10⁻⁴ of its peak).
 struct BandOp {
     sos: Vec<Sos>,
     fs: f64,
@@ -756,10 +756,16 @@ impl BandOp {
         Some(Self { sos, fs, edges })
     }
 
+    /// The operator at 0, `df`, 2 `df`, … as far as it is not zero.
+    fn gains(&self, df: f64) -> Vec<Complex64> {
+        (0..)
+            .map(|k| f64::from(k) * df)
+            .take_while(|f| *f < self.edges[3])
+            .map(|f| self.at(f))
+            .collect()
+    }
+
     fn at(&self, f: f64) -> Complex64 {
-        if f >= 0.5 * self.fs {
-            return Complex64::new(0.0, 0.0);
-        }
         let w = cos_band(f, self.edges);
         if w == 0.0 {
             return Complex64::new(0.0, 0.0);
@@ -803,11 +809,13 @@ struct Geometry {
 }
 
 /// A station's FFT length and the spectra of its five deviatoric basis
-/// seismograms (`[element][Z, N, E]`, band operator applied).
+/// seismograms (`[element][Z, N, E]`, band operator applied, as far as it
+/// is not zero).
 type StationSpectra = (usize, [[Vec<Complex64>; 3]; 5]);
 
 /// A channel ready to invert: its W phase in the window and the spectra of
-/// its five deviatoric basis seismograms (band operator applied).
+/// its five deviatoric basis seismograms (band operator applied, as far as
+/// it is not zero).
 struct Ready {
     prep: usize,
     d: Vec<f64>,
@@ -816,21 +824,63 @@ struct Ready {
 }
 
 impl Ready {
-    /// The five basis seismograms in the window for delay `tau` (half
-    /// duration `tau`).
-    fn basis(&self, prep: &Prepared, tau: f64, dt: f64) -> [Vec<f64>; 5] {
-        let m = self.m_gf;
-        let df = 1.0 / (m as f64 * dt);
-        std::array::from_fn(|k| {
-            let spec: Vec<Complex64> = self.spectra[k]
-                .iter()
-                .enumerate()
-                .map(|(i, c)| c * stf(i as f64 * df, tau, tau))
-                .collect();
-            let full = irfft(&spec, m);
+    /// The five basis seismograms in the window for the source time
+    /// function `stf` ([`stf_spectra`]).
+    fn basis(&self, prep: &Prepared, stf: &StfSpectra) -> Basis {
+        let stf = &stf[&self.m_gf];
+        self.spectra.each_ref().map(|spectrum| {
+            let spec: Vec<Complex64> = spectrum.iter().zip(stf).map(|(c, s)| c * s).collect();
+            let full = irfft(&spec, self.m_gf);
             full[prep.j0..prep.j0 + prep.n].to_vec()
         })
     }
+
+    /// The channel's fit by tensor `m`, from its [`basis`](Self::basis).
+    fn fit(&self, basis: &Basis, m: &[f64; 5]) -> ChannelFit {
+        let syn: Vec<f64> = (0..self.d.len())
+            .map(|j| (0..5).map(|k| m[k] * basis[k][j]).sum())
+            .collect();
+        let res: f64 = syn
+            .iter()
+            .zip(&self.d)
+            .map(|(s, d)| (s - d) * (s - d))
+            .sum();
+        let ss = dot(&syn, &syn);
+        let rho = if ss > 0.0 {
+            (res / ss).sqrt()
+        } else {
+            f64::INFINITY
+        };
+        ChannelFit { syn, res, rho }
+    }
+}
+
+/// A channel's five deviatoric basis seismograms in its window.
+type Basis = [Vec<f64>; 5];
+
+/// How a tensor and a channel agree: the synthetic `s`, `‖s − d‖²` and
+/// `ρ = ‖s − d‖ / ‖s‖`.
+struct ChannelFit {
+    syn: Vec<f64>,
+    res: f64,
+    rho: f64,
+}
+
+/// A source time function's spectrum by FFT length.
+type StfSpectra = BTreeMap<usize, Vec<Complex64>>;
+
+/// The spectrum of the triangle of delay and half duration `tau` at the bins
+/// of the channels `set`: every station has the same one.
+fn stf_spectra(set: &[usize], tau: f64, ready: &[Ready], dt: f64) -> StfSpectra {
+    let mut out = StfSpectra::new();
+    for &i in set {
+        let (m, bins) = (ready[i].m_gf, ready[i].spectra[0].len());
+        out.entry(m).or_insert_with(|| {
+            let df = 1.0 / (m as f64 * dt);
+            (0..bins).map(|k| stf(k as f64 * df, tau, tau)).collect()
+        });
+    }
+    out
 }
 
 /// A least-squares solution on a set of channels.
@@ -838,7 +888,7 @@ struct Solution {
     m: [f64; 5],
     misfit: f64,
     condition: f64,
-    /// Per channel (same order as the set): ρ, ‖s − d‖², ‖d‖².
+    /// ρ per channel, in the set's order.
     rho: Vec<f64>,
 }
 
@@ -871,9 +921,11 @@ fn w_trace(
     let k0 = q.floor();
     let eps = (q - k0) / fs;
     let steps = motion.power_of_s() - GroundMotion::Displacement.power_of_s();
-    for (k, c) in spec.iter_mut().enumerate() {
-        let f = k as f64 * fs / m as f64;
-        let h = op.at(f);
+    let df = fs / m as f64;
+    let gains = op.gains(df);
+    spec.truncate(gains.len());
+    for (k, (c, h)) in spec.iter_mut().zip(gains).enumerate() {
+        let f = k as f64 * df;
         if h == Complex64::new(0.0, 0.0) {
             *c = Complex64::new(0.0, 0.0);
             continue;
@@ -1024,7 +1076,7 @@ pub fn invert_wphase_with(
                 skip(WSkipReason::NoResponse(NO_POLES_ZEROS.into()));
                 continue;
             }
-            if let Err(r) = instrument(resp) {
+            if let Err(r) = instrument(Some(resp)) {
                 skip(match r {
                     SkipReason::WrongBand(t) => WSkipReason::WrongChannel(t),
                     other => WSkipReason::NoResponse(other.describe()),
@@ -1135,22 +1187,8 @@ pub fn invert_wphase_with(
     let mut gfs: Vec<Option<WGreens>> = vec![None; stations.len()];
     let mut first_error: Option<String> = None;
     for (i, r) in fetched {
-        let max_end = prepared
-            .iter()
-            .filter(|p| p.station == i)
-            .map(|p| p.j0 + p.n)
-            .max()
-            .unwrap_or(0);
-        match r {
-            Ok(g) if g.len() >= max_end && (g.key.dt_s() - dt).abs() < 1e-9 => gfs[i] = Some(g),
-            Ok(g) => {
-                let e = format!(
-                    "Green's functions of {} samples end before the window ({max_end})",
-                    g.len()
-                );
-                first_error.get_or_insert(e.clone());
-                skip_station(&mut skipped, &stations[i], WSkipReason::GreensFailed(e));
-            }
+        match r.and_then(|g| covering(g, i, &prepared, dt)) {
+            Ok(g) => gfs[i] = Some(g),
             Err(e) => {
                 first_error.get_or_insert(e.clone());
                 skip_station(&mut skipped, &stations[i], WSkipReason::GreensFailed(e));
@@ -1202,6 +1240,25 @@ pub fn invert_wphase_with(
     ))
 }
 
+/// `g` when it is sampled every `dt` and reaches the end of station `si`'s
+/// windows, else why not.
+fn covering(g: WGreens, si: usize, prepared: &[Prepared], dt: f64) -> Result<WGreens, String> {
+    let max_end = prepared
+        .iter()
+        .filter(|p| p.station == si)
+        .map(|p| p.j0 + p.n)
+        .max()
+        .unwrap_or(0);
+    if g.len() >= max_end && (g.key.dt_s() - dt).abs() < 1e-9 {
+        Ok(g)
+    } else {
+        Err(format!(
+            "Green's functions of {} samples end before the window ({max_end})",
+            g.len()
+        ))
+    }
+}
+
 /// What stays the same through the centroid-depth search.
 struct DepthSearch<'a> {
     stations: &'a [WStation],
@@ -1215,72 +1272,54 @@ struct DepthSearch<'a> {
 }
 
 impl DepthSearch<'_> {
-    /// The Green's functions of `sta` (station indices) at each of
-    /// `depths`, a few fetches at a time, ticked on `count` as they come
-    /// (the caller grew its total); per depth, per station, `None` where
-    /// they could not be had (or are too short for the station's windows).
-    fn fetch(
-        &self,
-        depths: &[f64],
-        sta: &BTreeSet<usize>,
-        count: &Counter,
-    ) -> Vec<Vec<Option<WGreens>>> {
+    /// The Green's functions of `sta` (station indices) at depth `z`, a few
+    /// fetches at a time, ticked on `count` as they come (the caller grew
+    /// its total), by station; `None` where they could not be had (or are
+    /// too short for the station's windows).
+    fn fetch(&self, z: f64, sta: &BTreeSet<usize>, count: &Counter) -> Vec<Option<WGreens>> {
         let dt = self.cfg.gf_dt_s;
-        let asks: Vec<(usize, usize, GfKey)> = depths
+        let asks: Vec<(usize, GfKey)> = sta
             .iter()
-            .enumerate()
-            .flat_map(|(di, &z)| {
-                sta.iter().filter_map(move |&si| {
-                    let g = self.geometry[si].as_ref()?;
-                    Some((di, si, GfKey::new(&self.cfg.gf_model, z, g.delta, dt)))
-                })
+            .filter_map(|&si| {
+                let g = self.geometry[si].as_ref()?;
+                Some((si, GfKey::new(&self.cfg.gf_model, z, g.delta, dt)))
             })
             .collect();
-        let asks: Vec<((usize, usize), GfKey)> =
-            asks.into_iter().map(|(di, si, k)| ((di, si), k)).collect();
         let got = fetch_keys(&asks, self.greens, self.cfg.fetch_threads, &|| {
             count.tick(self.progress)
         });
-        let mut out = vec![vec![None; self.stations.len()]; depths.len()];
-        for ((di, si), gf) in got {
-            let max_end = self
-                .prepared
-                .iter()
-                .filter(|p| p.station == si)
-                .map(|p| p.j0 + p.n)
-                .max()
-                .unwrap_or(0);
-            out[di][si] = gf
-                .ok()
-                .filter(|g| g.len() >= max_end && (g.key.dt_s() - dt).abs() < 1e-9);
+        let mut out = vec![None; self.stations.len()];
+        for (si, gf) in got {
+            out[si] = gf.and_then(|g| covering(g, si, self.prepared, dt)).ok();
         }
         out
     }
 }
 
-/// The Green's functions of each `(item, key)` of `asks`, in the items'
-/// order: each distinct key asked of `greens` once, at most `threads` at a
-/// time; `tick` is called once per item as its key's answer comes.
-fn fetch_keys<T: Copy + Ord + Send + Sync>(
-    asks: &[(T, GfKey)],
+/// The Green's functions of each `(station, key)` of `asks`, in the
+/// stations' order: each distinct key asked of `greens` once, at most
+/// `threads` at a time; `tick` is called once per station as its key's
+/// answer comes.
+fn fetch_keys(
+    asks: &[(usize, GfKey)],
     greens: &dyn GreensProvider,
     threads: usize,
     tick: &(dyn Fn() + Sync),
-) -> Vec<(T, Result<WGreens, String>)> {
-    let mut by_key: std::collections::BTreeMap<&GfKey, Vec<T>> = Default::default();
-    for (item, key) in asks {
-        by_key.entry(key).or_default().push(*item);
+) -> Vec<(usize, Result<WGreens, String>)> {
+    let mut by_key: BTreeMap<&GfKey, Vec<usize>> = BTreeMap::new();
+    for (si, key) in asks {
+        by_key.entry(key).or_default().push(*si);
     }
-    let groups: Vec<(&GfKey, Vec<T>)> = by_key.into_iter().collect();
-    let fetch = || -> Vec<(T, Result<WGreens, String>)> {
+    let groups: Vec<(&GfKey, Vec<usize>)> = by_key.into_iter().collect();
+    let fetch = || -> Vec<(usize, Result<WGreens, String>)> {
         groups
             .par_iter()
-            .flat_map_iter(|(key, items)| {
+            .flat_map_iter(|(key, stations)| {
                 let gf = greens.greens(key);
-                for _ in items {
+                for _ in stations {
                     tick();
                 }
-                items.iter().map(move |i| (*i, gf.clone()))
+                stations.iter().map(move |si| (*si, gf.clone()))
             })
             .collect()
     };
@@ -1394,7 +1433,7 @@ fn centroid_depth(
     let trial = |z: f64, gfs: &[Option<WGreens>]| -> Option<WDepthTrial> {
         let spectra = station_spectra(gfs, fx.geometry, &op, dt);
         let ready = data
-            .iter()
+            .par_iter()
             .map(|(pi, d)| {
                 let p = &fx.prepared[*pi];
                 Some(make_ready(*pi, p, d.clone(), spectra[p.station].as_ref()?))
@@ -1433,7 +1472,7 @@ fn centroid_depth(
     while !next.is_empty() {
         count.grow(next.len() * used_sta.len(), fx.progress);
         for &z in &next {
-            let gfs = fx.fetch(&[z], &used_sta, &count).swap_remove(0);
+            let gfs = fx.fetch(z, &used_sta, &count);
             shallowest = shallowest.min(z);
             deepest = deepest.max(z);
             if let Some(t) = trial(z, &gfs) {
@@ -1482,9 +1521,9 @@ fn centroid_depth(
         .collect();
     if !rest.is_empty() {
         count.grow(rest.len(), fx.progress);
-        let got = fx.fetch(&[best], &rest, &count);
+        let mut got = fx.fetch(best, &rest, &count);
         for &si in &rest {
-            gfs[si] = got[0][si].clone();
+            gfs[si] = got[si].take();
         }
     }
     let mut skipped = fx.skipped.to_vec();
@@ -1608,7 +1647,7 @@ fn invert_band(
     let screen = |set: &[usize], tau: f64, skipped: &mut Vec<WSkip>| -> Vec<usize> {
         let mut set = set.to_vec();
         for &rho_max in &MISFIT_SCREEN {
-            let Some((sol, _)) = solve(&set, tau) else {
+            let Some(sol) = solve(&set, tau) else {
                 break;
             };
             let keep: Vec<usize> = set
@@ -1651,21 +1690,18 @@ fn invert_band(
     if n_sta(&used) < need {
         return Err(too_few(&used, skipped));
     }
-    let Some((sol, _)) = solve(&used, tau) else {
+    let Some(sol) = solve(&used, tau) else {
         return Err(too_few(&used, skipped));
     };
     // Fits of every channel that reached the inversion.
-    let fit_set: Vec<usize> = screened.clone();
-    let Some((all, bases)) = solve_with(&fit_set, tau, &sol.m, &ready, prepared, dt) else {
-        return Err(too_few(&used, skipped));
-    };
+    let stf = stf_spectra(&screened, tau, &ready, dt);
     let used_set: BTreeSet<usize> = used.iter().copied().collect();
-    let mut fits: Vec<WChannelFit> = fit_set
-        .iter()
-        .zip(bases)
-        .zip(&all)
-        .map(|((&i, syn), rho)| {
-            let p = &prepared[ready[i].prep];
+    let mut fits: Vec<WChannelFit> = screened
+        .par_iter()
+        .map(|&i| {
+            let r = &ready[i];
+            let p = &prepared[r.prep];
+            let ChannelFit { syn, rho, .. } = r.fit(&r.basis(p, &stf), &sol.m);
             let g = geometry[p.station].as_ref();
             WChannelFit {
                 station: stations[p.station].station.clone(),
@@ -1673,8 +1709,8 @@ fn invert_band(
                 distance_deg: g.map_or(f64::NAN, |g| g.delta),
                 azimuth_deg: g.map_or(f64::NAN, |g| g.az),
                 window: p.window,
-                rho: *rho,
-                obs: ready[i].d.clone(),
+                rho,
+                obs: r.d.clone(),
                 syn,
                 used: used_set.contains(&i),
             }
@@ -1751,27 +1787,19 @@ fn station_spectra(
             let six = g.basis(geo.az, geo.back_az);
             let m = next_pow2(4 * g.len());
             let df = 1.0 / (m as f64 * dt);
-            let opv: Vec<Complex64> = (0..=m / 2).map(|i| op.at(i as f64 * df)).collect();
-            // Deviatoric: Mpp = −Mrr − Mtt.
-            let dev = |k: usize, c: usize| -> Vec<f64> {
-                match k {
-                    0 => six[0][c]
-                        .iter()
-                        .zip(&six[2][c])
-                        .map(|(a, b)| a - b)
-                        .collect(),
-                    1 => six[1][c]
-                        .iter()
-                        .zip(&six[2][c])
-                        .map(|(a, b)| a - b)
-                        .collect(),
-                    _ => six[k + 1][c].clone(),
-                }
-            };
+            let gains = op.gains(df);
             let spectra = std::array::from_fn(|k| {
                 std::array::from_fn(|c| {
-                    let mut s = rfft(&dev(k, c), m);
-                    for (v, h) in s.iter_mut().zip(&opv) {
+                    // Deviatoric: Mpp = −Mrr − Mtt.
+                    let mut s = if k < 2 {
+                        let (a, b) = (&six[k][c], &six[2][c]);
+                        let dev: Vec<f64> = a.iter().zip(b).map(|(a, b)| a - b).collect();
+                        rfft(&dev, m)
+                    } else {
+                        rfft(&six[k + 1][c], m)
+                    };
+                    s.truncate(gains.len());
+                    for (v, h) in s.iter_mut().zip(&gains) {
                         *v *= h;
                     }
                     s
@@ -1784,7 +1812,7 @@ fn station_spectra(
 
 /// A channel's W phase in its window through the band operator, m.
 fn w_data(p: &Prepared, op: &BandOp, hypo: &Hypocenter, dt: f64) -> Option<Vec<f64>> {
-    let (motion, response) = instrument(&p.response).ok()?;
+    let (motion, response) = instrument(Some(&p.response)).ok()?;
     Some(w_trace(
         &p.counts, p.start, p.fs, &response, motion, p.baseline, op, hypo.time, dt, p.j0, p.n,
     ))
@@ -1810,27 +1838,37 @@ fn make_ready(pi: usize, p: &Prepared, d: Vec<f64>, spec: &StationSpectra) -> Re
 }
 
 /// The deviatoric tensor fitting the channels `set` (indices into
-/// `ready`) at delay `tau` by least squares, with its misfit, and each
-/// channel's basis seismograms.
+/// `ready`) at delay `tau` by least squares, with its misfit.
 fn solve_set(
     set: &[usize],
     tau: f64,
     ready: &[Ready],
     prepared: &[Prepared],
     dt: f64,
-) -> Option<(Solution, Vec<[Vec<f64>; 5]>)> {
-    let bases: Vec<[Vec<f64>; 5]> = set
+) -> Option<Solution> {
+    let stf = stf_spectra(set, tau, ready, dt);
+    // Each channel's basis seismograms and its part of the normal equations.
+    let channels: Vec<(Basis, [[f64; 5]; 5], [f64; 5])> = set
         .par_iter()
-        .map(|&i| ready[i].basis(&prepared[ready[i].prep], tau, dt))
+        .map(|&i| {
+            let b = ready[i].basis(&prepared[ready[i].prep], &stf);
+            let mut a = [[0.0; 5]; 5];
+            for k in 0..5 {
+                for l in k..5 {
+                    a[k][l] = dot(&b[k], &b[l]);
+                }
+            }
+            let r = b.each_ref().map(|b| dot(b, &ready[i].d));
+            (b, a, r)
+        })
         .collect();
     let mut a = [[0.0; 5]; 5];
     let mut r = [0.0; 5];
-    for (b, &i) in bases.iter().zip(set) {
-        let d = &ready[i].d;
+    for (_, part, rhs) in &channels {
         for k in 0..5 {
-            r[k] += b[k].iter().zip(d).map(|(x, y)| x * y).sum::<f64>();
+            r[k] += rhs[k];
             for l in k..5 {
-                a[k][l] += b[k].iter().zip(&b[l]).map(|(x, y)| x * y).sum::<f64>();
+                a[k][l] += part[k][l];
             }
         }
     }
@@ -1859,41 +1897,31 @@ fn solve_set(
     } else {
         f64::INFINITY
     };
-    let (mut res_all, mut dd_all) = (0.0, 0.0);
-    let rho = bases
+    let fits: Vec<(f64, f64)> = channels
         .iter()
         .zip(set)
-        .map(|(b, &i)| {
-            let d = &ready[i].d;
-            let (mut res, mut ss) = (0.0, 0.0);
-            for j in 0..d.len() {
-                let s: f64 = (0..5).map(|k| m[k] * b[k][j]).sum();
-                res += (s - d[j]) * (s - d[j]);
-                ss += s * s;
-                dd_all += d[j] * d[j];
-            }
-            res_all += res;
-            if ss > 0.0 {
-                (res / ss).sqrt()
-            } else {
-                f64::INFINITY
-            }
+        .map(|((b, _, _), &i)| {
+            let fit = ready[i].fit(b, &m);
+            (fit.res, fit.rho)
         })
         .collect();
+    let res_all: f64 = fits.iter().map(|(res, _)| res).sum();
+    let dd_all: f64 = set.iter().flat_map(|&i| &ready[i].d).map(|d| d * d).sum();
     let misfit = if dd_all > 0.0 {
         (res_all / dd_all).sqrt()
     } else {
         f64::INFINITY
     };
-    Some((
-        Solution {
-            m,
-            misfit,
-            condition,
-            rho,
-        },
-        bases,
-    ))
+    Some(Solution {
+        m,
+        misfit,
+        condition,
+        rho: fits.into_iter().map(|(_, rho)| rho).collect(),
+    })
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// The centroid delay of least misfit on `set` and that misfit: a grid of
@@ -1913,7 +1941,7 @@ fn tau_search(
     loop {
         let mut tau = done + TAU_STEP_S;
         while tau <= span + 1e-9 {
-            if let Some((sol, _)) = solve_set(set, tau, ready, prepared, dt)
+            if let Some(sol) = solve_set(set, tau, ready, prepared, dt)
                 && best.is_none_or(|(_, m)| sol.misfit < m)
             {
                 best = Some((tau, sol.misfit));
@@ -1928,35 +1956,6 @@ fn tau_search(
             _ => return best,
         }
     }
-}
-
-/// ρ and the synthetics of tensor `m` on every channel of `set`.
-fn solve_with(
-    set: &[usize],
-    tau: f64,
-    m: &[f64; 5],
-    ready: &[Ready],
-    prepared: &[Prepared],
-    dt: f64,
-) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
-    let mut rho = Vec::with_capacity(set.len());
-    let mut syn = Vec::with_capacity(set.len());
-    for &i in set {
-        let r = ready.get(i)?;
-        let b = r.basis(&prepared[r.prep], tau, dt);
-        let s: Vec<f64> = (0..r.d.len())
-            .map(|j| (0..5).map(|k| m[k] * b[k][j]).sum())
-            .collect();
-        let res: f64 = s.iter().zip(&r.d).map(|(a, b)| (a - b) * (a - b)).sum();
-        let ss: f64 = s.iter().map(|a| a * a).sum();
-        rho.push(if ss > 0.0 {
-            (res / ss).sqrt()
-        } else {
-            f64::INFINITY
-        });
-        syn.push(s);
-    }
-    Some((rho, syn))
 }
 
 #[cfg(test)]
@@ -2356,6 +2355,71 @@ mod tests {
                     (sol.mw, sol.shift_s, sol.quality),
                     (r.mww, 12.0, if per == 3 { 'A' } else { 'B' })
                 );
+            }
+        }
+    }
+
+    /// A channel's basis seismograms are, bit for bit, those of the whole
+    /// spectra: every bin of each element's seismograms through the band
+    /// operator, combined along the sensor, times the source time function.
+    #[test]
+    fn basis_matches_the_whole_spectra() {
+        let gf = fixture();
+        let (az, back_az) = (37.0, 221.5);
+        let geometry = [Some(Geometry {
+            key: gf.key.clone(),
+            delta: 45.0,
+            az,
+            back_az,
+        })];
+        let prep = Prepared {
+            station: 0,
+            channel: "BHZ".into(),
+            response: response(&bb_paz()),
+            start: T0,
+            fs: 1.0,
+            counts: Vec::new(),
+            baseline: 1,
+            j0: 240,
+            n: 338,
+            window: (T0, T0),
+            along: [0.3, -0.5, 0.81],
+        };
+        let six = gf.basis(az, back_az);
+        let m = next_pow2(4 * gf.len());
+        let hz = |i: usize| i as f64 * (1.0 / (m as f64 * FIX_DT));
+        for mw in [6.0, 7.2, 8.5] {
+            let op = BandOp::new(passband(mw), FIX_DT).unwrap();
+            let spectra = station_spectra(&[Some(gf.clone())], &geometry, &op, FIX_DT);
+            let ready = [make_ready(0, &prep, vec![], spectra[0].as_ref().unwrap())];
+            for tau in [0.0, 1.0, 12.0, 77.0] {
+                let got = ready[0].basis(&prep, &stf_spectra(&[0], tau, &ready, FIX_DT));
+                for (k, got) in got.iter().enumerate() {
+                    let of = |c: usize| -> Vec<Complex64> {
+                        let x: Vec<f64> = (0..gf.len())
+                            .map(|i| match k {
+                                0 | 1 => six[k][c][i] - six[2][c][i],
+                                _ => six[k + 1][c][i],
+                            })
+                            .collect();
+                        let bins = rfft(&x, m).into_iter().enumerate();
+                        bins.map(|(i, v)| v * op.at(hz(i))).collect()
+                    };
+                    let [z, n, e] = [of(0), of(1), of(2)];
+                    let whole: Vec<Complex64> = (0..=m / 2)
+                        .map(|i| {
+                            let [u, v, w] = prep.along;
+                            (z[i] * u + n[i] * v + e[i] * w) * stf(hz(i), tau, tau)
+                        })
+                        .collect();
+                    let want = &irfft(&whole, m)[prep.j0..prep.j0 + prep.n];
+                    assert!(
+                        got.iter()
+                            .zip(want)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "Mw {mw}, tau {tau}, element {k}"
+                    );
+                }
             }
         }
     }

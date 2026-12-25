@@ -102,9 +102,15 @@ pub fn vertical_counts(
                 .sum::<f64>();
         }
     }
-    // Displacement to counts: differentiate, then the sensor.
+    record(&x, fs, paz)
+}
+
+/// Ground displacement `u` (m, sampled at `fs`) as counts through `paz`, a
+/// velocity sensor: differentiated and recorded in the frequency domain.
+pub fn record(u: &[f64], fs: f64, paz: &Paz) -> Vec<f32> {
+    let n = u.len();
     let nfft = next_pow2(4 * n.max(1));
-    let mut spec = rfft(&x, nfft);
+    let mut spec = rfft(u, nfft);
     for (k, c) in spec.iter_mut().enumerate() {
         let f = k as f64 * fs / nfft as f64;
         *c *= Complex64::new(0.0, 2.0 * PI * f) * paz.response(f);

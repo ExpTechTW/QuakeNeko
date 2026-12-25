@@ -10,7 +10,6 @@ license.workspace = true
 qn-core.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-rayon.workspace = true
 
 [dev-dependencies]
 approx.workspace = true

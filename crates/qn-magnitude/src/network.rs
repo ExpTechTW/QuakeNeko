@@ -62,6 +62,24 @@ pub fn spread(used: &[f64]) -> f64 {
     ((s2 / n as f64 - m * m).max(0.0) * n as f64 / (n as f64 - 1.0)).sqrt()
 }
 
+/// [`combine_values`] of the readings' `value`s, noting in each whether it is
+/// `used`: the combined value and the values used.
+pub(crate) fn combine_readings<T>(
+    readings: &mut [T],
+    combine: Combine,
+    value: impl Fn(&T) -> f64,
+    used: impl Fn(&mut T) -> &mut bool,
+) -> (f64, Vec<f64>) {
+    let mut values: Vec<f64> = readings.iter().map(value).collect();
+    let (flags, combined) = combine_values(&values, combine);
+    for (reading, flag) in readings.iter_mut().zip(&flags) {
+        *used(reading) = *flag;
+    }
+    let mut flags = flags.into_iter();
+    values.retain(|_| flags.next() == Some(true));
+    (combined, values)
+}
+
 /// Applies `combine` to `values` (all finite): which are used, and the value
 /// (`NaN` when none is used).
 pub fn combine_values(values: &[f64], combine: Combine) -> (Vec<bool>, f64) {

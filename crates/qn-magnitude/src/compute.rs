@@ -14,7 +14,7 @@ use crate::ml::{ML_PRE_P_S, MlResult, MlSite, measure_ml, rescale};
 use crate::mw::{MwResult, MwSite, measure_mw};
 use crate::pd::{PD_MIN_LEAD_S, PdResult, PdSite, measure_pd};
 use crate::qualifier::MagnitudeQualifier;
-use crate::teleseismic::{TeleResult, TeleScale, measure_all};
+use crate::teleseismic::{TeleResult, TeleScale, measure_all, receiver};
 use qn_core::traveltime::{Homogeneous, Receiver, Source, TravelTimeModel};
 use qn_core::{
     CmtSolution, Epoch, Event, Hypocenter, MagType, Magnitude, Phase, Station, StationId, Trace,
@@ -55,11 +55,6 @@ pub struct MagnitudeDiagnostic {
     pub min_stations: usize,
 }
 
-/// The `out_of_range` diagnostic's detail: the distance limit, `≤150 km`.
-fn range_detail(reason: &str, limit_km: f64) -> Option<String> {
-    (reason == "out_of_range").then(|| format!("≤{limit_km:.0} km"))
-}
-
 /// Mw's noise window must hold 2 s ending 0.5 s before P
 /// ([`crate::mw::station_spectrum`]): the record must start 2.5 s before P.
 const MW_MIN_LEAD_S: f64 = 2.5;
@@ -79,7 +74,7 @@ struct Needs {
 /// `record_ends_early` cut off; `None` for other reasons.
 fn reason_detail(reason: &str, needs: &Needs) -> Option<String> {
     match reason {
-        "out_of_range" => range_detail(reason, needs.limit_km),
+        "out_of_range" => Some(format!("≤{:.0} km", needs.limit_km)),
         "record_starts_late" => needs.lead_s.map(|s| format!("{s} s")),
         "record_ends_early" => needs.cut.map(str::to_string),
         _ => None,
@@ -89,81 +84,97 @@ fn reason_detail(reason: &str, needs: &Needs) -> Option<String> {
 /// The diagnostic code of the commonest kind among `skipped` (each
 /// `"ID: reason"`; only the reason is read): `no_response`,
 /// `missing_horizontal`, `clipped`, `insufficient_waveform` (gaps, a next
-/// event, a short P window), `record_starts_late` (`record starts …`, `no
-/// noise window before P`), `record_ends_early` (`record ends …`, `coda not
-/// ended`), `no_broadband` (`short-period sensor`), `low_snr`; or
-/// `out_of_range` when every skip is a site `beyond N km` — the stations in
-/// range say why the magnitude failed, however many lie beyond.
-/// `no_waveforms` without traces, `empty_default` without skips, else
-/// `too_few_stations`.
-fn classify_skip_reason(skipped: &[String], has_traces: bool, empty_default: &str) -> String {
+/// event, a short P window, horizontals of different sampling rates),
+/// `record_starts_late` (`record starts …`, `no noise window before P`),
+/// `record_ends_early` (`record ends …`, `coda not ended`), `no_broadband`
+/// (`short-period sensor`), `low_snr`; or `out_of_range` when every skip is a
+/// site `beyond N km` — the stations in range say why the magnitude failed,
+/// however many lie beyond.
+/// `no_waveforms` without traces, else `too_few_stations`.
+fn classify_skip_reason(skipped: &[String], has_traces: bool) -> &'static str {
     if !has_traces {
-        return "no_waveforms".into();
+        return "no_waveforms";
     }
-    if skipped.is_empty() {
-        return empty_default.into();
-    }
-    let mut out_of_range = 0usize;
-    let mut no_resp = 0usize;
-    let mut missing_h = 0usize;
-    let mut clipped = 0usize;
-    let mut waveform = 0usize;
-    let mut starts_late = 0usize;
-    let mut ends_early = 0usize;
-    let mut short_period = 0usize;
-    let mut low_snr = 0usize;
-    for s in skipped {
+    let codes: Vec<&str> = skipped
+        .iter()
         // Station and instrument codes could read as a reason ("…GAPS…").
-        let reason = s.split_once(": ").map_or(s.as_str(), |(_, r)| r);
-        let lower = reason.to_ascii_lowercase();
-        if lower.starts_with("beyond ") {
-            out_of_range += 1;
-        } else if lower.contains("no resp") || lower.contains("resp input unit") {
-            no_resp += 1;
-        } else if lower.contains("missing")
-            && (lower.contains("n ") || lower.contains("e ") || lower.contains("wave:"))
-        {
-            missing_h += 1;
-        } else if lower.contains("clipped") {
-            clipped += 1;
-        } else if lower.starts_with("record starts") || lower.contains("no noise window") {
-            starts_late += 1;
-        } else if lower.starts_with("record ends") || lower.contains("coda not ended") {
-            ends_early += 1;
-        } else if lower.contains("short-period") {
-            short_period += 1;
-        } else if lower.contains("gaps")
-            || lower.contains("does not cover")
-            || lower.contains("short record")
-            || lower.contains("no noise window")
-            || lower.contains("next event")
-            || lower.contains("p window")
-            || lower.contains("coda longer")
-        {
-            waveform += 1;
-        } else if lower.contains("snr")
-            || lower.contains("band above noise")
-            || lower.contains("no signal")
-        {
-            low_snr += 1;
-        }
-    }
-    let best = [
-        (no_resp, "no_response"),
-        (missing_h, "missing_horizontal"),
-        (clipped, "clipped"),
-        (waveform, "insufficient_waveform"),
-        (starts_late, "record_starts_late"),
-        (ends_early, "record_ends_early"),
-        (short_period, "no_broadband"),
-        (low_snr, "low_snr"),
+        .map(|s| skip_code(s.split_once(": ").map_or(s, |(_, reason)| reason)))
+        .collect();
+    let count = |code: &str| codes.iter().filter(|c| **c == code).count();
+    // The later of two as common wins.
+    let commonest = [
+        "no_response",
+        "missing_horizontal",
+        "clipped",
+        "insufficient_waveform",
+        "record_starts_late",
+        "record_ends_early",
+        "no_broadband",
+        "low_snr",
     ]
     .into_iter()
-    .max_by_key(|(count, _)| *count);
-    match best {
-        Some((count, code)) if count > 0 => code.into(),
-        _ if out_of_range > 0 && out_of_range == skipped.len() => "out_of_range".into(),
-        _ => "too_few_stations".into(),
+    .max_by_key(|code| count(code))
+    .filter(|code| count(code) > 0);
+    match commonest {
+        Some(code) => code,
+        None if !codes.is_empty() && count("out_of_range") == codes.len() => "out_of_range",
+        None => "too_few_stations",
+    }
+}
+
+/// One skip's kind ([`classify_skip_reason`]); empty for a reason of none.
+fn skip_code(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    let starts = |s: &str| reason.starts_with(s);
+    let says = |any: &[&str]| any.iter().any(|s| reason.contains(s));
+    if starts("beyond ") {
+        "out_of_range"
+    } else if says(&["no resp", "resp input unit"]) {
+        "no_response"
+    } else if says(&["missing"]) && says(&["n ", "e ", "wave:"]) {
+        "missing_horizontal"
+    } else if says(&["clipped"]) {
+        "clipped"
+    } else if starts("record starts") || says(&["no noise window"]) {
+        "record_starts_late"
+    } else if starts("record ends") || says(&["coda not ended"]) {
+        "record_ends_early"
+    } else if says(&["short-period"]) {
+        "no_broadband"
+    } else if says(&[
+        "gaps",
+        "does not cover",
+        "short record",
+        "next event",
+        "p window",
+        "coda longer",
+        "rates differ",
+    ]) {
+        "insufficient_waveform"
+    } else if says(&["snr", "band above noise", "no signal"]) {
+        "low_snr"
+    } else {
+        ""
+    }
+}
+
+/// The diagnostic of a magnitude that could not be determined, from how many
+/// stations it measured and what it skipped (`None`: not computed).
+fn undetermined(
+    mag_type: MagType,
+    measured: Option<(usize, &[String])>,
+    min_stations: usize,
+    has_traces: bool,
+    needs: &Needs,
+) -> MagnitudeDiagnostic {
+    let (n_valid, skipped) = measured.unwrap_or_default();
+    let reason = classify_skip_reason(skipped, has_traces);
+    MagnitudeDiagnostic {
+        mag_type: mag_type.to_string(),
+        reason: reason.into(),
+        detail: reason_detail(reason, needs),
+        n_valid,
+        min_stations: min_stations.max(1),
     }
 }
 
@@ -314,95 +325,53 @@ impl MagnitudeReport {
         has_traces: bool,
     ) -> Vec<MagnitudeDiagnostic> {
         let mut out = Vec::new();
-        let ml_reason = if let Some(ml_cfg) = &cfg.ml {
-            let ml_min = ml_cfg.min_stations.max(1);
-            let ml_needs = Needs {
-                limit_km: ml_cfg.with_defaults().max_dist_km,
-                lead_s: Some(ML_PRE_P_S),
-                cut: None,
-            };
-            let ml_ok = self
-                .ml
-                .as_ref()
-                .and_then(|r| r.to_magnitude_as(MagType::ML))
-                .is_some();
-            let reason = if !ml_ok {
-                let (n_valid, skipped) = self
-                    .ml
-                    .as_ref()
-                    .map_or((0, &[][..]), |r| (r.n, r.skipped.as_slice()));
-                let r = classify_skip_reason(skipped, has_traces, "too_few_stations");
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "ML".into(),
-                    reason: r.clone(),
-                    detail: reason_detail(&r, &ml_needs),
-                    n_valid,
-                    min_stations: ml_min,
-                });
-                Some((r, n_valid, ml_min))
-            } else {
-                None
-            };
-            if ml_cfg.star_scale.is_some()
-                && self
-                    .ml_star
-                    .as_ref()
-                    .and_then(|r| r.to_magnitude_as(MagType::MlStar))
-                    .is_none()
-            {
-                let (r, n_valid, min_s) = reason.clone().unwrap_or_else(|| {
-                    let (n, skipped) = self
-                        .ml_star
-                        .as_ref()
-                        .map_or((0, &[][..]), |r| (r.n, r.skipped.as_slice()));
-                    (
-                        classify_skip_reason(skipped, has_traces, "too_few_stations"),
-                        n,
-                        ml_min,
-                    )
-                });
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "ML*".into(),
-                    detail: reason_detail(&r, &ml_needs),
-                    reason: r,
-                    n_valid,
-                    min_stations: min_s,
-                });
-            }
-            reason.map(|(r, _, _)| r)
-        } else {
-            None
+        let ml_measured = |r: &Option<MlResult>, mag_type| {
+            r.as_ref()
+                .is_some_and(|r| r.to_magnitude_as(mag_type).is_some())
         };
+        let ml = cfg.ml.as_ref().and_then(|c| {
+            let of = |mag_type, r: &Option<MlResult>| {
+                undetermined(
+                    mag_type,
+                    r.as_ref().map(|r| (r.n, r.skipped.as_slice())),
+                    c.min_stations,
+                    has_traces,
+                    &Needs {
+                        limit_km: c.with_defaults().max_dist_km,
+                        lead_s: Some(ML_PRE_P_S),
+                        cut: None,
+                    },
+                )
+            };
+            let ml = (!ml_measured(&self.ml, MagType::ML)).then(|| of(MagType::ML, &self.ml));
+            out.extend(ml.clone());
+            if c.star_scale.is_some() && !ml_measured(&self.ml_star, MagType::MlStar) {
+                // ML* reads ML's stations: what stopped ML stopped it.
+                let star = if ml.is_some() {
+                    &self.ml
+                } else {
+                    &self.ml_star
+                };
+                out.push(of(MagType::MlStar, star));
+            }
+            ml
+        });
 
-        let mw_reason = if let Some(mw_cfg) = &cfg.mw {
-            let mw_min = mw_cfg.min_stations.max(1);
-            if self.mw.as_ref().and_then(MwResult::to_magnitude).is_none() {
-                let (n_valid, skipped) = self
-                    .mw
-                    .as_ref()
-                    .map_or((0, &[][..]), |r| (r.n, r.skipped.as_slice()));
-                let r = classify_skip_reason(skipped, has_traces, "too_few_stations");
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "Mw".into(),
-                    reason: r.clone(),
-                    detail: reason_detail(
-                        &r,
-                        &Needs {
-                            limit_km: mw_cfg.with_defaults().max_r,
-                            lead_s: Some(MW_MIN_LEAD_S),
-                            cut: None,
-                        },
-                    ),
-                    n_valid,
-                    min_stations: mw_min,
-                });
-                Some(r)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let mw_measured = self.mw.as_ref().and_then(MwResult::to_magnitude).is_some();
+        let mw = cfg.mw.as_ref().filter(|_| !mw_measured).map(|c| {
+            undetermined(
+                MagType::Mw,
+                self.mw.as_ref().map(|r| (r.n, r.skipped.as_slice())),
+                c.min_stations,
+                has_traces,
+                &Needs {
+                    limit_km: c.with_defaults().max_r,
+                    lead_s: Some(MW_MIN_LEAD_S),
+                    cut: None,
+                },
+            )
+        });
+        out.extend(mw.clone());
 
         if self
             .cmt
@@ -410,76 +379,65 @@ impl MagnitudeReport {
             .and_then(CmtResult::to_magnitude)
             .is_none()
         {
-            if let Some(fail) = &self.cmt_failure {
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "Mw*".into(),
-                    reason: fail.reason.clone(),
-                    detail: fail.detail.clone(),
-                    n_valid: fail.n_valid,
-                    min_stations: fail.min_stations,
-                });
+            let (reason, detail, n_valid, min_stations) = if let Some(f) = &self.cmt_failure {
+                (
+                    f.reason.as_str(),
+                    f.detail.clone(),
+                    f.n_valid,
+                    f.min_stations,
+                )
             } else {
+                let stopped = |reason: &str| {
+                    [&ml, &mw]
+                        .iter()
+                        .any(|d| d.as_ref().is_some_and(|d| d.reason == reason))
+                };
                 let reason = if !has_gf {
-                    "no_gf".to_string()
+                    "no_gf"
                 } else if !has_traces {
-                    "no_waveforms".to_string()
-                } else if mw_reason.as_deref() == Some("no_response")
-                    || ml_reason.as_deref() == Some("no_response")
-                {
-                    "no_response".to_string()
-                } else if mw_reason.as_deref() == Some("missing_horizontal")
-                    || ml_reason.as_deref() == Some("missing_horizontal")
-                {
-                    "missing_broadband_3c".to_string()
+                    "no_waveforms"
+                } else if stopped("no_response") {
+                    "no_response"
+                } else if stopped("missing_horizontal") {
+                    "missing_broadband_3c"
                 } else {
-                    "inversion_failed".to_string()
+                    "inversion_failed"
                 };
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "Mw*".into(),
-                    reason,
-                    detail: None,
-                    n_valid: 0,
-                    min_stations: 3,
-                });
-            }
+                (reason, None, 0, 3)
+            };
+            out.push(MagnitudeDiagnostic {
+                mag_type: "Mw*".into(),
+                reason: reason.into(),
+                detail,
+                n_valid,
+                min_stations,
+            });
         }
 
-        if let Some(pd_cfg) = &cfg.mpd {
-            let pd_min = pd_cfg.min_stations.max(1);
-            if self.mpd.as_ref().and_then(PdResult::to_magnitude).is_none() {
-                let (n_valid, skipped, had_sites) =
-                    self.mpd.as_ref().map_or((0, &[][..], false), |r| {
-                        (
-                            r.n,
-                            r.skipped.as_slice(),
-                            !r.stations.is_empty() || !r.skipped.is_empty(),
-                        )
-                    });
-                let empty_default = if had_sites {
-                    "too_few_stations"
-                } else {
-                    "no_p_picks"
-                };
-                let r = classify_skip_reason(skipped, has_traces, empty_default);
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "Mpd".into(),
-                    detail: reason_detail(
-                        &r,
-                        &Needs {
-                            limit_km: pd_cfg.with_defaults().max_r,
-                            lead_s: Some(PD_MIN_LEAD_S),
-                            cut: None,
-                        },
-                    ),
-                    reason: r,
-                    n_valid,
-                    min_stations: pd_min,
-                });
+        let mpd_measured = self.mpd.as_ref().and_then(PdResult::to_magnitude).is_some();
+        if let Some(c) = cfg.mpd.as_ref().filter(|_| !mpd_measured) {
+            let mut d = undetermined(
+                MagType::Mpd,
+                self.mpd.as_ref().map(|r| (r.n, r.skipped.as_slice())),
+                c.min_stations,
+                has_traces,
+                &Needs {
+                    limit_km: c.with_defaults().max_r,
+                    lead_s: Some(PD_MIN_LEAD_S),
+                    cut: None,
+                },
+            );
+            let no_sites = self
+                .mpd
+                .as_ref()
+                .is_none_or(|r| r.stations.is_empty() && r.skipped.is_empty());
+            if has_traces && no_sites {
+                d.reason = "no_p_picks".into();
             }
+            out.push(d);
         }
 
-        if let Some(md_cfg) = &cfg.md {
-            let md_min = md_cfg.min_stations.max(1);
+        if let Some(c) = &cfg.md {
             let withheld = self.md.as_ref().and_then(|r| r.withheld.map(|w| (r.n, w)));
             if let Some((n_valid, w)) = withheld {
                 // Measured, but saturated or cut short by the records.
@@ -488,61 +446,43 @@ impl MagnitudeReport {
                     reason: "saturated".into(),
                     detail: Some(w.code().into()),
                     n_valid,
-                    min_stations: md_min,
+                    min_stations: c.min_stations.max(1),
                 });
             } else if self.md.as_ref().and_then(MdResult::to_magnitude).is_none() {
-                let (n_valid, skipped) = self
-                    .md
-                    .as_ref()
-                    .map_or((0, &[][..]), |r| (r.n, r.skipped.as_slice()));
-                let r = classify_skip_reason(skipped, has_traces, "too_few_stations");
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "Md".into(),
-                    detail: reason_detail(
-                        &r,
-                        &Needs {
-                            limit_km: md_cfg.max_dist_km,
-                            // The noise window ends 1 s before P.
-                            lead_s: Some(md_cfg.noise_window_s + 1.0),
-                            cut: Some("coda"),
-                        },
-                    ),
-                    reason: r,
-                    n_valid,
-                    min_stations: md_min,
-                });
+                out.push(undetermined(
+                    MagType::Md,
+                    self.md.as_ref().map(|r| (r.n, r.skipped.as_slice())),
+                    c.min_stations,
+                    has_traces,
+                    &Needs {
+                        limit_km: c.max_dist_km,
+                        // The noise window ends 1 s before P.
+                        lead_s: Some(c.noise_window_s + 1.0),
+                        cut: Some("coda"),
+                    },
+                ));
             }
         }
 
-        if let Some(mj_cfg) = &cfg.mj {
-            let mj_min = mj_cfg.min_stations.max(1);
-            if self.mj.as_ref().and_then(MjResult::to_magnitude).is_none() {
-                let (n_valid, skipped) = self
-                    .mj
-                    .as_ref()
-                    .map_or((0, &[][..]), |r| (r.n, r.skipped.as_slice()));
-                let r = classify_skip_reason(skipped, has_traces, "too_few_stations");
-                out.push(MagnitudeDiagnostic {
-                    mag_type: "Mj".into(),
-                    detail: reason_detail(
-                        &r,
-                        &Needs {
-                            limit_km: mj_cfg.with_defaults().max_dist_km,
-                            lead_s: None,
-                            cut: Some("peak"),
-                        },
-                    ),
-                    reason: r,
-                    n_valid,
-                    min_stations: mj_min,
-                });
-            }
+        let mj_measured = self.mj.as_ref().and_then(MjResult::to_magnitude).is_some();
+        if let Some(c) = cfg.mj.as_ref().filter(|_| !mj_measured) {
+            out.push(undetermined(
+                MagType::Mj,
+                self.mj.as_ref().map(|r| (r.n, r.skipped.as_slice())),
+                c.min_stations,
+                has_traces,
+                &Needs {
+                    limit_km: c.with_defaults().max_dist_km,
+                    lead_s: None,
+                    cut: Some("peak"),
+                },
+            ));
         }
 
         for scale in TeleScale::ALL {
-            if cfg.tele(scale).is_none() {
+            let Some(c) = cfg.tele(scale) else {
                 continue;
-            }
+            };
             let result = match scale {
                 TeleScale::Mb => &self.mb,
                 TeleScale::MbBb => &self.mb_bb,
@@ -555,15 +495,10 @@ impl MagnitudeReport {
                 Some(r) => out.extend(r.diagnostic(has_traces)),
                 None => out.push(MagnitudeDiagnostic {
                     mag_type: scale.mag_type().to_string(),
-                    reason: if has_traces {
-                        "too_few_stations"
-                    } else {
-                        "no_waveforms"
-                    }
-                    .into(),
+                    reason: classify_skip_reason(&[], has_traces).into(),
                     detail: None,
                     n_valid: 0,
-                    min_stations: cfg.tele(scale).map_or(1, |c| c.min_stations.max(1)),
+                    min_stations: c.min_stations.max(1),
                 }),
             }
         }
@@ -585,24 +520,14 @@ struct Sta<'a> {
     instruments: Vec<Instrument3C>,
 }
 
-fn receiver(s: &Station) -> Receiver {
-    Receiver {
-        id: s.id.to_string(),
-        lat: s.lat,
-        lon: s.lon,
-        elev_km: s.elev_km(),
-    }
-}
-
 /// gdms-eq `nextArrival`: when the first event after `origin` (within two
 /// minutes) reaches the station, less 1 s.
 fn next_arrival(
     origin: &Hypocenter,
     later: &[Hypocenter],
-    s: &Station,
+    rcv: &Receiver,
     tt: &dyn TravelTimeModel,
 ) -> Option<Epoch> {
-    let rcv = receiver(s);
     later
         .iter()
         .filter(|h| h.time > origin.time && h.time - origin.time <= 120.0)
@@ -612,7 +537,7 @@ fn next_arrival(
                 lon: h.lon,
                 depth_km: h.depth_km,
             };
-            tt.travel_time(Phase::P, &src, &rcv)
+            tt.travel_time(Phase::P, &src, rcv)
                 .map(|t| h.time + t.time - 1.0)
         })
         .min_by(f64::total_cmp)
@@ -714,7 +639,7 @@ pub fn compute_report(input: &MagnitudeInput, cfg: &MagnitudeConfig) -> Magnitud
             tp,
             ts,
             pick_p: pick,
-            until: next_arrival(&h, input.later_events, s, tt),
+            until: next_arrival(&h, input.later_events, &rcv, tt),
             instruments: groups.remove(&s.id).unwrap_or_default(),
         });
     }
@@ -851,7 +776,7 @@ mod tests {
 
     fn classify(skipped: &[&str]) -> String {
         let skipped: Vec<String> = skipped.iter().map(|s| s.to_string()).collect();
-        classify_skip_reason(&skipped, true, "too_few_stations")
+        classify_skip_reason(&skipped, true).to_string()
     }
 
     /// Only the reason after `ID: ` is read; a station named like a reason
@@ -867,18 +792,15 @@ mod tests {
         );
         assert_eq!(classify(&["A.10.HH: band above noise 2 bins"]), "low_snr");
         assert_eq!(classify(&["TW.A: something else"]), "too_few_stations");
+        assert_eq!(classify_skip_reason(&[], true), "too_few_stations");
         assert_eq!(
-            classify_skip_reason(&[], true, "no_p_picks"),
-            "no_p_picks".to_string()
-        );
-        assert_eq!(
-            classify_skip_reason(&["TW.A: SNR 1.0".to_string()], false, "x"),
-            "no_waveforms".to_string()
+            classify_skip_reason(&["TW.A: SNR 1.0".to_string()], false),
+            "no_waveforms"
         );
     }
 
-    /// Gaps, a next event and a short P window are an insufficient
-    /// waveform, whichever magnitude says it; a triggered record starting
+    /// Gaps, a next event, a short P window and horizontals of different
+    /// sampling rates are an insufficient waveform, whichever magnitude says it; a triggered record starting
     /// too close to P, and one ending before the signal or coda does, say
     /// which; short-period sensors are no broadband.
     #[test]
@@ -890,6 +812,7 @@ mod tests {
             "gaps or short record",
             "next event arrives with S",
             "P window 0.5 s",
+            "N and E sampling rates differ",
         ] {
             assert_eq!(
                 classify(&[&format!("TW.A: {why}")]),
@@ -1046,11 +969,14 @@ mod tests {
             classify(&["TW.A: beyond 150 km", "TW.B: something else"]),
             "too_few_stations"
         );
-        assert_eq!(
-            range_detail("out_of_range", 150.0).as_deref(),
-            Some("≤150 km")
-        );
-        assert_eq!(range_detail("low_snr", 150.0), None);
+        let needs = Needs {
+            limit_km: 150.0,
+            lead_s: None,
+            cut: None,
+        };
+        let detail = reason_detail("out_of_range", &needs);
+        assert_eq!(detail.as_deref(), Some("≤150 km"));
+        assert_eq!(reason_detail("low_snr", &needs), None);
     }
 
     /// Stations 400 km away: every magnitude says out of range, with its
@@ -1302,5 +1228,22 @@ mod tests {
         assert_eq!(by_type("Mw"), Some("no_response"));
         assert_eq!(by_type("Mw*"), Some("no_gf"));
         assert_eq!(by_type("Mpd"), Some("no_response"));
+
+        // Mpd is measured from picks: without any it says so, unless there
+        // is nothing recorded either.
+        let unpicked = Event {
+            picks: vec![],
+            ..ev.clone()
+        };
+        let input = MagnitudeInput {
+            event: &unpicked,
+            ..input
+        };
+        let report = compute_report(&input, &cfg);
+        for (has_traces, reason) in [(true, "no_p_picks"), (false, "no_waveforms")] {
+            let diags = report.diagnostics(&cfg, false, has_traces);
+            let mpd = diags.iter().find(|d| d.mag_type == "Mpd").unwrap();
+            assert_eq!((mpd.reason.as_str(), mpd.n_valid), (reason, 0));
+        }
     }
 }

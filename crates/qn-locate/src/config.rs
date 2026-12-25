@@ -36,8 +36,7 @@ impl Loss {
 ///
 /// [`Default`] is gdms-eq's configuration (HypoGo `geiger.Local()`). As in
 /// HypoGo's `withDefaults`, a field that must be positive but is not (zero,
-/// negative or NaN) takes its default value when the locator runs; the
-/// fields documented as "0 = off" keep zero.
+/// negative or NaN) takes its default value when the locator runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocateConfig {
@@ -48,9 +47,6 @@ pub struct LocateConfig {
     /// Pushed out to at least `x_near + 50` (after `x_near` is widened).
     /// Default 150.
     pub x_far: f64,
-    /// When positive, XFAR is also pushed out to `far_factor × XNEAR`.
-    /// 0 = off (default).
-    pub far_factor: f64,
     /// For a network far from the source (even the nearest arrival beyond
     /// `x_far`): XFAR is also pushed out to `XNEAR × x_far / x_near`, the
     /// configured window's shape, instead of 50 km past XNEAR, which kept
@@ -67,11 +63,6 @@ pub struct LocateConfig {
     /// How many of the nearest **arrivals** (not stations: a station with P
     /// and S counts twice, as in HypoGo) keep full distance weight. Default 6.
     pub near_stations: usize,
-    /// P / S arrivals farther than these (km) are not used. 0 = no limit
-    /// (default).
-    pub max_dist_p: f64,
-    /// See [`max_dist_p`](Self::max_dist_p).
-    pub max_dist_s: f64,
     /// Residual gate: an arrival is dropped when its residual departs from
     /// the median by more than `gate_k` robust (MAD) sigmas. Default 4.
     pub gate_k: f64,
@@ -107,21 +98,11 @@ pub struct LocateConfig {
     /// Each residual's contribution to the misfit that chooses between trial
     /// starts is truncated at this many seconds. Default 1.5.
     pub misfit_cap: f64,
-    /// The second epicentre starts beside the earliest P's station, offset
-    /// by this many km east and north — used only when `start_offset_deg`
-    /// is not positive. Default 0.
-    pub start_offset_km: f64,
-    /// … or, when positive, by this many degrees of latitude and longitude.
-    /// Default 0.02. If neither offset is positive, 0.02° is used.
-    pub start_offset_deg: f64,
     /// Start depth (km) when no start hypocentre is given. Default 10.
     pub start_depth: f64,
     /// Holds the depth fixed at this value (km): the origin is marked
     /// `depth_fixed`, its source `DepthSource::User`. Default `None`.
     pub fixed_depth: Option<f64>,
-    /// Iterates the trial starts in parallel (rayon). The result does not
-    /// depend on it. Default `false`.
-    pub parallel: bool,
 }
 
 impl Default for LocateConfig {
@@ -129,12 +110,9 @@ impl Default for LocateConfig {
         Self {
             x_near: 50.0,
             x_far: 150.0,
-            far_factor: 0.0,
             regional_window: false,
             distance_taper: true,
             near_stations: 6,
-            max_dist_p: 0.0,
-            max_dist_s: 0.0,
             gate_k: 4.0,
             gate_min_p: 1.0,
             gate_min_s: 1.5,
@@ -149,11 +127,8 @@ impl Default for LocateConfig {
             min_reading_err: 0.1,
             trial_depths: vec![5.0, 10.0, 20.0, 40.0, 80.0, 150.0],
             misfit_cap: 1.5,
-            start_offset_km: 0.0,
-            start_offset_deg: 0.02,
             start_depth: 10.0,
             fixed_depth: None,
-            parallel: false,
         }
     }
 }
@@ -165,7 +140,6 @@ impl LocateConfig {
     pub fn effective(&self) -> LocateConfig {
         let d = LocateConfig::default();
         let pos = |v: f64, def: f64| if v > 0.0 { v } else { def };
-        let off = |v: f64| if v > 0.0 { v } else { 0.0 };
         let mut c = self.clone();
         c.x_near = pos(c.x_near, d.x_near);
         c.x_far = pos(c.x_far, d.x_far);
@@ -180,11 +154,6 @@ impl LocateConfig {
         c.min_reading_err = pos(c.min_reading_err, d.min_reading_err);
         c.misfit_cap = pos(c.misfit_cap, d.misfit_cap);
         c.start_depth = pos(c.start_depth, d.start_depth);
-        c.far_factor = off(c.far_factor);
-        c.max_dist_p = off(c.max_dist_p);
-        c.max_dist_s = off(c.max_dist_s);
-        c.start_offset_km = off(c.start_offset_km);
-        c.start_offset_deg = off(c.start_offset_deg);
         if c.near_stations == 0 {
             c.near_stations = d.near_stations;
         }
@@ -193,9 +162,6 @@ impl LocateConfig {
         }
         if c.max_iter == 0 {
             c.max_iter = d.max_iter;
-        }
-        if c.start_offset_km <= 0.0 && c.start_offset_deg <= 0.0 {
-            c.start_offset_deg = d.start_offset_deg;
         }
         c.trial_depths.retain(|z| z.is_finite());
         c
@@ -221,10 +187,7 @@ mod tests {
         );
         assert_eq!((c.step_km, c.step_z, c.min_reading_err), (20.0, 10.0, 0.1));
         assert_eq!(c.trial_depths, vec![5.0, 10.0, 20.0, 40.0, 80.0, 150.0]);
-        assert_eq!(
-            (c.misfit_cap, c.start_offset_deg, c.start_depth),
-            (1.5, 0.02, 10.0)
-        );
+        assert_eq!((c.misfit_cap, c.start_depth), (1.5, 10.0));
         assert_eq!(c.loss, Loss::Cauchy);
         assert_eq!(c.fixed_depth, None);
         assert_eq!(c.effective(), c);
@@ -239,10 +202,6 @@ mod tests {
             near_stations: 0,
             gate_rounds: 0,
             max_iter: 0,
-            far_factor: -3.0,
-            max_dist_s: f64::NAN,
-            start_offset_deg: 0.0,
-            start_offset_km: 0.0,
             trial_depths: vec![5.0, f64::NAN, f64::INFINITY, 30.0],
             ..LocateConfig::default()
         }
@@ -250,17 +209,7 @@ mod tests {
         let d = LocateConfig::default();
         assert_eq!((c.x_near, c.x_far, c.gate_k), (d.x_near, d.x_far, d.gate_k));
         assert_eq!((c.near_stations, c.gate_rounds, c.max_iter), (6, 4, 60));
-        assert_eq!((c.far_factor, c.max_dist_s), (0.0, 0.0));
-        assert_eq!(c.start_offset_deg, 0.02);
         assert_eq!(c.trial_depths, vec![5.0, 30.0]);
-        // A km offset alone is kept.
-        let k = LocateConfig {
-            start_offset_deg: 0.0,
-            start_offset_km: 2.0,
-            ..d
-        }
-        .effective();
-        assert_eq!((k.start_offset_deg, k.start_offset_km), (0.0, 2.0));
     }
 
     #[test]

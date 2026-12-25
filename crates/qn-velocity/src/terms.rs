@@ -10,7 +10,7 @@
 //! `station,phase,lat,lon,depth,term`); a cell without one falls back to the
 //! static term. Terms are added to the model's travel time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -49,13 +49,19 @@ fn cell(phase: Phase, lat: f64, lon: f64, z: f64) -> Cell {
     )
 }
 
+/// One station's terms, s.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Terms {
+    /// Static, P and S.
+    fixed: Option<[f64; 2]>,
+    /// Source-specific.
+    cells: HashMap<Cell, f32>,
+}
+
 /// Static and source-specific station terms, s.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StationTerms {
-    static_terms: HashMap<String, [f64; 2]>,
-    loc: HashMap<String, String>,
-    source: HashMap<String, HashMap<Cell, f32>>,
-    known: HashSet<String>,
+    stations: HashMap<String, Terms>,
 }
 
 fn rows(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
@@ -88,13 +94,8 @@ impl StationTerms {
     /// number is an error (gdms-eq `LoadCorrections`). Fields are trimmed.
     pub fn from_static_csv(text: &str, origin: &str) -> Result<Self, VelocityError> {
         let mut t = Self::new();
-        let mut loc_col = None;
         for (n, (line, r)) in rows(text).enumerate() {
-            if n == 0 {
-                loc_col = r.iter().position(|h| *h == "loc");
-                continue;
-            }
-            if r.len() < 3 {
+            if n == 0 || r.len() < 3 {
                 continue;
             }
             let num = |s: &str| {
@@ -102,13 +103,8 @@ impl StationTerms {
                     VelocityError::parse(origin, line, format!("bad correction {s:?}"))
                 })
             };
-            let (p, s) = (num(r[1])?, num(r[2])?);
-            let code = r[0].to_owned();
-            if let Some(v) = loc_col.and_then(|c| r.get(c)) {
-                t.loc.insert(code.clone(), (*v).to_owned());
-            }
-            t.static_terms.insert(code.clone(), [p, s]);
-            t.known.insert(code);
+            let terms = [num(r[1])?, num(r[2])?];
+            t.stations.entry(r[0].to_owned()).or_default().fixed = Some(terms);
         }
         Ok(t)
     }
@@ -132,12 +128,11 @@ impl StationTerms {
                     .parse()
                     .map_err(|_| VelocityError::parse(origin, line, format!("bad number {f:?}")))?;
             }
-            let code = r[0].to_owned();
-            self.source
-                .entry(code.clone())
+            self.stations
+                .entry(r[0].to_owned())
                 .or_default()
+                .cells
                 .insert(cell(phase, v[0], v[1], v[2]), v[3] as f32);
-            self.known.insert(code);
         }
         Ok(())
     }
@@ -157,57 +152,45 @@ impl StationTerms {
         Ok(t)
     }
 
-    /// The key a receiver id's terms are stored under, if any: the full id,
-    /// else its bare station code (gdms-eq keys by bare code).
-    fn key<'a>(&self, id: &'a str) -> Option<&'a str> {
-        crate::station_key_candidates(id).find(|k| self.known.contains(*k))
+    /// The terms kept for a receiver id, if any: under the full id, else its
+    /// bare station code (gdms-eq keys by bare code).
+    fn station(&self, id: &str) -> Option<&Terms> {
+        crate::station_key_candidates(id).find_map(|k| self.stations.get(k))
     }
 
     /// The correction for a station and phase, for a source at `lat`, `lon`,
     /// `depth_km`: the SSST cell's when there is one, else the static term,
     /// else 0 (gdms-eq `Corrections.Term`).
     pub fn term(&self, id: &str, phase: Phase, lat: f64, lon: f64, depth_km: f64) -> f64 {
-        let Some(key) = self.key(id) else { return 0.0 };
-        if let Some(v) = self
-            .source
-            .get(key)
-            .and_then(|m| m.get(&cell(phase, lat, lon, depth_km)))
+        let Some(t) = self.station(id) else {
+            return 0.0;
+        };
+        if !t.cells.is_empty()
+            && let Some(v) = t.cells.get(&cell(phase, lat, lon, depth_km))
         {
             return f64::from(*v);
         }
-        self.static_terms
-            .get(key)
-            .map_or(0.0, |t| t[phase_index(phase)])
+        t.fixed.map_or(0.0, |t| t[phase_index(phase)])
     }
 
     /// The static term of a station and phase, if it has one.
     pub fn static_term(&self, id: &str, phase: Phase) -> Option<f64> {
-        let key = self.key(id)?;
-        self.static_terms.get(key).map(|t| t[phase_index(phase)])
-    }
-
-    /// The location code of the sensor a station's terms were estimated
-    /// from (`""` when the file does not say), or `None` without static
-    /// terms (gdms-eq `CalibratedOn`).
-    pub fn calibrated_on(&self, id: &str) -> Option<&str> {
-        let key = self.key(id)?;
-        self.static_terms.get(key)?;
-        Some(self.loc.get(key).map_or("", String::as_str))
+        self.station(id)?.fixed.map(|t| t[phase_index(phase)])
     }
 
     /// Number of stations with static terms.
     pub fn len(&self) -> usize {
-        self.static_terms.len()
+        self.stations.values().filter(|t| t.fixed.is_some()).count()
     }
 
     /// Whether there are no static terms.
     pub fn is_empty(&self) -> bool {
-        self.static_terms.is_empty()
+        self.len() == 0
     }
 
     /// Number of source-specific cells.
     pub fn ssst_len(&self) -> usize {
-        self.source.values().map(HashMap::len).sum()
+        self.stations.values().map(|t| t.cells.len()).sum()
     }
 }
 
@@ -233,16 +216,6 @@ impl<M: TravelTimeModel> WithStationTerms<M> {
             terms: terms.into(),
             name,
         }
-    }
-
-    /// The wrapped model.
-    pub fn inner(&self) -> &M {
-        &self.inner
-    }
-
-    /// The terms.
-    pub fn terms(&self) -> &StationTerms {
-        &self.terms
     }
 }
 

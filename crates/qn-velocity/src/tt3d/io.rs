@@ -26,8 +26,8 @@ use super::table::{
 
 /// The table file magic (gdms-eq `fileMagic`).
 pub const TABLE_FILE_MAGIC: &[u8; 8] = b"TT3D\x00\x00\x00\x02";
-/// Changes whenever a build would come out different; a file of another
-/// version is rebuilt (gdms-eq `version`).
+/// Changes whenever a build of a shipped model would come out different; a
+/// file of another version is rebuilt (gdms-eq `version`).
 pub const TABLE_FILE_VERSION: u32 = 1;
 
 /// One table's header, with gdms-eq's field names.
@@ -282,7 +282,7 @@ pub struct TableCache {
 
 impl TableCache {
     /// A cache in `dir` for tables through `model` built with `params`;
-    /// builds run on half the available cores (each holds ~0.3–0.5 GB with
+    /// builds run on half the available cores (each holds ~0.3 GB with
     /// the default domain while it runs).
     pub fn new(dir: impl Into<PathBuf>, model: Arc<VelocityGrid>, params: BuildParams) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());

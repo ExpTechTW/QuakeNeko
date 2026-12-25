@@ -7,7 +7,8 @@ use super::model::bracket;
 
 /// A Cartesian grid: `x` and `y` uniform at spacing `h`, `z` at the given
 /// levels (increasing, spacing free). Node (i, j, k) is at index
-/// (k·ny + j)·nx + i.
+/// (j·nx + i)·nz + k: a column of levels is contiguous, and the wavefront,
+/// a curtain around the source, stays in the cache.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarchGrid {
     /// Nodes along x.
@@ -32,12 +33,12 @@ impl MarchGrid {
 
     /// Index of node (i, j, k).
     pub fn index(&self, i: usize, j: usize, k: usize) -> usize {
-        (k * self.ny + j) * self.nx + i
+        (j * self.nx + i) * self.z.len() + k
     }
 
     /// Checks the grid is usable: at least 2 nodes along every axis, a
     /// positive finite spacing, finite strictly increasing levels, and at most
-    /// `i32::MAX` nodes (the heap stores 32-bit indices, as in gdms-eq).
+    /// `i32::MAX` nodes (as in gdms-eq).
     pub fn validate(&self) -> Result<(), VelocityError> {
         let err = |m: String| Err(VelocityError::InvalidGrid(m));
         if self.nx < 2 || self.ny < 2 || self.z.len() < 2 {
@@ -73,110 +74,95 @@ impl MarchGrid {
     }
 }
 
-/// [`Nd::sp`] of a node no neighbour has offered a time yet.
-const FAR: i32 = -1;
-/// [`Nd::sp`] of an accepted node; a trial node holds its heap position.
-const ACCEPTED: i32 = -2;
-
-/// One node's march state, kept together so a neighbour lookup touches one
-/// cache line: `tau` = T / (s0·r), `sp` = [`FAR`], [`ACCEPTED`] or the
-/// node's position in the trial heap (`>= 0`).
-#[derive(Clone, Copy)]
-struct Nd {
-    tau: f32,
-    sp: i32,
-}
-
-#[derive(Clone, Copy)]
-struct Item {
-    t: f64,
-    idx: i32,
-}
-
+/// One-sided difference weights from a node to its neighbours one and two
+/// steps away on one side of an axis.
 #[derive(Clone, Copy, Default)]
-struct Axis {
-    tn: f64,
-    sig: f64,
-    c0: f64,
-    cn: f64,
-    p: f64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct AxisStep {
+struct Step {
+    /// Signed distances to them, km.
     delta1: f64,
     delta2: f64,
+    /// First-order weight.
     inv_h1: f64,
+    /// Second-order weights of the node and of both neighbours.
     w0: f64,
     w1: f64,
     w2: f64,
 }
 
-struct Marcher<'a> {
-    g: &'a MarchGrid,
-    s: &'a [f32], // slowness per node, s/km
-    nd: Vec<Nd>,
-    hp: Vec<Item>,
-    sx: f64,
-    sy: f64,
-    sz: f64,
-    s0: f64,
-    nxy: usize,
-    /// Precomputed finite-difference weights for uniform horizontal spacing `h`
-    /// and non-uniform vertical levels `z` (eliminates all inner-loop divisions).
-    step_xm: AxisStep,
-    step_xp: AxisStep,
-    z_dn: Vec<AxisStep>,
-    z_up: Vec<AxisStep>,
-}
-
-fn build_z_steps(z: &[f64]) -> (Vec<AxisStep>, Vec<AxisStep>) {
-    let nz = z.len();
-    let mut dn = vec![AxisStep::default(); nz];
-    let mut up = vec![AxisStep::default(); nz];
-    for k in 0..nz {
-        if k > 0 {
-            let h1 = (z[k] - z[k - 1]).abs();
-            let mut st = AxisStep {
-                delta1: -h1,
-                delta2: 0.0,
-                inv_h1: 1.0 / h1,
-                w0: 0.0,
-                w1: 0.0,
-                w2: 0.0,
-            };
-            if k > 1 {
-                let h2 = (z[k - 1] - z[k - 2]).abs();
-                let h12 = h1 + h2;
-                st.delta2 = -h12;
-                st.w0 = (2.0 * h1 + h2) / (h1 * h12);
-                st.w1 = h12 / (h1 * h2);
-                st.w2 = h1 / (h2 * h12);
-            }
-            dn[k] = st;
+impl Step {
+    /// Toward neighbours `h1` and then `h2` km away (`h2` is `None` at the
+    /// grid's edge, where only the first-order weight is used).
+    fn new(h1: f64, h2: Option<f64>, sign: f64) -> Self {
+        let mut st = Self {
+            delta1: sign * h1,
+            inv_h1: 1.0 / h1,
+            ..Self::default()
+        };
+        if let Some(h2) = h2 {
+            let h12 = h1 + h2;
+            st.delta2 = sign * h12;
+            st.w0 = (2.0 * h1 + h2) / (h1 * h12);
+            st.w1 = h12 / (h1 * h2);
+            st.w2 = h1 / (h2 * h12);
         }
-        if k + 1 < nz {
-            let h1 = (z[k + 1] - z[k]).abs();
-            let mut st = AxisStep {
-                delta1: h1,
-                delta2: 0.0,
-                inv_h1: 1.0 / h1,
-                w0: 0.0,
-                w1: 0.0,
-                w2: 0.0,
-            };
-            if k + 2 < nz {
-                let h2 = (z[k + 2] - z[k + 1]).abs();
-                let h12 = h1 + h2;
-                st.delta2 = h12;
-                st.w0 = (2.0 * h1 + h2) / (h1 * h12);
-                st.w1 = h12 / (h1 * h2);
-                st.w2 = h1 / (h2 * h12);
-            }
-            up[k] = st;
+        st
+    }
+
+    /// [`Self::new`] at the uniform spacing `h`: w0 = 3/2h, w1 = 2/h, w2 = 1/2h.
+    fn uniform(h: f64, sign: f64) -> Self {
+        let inv_h = 1.0 / h;
+        Self {
+            delta1: sign * h,
+            delta2: sign * 2.0 * h,
+            inv_h1: inv_h,
+            w0: 1.5 * inv_h,
+            w1: 2.0 * inv_h,
+            w2: 0.5 * inv_h,
         }
     }
-    (dn, up)
+}
+
+/// One axis of the grid as the march sees it.
+struct Axis {
+    /// Index distance between neighbours.
+    stride: usize,
+    /// Coordinates less the source's, km.
+    offset: Vec<f64>,
+    /// Steps toward the lower and the upper neighbours, per node; a single
+    /// entry when the spacing is uniform.
+    steps: Vec<[Step; 2]>,
+}
+
+/// What one axis contributes to the update: its difference is a·τ − b,
+/// positive when it points upwind.
+#[derive(Clone, Copy)]
+struct Upwind {
+    /// The neighbour's arrival, s; +∞ (with `a` and `b` 0) when neither
+    /// neighbour is accepted.
+    tn: f64,
+    a: f64,
+    b: f64,
+}
+
+/// The solved field: τ = T / T₀ per node.
+pub(crate) struct Marched {
+    axes: [Axis; 3],
+    nx: usize,
+    /// Slowness at the source.
+    s0: f64,
+    /// τ, negated once a node is accepted; +∞ before any neighbour has
+    /// offered it a time.
+    tau: Vec<f64>,
+}
+
+impl Marched {
+    /// The first arrival at node (i, j, k), s; +∞ where unreached.
+    pub(crate) fn time(&self, i: usize, j: usize, k: usize) -> f32 {
+        let [x, y, z] = &self.axes;
+        let (dx, dy, dz) = (x.offset[i], y.offset[j], z.offset[k]);
+        let t0 = self.s0 * (dx * dx + (dy * dy + dz * dz)).sqrt();
+        (t0 * self.tau[(j * self.nx + i) * z.offset.len() + k].abs()) as f32
+    }
 }
 
 /// Solves the factored eikonal equation |∇T| = s for first-arrival times
@@ -202,15 +188,32 @@ pub fn march(
     sy: f64,
     sz: f64,
 ) -> Result<Vec<f32>, VelocityError> {
-    grid.validate()?;
-    let n = grid.size();
+    let m = solve(grid, slow, sx, sy, sz)?;
+    let mut t = Vec::with_capacity(grid.size());
+    for j in 0..grid.ny {
+        for i in 0..grid.nx {
+            t.extend((0..grid.z.len()).map(|k| m.time(i, j, k)));
+        }
+    }
+    Ok(t)
+}
+
+/// [`march`], leaving the times to be read node by node.
+pub(crate) fn solve(
+    g: &MarchGrid,
+    slow: &[f32],
+    sx: f64,
+    sy: f64,
+    sz: f64,
+) -> Result<Marched, VelocityError> {
+    g.validate()?;
+    let n = g.size();
     if slow.len() != n {
         return Err(VelocityError::InvalidGrid(format!(
             "{} slownesses for {n} nodes",
             slow.len()
         )));
     }
-    let g = grid;
     let fi = ((sx - g.x0) / g.h).round();
     let fj = ((sy - g.y0) / g.h).round();
     if !(fi >= 0.0 && fj >= 0.0 && fi < g.nx as f64 && fj < g.ny as f64 && sz.is_finite()) {
@@ -224,373 +227,262 @@ pub fn march(
         sk += 1;
     }
     let src = g.index(si, sj, sk);
-    let inv_h = 1.0 / g.h;
-    // Uniform spacing h1 == h2 == h reduces the 2nd-order weights exactly:
-    // w0 = 3/(2h), w1 = 2/h, w2 = 1/(2h).
-    let step_xm = AxisStep {
-        delta1: -g.h,
-        delta2: -2.0 * g.h,
-        inv_h1: inv_h,
-        w0: 1.5 * inv_h,
-        w1: 2.0 * inv_h,
-        w2: 0.5 * inv_h,
+    let nz = g.z.len();
+    let uniform = |origin: f64, n: usize, source: usize, stride: usize| {
+        let s = origin + source as f64 * g.h;
+        Axis {
+            stride,
+            offset: (0..n).map(|i| origin + i as f64 * g.h - s).collect(),
+            steps: vec![[Step::uniform(g.h, -1.0), Step::uniform(g.h, 1.0)]],
+        }
     };
-    let step_xp = AxisStep {
-        delta1: g.h,
-        delta2: 2.0 * g.h,
-        inv_h1: inv_h,
-        w0: 1.5 * inv_h,
-        w1: 2.0 * inv_h,
-        w2: 0.5 * inv_h,
-    };
-    let (z_dn, z_up) = build_z_steps(&g.z);
+    // The spacing between levels k and k + 1.
+    let dz: Vec<f64> = g.z.windows(2).map(|w| w[1] - w[0]).collect();
+    // A front node is about one step's travel time behind its neighbours.
+    let h_max = dz.iter().copied().fold(g.h, f64::max);
+    let s_mean = slow.iter().map(|&s| f64::from(s)).sum::<f64>() / n as f64;
     let mut m = Marcher {
-        g,
         s: slow,
-        nd: vec![
-            Nd {
-                tau: f32::INFINITY,
-                sp: FAR,
-            };
-            n
-        ],
-        hp: Vec::new(),
-        sx: g.x0 + si as f64 * g.h,
-        sy: g.y0 + sj as f64 * g.h,
-        sz: g.z[sk],
-        s0: f64::from(slow[src]),
-        nxy: g.nx * g.ny,
-        step_xm,
-        step_xp,
-        z_dn,
-        z_up,
+        front: Front::new(s_mean * h_max),
+        f: Marched {
+            axes: [
+                uniform(g.x0, g.nx, si, nz),
+                uniform(g.y0, g.ny, sj, nz * g.nx),
+                Axis {
+                    stride: 1,
+                    offset: g.z.iter().map(|z| z - g.z[sk]).collect(),
+                    steps: (0..nz)
+                        .map(|k| {
+                            let side = |h1: Option<&f64>, h2: Option<&f64>, sign| {
+                                h1.map_or(Step::default(), |&h1| Step::new(h1, h2.copied(), sign))
+                            };
+                            let at = |back: usize| k.checked_sub(back).and_then(|q| dz.get(q));
+                            [
+                                side(at(1), at(2), -1.0),
+                                side(dz.get(k), dz.get(k + 1), 1.0),
+                            ]
+                        })
+                        .collect(),
+                },
+            ],
+            nx: g.nx,
+            s0: f64::from(slow[src]),
+            tau: vec![f64::INFINITY; n],
+        },
     };
-    m.nd[src] = Nd {
-        tau: 1.0,
-        sp: ACCEPTED,
-    };
+    m.f.tau[src] = -1.0;
     m.relax(src);
-    while !m.hp.is_empty() {
-        let idx = m.pop() as usize;
-        m.nd[idx].sp = ACCEPTED;
+    while let Some(idx) = m.front.pop(&m.f.tau) {
+        m.f.tau[idx] = -f64::from(m.f.tau[idx] as f32);
         m.relax(idx);
     }
-    // τ → T without integer division per node.
-    let mut tau: Vec<f32> = m.nd.iter().map(|nd| nd.tau).collect();
-    drop(m.nd);
-    let (nx, ny, nz) = (g.nx, g.ny, g.z.len());
-    let mut idx = 0usize;
-    for k in 0..nz {
-        let dz = g.z[k] - m.sz;
-        let dz2 = dz * dz;
-        for j in 0..ny {
-            let dy = g.y0 + j as f64 * g.h - m.sy;
-            let dyz2 = dy * dy + dz2;
-            for i in 0..nx {
-                let dx = g.x0 + i as f64 * g.h - m.sx;
-                let t0 = m.s0 * (dx * dx + dyz2).sqrt();
-                tau[idx] = (t0 * f64::from(tau[idx])) as f32;
-                idx += 1;
+    Ok(m.f)
+}
+
+/// The offered times, handed out earliest first. Exactly equal times go by
+/// node index, not in the order of gdms-eq's heap: in a medium with such ties
+/// the times can differ from gdms-eq's, but the tables of the shipped models
+/// come out the same byte for byte. Only the current slice of time is kept
+/// sorted; the later ones are plain lists, so most offers are an append, and
+/// those a better offer has overtaken are dropped before they are ever sorted.
+struct Front {
+    /// The offers before slice `next`, latest first: the time's bits (times
+    /// are positive, so they sort as the times do) above the node's index.
+    now: Vec<u128>,
+    /// Slice `b`'s offers are in list `b % SLICES`.
+    later: Vec<Vec<u128>>,
+    next: usize,
+    per_s: f64,
+}
+
+/// Time slices the front spreads over.
+const SLICES: usize = 1024;
+
+impl Front {
+    /// A front whose offers are normally within `spread` s of each other
+    /// (any value gives the same order).
+    fn new(spread: f64) -> Self {
+        let per_s = SLICES as f64 / spread;
+        Self {
+            now: Vec::new(),
+            later: vec![Vec::new(); SLICES],
+            next: 0,
+            per_s: if per_s.is_finite() { per_s } else { 0.0 },
+        }
+    }
+
+    fn slice(&self, offer: u128) -> usize {
+        (f64::from_bits((offer >> 64) as u64) * self.per_s).min(1e15) as usize
+    }
+
+    fn push(&mut self, t: f64, idx: usize) {
+        let offer = u128::from(t.to_bits()) << 64 | idx as u128;
+        let b = self.slice(offer);
+        if b < self.next {
+            let at = self.now.partition_point(|&o| o > offer);
+            self.now.insert(at, offer);
+        } else {
+            self.later[b % SLICES].push(offer);
+        }
+    }
+
+    /// The node offered the earliest time, less the accepted ones (`tau`
+    /// tells them).
+    fn pop(&mut self, tau: &[f64]) -> Option<usize> {
+        let open = |offer: u128| tau[offer as u32 as usize] > 0.0;
+        loop {
+            while let Some(offer) = self.now.pop() {
+                if open(offer) {
+                    return Some(offer as u32 as usize);
+                }
+            }
+            let lap = self.next + SLICES;
+            while self.now.is_empty() && self.next < lap {
+                let mut list = std::mem::take(&mut self.later[self.next % SLICES]);
+                self.next += 1;
+                self.now.resize(list.len(), 0);
+                let mut n = 0;
+                list.retain(|&offer| {
+                    self.now[n] = offer;
+                    let due = self.slice(offer) < self.next;
+                    n += usize::from(open(offer) & due);
+                    !due
+                });
+                self.now.truncate(n);
+                self.now.sort_unstable_by(|a, b| b.cmp(a));
+                // Offers a whole lap away stay in their list.
+                self.later[(self.next - 1) % SLICES] = list;
+            }
+            if self.now.is_empty() {
+                // Nothing within a lap: on to the earliest slice there is.
+                let offers = self.later.iter().flatten();
+                self.next = offers.map(|&offer| self.slice(offer)).min()?;
             }
         }
     }
-    Ok(tau)
+}
+
+struct Marcher<'a> {
+    /// Slowness per node, s/km.
+    s: &'a [f32],
+    f: Marched,
+    front: Front,
 }
 
 impl Marcher<'_> {
-    #[inline]
-    fn coords(&self, idx: usize) -> (usize, usize, usize) {
-        let k = idx / self.nxy;
-        let r = idx - k * self.nxy;
-        let j = r / self.g.nx;
-        (r - j * self.g.nx, j, k)
-    }
-
     /// Offers every neighbour of a newly accepted node a new time.
     fn relax(&mut self, idx: usize) {
-        let (i, j, k) = self.coords(idx);
-        let (nx, ny, nz) = (self.g.nx, self.g.ny, self.g.z.len());
-        if i > 0 {
-            self.try_node(i - 1, j, k);
-        }
-        if i + 1 < nx {
-            self.try_node(i + 1, j, k);
-        }
-        if j > 0 {
-            self.try_node(i, j - 1, k);
-        }
-        if j + 1 < ny {
-            self.try_node(i, j + 1, k);
-        }
-        if k > 0 {
-            self.try_node(i, j, k - 1);
-        }
-        if k + 1 < nz {
-            self.try_node(i, j, k + 1);
+        let nz = self.f.axes[2].offset.len();
+        let (column, k) = (idx / nz, idx % nz);
+        let pos = [column % self.f.nx, column / self.f.nx, k];
+        for a in 0..3 {
+            let (stride, n) = (self.f.axes[a].stride, self.f.axes[a].offset.len());
+            if pos[a] > 0 {
+                let mut q = pos;
+                q[a] -= 1;
+                self.offer(q, idx - stride);
+            }
+            if pos[a] + 1 < n {
+                let mut q = pos;
+                q[a] += 1;
+                self.offer(q, idx + stride);
+            }
         }
     }
 
+    /// The factored upwind update of node `idx` at `pos` from its accepted
+    /// neighbours, kept when it is earlier than what the node has.
     #[inline]
-    fn try_node(&mut self, ni: usize, nj: usize, nk: usize) {
-        let nb = self.g.index(ni, nj, nk);
-        if self.nd[nb].sp == ACCEPTED {
+    fn offer(&mut self, pos: [usize; 3], idx: usize) {
+        let tau = &self.f.tau[..];
+        let old = tau[idx];
+        if old < 0.0 {
             return;
         }
-        let (tau, t) = self.solve(ni, nj, nk);
-        if tau == f64::INFINITY {
-            return;
-        }
-        match self.nd[nb].sp {
-            FAR => {
-                self.nd[nb].tau = tau as f32;
-                self.push(Item { t, idx: nb as i32 });
-            }
-            sp if sp >= 0 => {
-                let p = sp as usize;
-                if t < self.hp[p].t {
-                    self.nd[nb].tau = tau as f32;
-                    self.decrease(p, t);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// One side of an axis: the neighbour one step away (`n1`) and two steps
-    /// away (`n2`), using precomputed finite-difference weights `st` and the
-    /// exact squared-distance identity `|d + δ·e_a|² = r² + δ·(2·d_a + δ)`.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn side(
-        &self,
-        r2: f64,
-        da: f64,
-        p: f64,
-        sig: f64,
-        n1: Option<usize>,
-        n2: Option<usize>,
-        st: AxisStep,
-    ) -> Option<Axis> {
-        let n1 = n1.filter(|&n| self.nd[n].sp == ACCEPTED)?;
-        let tau1 = f64::from(self.nd[n1].tau);
-        let r1 = (r2 + st.delta1 * (2.0 * da + st.delta1)).max(0.0).sqrt();
-        let t1 = self.s0 * r1 * tau1;
-        let mut a = Axis {
-            tn: t1,
-            sig,
-            c0: st.inv_h1,
-            cn: tau1 * st.inv_h1,
-            p,
-        };
-        if let Some(n2) = n2.filter(|&n| self.nd[n].sp == ACCEPTED) {
-            let tau2 = f64::from(self.nd[n2].tau);
-            let r2_nb = (r2 + st.delta2 * (2.0 * da + st.delta2)).max(0.0).sqrt();
-            let t2 = self.s0 * r2_nb * tau2;
-            if t2 <= t1 {
-                a.c0 = st.w0;
-                a.cn = st.w1 * tau1 - st.w2 * tau2;
-            }
-        }
-        Some(a)
-    }
-
-    /// The factored upwind update `(tau, t0 * tau)` at node (i, j, k) from its
-    /// accepted neighbours; `(+∞, +∞)` when no consistent one exists.
-    fn solve(&self, i: usize, j: usize, k: usize) -> (f64, f64) {
-        let g = self.g;
-        let (x, y, z) = (g.x0 + i as f64 * g.h, g.y0 + j as f64 * g.h, g.z[k]);
-        let (dx, dy, dz) = (x - self.sx, y - self.sy, z - self.sz);
-        let r2 = dx * dx + dy * dy + dz * dz;
+        let (s0, axes) = (self.f.s0, &self.f.axes);
+        let d: [f64; 3] = std::array::from_fn(|a| axes[a].offset[pos[a]]);
+        let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         let r = r2.sqrt();
-        if r < 1e-12 {
-            return (1.0, self.s0 * r);
-        }
-        let t0 = self.s0 * r;
-        let s0_over_r = self.s0 / r;
-        let p = [dx * s0_over_r, dy * s0_over_r, dz * s0_over_r];
-        let idx = g.index(i, j, k);
-        let mut ax = [Axis::default(); 3];
-        let mut na = 0;
-        // One axis: the accepted neighbour with the earlier arrival, if any.
-        let mut consider = |am: Option<Axis>, ap: Option<Axis>| match (am, ap) {
-            (Some(m), None) => {
-                ax[na] = m;
-                na += 1;
+        let t0 = s0 * r;
+        let s0_over_r = s0 / r;
+        let mut up: [Upwind; 3] = std::array::from_fn(|q| {
+            let (axis, d) = (&axes[q], d[q]);
+            let (i, n, stride) = (pos[q], axis.offset.len(), axis.stride);
+            let steps = &axis.steps[i.min(axis.steps.len() - 1)];
+            // The arrival at the node `delta` km along the axis, by
+            // |d + δ·e|² = r² + δ·(2·d + δ); +∞ when it is not accepted.
+            // Beyond the grid's edge stands the node itself, which is not.
+            let arrival = |at: usize, delta: f64| {
+                let r = (r2 + delta * (2.0 * d + delta)).max(0.0).sqrt();
+                let (t, tau) = (s0 * r * -tau[at], -tau[at]);
+                (if tau > 0.0 { t } else { f64::INFINITY }, tau)
+            };
+            let (tl, lower) = arrival(idx - if i > 0 { stride } else { 0 }, steps[0].delta1);
+            let (tu, upper) = arrival(idx + if i + 1 < n { stride } else { 0 }, steps[1].delta1);
+            // The accepted neighbour with the earlier arrival, if any.
+            let (tn, tau1, step, two, p) = if tl <= tu {
+                (
+                    tl,
+                    lower,
+                    &steps[0],
+                    idx - if i > 1 { 2 * stride } else { 0 },
+                    d * s0_over_r,
+                )
+            } else {
+                (
+                    tu,
+                    upper,
+                    &steps[1],
+                    idx + if i + 2 < n { 2 * stride } else { 0 },
+                    -(d * s0_over_r),
+                )
+            };
+            if tn == f64::INFINITY {
+                return Upwind { tn, a: 0.0, b: 0.0 };
             }
-            (Some(m), Some(pp)) => {
-                ax[na] = if m.tn <= pp.tn { m } else { pp };
-                na += 1;
+            let (t2, tau2) = arrival(two, step.delta2);
+            let (c0, cn) = if t2 <= tn {
+                (step.w0, step.w1 * tau1 - step.w2 * tau2)
+            } else {
+                (step.inv_h1, tau1 * step.inv_h1)
+            };
+            Upwind {
+                tn,
+                a: t0 * c0 + p,
+                b: t0 * cn,
             }
-            (None, Some(pp)) => {
-                ax[na] = pp;
-                na += 1;
-            }
-            (None, None) => {}
-        };
-        let (nx, ny, nz, nxy) = (g.nx, g.ny, g.z.len(), self.nxy);
-        let at = |ok: bool, n: usize| ok.then_some(n);
-        consider(
-            self.side(
-                r2,
-                dx,
-                p[0],
-                1.0,
-                at(i > 0, idx.wrapping_sub(1)),
-                at(i > 1, idx.wrapping_sub(2)),
-                self.step_xm,
-            ),
-            self.side(
-                r2,
-                dx,
-                p[0],
-                -1.0,
-                at(i + 1 < nx, idx + 1),
-                at(i + 2 < nx, idx + 2),
-                self.step_xp,
-            ),
-        );
-        consider(
-            self.side(
-                r2,
-                dy,
-                p[1],
-                1.0,
-                at(j > 0, idx.wrapping_sub(nx)),
-                at(j > 1, idx.wrapping_sub(2 * nx)),
-                self.step_xm,
-            ),
-            self.side(
-                r2,
-                dy,
-                p[1],
-                -1.0,
-                at(j + 1 < ny, idx + nx),
-                at(j + 2 < ny, idx + 2 * nx),
-                self.step_xp,
-            ),
-        );
-        consider(
-            self.side(
-                r2,
-                dz,
-                p[2],
-                1.0,
-                at(k > 0, idx.wrapping_sub(nxy)),
-                at(k > 1, idx.wrapping_sub(2 * nxy)),
-                self.z_dn[k],
-            ),
-            self.side(
-                r2,
-                dz,
-                p[2],
-                -1.0,
-                at(k + 1 < nz, idx + nxy),
-                at(k + 2 < nz, idx + 2 * nxy),
-                self.z_up[k],
-            ),
-        );
-        if na == 0 {
-            return (f64::INFINITY, f64::INFINITY);
-        }
+        });
         // Earliest neighbour first.
-        for a in 1..na {
-            let mut b = a;
-            while b > 0 && ax[b].tn < ax[b - 1].tn {
-                ax.swap(b, b - 1);
-                b -= 1;
+        for (l, m) in [(0, 1), (1, 2), (0, 1)] {
+            if up[m].tn < up[l].tn {
+                up.swap(l, m);
             }
         }
         let s = f64::from(self.s[idx]);
-        let mut aa = [0.0; 3];
-        let mut bb = [0.0; 3];
-        let (mut aa_sum, mut b_sum, mut c_sum) = (0.0, 0.0, -s * s);
-        for q in 0..na {
-            let a = ax[q].sig * t0 * ax[q].c0 + ax[q].p;
-            let b = ax[q].sig * t0 * ax[q].cn;
-            aa[q] = a;
-            bb[q] = b;
-            aa_sum += a * a;
-            b_sum += a * b;
-            c_sum += b * b;
+        let (mut aa, mut ab, mut bb) = (0.0, 0.0, -s * s);
+        for u in &up {
+            aa += u.a * u.a;
+            ab += u.a * u.b;
+            bb += u.b * u.b;
         }
-        for used in (1..=na).rev() {
-            let disc = b_sum * b_sum - aa_sum * c_sum;
-            if disc >= 0.0 && aa_sum > 0.0 {
-                let tau = (b_sum + disc.sqrt()) / aa_sum;
+        let mut used = &up[..];
+        while let [rest @ .., last] = used {
+            let disc = ab * ab - aa * bb;
+            if disc >= 0.0 && aa > 0.0 {
+                let tau = (ab + disc.sqrt()) / aa;
                 let t = t0 * tau;
-                let ok = (0..used)
-                    .all(|q| !(ax[q].sig * (aa[q] * tau - bb[q]) < -1e-12 || t < ax[q].tn - 1e-9));
-                if ok {
-                    return (tau, t);
+                if (used.iter()).all(|u| !(u.a * tau - u.b < -1e-12 || t < u.tn - 1e-9)) {
+                    if t < t0 * old {
+                        self.f.tau[idx] = tau;
+                        self.front.push(t, idx);
+                    }
+                    return;
                 }
             }
-            let drop = used - 1;
-            aa_sum -= aa[drop] * aa[drop];
-            b_sum -= aa[drop] * bb[drop];
-            c_sum -= bb[drop] * bb[drop];
-        }
-        (f64::INFINITY, f64::INFINITY)
-    }
-
-    // Binary min-heap on t, with positions (`Nd::sp`) for decrease-key. A
-    // popped node keeps a stale position until the caller marks it accepted.
-
-    fn push(&mut self, it: Item) {
-        self.hp.push(it);
-        let last = self.hp.len() - 1;
-        self.nd[it.idx as usize].sp = last as i32;
-        self.up(last);
-    }
-
-    fn pop(&mut self) -> i32 {
-        let top = self.hp[0].idx;
-        let last = self.hp.len() - 1;
-        self.hp[0] = self.hp[last];
-        self.nd[self.hp[0].idx as usize].sp = 0;
-        self.hp.truncate(last);
-        if last > 0 {
-            self.down(0);
-        }
-        top
-    }
-
-    fn decrease(&mut self, p: usize, t: f64) {
-        self.hp[p].t = t;
-        self.up(p);
-    }
-
-    fn up(&mut self, mut p: usize) {
-        while p > 0 {
-            let q = (p - 1) / 2;
-            if self.hp[q].t <= self.hp[p].t {
-                return;
-            }
-            self.hp.swap(p, q);
-            self.nd[self.hp[p].idx as usize].sp = p as i32;
-            self.nd[self.hp[q].idx as usize].sp = q as i32;
-            p = q;
-        }
-    }
-
-    fn down(&mut self, mut p: usize) {
-        let n = self.hp.len();
-        loop {
-            let l = 2 * p + 1;
-            if l >= n {
-                return;
-            }
-            let mut c = l;
-            let r = l + 1;
-            if r < n && self.hp[r].t < self.hp[l].t {
-                c = r;
-            }
-            if self.hp[p].t <= self.hp[c].t {
-                return;
-            }
-            self.hp.swap(p, c);
-            self.nd[self.hp[p].idx as usize].sp = p as i32;
-            self.nd[self.hp[c].idx as usize].sp = c as i32;
-            p = c;
+            aa -= last.a * last.a;
+            ab -= last.a * last.b;
+            bb -= last.b * last.b;
+            used = rest;
         }
     }
 }

@@ -49,6 +49,24 @@ fn medium(nx: usize, ny: usize, nz: usize, h: f64) -> (MarchGrid, Vec<f32>) {
     (g, s)
 }
 
+/// `f` in the reference's node order.
+fn reference_order(g: &MarchGrid, f: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; f.len()];
+    for k in 0..g.z.len() {
+        for j in 0..g.ny {
+            for i in 0..g.nx {
+                out[march_old::index(g, i, j, k)] = f[g.index(i, j, k)];
+            }
+        }
+    }
+    out
+}
+
+/// The library's field for the slownesses `s`, in the reference's order.
+fn solved(g: &MarchGrid, s: &[f32], (sx, sy, sz): (f64, f64, f64)) -> Vec<f32> {
+    reference_order(g, &march(g, s, sx, sy, sz).unwrap())
+}
+
 fn fnv1a(fields: &[Vec<f32>]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for f in fields {
@@ -74,23 +92,50 @@ fn sources(g: &MarchGrid) -> Vec<(f64, f64, f64)> {
     ]
 }
 
+fn assert_same(what: &str, g: &MarchGrid, s: &[f32]) {
+    let old_s = reference_order(g, s);
+    for src in sources(g) {
+        let want = march_old::march(g, &old_s, src.0, src.1, src.2).unwrap();
+        let got = solved(g, s, src);
+        assert_eq!(got.len(), want.len());
+        for (n, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{what} source {src:?} node {n}: {a} vs {b}"
+            );
+        }
+    }
+}
+
 #[test]
 fn march_matches_the_reference_bit_for_bit() {
     for (nx, ny, nz, h) in [(23, 19, 14, 1.0), (31, 27, 22, 0.75), (9, 40, 6, 2.0)] {
         let (g, s) = medium(nx, ny, nz, h);
-        for (sx, sy, sz) in sources(&g) {
-            let want = march_old::march(&g, &s, sx, sy, sz).unwrap();
-            let got = march(&g, &s, sx, sy, sz).unwrap();
-            assert_eq!(got.len(), want.len());
-            for (n, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "{nx}×{ny}×{nz} source ({sx}, {sy}, {sz}) node {n}: {a} vs {b}"
-                );
-            }
-        }
+        assert_same(&format!("{nx}×{ny}×{nz}"), &g, &s);
     }
+    assert_same("two nodes per axis", &medium(2, 2, 2, 1.0).0, &[0.2; 8]);
+}
+
+/// Uniform and layered media, where nodes on opposite sides of the source
+/// share an arrival time and it does not matter which is accepted first, and
+/// one whose contrasts spread the front over very different times. This does
+/// not cover every exact tie: the reference breaks one by its heap's layout,
+/// the library by node index, and where the order matters the times differ.
+#[test]
+fn march_matches_the_reference_on_symmetry_and_contrasts() {
+    let (g, noisy) = medium(25, 25, 18, 1.0);
+    let by_level = |v: &dyn Fn(usize) -> f64| -> Vec<f32> {
+        (0..g.size())
+            .map(|n| (1.0 / v(n % g.z.len())) as f32)
+            .collect()
+    };
+    assert_same("uniform", &g, &by_level(&|_| 6.0));
+    assert_same("layers", &g, &by_level(&|k| 4.0 + (k / 5) as f64));
+    let contrasts: Vec<f32> = (noisy.iter().enumerate())
+        .map(|(n, s)| if (n / 7) % 5 == 0 { s * 300.0 } else { *s })
+        .collect();
+    assert_same("contrasts", &g, &contrasts);
 }
 
 /// Captured from the solver before the node-array merge (commit 6aa399c).
@@ -99,7 +144,7 @@ fn march_heterogeneous_checksum() {
     let (g, s) = medium(61, 61, 40, 1.0);
     let fields: Vec<Vec<f32>> = sources(&g)
         .into_iter()
-        .map(|(sx, sy, sz)| march(&g, &s, sx, sy, sz).unwrap())
+        .map(|src| solved(&g, &s, src))
         .collect();
     assert!(fields.iter().flatten().all(|t| t.is_finite() && *t >= 0.0));
     assert_eq!(fnv1a(&fields), MARCH_61X61X40_FNV);
@@ -120,6 +165,7 @@ fn time_march_against_the_reference() {
         .map(|v| v.trim().parse().unwrap())
         .collect();
     let (g, s) = medium(dims[0], dims[1], dims[2], 1.0);
+    let old_s = reference_order(&g, &s);
     let rounds = if g.size() > 4_000_000 { 3 } else { 15 };
     let n = g.size() as f64;
     let src = (0.3, -0.2, 2.0);
@@ -132,7 +178,7 @@ fn time_march_against_the_reference() {
     let (mut old, mut new) = (f64::INFINITY, f64::INFINITY);
     for _ in 0..rounds {
         old = old.min(time(&|| {
-            march_old::march(&g, &s, src.0, src.1, src.2).unwrap()
+            march_old::march(&g, &old_s, src.0, src.1, src.2).unwrap()
         }));
         new = new.min(time(&|| march(&g, &s, src.0, src.1, src.2).unwrap()));
     }

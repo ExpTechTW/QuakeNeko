@@ -23,10 +23,19 @@ pub enum HorizontalCombination {
     Larger,
 }
 
-fn or_default(v: &mut f64, def: f64) {
-    if v.is_nan() || *v <= 0.0 {
-        *v = def;
-    }
+/// `$cfg` with `$defaults`' values for those of the `$field`s that are not
+/// positive (or `NaN`) and for a station count of 0.
+macro_rules! or_defaults {
+    ($cfg:expr, $defaults:expr, [$($field:ident),+ $(,)?]) => {{
+        let (mut c, d) = ($cfg.clone(), $defaults);
+        $(if c.$field.is_nan() || c.$field <= 0.0 {
+            c.$field = d.$field;
+        })+
+        if c.min_stations == 0 {
+            c.min_stations = d.min_stations;
+        }
+        c
+    }};
 }
 
 /// Local magnitude (gdms-eq `magnitude.Config` and its measurement constants).
@@ -94,19 +103,20 @@ impl MlConfig {
     /// station count, taper, gain or tolerance take the defaults, as does an
     /// empty band list.
     pub fn with_defaults(&self) -> Self {
-        let d = Self::default();
-        let mut c = self.clone();
-        or_default(&mut c.max_dist_km, d.max_dist_km);
-        or_default(&mut c.min_snr, d.min_snr);
-        or_default(&mut c.clip_counts, d.clip_counts);
-        or_default(&mut c.taper_s, d.taper_s);
-        or_default(&mut c.wa_gain, d.wa_gain);
-        or_default(&mut c.outlier_tolerance, d.outlier_tolerance);
-        if c.min_stations == 0 {
-            c.min_stations = d.min_stations;
-        }
+        let mut c = or_defaults!(
+            self,
+            Self::default(),
+            [
+                max_dist_km,
+                min_snr,
+                clip_counts,
+                taper_s,
+                wa_gain,
+                outlier_tolerance
+            ]
+        );
         if c.pre_filts.is_empty() {
-            c.pre_filts = d.pre_filts;
+            c.pre_filts = Self::default().pre_filts;
         }
         c
     }
@@ -158,20 +168,20 @@ impl Default for PdConfig {
 impl PdConfig {
     /// gdms-eq `withDefaults` (non-positive values take the defaults).
     pub fn with_defaults(&self) -> Self {
-        let d = Self::default();
-        let mut c = self.clone();
-        or_default(&mut c.window, d.window);
-        or_default(&mut c.pre, d.pre);
-        or_default(&mut c.high_pass, d.high_pass);
-        or_default(&mut c.min_win, d.min_win);
-        or_default(&mut c.min_snr, d.min_snr);
-        or_default(&mut c.max_r, d.max_r);
-        or_default(&mut c.clip_counts, d.clip_counts);
-        or_default(&mut c.outlier_tolerance, d.outlier_tolerance);
-        if c.min_stations == 0 {
-            c.min_stations = d.min_stations;
-        }
-        c
+        or_defaults!(
+            self,
+            Self::default(),
+            [
+                window,
+                pre,
+                high_pass,
+                min_win,
+                min_snr,
+                max_r,
+                clip_counts,
+                outlier_tolerance
+            ]
+        )
     }
 }
 
@@ -233,19 +243,20 @@ impl MwConfig {
     /// gdms-eq `withDefaults` (non-positive values take the defaults; a
     /// non-positive `beta` becomes `None`).
     pub fn with_defaults(&self) -> Self {
-        let d = Self::default();
-        let mut c = self.clone();
-        or_default(&mut c.max_r, d.max_r);
-        or_default(&mut c.min_snr, d.min_snr);
-        or_default(&mut c.min_band, d.min_band);
-        or_default(&mut c.rho, d.rho);
-        or_default(&mut c.clip_counts, d.clip_counts);
-        or_default(&mut c.f_min, d.f_min);
-        or_default(&mut c.radiation, d.radiation);
-        or_default(&mut c.free_surface, d.free_surface);
-        if c.min_stations == 0 {
-            c.min_stations = d.min_stations;
-        }
+        let mut c = or_defaults!(
+            self,
+            Self::default(),
+            [
+                max_r,
+                min_snr,
+                min_band,
+                rho,
+                clip_counts,
+                f_min,
+                radiation,
+                free_surface
+            ]
+        );
         c.beta = c.beta.filter(|b| *b > 0.0 && b.is_finite());
         c
     }
@@ -346,20 +357,20 @@ impl MjConfig {
     /// Non-positive (or `NaN`) values take the defaults, as the other
     /// magnitudes' `with_defaults`; a station count of 0 too.
     pub fn with_defaults(&self) -> Self {
-        let d = Self::default();
-        let mut c = self.clone();
-        or_default(&mut c.max_dist_km, d.max_dist_km);
-        or_default(&mut c.period, d.period);
-        or_default(&mut c.damping, d.damping);
-        or_default(&mut c.pre_s, d.pre_s);
-        or_default(&mut c.post_s, d.post_s);
-        or_default(&mut c.taper_s, d.taper_s);
-        or_default(&mut c.edge_s, d.edge_s);
-        or_default(&mut c.clip_counts, d.clip_counts);
-        if c.min_stations == 0 {
-            c.min_stations = d.min_stations;
-        }
-        c
+        or_defaults!(
+            self,
+            Self::default(),
+            [
+                max_dist_km,
+                period,
+                damping,
+                pre_s,
+                post_s,
+                taper_s,
+                edge_s,
+                clip_counts
+            ]
+        )
     }
 }
 
@@ -418,31 +429,21 @@ impl TeleConfig {
     /// median.
     pub fn standard(scale: TeleScale) -> Self {
         let (min_dist_deg, max_dist_deg) = scale.standard_distance_deg();
-        if scale.is_moment() {
-            return Self {
-                min_dist_deg,
-                max_dist_deg,
-                max_depth_km: 700.0,
-                min_snr: 3.0,
-                taper_s: 20.0,
-                clip_counts: 8.0e6,
-                min_stations: 4,
-                combine: Combine::Median,
-            };
-        }
-        let surface = scale.is_surface_wave();
+        let (max_depth_km, min_snr, taper_s, min_stations) = if scale.is_moment() {
+            (700.0, 3.0, 20.0, 4)
+        } else if scale.is_surface_wave() {
+            (qn_core::SURFACE_WAVE_MAX_DEPTH_KM, 2.0, 60.0, 1)
+        } else {
+            (700.0, 2.0, 10.0, 1)
+        };
         Self {
             min_dist_deg,
             max_dist_deg,
-            max_depth_km: if surface {
-                qn_core::SURFACE_WAVE_MAX_DEPTH_KM
-            } else {
-                700.0
-            },
-            min_snr: 2.0,
-            taper_s: if surface { 60.0 } else { 10.0 },
+            max_depth_km,
+            min_snr,
+            taper_s,
             clip_counts: 8.0e6,
-            min_stations: 1,
+            min_stations,
             combine: Combine::Median,
         }
     }
@@ -451,18 +452,18 @@ impl TeleConfig {
     /// magnitudes' `with_defaults`; a station count of 0 too. A minimum
     /// distance of exactly 0 is the standard's, not "from the epicentre".
     pub fn with_defaults(&self, scale: TeleScale) -> Self {
-        let d = Self::standard(scale);
-        let mut c = self.clone();
-        or_default(&mut c.min_dist_deg, d.min_dist_deg);
-        or_default(&mut c.max_dist_deg, d.max_dist_deg);
-        or_default(&mut c.max_depth_km, d.max_depth_km);
-        or_default(&mut c.min_snr, d.min_snr);
-        or_default(&mut c.taper_s, d.taper_s);
-        or_default(&mut c.clip_counts, d.clip_counts);
-        if c.min_stations == 0 {
-            c.min_stations = d.min_stations;
-        }
-        c
+        or_defaults!(
+            self,
+            Self::standard(scale),
+            [
+                min_dist_deg,
+                max_dist_deg,
+                max_depth_km,
+                min_snr,
+                taper_s,
+                clip_counts
+            ]
+        )
     }
 }
 

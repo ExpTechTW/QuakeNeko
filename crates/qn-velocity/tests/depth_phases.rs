@@ -267,7 +267,8 @@ fn delays_vary_slowly_with_distance() {
 #[test]
 fn outside_the_grid_is_none() {
     let t = table();
-    assert_eq!(t.delta_range_deg(), (15.0, 100.0));
+    let deg = t.distances_deg();
+    assert_eq!((deg[0], deg[deg.len() - 1]), (15.0, 100.0));
     assert_eq!(t.depth_range_km(), (0.0, 700.0));
     for (d, z) in [
         (14.99, 100.0),

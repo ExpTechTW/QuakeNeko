@@ -64,9 +64,8 @@ fn rcv(id: &str) -> Receiver {
 #[test]
 fn inside_the_table_times_come_from_it() {
     let m = h14_model();
+    let fallback = LayeredModel::load_vel(H14_1D).unwrap();
     assert_eq!(m.name(), "3-D");
-    assert_eq!(m.fd_step_km(), 0.5);
-    assert_eq!(m.tables().len(), 1);
     let src = Source {
         lat: 23.65,
         lon: 121.05,
@@ -81,7 +80,7 @@ fn inside_the_table_times_come_from_it() {
             );
             assert_eq!(m.table_time(ph, &src, &rcv(id)), Some(tt));
             // Close to the 1-D model's, which differs by lateral structure only.
-            let one = m.fallback().travel_time(ph, &src, &rcv(id)).unwrap();
+            let one = fallback.travel_time(ph, &src, &rcv(id)).unwrap();
             assert!(
                 (tt.time - one.time).abs() < 0.15 * one.time,
                 "{ph:?}: {tt:?} vs {one:?}"
@@ -123,13 +122,6 @@ fn derivatives_are_central_differences_of_the_table() {
         tt.dtdz.to_bits(),
         ((at(0.0, 0.0, 0.5) - at(0.0, 0.0, -0.5)) / 1.0).to_bits()
     );
-    // A smaller step changes them only by the interpolation's piecewise linearity.
-    let fine = h14_model()
-        .with_fd_step(0.25)
-        .travel_time(Phase::P, &src, &rcv("SSLB"))
-        .unwrap();
-    assert_eq!(fine.time, tt.time);
-    assert!((fine.dtdx - tt.dtdx).abs() < 0.02 && (fine.dtdy - tt.dtdy).abs() < 0.02);
     // The source is south-west of the station: moving it north-east shortens the path.
     assert!(tt.dtdx < 0.0 && tt.dtdy < 0.0);
 }
@@ -189,24 +181,6 @@ fn falls_back_outside_the_tables() {
         depth_km: 10.0,
     };
     assert_eq!(m.travel_time(Phase::P, &nan, &rcv("SSLB")), None);
-}
-
-#[test]
-fn set_tables_and_accessors() {
-    let mut m = h14_model();
-    let src = Source {
-        lat: 23.7,
-        lon: 121.0,
-        depth_km: 10.0,
-    };
-    assert!(m.table_time(Phase::P, &src, &rcv("SSLB")).is_some());
-    m.set_tables(TableSet::new("empty"));
-    assert!(m.tables().is_empty());
-    assert_eq!(m.table_time(Phase::P, &src, &rcv("SSLB")), None);
-    assert_eq!(
-        m.travel_time(Phase::P, &src, &rcv("SSLB")),
-        m.fallback().travel_time(Phase::P, &src, &rcv("SSLB"))
-    );
 }
 
 /// Tables through a uniform medium against straight rays: the factored

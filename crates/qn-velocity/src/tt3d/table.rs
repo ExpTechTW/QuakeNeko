@@ -10,7 +10,7 @@ use crate::error::VelocityError;
 use crate::gomath;
 
 use super::frame::{Frame, flat_slow, flatten, unflatten};
-use super::march::{MarchGrid, march};
+use super::march::{self, MarchGrid};
 use super::model::{VelocityGrid, bracket};
 
 /// A site to build tables for. Serialised with gdms-eq's field names
@@ -534,37 +534,31 @@ pub fn build_station(
         zs,
         lookup_k,
     } = layout(st, params)?;
-    // Slowness at every node, flattened. Precompute the ~89 depth levels once
-    // and write sequentially per level (`k` outer) to avoid ~14M redundant
-    // `exp()` calls and strided cache misses.
-    let nxy = g.nx * g.ny;
-    let mut sp = vec![0f32; g.size()];
-    let mut ss = vec![0f32; g.size()];
-    let depths: Vec<f64> = g.z.iter().map(|&zf| unflatten(zf)).collect();
+    // Slowness at every node, flattened, column by column.
+    let mut sp = Vec::with_capacity(g.size());
+    let mut ss = Vec::with_capacity(g.size());
     let sea = bracket(model.depth(), 0.0);
-    let mut cols = Vec::with_capacity(nxy);
+    let levels: Vec<_> = (g.z.iter())
+        .map(|&zf| {
+            let d = unflatten(zf);
+            (d, bracket(model.depth(), d))
+        })
+        .collect();
     for j in 0..g.ny {
         let y = g.y0 + j as f64 * g.h;
         for i in 0..g.nx {
             let (lat, lon) = fr.inverse(g.x0 + i as f64 * g.h, y);
-            cols.push(model.column(lat, lon));
-        }
-    }
-    for (k, &d) in depths.iter().enumerate() {
-        let base = k * nxy;
-        let sp_slice = &mut sp[base..base + nxy];
-        let ss_slice = &mut ss[base..base + nxy];
-        // Every column has the same depth axis: bracket each level once.
-        let lv = bracket(model.depth(), d);
-        for (ij, c) in cols.iter().enumerate() {
-            let (vp, vs) = c.at_bracketed(d, lv, sea);
-            sp_slice[ij] = flat_slow(1.0 / vp, d) as f32;
-            ss_slice[ij] = flat_slow(1.0 / vs, d) as f32;
+            let c = model.column(lat, lon);
+            for &(d, lv) in &levels {
+                let (vp, vs) = c.at_bracketed(d, lv, sea);
+                sp.push(flat_slow(1.0 / vp, d) as f32);
+                ss.push(flat_slow(1.0 / vs, d) as f32);
+            }
         }
     }
     let levels: Arc<[f64]> = lookup_k.iter().map(|&k| g.z[k]).collect();
     let mk = |slow: &[f32], s_far: f64| -> Result<Table, VelocityError> {
-        let tt = march(&g, slow, 0.0, 0.0, zs)?;
+        let tt = march::solve(&g, slow, 0.0, 0.0, zs)?;
         let si = (-g.x0 / g.h).round() as usize;
         let sj = (-g.y0 / g.h).round() as usize;
         let sk = g.z.partition_point(|&v| v < zs);
@@ -588,9 +582,8 @@ pub fn build_station(
                 for i in 0..t.nx {
                     let (x, y) = (t.x0 + i as f64 * t.h, t.y0 + j as f64 * t.h);
                     let r = (x * x + y * y + (g.z[k] - zs) * (g.z[k] - zs)).sqrt();
-                    let mut d = ((f64::from(tt[g.index(2 * i, 2 * j, k)]) - t.reference(r))
-                        / DEV_UNIT)
-                        .round();
+                    let mut d =
+                        ((f64::from(tt.time(2 * i, 2 * j, k)) - t.reference(r)) / DEV_UNIT).round();
                     if !(d >= f64::from(i16::MIN) && d <= f64::from(i16::MAX)) {
                         clipped += 1;
                         d = d.clamp(f64::from(i16::MIN), f64::from(i16::MAX));

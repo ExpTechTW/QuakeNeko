@@ -165,39 +165,37 @@ impl MagnitudeReport {
     /// Mw windows, and the epicentral distances of the stations ML, ML*, Mj
     /// and Md used.
     pub fn warning_facts(&self) -> WarningFacts {
-        let used = |v: Vec<(bool, f64)>| -> Vec<f64> {
-            v.into_iter().filter(|(u, _)| *u).map(|(_, d)| d).collect()
-        };
+        fn used(stations: impl Iterator<Item = (bool, f64)>) -> Vec<f64> {
+            stations
+                .filter_map(|(used, km)| used.then_some(km))
+                .collect()
+        }
         let ml = |r: &Option<crate::MlResult>| {
             r.as_ref()
-                .map(|r| used(r.stations.iter().map(|s| (s.used, s.delta_km)).collect()))
+                .map(|r| used(r.stations.iter().map(|s| (s.used, s.delta_km))))
         };
-        let mut epicentral_km = Vec::new();
-        for (t, d) in [
+        let mj = self.mj.as_ref();
+        let md = self.md.as_ref();
+        let epicentral_km = [
             (MagType::ML, ml(&self.ml)),
             (MagType::MlStar, ml(&self.ml_star)),
             (
                 MagType::Mj,
-                self.mj
-                    .as_ref()
-                    .map(|r| used(r.stations.iter().map(|s| (s.used, s.delta_km)).collect())),
+                mj.map(|r| used(r.stations.iter().map(|s| (s.used, s.delta_km)))),
             ),
             (
                 MagType::Md,
-                self.md
-                    .as_ref()
-                    .map(|r| used(r.stations.iter().map(|s| (s.used, s.delta_km)).collect())),
+                md.map(|r| used(r.stations.iter().map(|s| (s.used, s.delta_km)))),
             ),
-        ] {
-            if let Some(d) = d {
-                epicentral_km.push((t, d));
-            }
-        }
+        ];
         WarningFacts {
             mw_windows_s: self.mw.as_ref().map_or_else(Vec::new, |r| {
                 r.stations.iter().map(|s| s.window_s).collect()
             }),
-            epicentral_km,
+            epicentral_km: epicentral_km
+                .into_iter()
+                .filter_map(|(t, km)| Some((t, km?)))
+                .collect(),
         }
     }
 }
@@ -278,43 +276,34 @@ pub fn magnitude_warnings(
     out
 }
 
+/// How many of the finite `values` `are` so, and how many finite ones there
+/// are, when that is more than the share `above` of them.
+fn more_than(values: &[f64], are: impl Fn(f64) -> bool, above: f64) -> Option<(usize, usize)> {
+    let finite = values.iter().filter(|v| v.is_finite());
+    let n = finite.clone().count();
+    let some = finite.filter(|v| are(**v)).count();
+    (some as f64 > above * n as f64).then_some((some, n))
+}
+
 /// Rule 1 for windows `windows_s` and an event of magnitude `m`.
 fn short_window(windows_s: &[f64], m: f64) -> Option<WarningReason> {
-    let windows: Vec<f64> = windows_s
-        .iter()
-        .copied()
-        .filter(|w| w.is_finite())
-        .collect();
-    if windows.is_empty() || !m.is_finite() {
-        return None;
-    }
     let duration_s = source_duration_s(m);
-    let short = windows.iter().filter(|w| **w < duration_s).count();
-    (short as f64 > SHORT_WINDOW_SHARE * windows.len() as f64).then_some(
-        WarningReason::ShortWindow {
-            short,
-            n: windows.len(),
-            duration_s,
-        },
-    )
+    let (short, n) = more_than(windows_s, |w| w < duration_s, SHORT_WINDOW_SHARE)?;
+    Some(WarningReason::ShortWindow {
+        short,
+        n,
+        duration_s,
+    })
 }
 
 /// Rule 3 for epicentral distances `distances_km` and an event of
 /// magnitude `m`.
 fn near_rupture(distances_km: &[f64], m: f64) -> Option<WarningReason> {
-    let d: Vec<f64> = distances_km
-        .iter()
-        .copied()
-        .filter(|d| d.is_finite())
-        .collect();
-    if d.is_empty() {
-        return None;
-    }
     let length_km = rupture_length_km(m);
-    let near = d.iter().filter(|x| **x <= length_km).count();
-    (near as f64 > NEAR_RUPTURE_SHARE * d.len() as f64).then_some(WarningReason::NearRupture {
+    let (near, n) = more_than(distances_km, |d| d <= length_km, NEAR_RUPTURE_SHARE)?;
+    Some(WarningReason::NearRupture {
         near,
-        n: d.len(),
+        n,
         length_km,
         magnitude: m,
     })

@@ -51,8 +51,10 @@ fn models() -> Vec<(&'static str, LayeredModel)> {
         ),
         (
             "swarm_default",
-            LayeredModel::load_swarm(
-                format!("{ASSETS}/generic/swarm_default.txt.gz"),
+            LayeredModel::from_swarm_str(
+                "swarm_default",
+                &qn_velocity::gz::read_to_string(format!("{ASSETS}/generic/swarm_default.txt.gz"))
+                    .unwrap(),
                 SWARM_DEFAULT_VPVS,
             )
             .unwrap(),

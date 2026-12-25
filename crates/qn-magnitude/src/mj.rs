@@ -23,8 +23,10 @@
 //! outside Japan ([`in_mj_region`]) it is outside its calibration region.
 
 use crate::config::MjConfig;
-use crate::input::{ENDS_EARLY, Instrument3C, cut, finite_runs};
-use crate::network::{Combine, combine_values, spread};
+use crate::input::{
+    ENDS_EARLY, Instrument3C, beyond, cut, finite_runs, first_reading, ground_units,
+};
+use crate::network::{Combine, combine_readings, spread};
 use crate::qualifier::{BoundReason, MJ_LOWER_BOUND, MagnitudeQualifier, SourcePlace};
 use qn_core::{Epoch, Hypocenter, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{Seismograph, demean, seismograph, taper_seconds};
@@ -174,17 +176,10 @@ impl MjResult {
 /// The station readings combined: all are used, the event Mj is their
 /// median (`NaN` below `max(min_stations, 1)`), the spread their SD.
 pub fn combine_mj(res: &mut MjResult, min_stations: usize) {
-    let values: Vec<f64> = res.stations.iter().map(|r| r.mj).collect();
-    let (used, mj) = combine_values(&values, Combine::Median);
-    let mut u = Vec::new();
-    for (r, f) in res.stations.iter_mut().zip(&used) {
-        r.used = *f;
-        if *f {
-            u.push(r.mj);
-        }
-    }
-    res.n = u.len();
-    res.sd = spread(&u);
+    let stations = &mut res.stations;
+    let (mj, used) = combine_readings(stations, Combine::Median, |r| r.mj, |r| &mut r.used);
+    res.n = used.len();
+    res.sd = spread(&used);
     res.mj = if res.n >= min_stations.max(1) {
         mj
     } else {
@@ -256,14 +251,7 @@ fn mj_one(site: &MjSite<'_>, instr: &Instrument3C, cfg: &MjConfig) -> Result<MjR
             return Err(other(format!("{segments} segments (gaps)")));
         }
         let fs = seg.rate;
-        let mut x = Vec::with_capacity(seg.len());
-        for &v in &seg.data {
-            let v = f64::from(v);
-            if v.abs() >= cfg.clip_counts {
-                return Err(other("clipped".into()));
-            }
-            x.push(v / resp.sensitivity);
-        }
+        let mut x = ground_units(&seg.data, resp.sensitivity, cfg.clip_counts).map_err(other)?;
         demean(&mut x);
         taper_seconds(&mut x, fs, cfg.taper_s);
         let y = seismograph(&x, fs, motion, &pendulum).map_err(|e| other(e.to_string()))?;
@@ -324,38 +312,25 @@ pub fn measure_mj(sites: &[MjSite<'_>], hypo: &Hypocenter, cfg: &MjConfig) -> Mj
         deep_source,
     };
     for s in sites {
-        if s.delta_km > cfg.max_dist_km {
-            res.skipped
-                .push(format!("{}: beyond {:.0} km", s.station, cfg.max_dist_km));
+        if beyond(&s.station, s.delta_km, cfg.max_dist_km, &mut res.skipped) {
             continue;
         }
-        let mut why: Vec<String> = Vec::new();
-        let mut limited = false;
-        let mut found = None;
-        for inst in s.instruments {
-            match mj_one(s, inst, &cfg) {
-                Ok(r) => {
-                    found = Some(r);
-                    break;
-                }
-                Err(Skip::Other(reason)) => why.push(format!("{}: {reason}", inst.id)),
-                Err(Skip::RecordLimited(reason)) => {
-                    limited = true;
-                    why.push(format!("{}: {reason}", inst.id));
-                }
-            }
+        if s.instruments.is_empty() {
+            res.skipped.push(format!("{}: no instrument", s.station));
         }
-        match found {
+        let mut limited = false;
+        let reading = first_reading(s.instruments, &mut res.skipped, |inst| {
+            mj_one(s, inst, &cfg).map_err(|skip| match skip {
+                Skip::Other(reason) => reason,
+                Skip::RecordLimited(reason) => {
+                    limited = true;
+                    reason
+                }
+            })
+        });
+        match reading {
             Some(r) => res.stations.push(r),
-            None => {
-                if limited {
-                    res.record_limited += 1;
-                }
-                if s.instruments.is_empty() {
-                    why.push(format!("{}: no instrument", s.station));
-                }
-                res.skipped.extend(why);
-            }
+            None => res.record_limited += usize::from(limited),
         }
     }
     combine_mj(&mut res, cfg.min_stations);

@@ -80,7 +80,7 @@ pub use cmt::{
     CmtBand, CmtConfig, CmtFailure, CmtFit, CmtInput, CmtResult, GfStore, HIGHER_BAND,
     MAX_MW_STAR_OFF, MomentTensor, auxiliary_plane, decompose_mt, double_couple,
     invert as invert_cmt, measure_cmt, measure_cmt_diagnosed, mw_star_agrees,
-    standard_band_and_config, standard_vr, synthetic,
+    standard_band_and_config, standard_vr,
 };
 pub use compute::{
     MagnitudeDiagnostic, MagnitudeInput, MagnitudeReport, compute_report, compute_report_with_cmt,
@@ -106,9 +106,9 @@ pub use ml::{
     ML_PRE_P_S, MlResult, MlSite, StationMl, combine_ml, measure_ml, measure_ml_one, rescale,
 };
 pub use mw::{
-    BRUNE_K, DisplacementSpectrum, MwResult, MwSite, MwStation, StationFit,
-    apply_large_event_correction, brune_corner, fit_event, implied_stress_drop,
-    large_event_corrected, measure_mw, spreading, station_spectrum,
+    BRUNE_K, DisplacementSpectrum, MwResult, MwSite, MwStation, apply_large_event_correction,
+    brune_corner, fit_event, implied_stress_drop, large_event_corrected, measure_mw, spreading,
+    station_spectrum,
 };
 pub use mwp::{
     MWP_LOWER_BOUND, distance_correction as mwp_distance_correction, moment_of_mw, moment_of_peak,

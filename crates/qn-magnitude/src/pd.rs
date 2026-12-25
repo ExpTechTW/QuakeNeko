@@ -12,8 +12,10 @@
 //! 0.5 of the median of all.
 
 use crate::config::PdConfig;
-use crate::input::{ENDS_EARLY, Instrument3C, cut, finite_runs, starts_late};
-use crate::network::{Combine, combine_values, median};
+use crate::input::{
+    ENDS_EARLY, Instrument3C, beyond, cut, finite_runs, first_reading, ground_units, starts_late,
+};
+use crate::network::{Combine, combine_readings};
 use crate::qualifier::{BoundReason, MPD_LOWER_BOUND};
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
 use qn_dsp::{Band, GroundMotion, butter, sosfilt};
@@ -145,21 +147,11 @@ impl PdResult {
 pub fn combine_pd(res: &mut PdResult, min_stations: usize, tolerance: f64) {
     res.m = f64::NAN;
     res.n = 0;
-    if res.stations.is_empty() {
-        return;
-    }
-    let values: Vec<f64> = res.stations.iter().map(|r| r.m).collect();
-    let (used, _) = combine_values(&values, Combine::MedianWithinMedian { tolerance });
-    let mut u = Vec::new();
-    for (r, f) in res.stations.iter_mut().zip(&used) {
-        r.used = *f;
-        if *f {
-            u.push(r.m);
-        }
-    }
-    res.n = u.len();
+    let rule = Combine::MedianWithinMedian { tolerance };
+    let (m, used) = combine_readings(&mut res.stations, rule, |r| r.m, |r| &mut r.used);
+    res.n = used.len();
     if res.n >= min_stations.max(1) {
-        res.m = median(&u);
+        res.m = m;
     }
 }
 
@@ -233,14 +225,7 @@ pub fn pd_one(
     let i0 = i0 as usize;
     let resp = z.response.as_ref().ok_or("no RESP epoch")?;
     let motion = resp.motion()?;
-    let mut x = Vec::with_capacity(seg.len());
-    for &v in &seg.data {
-        let v = v as f64;
-        if v.abs() >= cfg.clip_counts {
-            return Err("clipped".into());
-        }
-        x.push(v / resp.sensitivity);
-    }
+    let mut x = ground_units(&seg.data, resp.sensitivity, cfg.clip_counts)?;
     if i0 > x.len() {
         return Err(ENDS_EARLY.into());
     }
@@ -296,34 +281,21 @@ pub fn measure_pd(sites: &[PdSite<'_>], cfg: &PdConfig) -> PdResult {
         skipped: vec![],
     };
     for s in sites {
-        if s.r_km > cfg.max_r {
-            res.skipped
-                .push(format!("{}: beyond {:.0} km", s.station, cfg.max_r));
+        if beyond(&s.station, s.r_km, cfg.max_r, &mut res.skipped) {
             continue;
         }
-        let mut why = Vec::new();
-        for inst in s.instruments {
-            let reading = pd_one(s, inst, &cfg).and_then(|r| {
-                if r.snr < cfg.min_snr {
-                    Err(format!("P SNR {:.1}", r.snr))
-                } else {
-                    Ok(r)
-                }
-            });
-            match reading {
-                Err(reason) => why.push(format!("{}: {reason}", inst.id)),
-                Ok(mut r) => {
-                    r.m = mpd_of(r.pd_cm, r.r_km);
-                    if r.borehole {
-                        r.m += cfg.borehole_corr;
-                    }
-                    res.stations.push(r);
-                    why.clear();
-                    break;
-                }
+        let reading = first_reading(s.instruments, &mut res.skipped, |inst| {
+            let mut r = pd_one(s, inst, &cfg)?;
+            if r.snr < cfg.min_snr {
+                return Err(format!("P SNR {:.1}", r.snr));
             }
-        }
-        res.skipped.extend(why);
+            r.m = mpd_of(r.pd_cm, r.r_km);
+            if r.borehole {
+                r.m += cfg.borehole_corr;
+            }
+            Ok(r)
+        });
+        res.stations.extend(reading);
     }
     combine_pd(&mut res, cfg.min_stations, cfg.outlier_tolerance);
     res

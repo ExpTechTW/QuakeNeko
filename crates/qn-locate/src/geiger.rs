@@ -13,7 +13,6 @@ use crate::{LocateError, METHOD};
 use qn_core::geo;
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{Arrival, DepthSource, Hypocenter, Origin, Phase};
-use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// A 4-vector in (east km, north km, depth km, origin time s) order.
@@ -89,13 +88,8 @@ pub fn locate_detailed(
         return Err(LocateError::InsufficientData { usable, needed: 4 });
     }
     let starts = starts(&p, &cfg, start);
-    let results: Vec<Option<Trial>> = if cfg.parallel {
-        starts.par_iter().map(|s| solve(&p, &cfg, *s)).collect()
-    } else {
-        starts.iter().map(|s| solve(&p, &cfg, *s)).collect()
-    };
     let mut best: Option<Trial> = None;
-    for t in results.into_iter().flatten() {
+    for t in starts.iter().filter_map(|s| solve(&p, &cfg, *s)) {
         if t.ok && best.as_ref().is_none_or(|b| t.misfit < b.misfit) {
             best = Some(t);
         }
@@ -295,19 +289,19 @@ impl Evaluator {
         }
     }
 
-    /// Evaluates the observations with `want[i]` (all when `None`) at the
-    /// source. With `partials`, also the station distances and azimuths and
-    /// the travel-time derivatives (HypoGo `Evaluator.At`); without, only
-    /// `ok` and `tt` (`Evaluator.TimesAt`). A travel time that is not finite,
-    /// or (with partials) has non-finite derivatives, counts as missing.
-    /// `tt`, `gx`, `gy`, `gz` and `takeoff` are meaningful where `ok`.
+    /// Evaluates the observations `want` picks at the source. With
+    /// `partials`, also the station distances and azimuths and the
+    /// travel-time derivatives (HypoGo `Evaluator.At`); without, only `ok`
+    /// and `tt` (`Evaluator.TimesAt`). A travel time that is not finite, or
+    /// (with partials) has non-finite derivatives, counts as missing. `tt`,
+    /// `gx`, `gy`, `gz` and `takeoff` are meaningful where `ok`.
     fn at(
         &mut self,
         p: &Problem,
         lat: f64,
         lon: f64,
         depth: f64,
-        want: Option<&[bool]>,
+        want: impl Fn(usize) -> bool,
         partials: bool,
     ) {
         let key = [lat.to_bits(), lon.to_bits(), depth.to_bits()];
@@ -331,7 +325,7 @@ impl Evaluator {
         };
         for i in 0..p.n() {
             self.ok[i] = false;
-            if want.is_some_and(|w| !w[i]) {
+            if !want(i) {
                 continue;
             }
             if !self.have[i] {
@@ -365,6 +359,10 @@ impl Evaluator {
 // ---------------------------------------------------------------------------
 // Trial starts.
 
+/// The second epicentre lies this many degrees north and east of the
+/// earliest P's station.
+const START_OFFSET_DEG: f64 = 0.02;
+
 /// The trial hypocentres: the caller's start (or the station centroid) and a
 /// point beside the earliest usable P's station, each at the start depth and
 /// at every trial depth more than 2 km from it (only the start depth when the
@@ -389,14 +387,7 @@ fn starts(p: &Problem, cfg: &LocateConfig, start: Option<Hypocenter>) -> Vec<[f6
     }
     if let Some(f) = first {
         let site = p.stations[p.sta[f]];
-        epis.push(if cfg.start_offset_deg > 0.0 {
-            (
-                site.lat + cfg.start_offset_deg,
-                site.lon + cfg.start_offset_deg,
-            )
-        } else {
-            offset(site.lat, site.lon, cfg.start_offset_km, cfg.start_offset_km)
-        });
+        epis.push((site.lat + START_OFFSET_DEG, site.lon + START_OFFSET_DEG));
     }
     let mut out = Vec::new();
     for (la, lo) in epis {
@@ -443,18 +434,12 @@ struct State<'p, 'a> {
     keep: Vec<bool>,
     /// Pick weight × `s_weight` for S.
     apriori: Vec<f64>,
-    /// Usable distance, km.
-    maxd: Vec<f64>,
-    /// Gate floor, s.
-    gmin: Vec<f64>,
 
-    dist: Vec<f64>,
-    tt: Vec<f64>,
     resid: Vec<f64>,
+    /// 0 for an arrival that is not kept.
     w: Vec<f64>,
     g: Vec<Vec4>,
-    sort_buf: Vec<f64>,
-    live: Vec<bool>,
+    kept_dist: Vec<f64>,
 
     lat: f64,
     lon: f64,
@@ -489,15 +474,10 @@ impl<'p, 'a> State<'p, 'a> {
             fixed: p.fixed.is_some(),
             keep: p.used.clone(),
             apriori: p.weight.clone(),
-            maxd: vec![0.0; n],
-            gmin: vec![0.0; n],
-            dist: vec![0.0; n],
-            tt: vec![0.0; n],
             resid: vec![0.0; n],
             w: vec![0.0; n],
             g: vec![[0.0; 4]; n],
-            sort_buf: Vec::with_capacity(n),
-            live: vec![false; n],
+            kept_dist: Vec::with_capacity(n),
             lat: 0.0,
             lon: 0.0,
             z: 0.0,
@@ -506,17 +486,9 @@ impl<'p, 'a> State<'p, 'a> {
             converged: false,
         };
         for i in 0..n {
-            let (mut maxd, gmin) = if p.is_s(i) {
+            if p.is_s(i) {
                 s.apriori[i] *= cfg.s_weight;
-                (cfg.max_dist_s, cfg.gate_min_s)
-            } else {
-                (cfg.max_dist_p, cfg.gate_min_p)
-            };
-            if maxd <= 0.0 {
-                maxd = f64::INFINITY;
             }
-            s.maxd[i] = maxd;
-            s.gmin[i] = gmin;
         }
         s
     }
@@ -591,37 +563,31 @@ impl<'p, 'a> State<'p, 'a> {
         it: usize,
     ) -> Option<f64> {
         let (cfg, p) = (self.cfg, self.p);
-        self.e.at(p, lat, lon, z, None, true);
+        // The arrivals not kept matter only to the misfit of the final point.
+        let last = it == cfg.max_iter;
+        let want = |i: usize| self.keep[i] || last && p.used[i];
+        self.e.at(p, lat, lon, z, want, true);
         let e = &self.e;
         // Distances first: the distance weighting depends on the ranking.
-        self.sort_buf.clear();
-        for i in 0..p.n() {
-            self.dist[i] = e.dist[p.sta[i]];
-            if self.keep[i] {
-                self.sort_buf.push(self.dist[i]);
-            }
-        }
-        let (xnear, xfar) = window(cfg, &mut self.sort_buf);
+        self.kept_dist.clear();
+        let kept = (0..p.n()).filter(|&i| self.keep[i]);
+        self.kept_dist.extend(kept.map(|i| e.dist[p.sta[i]]));
+        let (xnear, xfar) = window(cfg, &mut self.kept_dist);
         let (mut sw, mut swr) = (0.0, 0.0);
         for i in 0..p.n() {
-            self.tt[i] = f64::NAN;
-            self.g[i] = [0.0; 4];
             self.w[i] = 0.0;
-            if !e.ok[i] {
+            if !(self.keep[i] && e.ok[i]) {
                 continue;
             }
-            self.tt[i] = e.tt[i];
             self.g[i] = [e.gx[i], e.gy[i], e.gz[i], 1.0];
             if self.fixed {
                 self.g[i][2] = 0.0;
             }
-            if self.keep[i] && self.dist[i] <= self.maxd[i] {
-                let w = self.apriori[i] * distance_weight(self.dist[i], xnear, xfar);
-                self.w[i] = w;
-                if w > 0.0 {
-                    sw += w;
-                    swr += w * (p.time[i] - self.tt[i]);
-                }
+            let w = self.apriori[i] * distance_weight(e.dist[p.sta[i]], xnear, xfar);
+            self.w[i] = w;
+            if w > 0.0 {
+                sw += w;
+                swr += w * (p.time[i] - e.tt[i]);
             }
         }
         if sw <= 0.0 {
@@ -632,7 +598,11 @@ impl<'p, 'a> State<'p, 'a> {
         }
         let mut mis = 0.0;
         for i in 0..p.n() {
-            self.resid[i] = p.time[i] - *t0 - self.tt[i];
+            self.resid[i] = if e.ok[i] {
+                p.time[i] - *t0 - e.tt[i]
+            } else {
+                f64::NAN
+            };
             if self.w[i] > 0.0 {
                 mis += self.w[i] * self.resid[i] * self.resid[i];
             }
@@ -663,14 +633,11 @@ impl<'p, 'a> State<'p, 'a> {
     /// The weighted misfit at a trial point, weights held fixed; infinite
     /// when a weighted arrival has no travel time there.
     fn eval_misfit(&mut self, lat: f64, lon: f64, z: f64, t0: f64) -> f64 {
-        let p = self.p;
-        for i in 0..p.n() {
-            self.live[i] = self.keep[i] && self.w[i] > 0.0;
-        }
-        self.e.at(p, lat, lon, z, Some(&self.live), false);
+        let (p, w) = (self.p, &self.w);
+        self.e.at(p, lat, lon, z, |i| w[i] > 0.0, false);
         let (mut sw, mut sum) = (0.0, 0.0);
         for i in 0..p.n() {
-            if !self.keep[i] || self.w[i] <= 0.0 {
+            if self.w[i] <= 0.0 {
                 continue;
             }
             if !self.e.ok[i] {
@@ -694,7 +661,7 @@ impl<'p, 'a> State<'p, 'a> {
         let mut b: Vec4 = [0.0; 4];
         for i in 0..self.p.n() {
             let w = self.w[i];
-            if !self.keep[i] || w <= 0.0 {
+            if w <= 0.0 {
                 continue;
             }
             let g = &self.g[i];
@@ -732,9 +699,8 @@ impl<'p, 'a> State<'p, 'a> {
         Some(x)
     }
 
-    /// Drops arrivals far from the median residual, and those the current
-    /// location puts beyond their phase's reach. Returns whether the kept set
-    /// changed; never drops below four arrivals.
+    /// Drops arrivals far from the median residual. Returns whether the kept
+    /// set changed; never drops below four arrivals.
     fn gate(&mut self) -> bool {
         let mut rs = Vec::new();
         let mut nk = 0;
@@ -758,12 +724,17 @@ impl<'p, 'a> State<'p, 'a> {
             if !self.keep[i] {
                 continue;
             }
-            let lim = self.gmin[i].max(self.cfg.gate_k * sig);
+            let floor = if self.p.is_s(i) {
+                self.cfg.gate_min_s
+            } else {
+                self.cfg.gate_min_p
+            };
+            let lim = floor.max(self.cfg.gate_k * sig);
             let mut d = (self.resid[i] - med).abs();
             if d.is_nan() {
                 d = f64::INFINITY;
             }
-            if d > lim || self.dist[i] > self.maxd[i] {
+            if d > lim {
                 cs.push((i, d));
             }
         }
@@ -863,7 +834,7 @@ impl<'p, 'a> State<'p, 'a> {
                 continue;
             }
             let mut v = self.resid[i] * self.resid[i];
-            if v.is_nan() || v > cap2 || self.dist[i] > self.maxd[i] {
+            if v.is_nan() || v > cap2 {
                 v = cap2;
             }
             t.misfit += self.apriori[i] * v;
@@ -875,7 +846,7 @@ impl<'p, 'a> State<'p, 'a> {
 }
 
 /// Widens XNEAR so the nearest `near_stations` arrivals keep full weight,
-/// and XFAR with it. Sorts `d`.
+/// and XFAR with it. Reorders `d`, the kept arrivals' distances.
 ///
 /// With [`LocateConfig::regional_window`], regional geometry — even the
 /// nearest arrival lies beyond the configured XFAR, so no station is near
@@ -889,21 +860,18 @@ impl<'p, 'a> State<'p, 'a> {
 /// Without [`LocateConfig::distance_taper`] both are infinite: every
 /// arrival keeps full distance weight.
 fn window(cfg: &LocateConfig, d: &mut [f64]) -> (f64, f64) {
+    if !cfg.distance_taper {
+        return (f64::INFINITY, f64::INFINITY);
+    }
     let mut xnear = cfg.x_near;
     let mut regional = false;
     if !d.is_empty() {
-        d.sort_by(f64::total_cmp);
-        if !cfg.distance_taper {
-            return (f64::INFINITY, f64::INFINITY);
-        }
         let k = cfg.near_stations.min(d.len()).max(1) - 1;
-        xnear = xnear.max(d[k]);
-        regional = cfg.regional_window && d[0] > cfg.x_far;
+        let (nearer, kth, _) = d.select_nth_unstable_by(k, f64::total_cmp);
+        xnear = xnear.max(*kth);
+        regional = cfg.regional_window && *kth > cfg.x_far && nearer.iter().all(|&d| d > cfg.x_far);
     }
     let mut xfar = cfg.x_far.max(xnear + 50.0);
-    if cfg.far_factor > 0.0 {
-        xfar = xfar.max(cfg.far_factor * xnear);
-    }
     if regional {
         xfar = xfar.max(xnear * cfg.x_far / cfg.x_near);
     }
@@ -921,10 +889,10 @@ pub fn distance_weight(d: f64, xnear: f64, xfar: f64) -> f64 {
     }
 }
 
-/// Gaussian elimination with partial pivoting (HypoGo `solve4`); `None` when
-/// a pivot is below 1e-14 in magnitude (or not a number).
-fn solve4(mut a: Mat4, mut b: Vec4) -> Option<Vec4> {
-    let mut x = [0.0; 4];
+/// Gaussian elimination with partial pivoting (HypoGo `solve4`) for `M`
+/// right-hand sides at once, the columns of `b`; `None` when a pivot is below
+/// 1e-14 in magnitude (or not a number).
+fn eliminate<const M: usize>(mut a: Mat4, mut b: [[f64; M]; 4]) -> Option<[[f64; M]; 4]> {
     for c in 0..4 {
         let mut p = c;
         for r in c + 1..4 {
@@ -942,62 +910,36 @@ fn solve4(mut a: Mat4, mut b: Vec4) -> Option<Vec4> {
             for k in c..4 {
                 a[r][k] -= f * a[c][k];
             }
-            b[r] -= f * b[c];
-        }
-    }
-    for c in (0..4).rev() {
-        let mut v = b[c];
-        for k in c + 1..4 {
-            v -= a[c][k] * x[k];
-        }
-        x[c] = v / a[c][c];
-    }
-    Some(x)
-}
-
-/// The inverse (HypoGo `invert4`, four `solve4` calls on the unit vectors):
-/// one elimination carrying the four right-hand sides, then four back
-/// substitutions, each the very arithmetic `solve4` does for its column.
-fn invert4(mut a: Mat4) -> Option<Mat4> {
-    let mut b: Mat4 = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    for c in 0..4 {
-        let mut p = c;
-        for r in c + 1..4 {
-            if a[r][c].abs() > a[p][c].abs() {
-                p = r;
-            }
-        }
-        if a[p][c].is_nan() || a[p][c].abs() < 1e-14 {
-            return None;
-        }
-        a.swap(c, p);
-        b.swap(c, p);
-        for r in c + 1..4 {
-            let f = a[r][c] / a[c][c];
-            for k in c..4 {
-                a[r][k] -= f * a[c][k];
-            }
-            for j in 0..4 {
+            for j in 0..M {
                 b[r][j] -= f * b[c][j];
             }
         }
     }
-    let mut inv = [[0.0; 4]; 4];
-    for j in 0..4 {
+    let mut x = [[0.0; M]; 4];
+    for j in 0..M {
         for c in (0..4).rev() {
             let mut v = b[c][j];
             for k in c + 1..4 {
-                v -= a[c][k] * inv[k][j];
+                v -= a[c][k] * x[k][j];
             }
-            inv[c][j] = v / a[c][c];
+            x[c][j] = v / a[c][c];
         }
     }
-    Some(inv)
+    Some(x)
+}
+
+/// The solution of `a·x = b`.
+fn solve4(a: Mat4, b: Vec4) -> Option<Vec4> {
+    eliminate(a, b.map(|v| [v])).map(|x| x.map(|[v]| v))
+}
+
+/// The inverse (HypoGo `invert4`, four `solve4` calls on the unit vectors).
+fn invert4(a: Mat4) -> Option<Mat4> {
+    let mut unit: Mat4 = [[0.0; 4]; 4];
+    for k in 0..4 {
+        unit[k][k] = 1.0;
+    }
+    eliminate(a, unit)
 }
 
 /// The median (mean of the middle two for an even count); NaN when empty.
@@ -1021,7 +963,7 @@ fn median(x: &[f64]) -> f64 {
 fn finalize(p: &Problem, s: Trial, starts: usize) -> Location {
     // The winner's evaluator: its last evaluation was at this point.
     let mut e = s.e;
-    e.at(p, s.lat, s.lon, s.depth, None, true);
+    e.at(p, s.lat, s.lon, s.depth, |_| true, true);
     let mut arrivals = Vec::with_capacity(p.n());
     let (mut n_used, mut n_p, mut n_s, mut n_sta) = (0usize, 0usize, 0usize, 0usize);
     let (mut sum_r2, mut sum_wr2, mut sum_w) = (0.0, 0.0, 0.0);
@@ -1154,21 +1096,14 @@ mod tests {
     fn window_widens_to_near_arrivals() {
         let cfg = LocateConfig::default();
         // Fewer than near_stations arrivals: the farthest one sets XNEAR.
-        let mut d = vec![120.0, 30.0, 80.0];
-        assert_eq!(window(&cfg, &mut d), (120.0, 170.0));
-        assert_eq!(d, vec![30.0, 80.0, 120.0]);
+        assert_eq!(window(&cfg, &mut [120.0, 30.0, 80.0]), (120.0, 170.0));
         // The sixth nearest arrival sets XNEAR when beyond 50 km.
-        let mut d = vec![10.0, 20.0, 30.0, 40.0, 45.0, 70.0, 75.0, 300.0];
+        let mut d = vec![300.0, 20.0, 70.0, 30.0, 75.0, 40.0, 45.0, 10.0];
         assert_eq!(window(&cfg, &mut d), (70.0, 150.0));
         // Close network: the configured window stands.
         let mut d = vec![1.0; 10];
         assert_eq!(window(&cfg, &mut d), (50.0, 150.0));
         assert_eq!(window(&cfg, &mut []), (50.0, 150.0));
-        let far = LocateConfig {
-            far_factor: 4.0,
-            ..LocateConfig::default()
-        };
-        assert_eq!(window(&far, &mut []), (50.0, 200.0));
     }
 
     #[test]
@@ -1180,31 +1115,57 @@ mod tests {
         // Every arrival beyond XFAR (150 km): XNEAR is the sixth nearest,
         // XFAR three times that (x_far / x_near) …
         let mut d = vec![
-            167.0, 180.0, 210.0, 212.0, 223.0, 235.0, 300.0, 450.0, 600.0, 800.0,
+            300.0, 180.0, 210.0, 235.0, 800.0, 167.0, 212.0, 450.0, 600.0, 223.0,
         ];
         assert_eq!(window(&cfg, &mut d), (235.0, 705.0));
         // … where HypoGo's window (the default) ends 50 km past XNEAR.
         assert_eq!(window(&LocateConfig::default(), &mut d), (235.0, 285.0));
         // One arrival within XFAR is a local network: the 50 km taper stays.
         let mut d = vec![
-            150.0, 180.0, 210.0, 212.0, 223.0, 235.0, 300.0, 450.0, 600.0, 800.0,
+            300.0, 180.0, 210.0, 235.0, 800.0, 150.0, 212.0, 450.0, 600.0, 223.0,
         ];
         assert_eq!(window(&cfg, &mut d), (235.0, 285.0));
-        // The ratio follows the configured window, and far_factor still
-        // pushes beyond it.
+        // The ratio follows the configured window.
         let wide = LocateConfig {
             x_near: 100.0,
             x_far: 150.0,
-            ..cfg.clone()
-        };
-        let mut d = vec![200.0; 8];
-        assert_eq!(window(&wide, &mut d), (200.0, 300.0));
-        let far = LocateConfig {
-            far_factor: 4.0,
             ..cfg
         };
-        let mut d = vec![200.0; 8];
-        assert_eq!(window(&far, &mut d), (200.0, 800.0));
+        assert_eq!(window(&wide, &mut [200.0; 8]), (200.0, 300.0));
+    }
+
+    /// The window read off the distances sorted, whatever their order.
+    #[test]
+    fn window_is_that_of_the_sorted_distances() {
+        let mut x = 1u64;
+        let mut random = || {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut regional, mut local) = (0, 0);
+        for n in (1..=40).cycle().take(4000) {
+            let cfg = LocateConfig {
+                regional_window: random() < 0.5,
+                near_stations: (random() * 10.0) as usize,
+                ..LocateConfig::default()
+            };
+            // Whole kilometres, so that some are equal.
+            let near = if random() < 0.5 { 151.0 } else { 0.0 };
+            let mut d: Vec<f64> = (0..n).map(|_| near + (random() * 300.0).floor()).collect();
+            let mut sorted = d.clone();
+            sorted.sort_by(f64::total_cmp);
+            let kth = sorted[cfg.near_stations.min(n).max(1) - 1];
+            let xnear = cfg.x_near.max(kth);
+            let mut xfar = cfg.x_far.max(xnear + 50.0);
+            if cfg.regional_window && sorted[0] > cfg.x_far {
+                xfar = xfar.max(xnear * cfg.x_far / cfg.x_near);
+                regional += 1;
+            } else {
+                local += 1;
+            }
+            assert_eq!(window(&cfg, &mut d), (xnear, xfar), "{sorted:?}");
+        }
+        assert!(regional > 500 && local > 500, "{regional} {local}");
     }
 
     #[test]
@@ -1217,7 +1178,6 @@ mod tests {
         let mut d = vec![9000.0, 170.0, 3000.0, 250.0];
         let (xnear, xfar) = window(&cfg, &mut d);
         assert_eq!((xnear, xfar), (f64::INFINITY, f64::INFINITY));
-        assert_eq!(d, [170.0, 250.0, 3000.0, 9000.0], "still sorted");
         assert!(d.iter().all(|&km| distance_weight(km, xnear, xfar) == 1.0));
     }
 
@@ -1289,8 +1249,7 @@ mod tests {
         }
     }
 
-    /// The inverse by four full solves: `invert4` as HypoGo writes it, kept
-    /// as the reference for the single-elimination version.
+    /// The inverse by four full solves, as HypoGo writes it.
     fn invert4_reference(a: Mat4) -> Option<Mat4> {
         let mut inv = [[0.0; 4]; 4];
         for c in 0..4 {

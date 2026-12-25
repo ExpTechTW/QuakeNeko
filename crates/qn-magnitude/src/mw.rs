@@ -12,7 +12,7 @@
 //! by 0.278 per unit above 4.9 (gdms-eq's large-event correction).
 
 use crate::config::MwConfig;
-use crate::input::{Instrument3C, cut, finite_runs, index_of};
+use crate::input::{Instrument3C, beyond, cut, finite_runs, first_reading, ground_units, index_of};
 use crate::mwp::moment_of_mw;
 use crate::network::median;
 use crate::qualifier::{
@@ -266,17 +266,6 @@ pub fn spreading(r_km: f64) -> f64 {
     }
 }
 
-/// A station's fit at one corner frequency.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StationFit {
-    /// Plateau, m·s.
-    pub omega0: f64,
-    /// t*, s (clamped to `[0, 0.2]`).
-    pub t_star: f64,
-    /// Sum of squared log10 residuals.
-    pub cost: f64,
-}
-
 /// The tail of gdms-eq `measure`: a shared corner on the grid
 /// `log10 fc = log10 0.05, +0.02, … ≤ log10 30`, minimising the sum of each
 /// station's cost per frequency; each station's Mw from its Ω₀; the median.
@@ -323,8 +312,10 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
     let max_n = preps.iter().map(|p| p.f.len()).max().unwrap_or(0);
     let mut ys = Vec::with_capacity(max_n);
     let (mut best_fc, mut best_cost) = (f64::NAN, f64::INFINITY);
-    let mut best: Vec<StationFit> = Vec::new();
-    let mut fits: Vec<StationFit> = Vec::with_capacity(preps.len());
+    // Each station's log10 of the plateau (m·s) and t* (s, 0 to 0.2) at the
+    // best corner so far and at this one.
+    let mut best: Vec<(f64, f64)> = Vec::new();
+    let mut fits: Vec<(f64, f64)> = Vec::with_capacity(preps.len());
     let end = 30f64.log10() + 1e-9;
     let mut lf = 0.05f64.log10();
     while lf <= end {
@@ -357,17 +348,12 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
                 .map(|(x, y)| (y - a0 - b * x).powi(2))
                 .sum();
             cost += st_cost / nf;
-            fits.push(StationFit {
-                omega0: 10f64.powf(a0),
-                t_star: b,
-                cost: st_cost,
-            });
+            fits.push((a0, b));
         }
         if cost < best_cost {
             best_cost = cost;
             best_fc = fc;
-            best.clear();
-            best.extend_from_slice(&fits);
+            std::mem::swap(&mut best, &mut fits);
         }
         lf += 0.02;
     }
@@ -378,17 +364,18 @@ pub fn fit_event(specs: &[DisplacementSpectrum], cfg: &MwConfig, beta_km_s: f64)
     res.beta_km_s = beta_km_s;
     res.f_min = cfg.with_defaults().f_min;
     let beta_m = beta_km_s * 1000.0;
-    for (sp, ft) in specs.iter().zip(&best) {
+    for (sp, &(log_omega0, t_star)) in specs.iter().zip(&best) {
+        let omega0 = 10f64.powf(log_omega0);
         let g = spreading(sp.r_km);
-        let m0 = 4.0 * PI * cfg.rho * beta_m.powi(3) * ft.omega0
-            / (g * cfg.radiation * cfg.free_surface);
+        let m0 =
+            4.0 * PI * cfg.rho * beta_m.powi(3) * omega0 / (g * cfg.radiation * cfg.free_surface);
         let mw = 2.0 / 3.0 * (m0.log10() - 9.1);
         res.stations.push(MwStation {
             station: sp.station.clone(),
             instrument: sp.instrument.clone(),
             r_km: sp.r_km,
-            omega0: ft.omega0,
-            t_star: ft.t_star,
+            omega0,
+            t_star,
             mw,
             f_lo: sp.f[0],
             f_hi: sp.f[sp.f.len() - 1],
@@ -426,11 +413,17 @@ pub fn apply_large_event_correction(res: &mut MwResult, cfg: &MwConfig) {
     }
 }
 
+/// N and E spectra are combined bin by bin, so their sampling rates must
+/// agree this closely (relative): within it no bin of a 20 s window at
+/// 100 Hz is off by more than a tenth of a bin.
+const RATE_TOLERANCE: f64 = 1e-4;
+
 /// gdms-eq `station`: one instrument's horizontal S displacement spectrum,
 /// trimmed to the band above noise. The S window starts 1 s before S and
 /// lasts `min(max(5, 1.5·(S−P)), 20)` s (or to the next event's arrival);
 /// the noise window, as long, ends 0.5 s before P. `Err` carries gdms-eq's
-/// reason string.
+/// reason string, or that the N and E sampling rates differ (gdms-eq reads
+/// the components on one grid).
 pub fn station_spectrum(
     site: &MwSite<'_>,
     instr: &Instrument3C,
@@ -465,6 +458,10 @@ pub fn station_spectrum(
     {
         return Err("gaps or short record".into());
     }
+    let [rate_n, fs] = [0, 1].map(|c| cuts[c].0.rate);
+    if (rate_n - fs).abs() > RATE_TOLERANCE * fs {
+        return Err("N and E sampling rates differ".into());
+    }
     let seg_start = cuts
         .iter()
         .map(|(t, _)| t.start)
@@ -475,47 +472,28 @@ pub fn station_spectrum(
     if noise_to - noise_from < 2.0 {
         return Err("no noise window before P".into());
     }
-    // Each component in ground units, and its signal and noise windows.
-    let mut xs: Vec<Vec<f64>> = Vec::with_capacity(2);
-    let mut spans = Vec::with_capacity(2);
+    // Each component's spectra of the signal and noise windows, their
+    // frequency steps and the windows' lengths.
+    let (mut sig, mut noi) = (Vec::with_capacity(2), Vec::with_capacity(2));
     let mut vel = false;
-    let mut fs = 0.0;
     for (tr, resp) in &cuts {
         let resp = resp.as_ref().ok_or("no RESP epoch")?;
         vel = resp.motion()? == GroundMotion::Velocity;
-        fs = tr.rate;
-        let mut x = Vec::with_capacity(tr.len());
-        for &v in &tr.data {
-            let v = v as f64;
-            if v.abs() >= cfg.clip_counts {
-                return Err("clipped".into());
-            }
-            x.push(v / resp.sensitivity);
-        }
-        let window = |t0: Epoch, t1: Epoch| -> std::ops::Range<usize> {
+        let x = ground_units(&tr.data, resp.sensitivity, cfg.clip_counts)?;
+        let spectrum = |t0: Epoch, t1: Epoch| {
             let i0 = index_of(t0, tr.start, fs).max(0) as usize;
             let i1 = (index_of(t1, tr.start, fs).max(0) as usize).min(x.len());
-            if i0 < i1 { i0..i1 } else { 0..0 }
+            let window = x.get(i0..i1).unwrap_or_default();
+            let (amplitudes, df) = amplitude_spectrum(window, fs);
+            (amplitudes, df, window.len())
         };
-        spans.push((window(sig_from, sig_to), window(noise_from, noise_to)));
-        xs.push(x);
+        sig.push(spectrum(sig_from, sig_to));
+        noi.push(spectrum(noise_from, noise_to));
     }
-    let sig: Vec<&[f64]> = xs
-        .iter()
-        .zip(&spans)
-        .map(|(x, s)| &x[s.0.clone()])
-        .collect();
-    let noi: Vec<&[f64]> = xs
-        .iter()
-        .zip(&spans)
-        .map(|(x, s)| &x[s.1.clone()])
-        .collect();
-    let (s_n, df) = amplitude_spectrum(sig[0], fs);
-    let (s_e, _) = amplitude_spectrum(sig[1], fs);
-    let (n_n, dfn) = amplitude_spectrum(noi[0], fs);
-    let (n_e, _) = amplitude_spectrum(noi[1], fs);
+    let ((s_n, df, sig_len), (s_e, ..)) = (&sig[0], &sig[1]);
+    let ((n_n, dfn, noise_len), (n_e, ..)) = (&noi[0], &noi[1]);
     // Stationary noise's amplitude spectrum grows as √T.
-    let n_scale = (sig[0].len() as f64 / noi[0].len().max(1) as f64).sqrt();
+    let n_scale = (*sig_len as f64 / (*noise_len).max(1) as f64).sqrt();
     let n_len = n_n.len().min(n_e.len());
     let noise_at = |f: f64| -> f64 {
         let k = ((f / dfn).round() as usize).min(n_len - 1);
@@ -581,22 +559,12 @@ pub fn measure_mw(sites: &[MwSite<'_>], cfg: &MwConfig) -> MwResult {
     let mut specs = Vec::new();
     let mut skipped = Vec::new();
     for s in sites {
-        if s.r_km > cfg.max_r {
-            skipped.push(format!("{}: beyond {:.0} km", s.station, cfg.max_r));
+        if beyond(&s.station, s.r_km, cfg.max_r, &mut skipped) {
             continue;
         }
-        let mut why = Vec::new();
-        for inst in s.instruments {
-            match station_spectrum(s, inst, &cfg) {
-                Err(reason) => why.push(format!("{}: {reason}", inst.id)),
-                Ok(sp) => {
-                    specs.push(sp);
-                    why.clear();
-                    break;
-                }
-            }
-        }
-        skipped.extend(why);
+        specs.extend(first_reading(s.instruments, &mut skipped, |inst| {
+            station_spectrum(s, inst, &cfg)
+        }));
     }
     let mut res = if specs.len() < cfg.min_stations {
         MwResult::empty()
@@ -611,6 +579,8 @@ pub fn measure_mw(sites: &[MwSite<'_>], cfg: &MwConfig) -> MwResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{ChannelResponse, Component};
+    use qn_core::{Nslc, ResponseUnits, Trace};
 
     fn brune(om: f64, fc: f64, ts: f64) -> (Vec<f64>, Vec<f64>) {
         let mut f = vec![];
@@ -770,6 +740,66 @@ mod tests {
         let r = measure_mw(&[site], &MwConfig::default());
         assert!(r.mw.is_nan());
         assert_eq!(r.skipped, ["TW.FAR: beyond 150 km"]);
+    }
+
+    /// An `HH` instrument, N and E at the given sampling rates: weak noise,
+    /// and from S (30 s in) a burst of 0.3 to 8 Hz.
+    fn horizontals(rates: [f64; 2]) -> Instrument3C {
+        let [n, e] = [("HHN", rates[0]), ("HHE", rates[1])].map(|(cha, rate)| {
+            let data = (0..(60.0 * rate) as usize).map(|i| {
+                let t = i as f64 / rate;
+                let mut v = (i * 7919 % 101) as f64 - 50.0;
+                if t > 30.0 {
+                    let burst = |f: f64| (2.0 * PI * f * t).sin();
+                    v += 1e5
+                        * [0.3, 0.6, 1.1, 2.0, 4.0, 8.0]
+                            .map(burst)
+                            .iter()
+                            .sum::<f64>();
+                }
+                v as f32
+            });
+            Some(Component {
+                trace: Trace::new(Nslc::new("TW", "A", "", cha), 0.0, rate, data.collect()),
+                response: Some(ChannelResponse {
+                    sensitivity: 1e9,
+                    units: ResponseUnits::Velocity,
+                    paz: None,
+                }),
+            })
+        });
+        Instrument3C {
+            id: "A..HH".into(),
+            z: None,
+            n,
+            e,
+            borehole: false,
+        }
+    }
+
+    /// Bins of different width cannot be combined: such a station gives no
+    /// spectrum. Rates that differ in a header's last digits are the same.
+    #[test]
+    fn differing_horizontal_rates_give_no_spectrum() {
+        let cfg = MwConfig::default();
+        let instruments = |rates| [horizontals(rates)];
+        let measure = |rates| {
+            let site = MwSite {
+                station: StationId::new("TW", "A"),
+                instruments: &instruments(rates),
+                r_km: 100.0,
+                tp: 18.0,
+                ts: 30.0,
+                until: None,
+            };
+            measure_mw(&[site], &cfg).skipped
+        };
+        for rates in [[50.0, 100.0], [100.0, 50.0]] {
+            assert_eq!(measure(rates), ["A..HH: N and E sampling rates differ"]);
+        }
+        for rates in [[100.0, 100.0], [50.0, 50.0], [100.0, 100.000_01]] {
+            assert!(measure(rates).is_empty(), "{rates:?}: {:?}", measure(rates));
+        }
     }
 
     #[test]

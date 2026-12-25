@@ -387,7 +387,12 @@ fn vel_validation_errors() {
 
 #[test]
 fn swarm_default_model() {
-    let m = LayeredModel::load_swarm(SWARM, SWARM_DEFAULT_VPVS).unwrap();
+    let m = LayeredModel::from_swarm_str(
+        "Swarm default",
+        &qn_velocity::gz::read_to_string(SWARM).unwrap(),
+        SWARM_DEFAULT_VPVS,
+    )
+    .unwrap();
     assert_eq!(SWARM_DEFAULT_VPVS, 1.73);
     let l = m.layers();
     assert_eq!(l.len(), 5);
@@ -433,17 +438,13 @@ fn swarm_parse_errors() {
 }
 
 #[test]
-fn missing_files_are_io_errors() {
+fn a_missing_file_is_an_io_error() {
     let p = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/no_such_model.vel"
     );
     assert!(matches!(
         LayeredModel::load_vel(p),
-        Err(VelocityError::Io { .. })
-    ));
-    assert!(matches!(
-        LayeredModel::load_swarm(p, 1.73),
         Err(VelocityError::Io { .. })
     ));
 }

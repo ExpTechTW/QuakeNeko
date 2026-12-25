@@ -79,9 +79,10 @@ fn march_matches_go() {
     }
     let (mut worst, mut differ) = (0.0f64, 0);
     for r in &rows {
+        // Go's node order: x fastest, levels slowest.
         let (c, i): (usize, usize) = (r[0].parse().unwrap(), r[1].parse().unwrap());
         let want: f32 = r[2].parse().unwrap();
-        let got = fields[c][i];
+        let got = fields[c][g.index(i % nx, i / nx % ny, i / (nx * ny))];
         let rel = if got == want {
             0.0
         } else {

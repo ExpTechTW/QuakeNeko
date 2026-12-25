@@ -16,13 +16,12 @@
 use std::path::Path;
 
 use qn_core::Phase;
-use qn_core::geo;
 use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::VelocityError;
-use crate::gomath;
+use crate::{epicentral, gomath, horizontal_partials};
 
 /// The Vp/Vs ratio Swarm applies to its HYPO71 crustal model
 /// (`SwarmConfig.velocityRatio`, default 1.73).
@@ -263,14 +262,6 @@ impl LayeredModel {
         Self::from_parts(name, top, vp, vs)
     }
 
-    /// Reads a Swarm crustal model file, plain or gzip (see
-    /// [`from_swarm_str`](Self::from_swarm_str)).
-    pub fn load_swarm(path: impl AsRef<Path>, vpvs: f64) -> Result<Self, VelocityError> {
-        let path = path.as_ref();
-        let text = crate::gz::read_to_string(path)?;
-        Self::from_swarm_str(path.display().to_string(), &text, vpvs)
-    }
-
     /// The same model under another name.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -372,10 +363,14 @@ impl LayeredModel {
         }
         h[k] = zs - top(k);
 
-        let mut best = direct(&v[..=k], h, dist, hw.prefix_max[k]);
-        if k + 1 == n {
-            return best;
-        }
+        let (time, p, dtdz) = direct(&v[..=k], h, dist, hw.prefix_max[k]);
+        let mut best = Arrival {
+            time,
+            dtdd: p,
+            dtdz,
+            head: false,
+            takeoff_deg: f64::NAN,
+        };
 
         // Head waves along the top of each faster layer mm below the source:
         // t = Δ·p + Σ_{i<mm} leg_i·η_i, x = Σ_{i<mm} leg_i·p/η_i, where leg_i
@@ -449,10 +444,13 @@ impl LayeredModel {
                     dtdd: p,
                     dtdz: -hw.eta[k * n + mm],
                     head: true,
-                    takeoff_deg: gomath::min(p * v[k], 1.0).asin().to_degrees(),
+                    ..best
                 };
             }
         }
+        // The direct ray leaves upward, a head wave downward.
+        let angle = gomath::min(best.dtdd * v[k], 1.0).asin().to_degrees();
+        best.takeoff_deg = if best.head { angle } else { 180.0 - angle };
         best
     }
 
@@ -506,26 +504,20 @@ impl LayeredModel {
 
 /// Traces the up-going ray from the bottom of the last leg in `h` through
 /// layers of velocity `v` (`v[i]` for thickness `h[i]`) to the surface, `dist`
-/// away (gdms-eq `direct`). `vmax` is the fastest of `v` (Go `math.Max`
-/// folded from 0: [`Heads::prefix_max`]).
-fn direct(v: &[f64], h: &[f64], dist: f64, vmax: f64) -> Arrival {
+/// away (gdms-eq `direct`): its time, ray parameter and ∂t/∂(source depth).
+/// `vmax` is the fastest of `v` (Go `math.Max` folded from 0:
+/// [`Heads::prefix_max`]).
+fn direct(v: &[f64], h: &[f64], dist: f64, vmax: f64) -> (f64, f64, f64) {
     let k = v.len() - 1;
     // Closed-form straight ray when the source sits strictly inside the top layer.
     if k == 0 && h[0] > 0.0 {
         let v0 = v[0];
         let h0 = h[0];
         let r = gomath::hypot(dist, h0);
-        let (p, t) = if r > 0.0 {
-            (dist / (r * v0), r / v0)
+        return if r > 0.0 {
+            (r / v0, dist / (r * v0), h0 / (r * v0))
         } else {
-            (0.0, 0.0)
-        };
-        return Arrival {
-            time: t,
-            dtdd: p,
-            dtdz: if r > 0.0 { h0 / (r * v0) } else { 1.0 / v0 },
-            head: false,
-            takeoff_deg: 180.0 - gomath::min(p * v0, 1.0).asin().to_degrees(),
+            (0.0, 0.0, 1.0 / v0)
         };
     }
     let x = |p: f64| -> (f64, f64) {
@@ -586,13 +578,7 @@ fn direct(v: &[f64], h: &[f64], dist: f64, vmax: f64) -> Arrival {
         t += h[i] / (vi * (1.0 - p * p * vi * vi).sqrt());
     }
     let vk = v[k];
-    Arrival {
-        time: t,
-        dtdd: p,
-        dtdz: gomath::max(1.0 / (vk * vk) - p * p, 0.0).sqrt(),
-        head: false,
-        takeoff_deg: 180.0 - gomath::min(p * vk, 1.0).asin().to_degrees(),
-    }
+    (t, p, gomath::max(1.0 / (vk * vk) - p * p, 0.0).sqrt())
 }
 
 fn parse_num(origin: &str, line: usize, field: &str) -> Result<f64, VelocityError> {
@@ -667,31 +653,15 @@ impl TravelTimeModel for LayeredModel {
         &self.name
     }
 
-    /// The 1-D first arrival over the great-circle distance; ∂t/∂x and ∂t/∂y
-    /// are −(dt/dΔ)·(sin az, cos az) with az the source→station azimuth, as
-    /// HypoGo's Geiger uses them. `None` for non-finite inputs.
+    /// The 1-D first arrival over the great-circle distance. `None` for
+    /// non-finite inputs.
     fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
-        let inputs = [
-            src.lat,
-            src.lon,
-            src.depth_km,
-            rcv.lat,
-            rcv.lon,
-            rcv.elev_km,
-        ];
-        if !inputs.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let (dist, saz, caz) = geo::distance_and_azimuth_unit(src.lat, src.lon, rcv.lat, rcv.lon);
-        let a = self.travel(phase, dist, src.depth_km, rcv.elev_km);
+        let way = epicentral(src, rcv)?;
+        let a = self.travel(phase, way.0, src.depth_km, rcv.elev_km);
         if !a.time.is_finite() {
             return None;
         }
-        let (dtdx, dtdy) = if dist > 0.0 {
-            (-a.dtdd * saz, -a.dtdd * caz)
-        } else {
-            (0.0, 0.0)
-        };
+        let (dtdx, dtdy) = horizontal_partials(a.dtdd, way);
         Some(TravelTime {
             time: a.time,
             dtdx,

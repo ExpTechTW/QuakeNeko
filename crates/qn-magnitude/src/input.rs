@@ -129,6 +129,52 @@ pub(crate) fn finite_runs(x: &[f32]) -> usize {
     qn_core::trace::finite_runs(x).count()
 }
 
+/// Counts `x` over `sensitivity` (counts per ground unit); `clipped` when one
+/// reaches `clip`.
+pub(crate) fn ground_units(x: &[f32], sensitivity: f64, clip: f64) -> Result<Vec<f64>, String> {
+    let mut out = Vec::with_capacity(x.len());
+    for &v in x {
+        let v = f64::from(v);
+        if v.abs() >= clip {
+            return Err("clipped".into());
+        }
+        out.push(v / sensitivity);
+    }
+    Ok(out)
+}
+
+/// Whether `station`, `km` away, lies beyond `limit_km`; notes it in `skipped`.
+pub(crate) fn beyond(
+    station: &StationId,
+    km: f64,
+    limit_km: f64,
+    skipped: &mut Vec<String>,
+) -> bool {
+    let far = km > limit_km;
+    if far {
+        skipped.push(format!("{station}: beyond {limit_km:.0} km"));
+    }
+    far
+}
+
+/// The first reading `measure` takes of a site's `instruments`; without one,
+/// why each gave none goes to `skipped` (`ID: reason`).
+pub(crate) fn first_reading<T>(
+    instruments: &[Instrument3C],
+    skipped: &mut Vec<String>,
+    mut measure: impl FnMut(&Instrument3C) -> Result<T, String>,
+) -> Option<T> {
+    let mut why = Vec::new();
+    for inst in instruments {
+        match measure(inst) {
+            Ok(reading) => return Some(reading),
+            Err(reason) => why.push(format!("{}: {reason}", inst.id)),
+        }
+    }
+    skipped.extend(why);
+    None
+}
+
 /// `int(seconds · fs)` of gdms-eq (truncation toward zero).
 pub(crate) fn index_of(t: Epoch, start: Epoch, fs: f64) -> isize {
     ((t - start) * fs) as isize

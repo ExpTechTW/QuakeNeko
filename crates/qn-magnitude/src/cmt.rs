@@ -38,6 +38,10 @@ const PRE_P_WINDOW: f64 = 15.0;
 const POST_P_WINDOW: f64 = 135.0;
 const RESPONSE_PRE_FILT: [f64; 4] = [0.004, 0.008, 0.4, 0.5];
 const RESPONSE_TAPER_S: f64 = 10.0;
+/// Samples kept per waveform-fit trace of a [`CmtSolution`].
+const MAX_FIT_SAMPLES: usize = 120;
+/// Fewest stations an inversion accepts.
+const MIN_STATIONS: usize = 3;
 
 /// Maximum difference between CMT `Mw*` and spectral `Mw` / `ML` / `Mpd` before
 /// rejecting the CMT solution as noise/teleseism contamination (NIED AQUA).
@@ -282,86 +286,6 @@ impl GfStore {
     pub fn max_dist_m(&self) -> f64 {
         self.dist0_m + self.ddist_m * (self.n_dist.saturating_sub(1) as f64)
     }
-
-    /// Unfiltered 10 elementary seismograms interpolated at `dist_m` (metres).
-    pub fn elementary(&self, id: usize, dist_m: f64, i0: i32, n: usize) -> Option<[Vec<f64>; 10]> {
-        let x = (dist_m - self.dist0_m) / self.ddist_m;
-        let mut ir = x.floor() as isize;
-        if ir < 0 || (ir as usize) >= self.n_dist.saturating_sub(1) {
-            if ir as usize == self.n_dist.saturating_sub(1) && (x - ir as f64) < 1e-9 {
-                ir -= 1;
-            } else {
-                return None;
-            }
-        }
-        let ir = ir as usize;
-        let w = x - ir as f64;
-        let g: [Vec<f64>; 10] = std::array::from_fn(|k| {
-            let a = self.at(id, ir, k);
-            let b = self.at(id, ir + 1, k);
-            (0..n)
-                .map(|i| (1.0 - w) * a.value(i0 + i as i32) + w * b.value(i0 + i as i32))
-                .collect()
-        });
-        Some(g)
-    }
-
-    /// Unit-moment-tensor basis `[component 0..6][N, E, U][sample]` (m per N·m).
-    pub fn basis(
-        &self,
-        depth_idx: usize,
-        dist_m: f64,
-        az_deg: f64,
-        baz_deg: f64,
-        i0: i32,
-        n: usize,
-    ) -> Option<[[Vec<f64>; 3]; 6]> {
-        let g = self.elementary(depth_idx, dist_m, i0, n)?;
-        let (sa, ca) = az_deg.to_radians().sin_cos();
-        let (s2a, c2a) = (2.0 * az_deg).to_radians().sin_cos();
-        let (sb, cb) = (baz_deg.to_radians() - std::f64::consts::PI).sin_cos();
-
-        let b: [[Vec<f64>; 3]; 6] = std::array::from_fn(|k| {
-            let mut m = [0.0f64; 6];
-            m[k] = 1.0;
-            let f0 = m[0] * ca * ca + m[1] * sa * sa + m[3] * s2a;
-            let f1 = m[4] * ca + m[5] * sa;
-            let f2 = m[2];
-            let f3 = 0.5 * (m[1] - m[0]) * s2a + m[3] * c2a;
-            let f4 = m[5] * ca - m[4] * sa;
-            let f5 = m[0] * sa * sa + m[1] * ca * ca - m[3] * s2a;
-            let mut north = vec![0.0; n];
-            let mut east = vec![0.0; n];
-            let mut up = vec![0.0; n];
-            for i in 0..n {
-                let r = f0 * g[0][i] + f1 * g[1][i] + f2 * g[2][i] + f5 * g[8][i];
-                let t = f3 * g[3][i] + f4 * g[4][i];
-                let dn = f0 * g[5][i] + f1 * g[6][i] + f2 * g[7][i] + f5 * g[9][i];
-                north[i] = cb * r - sb * t;
-                east[i] = sb * r + cb * t;
-                up[i] = -dn;
-            }
-            [north, east, up]
-        });
-        Some(b)
-    }
-}
-
-/// Forward synthetic displacement `[N, E, U]` (m) from a 6-component basis.
-pub fn synthetic(basis: &[[Vec<f64>; 3]; 6], mt: MomentTensor) -> [Vec<f64>; 3] {
-    let n = basis[0][0].len();
-    std::array::from_fn(|c| {
-        let mut out = vec![0.0; n];
-        for (k, &mk) in mt.iter().enumerate() {
-            if mk == 0.0 {
-                continue;
-            }
-            for (dst, &src) in out.iter_mut().zip(&basis[k][c]) {
-                *dst += mk * src;
-            }
-        }
-        out
-    })
 }
 
 /// Moment tensor (NED, N·m) of a pure double couple with scalar moment `m0` (Aki & Richards Box 4.4).
@@ -569,16 +493,18 @@ pub struct CmtFailure {
     pub min_stations: usize,
 }
 
-fn downsample_fit_trace(xs: &[f64], max_pts: usize) -> Vec<f32> {
-    if xs.is_empty() || max_pts == 0 {
-        return Vec::new();
-    }
-    if xs.len() <= max_pts {
+/// Component traces at no more than [`MAX_FIT_SAMPLES`] points, for display.
+fn display_traces(comps: &[Option<Vec<f64>>; 3]) -> [Option<Vec<f32>>; 3] {
+    comps.each_ref().map(|c| c.as_deref().map(downsample))
+}
+
+fn downsample(xs: &[f64]) -> Vec<f32> {
+    if xs.len() <= MAX_FIT_SAMPLES {
         return xs.iter().map(|&v| v as f32).collect();
     }
     let last = (xs.len() - 1) as f64;
-    let denom = (max_pts - 1).max(1) as f64;
-    (0..max_pts)
+    let denom = (MAX_FIT_SAMPLES - 1) as f64;
+    (0..MAX_FIT_SAMPLES)
         .map(|k| {
             let pos = k as f64 * last / denom;
             let i0 = pos.floor() as usize;
@@ -592,7 +518,6 @@ fn downsample_fit_trace(xs: &[f64], max_pts: usize) -> Vec<f32> {
 impl CmtResult {
     /// Converts into a [`CmtSolution`] suitable for `qn_core::Event`.
     pub fn to_solution(&self) -> CmtSolution {
-        const MAX_FIT_SAMPLES: usize = 120;
         let fits = self
             .fits
             .iter()
@@ -604,33 +529,9 @@ impl CmtResult {
                 shift_s: ft.shift_s,
                 window_from_s: ft.window_from_s,
                 window_len_s: ft.window_len_s,
-                cc: [
-                    ft.cc[0].is_finite().then_some(ft.cc[0]),
-                    ft.cc[1].is_finite().then_some(ft.cc[1]),
-                    ft.cc[2].is_finite().then_some(ft.cc[2]),
-                ],
-                obs: [
-                    ft.obs[0]
-                        .as_deref()
-                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
-                    ft.obs[1]
-                        .as_deref()
-                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
-                    ft.obs[2]
-                        .as_deref()
-                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
-                ],
-                syn: [
-                    ft.syn[0]
-                        .as_deref()
-                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
-                    ft.syn[1]
-                        .as_deref()
-                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
-                    ft.syn[2]
-                        .as_deref()
-                        .map(|s| downsample_fit_trace(s, MAX_FIT_SAMPLES)),
-                ],
+                cc: ft.cc.map(|cc| cc.is_finite().then_some(cc)),
+                obs: display_traces(&ft.obs),
+                syn: display_traces(&ft.syn),
             })
             .collect();
         CmtSolution {
@@ -689,19 +590,15 @@ pub fn mw_star_agrees(mw_star: f64, reference_mags: &[(&str, f64)]) -> Result<()
     if !mw_star.is_finite() {
         return Err("Mw* is not finite".into());
     }
-    for &(name, val) in reference_mags {
-        if !val.is_finite() {
-            continue;
-        }
-        let diff = mw_star - val;
-        if diff.abs() >= MAX_MW_STAR_OFF {
-            return Err(format!(
+    match reference_mags.iter().find(|(_, val)| val.is_finite()) {
+        Some(&(name, val)) if (mw_star - val).abs() >= MAX_MW_STAR_OFF => {
+            let diff = mw_star - val;
+            Err(format!(
                 "Mw* {mw_star:.2} is {diff:+.1} from {name} {val:.2}"
-            ));
+            ))
         }
-        return Ok(());
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------- filtering & inversion
@@ -1067,7 +964,7 @@ impl NormalEquations {
             dd,
             nsta,
         } = self;
-        if nsta < 3 || dd == 0.0 {
+        if nsta < MIN_STATIONS || dd == 0.0 {
             return ([0.0; 5], f64::NAN, nsta);
         }
         for p in 0..5 {
@@ -1317,16 +1214,29 @@ fn amplitude_qc(ins: Vec<CmtInput>, dt: f64) -> Vec<CmtInput> {
         .collect()
 }
 
+/// What ties a [`CmtFit`] to its [`CmtInput`].
+type SiteKey<'a> = (&'a StationId, &'a str);
+
 fn fit_qc(ins: &[CmtInput], r: &CmtResult) -> Vec<CmtInput> {
-    let mut by_key: HashMap<(String, String), &CmtFit> = HashMap::new();
+    // Mean correlation and log10 observed / synthetic amplitude of every fit.
+    let mut by_key: HashMap<SiteKey, (f64, Option<f64>)> = HashMap::new();
     let mut ratios = Vec::new();
     for fit in &r.fits {
-        by_key.insert((fit.station.to_string(), fit.loc.clone()), fit);
         let o = rms_all(&fit.obs);
         let s = rms_all(&fit.syn);
-        if o > 0.0 && s > 0.0 {
-            ratios.push((o / s).log10());
+        let ratio = (s > 0.0).then(|| (o / s).log10());
+        if o > 0.0 {
+            ratios.extend(ratio);
         }
+        let mut cc_sum = 0.0;
+        let mut n = 0usize;
+        for c in 0..3 {
+            if fit.obs[c].is_some() {
+                cc_sum += fit.cc[c];
+                n += 1;
+            }
+        }
+        by_key.insert((&fit.station, &fit.loc), (cc_sum / n as f64, ratio));
     }
     if ratios.is_empty() {
         return ins.to_vec();
@@ -1337,51 +1247,36 @@ fn fit_qc(ins: &[CmtInput], r: &CmtResult) -> Vec<CmtInput> {
 
     ins.iter()
         .filter(|input| {
-            let Some(fit) = by_key.get(&(input.station.to_string(), input.loc.clone())) else {
-                return false;
-            };
-            let mut cc_sum = 0.0;
-            let mut n = 0usize;
-            for c in 0..3 {
-                if fit.obs[c].is_some() {
-                    cc_sum += fit.cc[c];
-                    n += 1;
-                }
-            }
-            let o = rms_all(&fit.obs);
-            let s = rms_all(&fit.syn);
-            n > 0 && cc_sum / (n as f64) >= 0.4 && s > 0.0 && ((o / s).log10() - med).abs() <= tol
+            by_key
+                .get(&(&input.station, input.loc.as_str()))
+                .is_some_and(|&(cc, ratio)| {
+                    cc >= 0.4 && ratio.is_some_and(|ratio| (ratio - med).abs() <= tol)
+                })
         })
         .cloned()
         .collect()
 }
 
 fn drop_worst(ins: Vec<CmtInput>, r: &CmtResult, frac: f64) -> Vec<CmtInput> {
-    let mut vr: HashMap<(String, String), f64> = HashMap::new();
-    for fit in &r.fits {
-        vr.insert(
-            (fit.station.to_string(), fit.loc.clone()),
-            standard_vr(std::slice::from_ref(fit)),
-        );
-    }
-    let mut out: Vec<CmtInput> = ins
-        .into_iter()
-        .filter(|input| vr.contains_key(&(input.station.to_string(), input.loc.clone())))
+    let vr: HashMap<SiteKey, f64> = r
+        .fits
+        .iter()
+        .map(|fit| {
+            let vr = standard_vr(std::slice::from_ref(fit));
+            ((&fit.station, fit.loc.as_str()), vr)
+        })
         .collect();
-    out.sort_by(|a, b| {
-        let va = vr
-            .get(&(a.station.to_string(), a.loc.clone()))
-            .copied()
-            .unwrap_or(f64::NEG_INFINITY);
-        let vb = vr
-            .get(&(b.station.to_string(), b.loc.clone()))
-            .copied()
-            .unwrap_or(f64::NEG_INFINITY);
-        vb.total_cmp(&va)
-    });
-    let drop_n = (frac * out.len() as f64) as usize;
-    out.truncate(out.len().saturating_sub(drop_n));
-    out
+    let mut ranked: Vec<(f64, CmtInput)> = ins
+        .into_iter()
+        .filter_map(|input| {
+            let vr = *vr.get(&(&input.station, input.loc.as_str()))?;
+            Some((vr, input))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let drop_n = (frac * ranked.len() as f64) as usize;
+    ranked.truncate(ranked.len().saturating_sub(drop_n));
+    ranked.into_iter().map(|(_, input)| input).collect()
 }
 
 fn quality_grade(n_sta: usize, vr: f64, gap_deg: f64) -> char {
@@ -1410,7 +1305,7 @@ fn search_once(
     band: CmtBand,
     cfg: &CmtConfig,
 ) -> Option<CmtResult> {
-    if ins.len() < 3 {
+    if ins.len() < MIN_STATIONS {
         return None;
     }
     let store = filtered.store;
@@ -1621,34 +1516,24 @@ fn to_displacement(
     sensitivity: f64,
     units: &ResponseUnits,
 ) -> Option<Vec<f64>> {
-    if let Some(paz) = &ch.paz {
-        let input = ground_motion_of(&paz.input_units);
-        remove_response_band(
-            samples,
-            fs,
-            |f| paz.response(f),
-            input,
-            GroundMotion::Displacement,
-            RESPONSE_PRE_FILT,
-            RESPONSE_TAPER_S,
-        )
-        .ok()
-    } else {
-        if !(sensitivity.is_finite() && sensitivity != 0.0) {
-            return None;
-        }
-        let input = ground_motion_of(units);
-        remove_response_band(
-            samples,
-            fs,
-            |_| Complex64::new(sensitivity, 0.0),
-            input,
-            GroundMotion::Displacement,
-            RESPONSE_PRE_FILT,
-            RESPONSE_TAPER_S,
-        )
-        .ok()
-    }
+    let units = match &ch.paz {
+        Some(paz) => &paz.input_units,
+        None if sensitivity.is_finite() && sensitivity != 0.0 => units,
+        None => return None,
+    };
+    remove_response_band(
+        samples,
+        fs,
+        |f| match &ch.paz {
+            Some(paz) => paz.response(f),
+            None => Complex64::new(sensitivity, 0.0),
+        },
+        ground_motion_of(units),
+        GroundMotion::Displacement,
+        RESPONSE_PRE_FILT,
+        RESPONSE_TAPER_S,
+    )
+    .ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1990,21 +1875,17 @@ pub fn measure_cmt_diagnosed(
     borehole_locations: &[String],
     reference_mags: &[(&str, f64)],
 ) -> Result<CmtResult, CmtFailure> {
+    let failure = |reason: &str, detail: Option<String>, n_valid: usize| CmtFailure {
+        reason: reason.into(),
+        detail,
+        n_valid,
+        min_stations: MIN_STATIONS,
+    };
     let Some(origin) = input.event.origin.as_ref() else {
-        return Err(CmtFailure {
-            reason: "no_origin".into(),
-            detail: None,
-            n_valid: 0,
-            min_stations: 3,
-        });
+        return Err(failure("no_origin", None, 0));
     };
     if input.traces.is_empty() {
-        return Err(CmtFailure {
-            reason: "no_waveforms".into(),
-            detail: None,
-            n_valid: 0,
-            min_stations: 3,
-        });
+        return Err(failure("no_waveforms", None, 0));
     }
     let h = origin.hypo;
     let ref_mag = reference_mags
@@ -2037,12 +1918,12 @@ pub fn measure_cmt_diagnosed(
             band = HIGHER_BAND;
         }
     }
-    if ins.len() < 3 {
+    if ins.len() < MIN_STATIONS {
         let max_km = (store.max_dist_m() / 1000.0 - 3.0).round() as i32;
         let min_km = cfg.min_dist_km.max(5.0).round() as i32;
         let (reason, detail) = if stats.broadband_total == 0 {
             ("no_broadband", None)
-        } else if stats.in_range < 3
+        } else if stats.in_range < MIN_STATIONS
             && stats.no_response == 0
             && stats.short_window == 0
             && stats.low_snr == 0
@@ -2057,34 +1938,19 @@ pub fn measure_cmt_diagnosed(
             ("insufficient_window", None)
         } else if stats.low_snr > 0 {
             ("low_snr", Some(format!("{:.2}–{:.2} Hz", band.lo, band.hi)))
-        } else if stats.in_range < 3 {
+        } else if stats.in_range < MIN_STATIONS {
             ("out_of_range", Some(format!("{min_km}–{max_km} km")))
         } else {
             ("too_few_stations", None)
         };
-        return Err(CmtFailure {
-            reason: reason.into(),
-            detail,
-            n_valid: ins.len(),
-            min_stations: 3,
-        });
+        return Err(failure(reason, detail, ins.len()));
     }
 
     let Some(result) = invert(store, &ins, h.lat, h.lon, h.depth_km, band, &cfg) else {
-        return Err(CmtFailure {
-            reason: "inversion_failed".into(),
-            detail: None,
-            n_valid: ins.len(),
-            min_stations: 3,
-        });
+        return Err(failure("inversion_failed", None, ins.len()));
     };
     if let Err(msg) = mw_star_agrees(result.mw, reference_mags) {
-        return Err(CmtFailure {
-            reason: "mag_disagreement".into(),
-            detail: Some(msg),
-            n_valid: result.n_sta,
-            min_stations: 3,
-        });
+        return Err(failure("mag_disagreement", Some(msg), result.n_sta));
     }
     Ok(result)
 }
@@ -2162,6 +2028,88 @@ mod tests {
     fn shared_store() -> &'static GfStore {
         static STORE: OnceLock<GfStore> = OnceLock::new();
         STORE.get_or_init(|| GfStore::load(gf_store_path()).expect("load Taiwan GF store"))
+    }
+
+    impl GfStore {
+        /// Unfiltered 10 elementary seismograms interpolated at `dist_m` (metres).
+        fn elementary(&self, id: usize, dist_m: f64, i0: i32, n: usize) -> Option<[Vec<f64>; 10]> {
+            let x = (dist_m - self.dist0_m) / self.ddist_m;
+            let mut ir = x.floor() as isize;
+            if ir < 0 || (ir as usize) >= self.n_dist.saturating_sub(1) {
+                if ir as usize == self.n_dist.saturating_sub(1) && (x - ir as f64) < 1e-9 {
+                    ir -= 1;
+                } else {
+                    return None;
+                }
+            }
+            let ir = ir as usize;
+            let w = x - ir as f64;
+            let g: [Vec<f64>; 10] = std::array::from_fn(|k| {
+                let a = self.at(id, ir, k);
+                let b = self.at(id, ir + 1, k);
+                (0..n)
+                    .map(|i| (1.0 - w) * a.value(i0 + i as i32) + w * b.value(i0 + i as i32))
+                    .collect()
+            });
+            Some(g)
+        }
+
+        /// Unit-moment-tensor basis `[component 0..6][N, E, U][sample]` (m per N·m).
+        fn basis(
+            &self,
+            depth_idx: usize,
+            dist_m: f64,
+            az_deg: f64,
+            baz_deg: f64,
+            i0: i32,
+            n: usize,
+        ) -> Option<[[Vec<f64>; 3]; 6]> {
+            let g = self.elementary(depth_idx, dist_m, i0, n)?;
+            let (sa, ca) = az_deg.to_radians().sin_cos();
+            let (s2a, c2a) = (2.0 * az_deg).to_radians().sin_cos();
+            let (sb, cb) = (baz_deg.to_radians() - std::f64::consts::PI).sin_cos();
+
+            let b: [[Vec<f64>; 3]; 6] = std::array::from_fn(|k| {
+                let mut m = [0.0f64; 6];
+                m[k] = 1.0;
+                let f0 = m[0] * ca * ca + m[1] * sa * sa + m[3] * s2a;
+                let f1 = m[4] * ca + m[5] * sa;
+                let f2 = m[2];
+                let f3 = 0.5 * (m[1] - m[0]) * s2a + m[3] * c2a;
+                let f4 = m[5] * ca - m[4] * sa;
+                let f5 = m[0] * sa * sa + m[1] * ca * ca - m[3] * s2a;
+                let mut north = vec![0.0; n];
+                let mut east = vec![0.0; n];
+                let mut up = vec![0.0; n];
+                for i in 0..n {
+                    let r = f0 * g[0][i] + f1 * g[1][i] + f2 * g[2][i] + f5 * g[8][i];
+                    let t = f3 * g[3][i] + f4 * g[4][i];
+                    let dn = f0 * g[5][i] + f1 * g[6][i] + f2 * g[7][i] + f5 * g[9][i];
+                    north[i] = cb * r - sb * t;
+                    east[i] = sb * r + cb * t;
+                    up[i] = -dn;
+                }
+                [north, east, up]
+            });
+            Some(b)
+        }
+    }
+
+    /// Forward synthetic displacement `[N, E, U]` (m) from a 6-component basis.
+    fn synthetic(basis: &[[Vec<f64>; 3]; 6], mt: MomentTensor) -> [Vec<f64>; 3] {
+        let n = basis[0][0].len();
+        std::array::from_fn(|c| {
+            let mut out = vec![0.0; n];
+            for (k, &mk) in mt.iter().enumerate() {
+                if mk == 0.0 {
+                    continue;
+                }
+                for (dst, &src) in out.iter_mut().zip(&basis[k][c]) {
+                    *dst += mk * src;
+                }
+            }
+            out
+        })
     }
 
     fn lcg(state: &mut u64) -> f64 {
@@ -2627,6 +2575,87 @@ mod tests {
             assert!((mt1[i] - mt[i]).abs() < 1e-5 * m0);
             assert!((mt2[i] - mt[i]).abs() < 1e-5 * m0);
         }
+    }
+
+    /// [`fit_qc`] and [`drop_worst`] against their definitions worked out
+    /// fit by fit, over random fits with missing components, silent
+    /// synthetics, repeated sites and inputs without a fit.
+    #[test]
+    fn station_qc_follows_its_definition() {
+        let store = shared_store();
+        let band = CmtBand { lo: 0.02, hi: 0.05 };
+        let inputs = noisy_inputs(store, band);
+        let (lat, lon, depth_km) = SRC;
+        let base = invert(
+            store,
+            &inputs,
+            lat,
+            lon,
+            depth_km,
+            band,
+            &CmtConfig::default(),
+        )
+        .expect("a solution");
+        let codes = |v: &[CmtInput]| -> Vec<String> {
+            v.iter()
+                .map(|i| format!("{}.{}", i.station, i.loc))
+                .collect()
+        };
+        let mut seed = 11u64;
+        let (mut kept, mut lost) = (0, 0);
+        for _ in 0..200 {
+            let mut r = base.clone();
+            for f in &mut r.fits {
+                let gain = 10f64.powf(2.0 * lcg(&mut seed));
+                let quiet = lcg(&mut seed) > 0.45;
+                for c in 0..3 {
+                    f.cc[c] = 0.7 + lcg(&mut seed);
+                    if lcg(&mut seed) > 0.35 {
+                        (f.obs[c], f.syn[c]) = (None, None);
+                    }
+                    for v in f.syn[c].iter_mut().flatten() {
+                        *v *= if quiet { 0.0 } else { gain };
+                    }
+                }
+            }
+            let twin = (r.fits.len() as f64 * (lcg(&mut seed) + 0.5)) as usize;
+            let mut twin = r.fits[twin].clone();
+            twin.cc = [0.1; 3];
+            r.fits.push(twin);
+
+            let fit_of = |i: &CmtInput| {
+                let same = |f: &&CmtFit| f.station == i.station && f.loc == i.loc;
+                r.fits.iter().rfind(same)
+            };
+            let ratio = |f: &CmtFit| (rms_all(&f.obs) / rms_all(&f.syn)).log10();
+            let mut ratios: Vec<f64> = r.fits.iter().map(ratio).collect();
+            ratios.retain(|x| x.is_finite());
+            ratios.sort_by(f64::total_cmp);
+            let median = ratios[ratios.len() / 2];
+            let mut want = inputs.clone();
+            want.retain(|i| {
+                fit_of(i).is_some_and(|f| {
+                    let cc: Vec<f64> = (0..3)
+                        .filter(|&c| f.obs[c].is_some())
+                        .map(|c| f.cc[c])
+                        .collect();
+                    cc.iter().sum::<f64>() / cc.len() as f64 >= 0.4
+                        && (ratio(f) - median).abs() <= 3f64.log10()
+                })
+            });
+            let got = fit_qc(&inputs, &r);
+            assert_eq!(codes(&got), codes(&want));
+            kept += got.len();
+            lost += inputs.len() - got.len();
+
+            let vr = |i: &CmtInput| fit_of(i).map(|f| standard_vr(std::slice::from_ref(f)));
+            let mut want = inputs.clone();
+            want.retain(|i| vr(i).is_some());
+            want.sort_by(|a, b| vr(b).unwrap().total_cmp(&vr(a).unwrap()));
+            want.truncate(want.len() - want.len() / 4);
+            assert_eq!(codes(&drop_worst(inputs.clone(), &r, 0.25)), codes(&want));
+        }
+        assert!(kept > 200 && lost > 200, "{kept} kept, {lost} lost");
     }
 
     #[test]

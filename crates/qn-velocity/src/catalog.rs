@@ -457,11 +457,6 @@ impl ModelEntry {
         dir.join(&self.file)
     }
 
-    /// Whether the model has `role`.
-    pub fn has_role(&self, role: Role) -> bool {
-        self.roles.contains(&role)
-    }
-
     /// Whether this is a 3-D model ([`Kind::Grid3d`]).
     pub fn is_3d(&self) -> bool {
         self.kind == Kind::Grid3d
@@ -802,7 +797,7 @@ mod tests {
             }
         }
         for role in Role::ALL {
-            assert!(c.with_role(role).unwrap().has_role(role));
+            assert!(c.with_role(role).unwrap().roles.contains(&role));
         }
         assert_eq!(c.with_role(Role::Default).unwrap().id, "taiwan_h14_1d");
         assert_eq!(c.with_role(Role::Tables).unwrap().id, "tw_ps_h14");

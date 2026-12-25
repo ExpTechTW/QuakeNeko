@@ -34,9 +34,6 @@ fn bundled_static_terms() {
     assert_eq!(t.static_term("TW.ALS.10.HHZ", Phase::P), Some(0.026));
     assert_eq!(t.static_term("KAU", Phase::S), Some(1.294));
     assert_eq!(t.static_term("NOPE", Phase::P), None);
-    assert_eq!(t.calibrated_on("ALS"), Some("10"));
-    assert_eq!(t.calibrated_on("TW.ISG"), Some(""), "empty loc column");
-    assert_eq!(t.calibrated_on("NOPE"), None);
     assert_eq!(t.term("TW.ANP", Phase::P, 23.5, 121.0, 10.0), -0.396);
     assert_eq!(t.term("ANP", Phase::S, 0.0, 0.0, 0.0), -0.692);
     assert_eq!(t.term("TW.NOPE", Phase::S, 23.5, 121.0, 10.0), 0.0);
@@ -52,7 +49,6 @@ fn an_exact_net_sta_key_wins() {
         StationTerms::from_static_csv("station,p,s\nALS,0.1,0.2\nTW.ALS,0.3,0.4\n", "t").unwrap();
     assert_eq!(t.static_term("TW.ALS", Phase::P), Some(0.3));
     assert_eq!(t.static_term("XX.ALS", Phase::P), Some(0.1));
-    assert_eq!(t.calibrated_on("ALS"), Some(""), "no loc column");
 }
 
 #[test]
@@ -62,7 +58,6 @@ fn static_csv_parsing() {
     assert_eq!(t.len(), 2);
     assert_eq!(t.static_term("AAA", Phase::P), Some(0.5));
     assert_eq!(t.static_term("BBB", Phase::S), Some(2.0));
-    assert_eq!(t.calibrated_on("AAA"), Some("00"));
     assert_eq!(t.static_term("short", Phase::P), None);
     match StationTerms::from_static_csv("station,p,s\nA,1,2\nB,x,2\n", "f.csv") {
         Err(VelocityError::Parse { origin, line, .. }) => {
@@ -132,7 +127,6 @@ fn source_specific_terms() {
     );
     assert_eq!(t.term("NEW", Phase::P, 24.0, 121.0, 40.0), 0.0);
     assert_eq!(t.static_term("NEW", Phase::P), None);
-    assert_eq!(t.calibrated_on("NEW"), None);
     match t.add_ssst_csv("h\nA,P,1,2,x,4\n", "bad.csv") {
         Err(VelocityError::Parse { line, .. }) => assert_eq!(line, 2),
         other => panic!("{other:?}"),
@@ -184,10 +178,9 @@ fn gdms_eq_ssst_file() {
 fn with_station_terms_adds_the_term_only() {
     let mut terms = bundled();
     terms.add_ssst_csv(SSST, "ssst").unwrap();
-    let m = WithStationTerms::new(Homogeneous::new(6.0, 3.5), terms);
+    let plain = Homogeneous::new(6.0, 3.5);
+    let m = WithStationTerms::new(plain.clone(), terms);
     assert_eq!(m.name(), "homogeneous + station terms");
-    assert_eq!(m.inner().vp, 6.0);
-    assert_eq!(m.terms().len(), 74);
     let r = Receiver {
         id: "TW.KAU".into(),
         lat: 22.7,
@@ -201,7 +194,7 @@ fn with_station_terms_adds_the_term_only() {
     };
     for (ph, term) in [(Phase::P, 0.634), (Phase::S, 1.294)] {
         let a = m.travel_time(ph, &src, &r).unwrap();
-        let b = m.inner().travel_time(ph, &src, &r).unwrap();
+        let b = plain.travel_time(ph, &src, &r).unwrap();
         assert_eq!(a.time, b.time + term);
         assert_eq!(
             (a.dtdx, a.dtdy, a.dtdz, a.takeoff_deg),
@@ -221,7 +214,7 @@ fn with_station_terms_adds_the_term_only() {
         depth_km: 5.0,
     };
     let d = m.travel_time(Phase::P, &near, &als).unwrap().time
-        - m.inner().travel_time(Phase::P, &near, &als).unwrap().time;
+        - plain.travel_time(Phase::P, &near, &als).unwrap().time;
     assert_abs_diff_eq!(d, -0.158, epsilon = 1e-7);
     // No term: unchanged.
     let other = Receiver {
@@ -230,6 +223,6 @@ fn with_station_terms_adds_the_term_only() {
     };
     assert_eq!(
         m.travel_time(Phase::P, &src, &other),
-        m.inner().travel_time(Phase::P, &src, &other)
+        plain.travel_time(Phase::P, &src, &other)
     );
 }

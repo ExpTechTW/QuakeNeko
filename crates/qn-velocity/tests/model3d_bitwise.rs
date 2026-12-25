@@ -171,28 +171,26 @@ fn table_time_matches_the_reference_bit_for_bit() {
     let mut set = TableSet::new("TW-PS-H14");
     set.insert("SSLB", sslb_tables());
     let fallback = LayeredModel::load_vel(H14_1D).unwrap();
-    let srcs = sources(1500);
+    let srcs = sources(5000);
     let (mut inside, mut outside) = (0usize, 0usize);
-    for h in [0.5, 0.25, 3.0, 0.0, -0.5] {
-        let m = Model3D::new("3-D", set.clone(), fallback.clone()).with_fd_step(h);
-        for id in ["SSLB", "TW.SSLB", "NOPE"] {
-            let r = rcv(id);
-            for src in &srcs {
-                for ph in [Phase::P, Phase::S] {
-                    let want = reference_table_time(&set, h, ph, src, &r);
-                    let got = m.table_time(ph, src, &r);
-                    assert_eq!(
-                        tt_bits(&got),
-                        tt_bits(&want),
-                        "h {h} {id} {ph:?} {src:?}: {got:?} vs {want:?}"
-                    );
-                    let full_want = want.or_else(|| fallback.travel_time(ph, src, &r));
-                    assert_eq!(tt_bits(&m.travel_time(ph, src, &r)), tt_bits(&full_want));
-                    if want.is_some() {
-                        inside += 1;
-                    } else {
-                        outside += 1;
-                    }
+    let m = Model3D::new("3-D", set.clone(), fallback.clone());
+    for id in ["SSLB", "TW.SSLB", "NOPE"] {
+        let r = rcv(id);
+        for src in &srcs {
+            for ph in [Phase::P, Phase::S] {
+                let want = reference_table_time(&set, 0.5, ph, src, &r);
+                let got = m.table_time(ph, src, &r);
+                assert_eq!(
+                    tt_bits(&got),
+                    tt_bits(&want),
+                    "{id} {ph:?} {src:?}: {got:?} vs {want:?}"
+                );
+                let full_want = want.or_else(|| fallback.travel_time(ph, src, &r));
+                assert_eq!(tt_bits(&m.travel_time(ph, src, &r)), tt_bits(&full_want));
+                if want.is_some() {
+                    inside += 1;
+                } else {
+                    outside += 1;
                 }
             }
         }

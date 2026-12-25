@@ -160,25 +160,15 @@ fn noiseless_recovery_without_start_and_p_only() {
 }
 
 #[test]
-fn absolute_epoch_and_parallel_trials() {
+fn absolute_epoch() {
     let m = hom();
     let ev = hypo(23.80, 121.20, 8.0, 1.8e9 + 0.123_456);
     let obs = synth(&m, &ev, &network(), &PS, 0.0, None, 250.0);
-    let seq = run(&m, &obs, start_near(&ev), &cfg());
-    assert_exact(&seq, &ev, "epoch");
-    let par = run(
-        &m,
-        &obs,
-        start_near(&ev),
-        &LocateConfig {
-            parallel: true,
-            ..cfg()
-        },
-    );
-    assert_eq!(format!("{seq:?}"), format!("{par:?}"));
+    let l = run(&m, &obs, start_near(&ev), &cfg());
+    assert_exact(&l, &ev, "epoch");
     // 2 epicentres × (the 10 km start depth + the 5 trial depths more than
     // 2 km from it).
-    assert_eq!(seq.starts, 12);
+    assert_eq!(l.starts, 12);
 }
 
 // --- noise -----------------------------------------------------------------
@@ -495,36 +485,6 @@ fn distance_weighting_follows_xnear_xfar() {
             "{a:?}"
         );
     }
-}
-
-#[test]
-fn maximum_phase_distances_exclude_far_arrivals() {
-    let m = hom();
-    let ev = hypo(23.70, 121.00, 10.0, T0);
-    let obs = synth(&m, &ev, &network(), &PS, 0.0, None, 400.0);
-    let c = LocateConfig {
-        max_dist_p: 120.0,
-        max_dist_s: 60.0,
-        ..cfg()
-    };
-    let l = run(&m, &obs, start_near(&ev), &c);
-    assert_exact(&l, &ev, "max distances");
-    for a in &l.origin.arrivals {
-        let lim = if a.phase == Some(Phase::S) {
-            60.0
-        } else {
-            120.0
-        };
-        if a.distance_km > lim {
-            assert!(!a.used, "{a:?}");
-        }
-    }
-    assert!(
-        l.origin
-            .arrivals
-            .iter()
-            .any(|a| a.used && a.phase == Some(Phase::S))
-    );
 }
 
 #[test]

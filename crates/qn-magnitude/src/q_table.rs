@@ -97,11 +97,6 @@ impl QTable {
         Some(row(k) + fz * (row(k + 1) - row(k)))
     }
 
-    /// The distance range covered, degrees.
-    pub fn delta_range(&self) -> (f64, f64) {
-        (self.delta_deg[0], self.delta_deg[self.delta_deg.len() - 1])
-    }
-
     /// The deepest focus covered, km.
     pub fn max_depth_km(&self) -> f64 {
         self.depth_km[self.depth_km.len() - 1]
@@ -144,7 +139,6 @@ mod tests {
                 7.3, 7.3, 7.3, 7.4, 7.4, 7.3, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.1
             ]
         );
-        assert_eq!(t.delta_range(), (20.0, 100.0));
         assert_eq!(t.max_depth_km(), 700.0);
     }
 

@@ -1,11 +1,16 @@
 //! Verbatim copy of `src/tt3d/march.rs` before the node-array merge (B7):
 //! separate `tau` / `st` / `pos` arrays. The reference the bitwise test and
-//! the timing test compare the library against. Do not edit.
+//! the timing test compare the library against. Do not edit. Its node order
+//! is its own: x fastest, levels slowest.
 
 #![allow(dead_code)]
 
 use qn_velocity::VelocityError;
 use qn_velocity::tt3d::MarchGrid;
+
+pub fn index(g: &MarchGrid, i: usize, j: usize, k: usize) -> usize {
+    (k * g.ny + j) * g.nx + i
+}
 
 fn bracket(axis: &[f64], v: f64) -> (usize, f64) {
     let n = axis.len();
@@ -169,7 +174,7 @@ pub fn march(
     if (g.z[sk + 1] - sz).abs() < (g.z[sk] - sz).abs() {
         sk += 1;
     }
-    let src = g.index(si, sj, sk);
+    let src = index(g, si, sj, sk);
     let inv_h = 1.0 / g.h;
     // Uniform spacing h1 == h2 == h reduces the 2nd-order weights exactly:
     // w0 = 3/(2h), w1 = 2/h, w2 = 1/(2h).
@@ -271,7 +276,7 @@ impl Marcher<'_> {
 
     #[inline]
     fn try_node(&mut self, ni: usize, nj: usize, nk: usize) {
-        let nb = self.g.index(ni, nj, nk);
+        let nb = index(self.g, ni, nj, nk);
         if self.st[nb] == ACCEPTED {
             return;
         }
@@ -348,7 +353,7 @@ impl Marcher<'_> {
         let t0 = self.s0 * r;
         let s0_over_r = self.s0 / r;
         let p = [dx * s0_over_r, dy * s0_over_r, dz * s0_over_r];
-        let idx = g.index(i, j, k);
+        let idx = index(g, i, j, k);
         let mut ax = [Axis::default(); 3];
         let mut na = 0;
         // One axis: the accepted neighbour with the earlier arrival, if any.

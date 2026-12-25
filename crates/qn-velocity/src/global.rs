@@ -37,6 +37,8 @@ use qn_core::traveltime::{Receiver, Source, TravelTime, TravelTimeModel};
 use qn_core::{Phase, geo};
 
 use crate::error::VelocityError;
+use crate::text::{content_lines, finite};
+use crate::{epicentral, horizontal_partials};
 
 /// IASP91's upper-crust P velocity (0–20 km), km/s: a station's height
 /// above sea level adds its path through this layer
@@ -132,22 +134,11 @@ impl GlobalTravelTimes {
         let mut s = Vec::new();
         let mut rows_p = 0usize;
         let mut rows_s = 0usize;
-        let mut last_line = 0;
-        for (i, raw) in text.lines().enumerate() {
-            let line_no = i + 1;
-            last_line = line_no;
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
+        let last_line = text.lines().count();
+        for (line_no, line) in content_lines(text) {
             let mut fields = line.split_whitespace();
             let key = fields.next().unwrap_or_default();
-            let number = |f: &str| -> Result<f64, VelocityError> {
-                f.parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .ok_or_else(|| err(line_no, format!("{f:?} is not a finite number")))
-            };
+            let number = |f: &str| finite(origin, line_no, f);
             match key {
                 "name" => name = Some(fields.collect::<Vec<_>>().join(" ")),
                 "surface_velocity_kms" => {
@@ -481,30 +472,15 @@ impl TravelTimeModel for GlobalTravelTimes {
     /// is that of the slowness vector at the source's radius. `None` for
     /// non-finite inputs or outside the table.
     fn travel_time(&self, phase: Phase, src: &Source, rcv: &Receiver) -> Option<TravelTime> {
-        let inputs = [
-            src.lat,
-            src.lon,
-            src.depth_km,
-            rcv.lat,
-            rcv.lon,
-            rcv.elev_km,
-        ];
-        if !inputs.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let (dist, saz, caz) = geo::distance_and_azimuth_unit(src.lat, src.lon, rcv.lat, rcv.lon);
-        let it = self.interpolate(phase, dist / geo::KM_PER_DEG, src.depth_km)?;
+        let way = epicentral(src, rcv)?;
+        let it = self.interpolate(phase, way.0 / geo::KM_PER_DEG, src.depth_km)?;
         let p = it.dt_ddelta / geo::KM_PER_DEG;
         let v0 = match phase {
             Phase::P => self.surface.0,
             Phase::S => self.surface.1,
         };
         let eta0 = (1.0 / (v0 * v0) - p * p).max(0.0).sqrt();
-        let (dtdx, dtdy) = if dist > 0.0 {
-            (-p * saz, -p * caz)
-        } else {
-            (0.0, 0.0)
-        };
+        let (dtdx, dtdy) = horizontal_partials(p, way);
         let radius = (geo::EARTH_RADIUS_KM - src.depth_km).max(1.0);
         let p_src = it.dt_ddelta.to_degrees() / radius;
         Some(TravelTime {

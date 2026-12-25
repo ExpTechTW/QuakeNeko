@@ -313,27 +313,3 @@ fn matches_hypogo_geiger() {
         "{dev:?}"
     );
 }
-
-#[test]
-fn parallel_trials_give_the_same_answer() {
-    let fx = load();
-    for c in &fx.cases {
-        let a = run(&fx, c);
-        let cfg = LocateConfig {
-            parallel: true,
-            ..c.config.clone()
-        };
-        let hom = Homogeneous::new(fx.model.vp, fx.model.vs);
-        let field = FieldFd(hom.clone());
-        let model: &dyn TravelTimeModel = if c.field { &field } else { &hom };
-        let start = c.start.as_ref().map(|h| Hypocenter {
-            time: 0.0,
-            lat: h.lat,
-            lon: h.lon,
-            depth_km: h.depth,
-        });
-        let b = locate_detailed(model, &observations(&fx, c), start, &cfg).unwrap();
-        // Bit-identical apart from NaN fields, which never compare equal.
-        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", c.name);
-    }
-}

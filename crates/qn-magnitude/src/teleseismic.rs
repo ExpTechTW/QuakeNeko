@@ -111,9 +111,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::compute::{MagnitudeDiagnostic, MagnitudeInput};
 use crate::config::{MagnitudeConfig, TeleConfig};
-use crate::input::{ChannelResponse, Component, Instrument3C, cut, finite_runs, group_channels};
-use crate::mwp::{MWP_LOWER_BOUND, MWP_MIN_WINDOW_S, MWP_WINDOW_S, PP_GUARD_S};
-use crate::network::{combine_values, spread};
+use crate::input::{ChannelResponse, Component, Instrument3C, group_channels};
+use crate::mwp::{
+    MWP_LOWER_BOUND, MWP_MIN_WINDOW_S, MWP_WINDOW_S, PP_GUARD_S, is_broadband, record,
+    vertical_seismometer,
+};
+use crate::mwpd::visible_p;
+use crate::network::{combine_readings, spread};
 use crate::q_table::q_pz;
 use crate::qualifier::{
     BoundReason, MB_BB_LOWER_BOUND, MB_LOWER_BOUND, MS_LOWER_BOUND, MagnitudeQualifier,
@@ -156,7 +160,7 @@ pub const MS_BB_PERIOD_S: (f64, f64) = (3.0, 60.0);
 pub const BODY_MIN_RATE_HZ: f64 = 10.0;
 
 /// nm per metre.
-const NM_PER_M: f64 = 1e9;
+pub(crate) const NM_PER_M: f64 = 1e9;
 
 /// One of the four IASPEI teleseismic scales, Mwp ([`crate::mwp`]) or Mwpd
 /// ([`crate::mwpd`]).
@@ -504,17 +508,11 @@ impl TeleResult {
     /// The station readings combined by `config.combine`; `NaN` below
     /// `config.min_stations`.
     fn combine(&mut self) {
-        let values: Vec<f64> = self.stations.iter().map(|r| r.value).collect();
-        let (used, value) = combine_values(&values, self.config.combine);
-        let mut u = Vec::new();
-        for (r, f) in self.stations.iter_mut().zip(&used) {
-            r.used = *f;
-            if *f {
-                u.push(r.value);
-            }
-        }
-        self.n = u.len();
-        self.sd = spread(&u);
+        let rule = self.config.combine;
+        let (value, used) =
+            combine_readings(&mut self.stations, rule, |r| r.value, |r| &mut r.used);
+        self.n = used.len();
+        self.sd = spread(&used);
         self.value = if self.n >= self.config.min_stations.max(1) {
             value
         } else {
@@ -950,8 +948,9 @@ pub(crate) fn planned_windows(
 /// input motion; accelerometers and unknown units are refused.
 #[allow(clippy::type_complexity)]
 pub(crate) fn instrument(
-    resp: &ChannelResponse,
+    resp: Option<&ChannelResponse>,
 ) -> Result<(GroundMotion, Box<dyn Fn(f64) -> Complex64>), SkipReason> {
+    let resp = resp.ok_or_else(|| SkipReason::NoResponse("no RESP epoch".into()))?;
     let paz = resp.paz.as_ref().filter(|p| {
         p.sensitivity.is_finite()
             && p.sensitivity != 0.0
@@ -983,6 +982,26 @@ pub(crate) fn instrument(
     Ok((motion, f))
 }
 
+/// The signal-to-noise ratio of a reading `amplitude`: its part `compared`
+/// over the `noise` read alike (infinite without noise). An error when there
+/// is no reading or the ratio is below `min_snr`.
+pub(crate) fn visible(
+    amplitude: f64,
+    compared: f64,
+    noise: f64,
+    min_snr: f64,
+) -> Result<f64, SkipReason> {
+    let snr = if noise > 0.0 {
+        compared / noise
+    } else {
+        f64::INFINITY
+    };
+    if amplitude.is_nan() || amplitude <= 0.0 || snr < min_snr {
+        return Err(SkipReason::LowSnr(if snr.is_finite() { snr } else { 0.0 }));
+    }
+    Ok(snr)
+}
+
 /// The band preference of `scale`: lower ranks are tried first.
 fn band_rank(scale: TeleScale, band: &str) -> usize {
     let order: &[&str] = if scale.is_surface_wave() {
@@ -1011,27 +1030,11 @@ fn tele_one(
     if scale == TeleScale::Mwpd {
         return crate::mwpd::mwpd_one(site, inst, hypo, cfg);
     }
-    let band = inst.band().as_bytes();
-    let (band_code, inst_code) = match band {
-        [b, i] => (*b, *i),
-        _ => return Err(SkipReason::WrongBand(format!("band {}", inst.band()))),
-    };
-    if inst_code == b'N' {
-        return Err(SkipReason::WrongBand("accelerometer".into()));
-    }
-    if !matches!(inst_code, b'H' | b'L') {
-        return Err(SkipReason::WrongBand("not a seismometer".into()));
-    }
-    let Some(Component { trace, response }) = inst.z.as_ref() else {
-        return Err(SkipReason::WrongBand("no vertical channel".into()));
-    };
-    let resp = response
-        .as_ref()
-        .ok_or_else(|| SkipReason::NoResponse("no RESP epoch".into()))?;
-    let (motion, response_fn) = instrument(resp)?;
+    let (Component { trace, response }, band) = vertical_seismometer(inst)?;
+    let (motion, response_fn) = instrument(response.as_ref())?;
     let fs = trace.rate;
     if scale.is_surface_wave() {
-        if !matches!(band_code, b'B' | b'H' | b'M' | b'L') {
+        if !is_broadband(band) {
             return Err(SkipReason::WrongBand("short-period band".into()));
         }
     } else {
@@ -1040,48 +1043,22 @@ fn tele_one(
                 "sampled below {BODY_MIN_RATE_HZ} Hz"
             )));
         }
-        if scale == TeleScale::MbBb && matches!(band_code, b'E' | b'S') && resp.paz.is_none() {
+        if scale == TeleScale::MbBb
+            && matches!(band, b'E' | b'S')
+            && response.as_ref().is_some_and(|r| r.paz.is_none())
+        {
             return Err(SkipReason::WrongBand(
                 "short-period sensor without poles and zeros".into(),
             ));
         }
     }
     let (signal, noise) = windows(scale, site.tp, site.ts, site.tpp, site.delta_km, hypo)?;
-    let need_start = noise.0 - cfg.taper_s;
-    let need_end = signal.1 + cfg.taper_s;
-    let tolerance = 1.0 / fs;
-    if trace.end_exclusive() + tolerance < need_end {
-        return Err(SkipReason::NoDataInWindow { need: need_end });
-    }
-    if trace.start - tolerance > need_start {
-        return Err(SkipReason::RecordStartsLate { need: need_start });
-    }
-    let seg = cut(trace, need_start, need_end);
-    let runs = finite_runs(&seg.data);
-    if runs != 1 {
-        return Err(SkipReason::Gaps(runs));
-    }
-    if seg
-        .data
-        .iter()
-        .any(|v| f64::from(*v).abs() >= cfg.clip_counts)
-    {
-        return Err(SkipReason::Clipped);
-    }
+    let (start, x) = record(trace, signal, noise, signal.1 + cfg.taper_s, cfg)?;
     // The body waves' P must be seen: its short-period onset.
     if !scale.is_surface_wave() {
         let tp = site.tp.ok_or(SkipReason::NoPTime)?;
-        crate::mwpd::visible_p(trace, need_start, tp, cfg.clip_counts)?;
+        visible_p(trace, noise.0 - cfg.taper_s, tp, cfg.clip_counts)?;
     }
-    // Back as far as the noise window as long as the signal's needs, where
-    // the record holds it (unbroken and unclipped, as `record_from` sees).
-    let from = record_from(trace, signal, noise, cfg.taper_s, cfg.clip_counts);
-    let seg = if from < need_start {
-        cut(trace, from, need_end)
-    } else {
-        seg
-    };
-    let x: Vec<f64> = seg.data.iter().map(|v| f64::from(*v)).collect();
     let sim = scale.simulation();
     let output = if sim.is_some() {
         GroundMotion::Displacement
@@ -1104,7 +1081,7 @@ fn tele_one(
     )
     .map_err(|e| SkipReason::Failed(e.to_string()))?;
     let y: Vec<f64> = y.iter().map(|v| v * NM_PER_M).collect();
-    let (extremes, crossings) = half_cycles(&y, seg.start, fs);
+    let (extremes, crossings) = half_cycles(&y, start, fs);
     let any = |_: f64| true;
     let signal_pair = if scale == TeleScale::Ms20 {
         match largest_pair(&extremes, &crossings, signal.0, signal.1, |t| {
@@ -1126,7 +1103,7 @@ fn tele_one(
     };
     // Noise over as long a window as the signal's; where the record before
     // P is shorter, the signal's own reading over the same length.
-    let (noise_win, compared) = equal_windows(signal, noise, seg.start, cfg.taper_s);
+    let (noise_win, compared) = equal_windows(signal, noise, start, cfg.taper_s);
     let compared_amp = if compared.1 < signal.1 - 0.5 / fs {
         largest_pair(&extremes, &crossings, compared.0, compared.1, |t| {
             scale != TeleScale::Ms20 || scale.period_ok(t)
@@ -1137,14 +1114,7 @@ fn tele_one(
     };
     let noise_amp = largest_pair(&extremes, &crossings, noise_win.0, noise_win.1, any)
         .map_or(0.0, |p| p.amplitude);
-    let snr = if noise_amp > 0.0 {
-        compared_amp / noise_amp
-    } else {
-        f64::INFINITY
-    };
-    if signal_pair.amplitude.is_nan() || signal_pair.amplitude <= 0.0 || snr < cfg.min_snr {
-        return Err(SkipReason::LowSnr(if snr.is_finite() { snr } else { 0.0 }));
-    }
+    let snr = visible(signal_pair.amplitude, compared_amp, noise_amp, cfg.min_snr)?;
     let t = signal_pair.period;
     if !scale.period_ok(t) {
         return Err(SkipReason::PeriodOutOfRange(t));
@@ -1262,7 +1232,7 @@ pub(crate) struct TeleResults {
 }
 
 /// The receiver of a station for the travel-time model.
-fn receiver(s: &Station) -> Receiver {
+pub(crate) fn receiver(s: &Station) -> Receiver {
     Receiver {
         id: s.id.to_string(),
         lat: s.lat,
@@ -1343,11 +1313,8 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
         .iter()
         .filter(|s| vertical.contains(&s.id) && seen.insert(s.id.clone()))
         .map(|s| {
-            (
-                s,
-                geo::distance_deg(h.lat, h.lon, s.lat, s.lon),
-                geo::distance_km(h.lat, h.lon, s.lat, s.lon),
-            )
+            let deg = geo::distance_deg(h.lat, h.lon, s.lat, s.lon);
+            (s, deg, deg * geo::KM_PER_DEG)
         })
         .collect();
     let wanted: BTreeSet<StationId> = stations
@@ -1380,10 +1347,10 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
         lon: h.lon,
         depth_km: h.depth_km,
     };
-    let model_time = |phase: Phase, s: &Station| {
+    let model_time = |phase: Phase, rcv: &Receiver| {
         input
             .travel_times
-            .and_then(|m| m.travel_time(phase, &src, &receiver(s)))
+            .and_then(|m| m.travel_time(phase, &src, rcv))
             .map(|t| h.time + t.time)
             .filter(|t| t.is_finite())
     };
@@ -1391,25 +1358,26 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
         .iter()
         .find(|(s, _)| *s == TeleScale::Mwp)
         .map(|(_, c)| (c.min_dist_deg, c.max_dist_deg));
-    let pp = |s: &Station, deg: f64| {
+    let pp = |rcv: &Receiver, deg: f64| {
         let (lo, hi) = mwp_range?;
         if !(deg >= lo && deg <= hi) {
             return None;
         }
         let model = input.travel_times?;
-        pp_time(model, &src, &receiver(s))
+        pp_time(model, &src, rcv)
             .map(|t| h.time + t)
             .filter(|t| t.is_finite())
     };
-    let instruments: Vec<(StationId, Vec<Instrument3C>)> = stations
+    let instruments: Vec<Vec<Instrument3C>> = stations
         .iter()
-        .map(|(s, _, _)| (s.id.clone(), groups.remove(&s.id).unwrap_or_default()))
+        .map(|(s, _, _)| groups.remove(&s.id).unwrap_or_default())
         .collect();
     let mut sites: Vec<TeleSite> = stations
         .iter()
         .zip(&instruments)
-        .map(|((s, deg, km), (_, inst))| {
+        .map(|((s, deg, km), inst)| {
             let near = wanted.contains(&s.id);
+            let rcv = receiver(s);
             TeleSite {
                 station: s.id.clone(),
                 instruments: inst,
@@ -1418,9 +1386,9 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
                 tp: pick_p
                     .get(&s.id)
                     .copied()
-                    .or_else(|| near.then(|| model_time(Phase::P, s)).flatten()),
-                ts: near.then(|| model_time(Phase::S, s)).flatten(),
-                tpp: pp(s, *deg),
+                    .or_else(|| near.then(|| model_time(Phase::P, &rcv)).flatten()),
+                ts: near.then(|| model_time(Phase::S, &rcv)).flatten(),
+                tpp: pp(&rcv, *deg),
             }
         })
         .collect();
@@ -1443,6 +1411,7 @@ pub(crate) fn measure_all(input: &MagnitudeInput<'_>, cfg: &MagnitudeConfig) -> 
 mod tests {
     use super::*;
     use crate::network::Combine;
+    use crate::wphase::testkit::broadband_paz as bb_paz;
     use qn_core::{Nslc, Paz, Trace};
     use qn_dsp::{irfft, next_pow2, rfft};
 
@@ -1522,27 +1491,6 @@ mod tests {
         assert!(peak_to_trough(&y, 10.0, 1.0, 10.0, 13.0).is_none());
         assert!(peak_to_trough(&[], 0.0, 1.0, 0.0, 1.0).is_none());
         assert!(peak_to_trough(&[1.0, 2.0, 1.0], 0.0, 1.0, 0.0, 3.0).is_none());
-    }
-
-    /// A broadband velocity sensor: 120 s, 0.707 critical, 1.5·10⁹ counts
-    /// per m/s (STS-2-like), normalised at 1 Hz.
-    fn bb_paz() -> Paz {
-        let w = 2.0 * PI / 120.0;
-        let mut p = Paz {
-            zeros: vec![Complex64::new(0.0, 0.0); 2],
-            poles: vec![
-                Complex64::new(-0.707 * w, 0.707 * w),
-                Complex64::new(-0.707 * w, -0.707 * w),
-            ],
-            normalization: 1.0,
-            normalization_freq: 1.0,
-            sensitivity: 1.5e9,
-            sensitivity_freq: 1.0,
-            input_units: ResponseUnits::Velocity,
-            hertz: false,
-        };
-        p.normalization = p.computed_normalization();
-        p
     }
 
     /// Ground displacement `u(t)` (m), recorded as velocity through `paz`

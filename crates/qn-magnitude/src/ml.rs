@@ -12,8 +12,10 @@
 //! station MLs within 0.5 of their median.
 
 use crate::config::{HorizontalCombination, MlConfig};
-use crate::input::{ENDS_EARLY, Instrument3C, cut, finite_runs, index_of, peak_abs, starts_late};
-use crate::network::{Combine, combine_values, spread};
+use crate::input::{
+    ENDS_EARLY, Instrument3C, beyond, cut, finite_runs, index_of, peak_abs, starts_late,
+};
+use crate::network::{Combine, combine_readings, spread};
 use crate::qualifier::{BoundReason, ML_LOWER_BOUND};
 use crate::scale::MlScale;
 use qn_core::{Epoch, MagType, Magnitude, StationId, StationMagnitude};
@@ -173,19 +175,12 @@ impl MlResult {
 /// gdms-eq `combine`: the mean of the station MLs within `tolerance` of the
 /// median of all (sets `used`), with gdms-eq's standard deviation.
 pub fn combine_ml(mut st: Vec<StationMl>, tolerance: f64) -> MlResult {
-    let values: Vec<f64> = st.iter().map(|s| s.ml).collect();
-    let (used, ml) = combine_values(&values, Combine::MeanWithinMedian { tolerance });
-    let mut used_values = Vec::new();
-    for (s, u) in st.iter_mut().zip(&used) {
-        s.used = *u;
-        if *u {
-            used_values.push(s.ml);
-        }
-    }
+    let rule = Combine::MeanWithinMedian { tolerance };
+    let (ml, used) = combine_readings(&mut st, rule, |s| s.ml, |s| &mut s.used);
     MlResult {
         ml,
-        sd: spread(&used_values),
-        n: used_values.len(),
+        sd: spread(&used),
+        n: used.len(),
         stations: st,
         skipped: vec![],
     }
@@ -336,8 +331,7 @@ pub fn measure_ml(sites: &[MlSite<'_>], depth_km: f64, lat: f64, cfg: &MlConfig)
     let mut skipped = Vec::new();
     let last = cfg.pre_filts.len() - 1;
     for s in sites {
-        if s.delta_km > cfg.max_dist_km {
-            skipped.push(format!("{}: beyond {:.0} km", s.station, cfg.max_dist_km));
+        if beyond(&s.station, s.delta_km, cfg.max_dist_km, &mut skipped) {
             continue;
         }
         let mut why: Vec<String> = Vec::new();

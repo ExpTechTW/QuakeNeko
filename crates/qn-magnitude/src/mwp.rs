@@ -97,7 +97,8 @@ use crate::config::TeleConfig;
 use crate::input::{Component, Instrument3C, cut, finite_runs};
 use crate::mwpd::visible_p;
 use crate::teleseismic::{
-    SkipReason, TeleReading, TeleScale, TeleSite, instrument, record_from, windows,
+    NM_PER_M, SkipReason, TeleReading, TeleScale, TeleSite, instrument, record_from, visible,
+    windows,
 };
 
 /// ρ, the density along the path, kg/m³ (Tsuboi et al. 1995).
@@ -132,9 +133,6 @@ pub const DISTANCE_CORRECTION_MAX_DEPTH_KM: f64 = 100.0;
 pub const DISTANCE_CORRECTION_MAX_DEG: f64 = 90.0;
 /// An Mwp at or above this is a lower bound (Lomax & Michelini 2009).
 pub const MWP_LOWER_BOUND: f64 = 7.5;
-
-/// nm per metre.
-const NM_PER_M: f64 = 1e9;
 
 /// `4π ρ α³ / F^P`, N·m per (m·s of ∫u dt) per metre of distance.
 fn moment_constant() -> f64 {
@@ -304,6 +302,24 @@ pub(crate) fn index(t: Epoch, start: Epoch, fs: f64, len: usize) -> usize {
     }
 }
 
+/// A seismometer's vertical component and its band code (accelerometers and
+/// other sensors refused).
+pub(crate) fn vertical_seismometer(inst: &Instrument3C) -> Result<(&Component, u8), SkipReason> {
+    let wrong = |why: &str| Err(SkipReason::WrongBand(why.into()));
+    match (inst.band().as_bytes(), &inst.z) {
+        ([_, b'N'], _) => wrong("accelerometer"),
+        ([band, b'H' | b'L'], Some(z)) => Ok((z, *band)),
+        ([_, b'H' | b'L'], None) => wrong("no vertical channel"),
+        ([_, _], _) => wrong("not a seismometer"),
+        _ => wrong(&format!("band {}", inst.band())),
+    }
+}
+
+/// Whether band code `band` is a broadband sensor's.
+pub(crate) fn is_broadband(band: u8) -> bool {
+    matches!(band, b'B' | b'H' | b'M' | b'L')
+}
+
 /// A broadband vertical seismometer's record and response, checked for
 /// Mwp and Mwpd: band B, H, M or L, instrument H or L (accelerometers
 /// refused), a usable response and sampling rate.
@@ -311,27 +327,11 @@ pub(crate) fn index(t: Epoch, start: Epoch, fs: f64, len: usize) -> usize {
 pub(crate) fn broadband_vertical(
     inst: &Instrument3C,
 ) -> Result<(&Trace, GroundMotion, Box<dyn Fn(f64) -> Complex64>), SkipReason> {
-    let band_code = inst.band().as_bytes();
-    let (band_code, inst_code) = match band_code {
-        [b, i] => (*b, *i),
-        _ => return Err(SkipReason::WrongBand(format!("band {}", inst.band()))),
-    };
-    if inst_code == b'N' {
-        return Err(SkipReason::WrongBand("accelerometer".into()));
-    }
-    if !matches!(inst_code, b'H' | b'L') {
-        return Err(SkipReason::WrongBand("not a seismometer".into()));
-    }
-    let Some(Component { trace, response }) = inst.z.as_ref() else {
-        return Err(SkipReason::WrongBand("no vertical channel".into()));
-    };
-    if !matches!(band_code, b'B' | b'H' | b'M' | b'L') {
+    let (Component { trace, response }, band) = vertical_seismometer(inst)?;
+    if !is_broadband(band) {
         return Err(SkipReason::WrongBand("short-period band".into()));
     }
-    let resp = response
-        .as_ref()
-        .ok_or_else(|| SkipReason::NoResponse("no RESP epoch".into()))?;
-    let (motion, response_fn) = instrument(resp)?;
+    let (motion, response_fn) = instrument(response.as_ref())?;
     let fs = trace.rate;
     if !(fs > 0.0 && fs.is_finite()) {
         return Err(SkipReason::WrongBand("no sampling rate".into()));
@@ -467,14 +467,7 @@ pub(crate) fn mwp_one(
         at(start + cfg.taper_s),
     )
     .map_or((peak.value, 0.0), |(c, n)| (c.value, n.value));
-    let snr = if noise > 0.0 {
-        compared / noise
-    } else {
-        f64::INFINITY
-    };
-    if peak.value.is_nan() || peak.value <= 0.0 || snr < cfg.min_snr {
-        return Err(SkipReason::LowSnr(if snr.is_finite() { snr } else { 0.0 }));
-    }
+    let snr = visible(peak.value, compared, noise, cfg.min_snr)?;
     let value = mwp_of(peak.value, site.delta_deg, site.delta_km, hypo.depth_km);
     if !value.is_finite() {
         return Err(SkipReason::Failed("no moment".into()));
@@ -499,8 +492,8 @@ pub(crate) mod tests {
     use crate::config::MagnitudeConfig;
     use crate::input::ChannelResponse;
     use crate::teleseismic::{S_GUARD_S, TeleResult, measure_tele, required_span};
+    pub(crate) use crate::wphase::testkit::{broadband_paz as bb_paz, record};
     use qn_core::{MagType, Nslc, Paz, ResponseUnits, StationId, Trace, geo};
-    use qn_dsp::{irfft, next_pow2, rfft};
 
     pub(crate) const T0: f64 = 1_000_000.0;
 
@@ -596,40 +589,6 @@ pub(crate) mod tests {
         assert!((high_pass(0.005, 0.005).norm() - SQRT_2.recip()).abs() < 1e-12);
         assert!((high_pass(1.0, 0.005).norm() - 1.0).abs() < 1e-8);
         assert_eq!(high_pass(0.3, 0.0), Complex64::new(1.0, 0.0));
-    }
-
-    /// A broadband velocity sensor: 120 s, 0.707 critical, 1.5·10⁹ counts
-    /// per m/s (STS-2-like), normalised at 1 Hz.
-    pub(crate) fn bb_paz() -> Paz {
-        let w = 2.0 * PI / 120.0;
-        let mut p = Paz {
-            zeros: vec![Complex64::new(0.0, 0.0); 2],
-            poles: vec![
-                Complex64::new(-0.707 * w, 0.707 * w),
-                Complex64::new(-0.707 * w, -0.707 * w),
-            ],
-            normalization: 1.0,
-            normalization_freq: 1.0,
-            sensitivity: 1.5e9,
-            sensitivity_freq: 1.0,
-            input_units: ResponseUnits::Velocity,
-            hertz: false,
-        };
-        p.normalization = p.computed_normalization();
-        p
-    }
-
-    /// Ground displacement `u` (m) sampled from `start` for `secs`, recorded
-    /// as velocity through `paz` (counts), in the frequency domain.
-    pub(crate) fn record(u: &[f64], fs: f64, paz: &Paz) -> Vec<f32> {
-        let n = u.len();
-        let nfft = next_pow2(4 * n);
-        let mut spec = rfft(u, nfft);
-        for (k, c) in spec.iter_mut().enumerate() {
-            let f = k as f64 * fs / nfft as f64;
-            *c *= Complex64::new(0.0, 2.0 * PI * f) * paz.response(f);
-        }
-        irfft(&spec, nfft)[..n].iter().map(|v| *v as f32).collect()
     }
 
     /// The far-field P displacement (m) of a point source of moment `m0`
