@@ -221,6 +221,9 @@ impl FromIterator<Station> for StationIndex {
 /// UTF-8 BOM are skipped; a row with too few fields or a bad number is an
 /// error naming its line. `network` replaces the file's network column
 /// (GDMS lists `CWASN`/`TSMIP` where the miniSEED says `TW`).
+///
+/// A code written `A002(TAP002)` (GDMS's TSMIP rows) is station `A002`, the
+/// code its miniSEED and RESP files carry, named `TAP002`, its older code.
 pub fn parse_station_csv(text: &str, network: Option<&str>) -> Result<Vec<Station>> {
     let mut out = Vec::new();
     let mut header_skipped = false;
@@ -262,7 +265,14 @@ pub fn parse_station_csv(text: &str, network: Option<&str>) -> Result<Vec<Statio
                 "empty station code",
             ));
         }
-        out.push(Station::new(network.unwrap_or(f[0]), f[1], lat, lon, elev));
+        let (code, name) = match f[1].strip_suffix(')').and_then(|c| c.split_once('(')) {
+            Some((code, older)) if !code.trim().is_empty() => (code.trim(), older.trim()),
+            _ => (f[1], ""),
+        };
+        out.push(Station {
+            name: name.into(),
+            ..Station::new(network.unwrap_or(f[0]), code, lat, lon, elev)
+        });
     }
     Ok(out)
 }
@@ -301,6 +311,14 @@ mod tests {
             parse_station_csv("TW,A,1,2,3\nTW,B,x,2,3\n", None),
             Err(PipelineError::Parse { line: 2, .. })
         ));
+        // TSMIP rows carry both codes: the miniSEED's, then the older one.
+        let s = parse_station_csv("TSMIP,A002(TAP002),25.1258,121.4669,10.00\n", Some("TW"));
+        let s = s.unwrap();
+        assert_eq!(s[0].id, StationId::new("TW", "A002"));
+        assert_eq!(s[0].name, "TAP002");
+        let s = parse_station_csv("TW,(TAP002),1,2,3\nTW,A(,1,2,3\n", None).unwrap();
+        assert_eq!((s[0].id.sta.as_str(), s[0].name.as_str()), ("(TAP002)", ""));
+        assert_eq!((s[1].id.sta.as_str(), s[1].name.as_str()), ("A(", ""));
         assert!(parse_station_csv("TW,,1,2,3\n", None).is_err());
         assert!(parse_station_csv("", None).unwrap().is_empty());
     }

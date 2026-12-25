@@ -18,6 +18,8 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use qn_core::{ChannelInfo, Epoch, Nslc, Paz, ResponseUnits, Station, Trace};
 
+use crate::stations::tsmip_code;
+
 /// Result of decoding one local waveform file.
 #[derive(Clone, Debug)]
 pub struct LoadedWaveforms {
@@ -138,6 +140,7 @@ fn looks_like_mseed(bytes: &[u8]) -> bool {
 /// - `TW.NACB.BHZ.sac`
 /// - `NACB.BHZ.txt`
 /// - `demo.txt` -> `XX.DEMO..BHZ`
+/// - `TAP002.txt` (a TSMIP station's older code) -> `TW.A002..HLZ`
 fn infer_nslc_from_path(path: &Path) -> Nslc {
     let stem = path
         .file_stem()
@@ -147,6 +150,10 @@ fn infer_nslc_from_path(path: &Path) -> Nslc {
     // Strip trailing format suffixes when double-dotted (e.g. `TW.NACB..BHZ.sac.txt`).
     let clean = stem.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
 
+    // Six characters: cut to five, neighbouring stations would become one.
+    if let Some(sta) = tsmip_code(&clean.to_ascii_uppercase()) {
+        return Nslc::new("TW", sta, "", "HLZ");
+    }
     for sep in ['.', '_'] {
         let parts: Vec<&str> = clean.split(sep).collect();
         if parts.len() == 4
@@ -1678,10 +1685,16 @@ fn try_read_structured_text(path: &Path, text: &str) -> Option<LoadedWaveforms> 
                         }
                     }
                     "station" | "stationcode" | "sta" | "stacode" => {
-                        if let Some(tok) = val.split_whitespace().next()
-                            && is_code(tok, 1, 5)
-                        {
-                            sta = tok.to_ascii_uppercase();
+                        if let Some(tok) = val.split_whitespace().next() {
+                            let code = tok.to_ascii_uppercase();
+                            if let Some(short) = tsmip_code(&code) {
+                                sta = short.into();
+                                if net == "XX" {
+                                    net = "TW".into();
+                                }
+                            } else if is_code(tok, 1, 5) {
+                                sta = code;
+                            }
                         }
                     }
                     "location" | "loc" => {
@@ -2446,6 +2459,27 @@ Time  U  N  E
         assert_eq!(loaded.traces[0].data, vec![1.0, 4.0, 7.0]);
         assert_eq!(loaded.stations.len(), 1);
         assert!((loaded.stations[0].lat - 23.30).abs() < 1e-6);
+
+        // A TSMIP station's older code, in the header or the file name, is
+        // the station its miniSEED and RESP files name.
+        let tsmip = "\
+# StationCode: TAP002
+# StartTime: 2026-12-13T01:02:03Z
+# SampleRate(Hz): 100
+Time  U  N  E
+0.00  1.0  2.0  3.0
+0.01  4.0  5.0  6.0
+";
+        let bare = tsmip.replace("# StationCode: TAP002\n", "");
+        for (file, text) in [("a.txt", tsmip), ("tap002.txt", bare.as_str())] {
+            let loaded = read_waveform_file(Path::new(file), text.as_bytes()).expect(file);
+            let ids: Vec<String> = loaded
+                .traces
+                .iter()
+                .map(|t| t.nslc.station_id().to_string())
+                .collect();
+            assert_eq!(ids, ["TW.A002"; 3], "{file}");
+        }
 
         let csv = "\
 timestamp,TW.KMNB..BHZ

@@ -778,15 +778,23 @@ fn title_place(input: &IntensityReportInput, plan: &Plan, basemap: &Basemap) -> 
     }
 }
 
-/// A station's name, else the township it stands in, else `—`.
+/// A station's name, else the township it stands in, else `—`. A name that
+/// is only another code (a TSMIP station's `TAP002`) gets the township too.
 fn station_name(s: &IntensityStationInput, basemap: &Basemap) -> String {
     let name = s.name.trim();
-    if !name.is_empty() {
+    let code = name.bytes().any(|b| b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+    if !(name.is_empty() || code) {
         return name.to_string();
     }
-    basemap
-        .describe_taiwan_place(s.lon, s.lat)
-        .unwrap_or_else(|| words::NONE.to_string())
+    match (basemap.describe_taiwan_place(s.lon, s.lat), code) {
+        (Some(place), true) => format!("{name} {place}"),
+        (Some(place), false) => place,
+        (None, true) => name.to_string(),
+        (None, false) => words::NONE.to_string(),
+    }
 }
 
 fn draw_header(
@@ -1874,6 +1882,24 @@ mod tests {
         assert_eq!(plan.marks.len(), 2);
         assert!(title_place(&input, &plan, basemap).contains("°N"));
         decode(&render_intensity_report(&input, Theme::Dark, &fonts).expect("render"));
+    }
+
+    /// A station without a name shows its township, one whose name is only
+    /// another code (TSMIP's) shows both, a real name stands alone.
+    #[test]
+    fn a_code_for_a_name_keeps_the_township() {
+        let basemap = Basemap::embedded().expect("basemap");
+        let named = |name: &str, lat: f64, lon: f64| {
+            let mut s = station("TW.F049", lat, lon, IntensityScale::Cwa, 100.0);
+            s.name = name.into();
+            station_name(&s, basemap)
+        };
+        let township = named("", 23.98, 121.60);
+        assert!(township.starts_with("花蓮縣"), "{township}");
+        assert_eq!(named("HWA049", 23.98, 121.60), format!("HWA049 {township}"));
+        assert_eq!(named("HWA049", 10.0, 150.0), "HWA049");
+        assert_eq!(named("Hualien", 23.98, 121.60), "Hualien");
+        assert_eq!(named("", 10.0, 150.0), words::NONE);
     }
 
     /// Nothing measured on the scale: an error, not an empty image.

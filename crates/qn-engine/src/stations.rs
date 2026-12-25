@@ -536,16 +536,29 @@ pub(crate) fn paz_of_epoch(epoch: &qn_dsp::RespEpoch) -> Option<qn_core::Paz> {
     })
 }
 
+/// The network GDMS lists Taiwan's strong-motion stations under; their
+/// miniSEED and RESP files say `TW`.
+const TSMIP: &str = "TSMIP";
+
+/// The network codes a TSMIP station may come under: those of Taiwan's
+/// data, and none known (`XX`, a file that names no network).
+const TSMIP_NETWORKS: [&str; 7] = ["TW", TSMIP, "CWASN", "CWA", "CWB", "XX", ""];
+
 /// The bundled `GDMSstations.csv` with the networks it names, parsed once
 /// and indexed by id and by station code; the first line wins either way.
 struct GdmsList {
     stations: Vec<Station>,
     by_id: HashMap<StationId, usize>,
+    /// By station code, TSMIP's apart.
     by_sta: HashMap<String, usize>,
+    /// The TSMIP stations by either code, `A002` and `TAP002`. Apart, since
+    /// such codes are common elsewhere (`PB.B001` is in Washington state).
+    tsmip: HashMap<String, usize>,
 }
 
 impl GdmsList {
-    /// The first line with `id`, else the first with its station code.
+    /// The first line with `id`, else the first with its station code, else
+    /// the TSMIP station of that code when the network may be Taiwan's.
     ///
     /// The list with every station put in `TW` needs no index of its own:
     /// `TW.<sta>` would find there the line the station code alone finds
@@ -554,8 +567,23 @@ impl GdmsList {
         self.by_id
             .get(id)
             .or_else(|| self.by_sta.get(&id.sta))
+            .or_else(|| {
+                TSMIP_NETWORKS
+                    .contains(&id.net.as_str())
+                    .then(|| self.tsmip.get(&id.sta))
+                    .flatten()
+            })
             .map(|&i| &self.stations[i])
     }
+}
+
+/// The code a TSMIP station's miniSEED and RESP files carry (`A002`), from
+/// its older one (`TAP002`), whose six characters fit no miniSEED 2 header.
+/// `None` for any other code.
+pub(crate) fn tsmip_code(older: &str) -> Option<&'static str> {
+    let gdms = gdms_list();
+    let station = &gdms.stations[*gdms.tsmip.get(older)?];
+    (station.name == older).then_some(station.id.sta.as_str())
 }
 
 fn gdms_list() -> &'static GdmsList {
@@ -566,14 +594,23 @@ fn gdms_list() -> &'static GdmsList {
                 .unwrap_or_default();
         let mut by_id = HashMap::new();
         let mut by_sta = HashMap::new();
+        let mut tsmip = HashMap::new();
         for (i, st) in stations.iter().enumerate() {
             by_id.entry(st.id.clone()).or_insert(i);
-            by_sta.entry(st.id.sta.clone()).or_insert(i);
+            if st.id.net == TSMIP {
+                tsmip.entry(st.id.sta.clone()).or_insert(i);
+                if !st.name.is_empty() {
+                    tsmip.entry(st.name.clone()).or_insert(i);
+                }
+            } else {
+                by_sta.entry(st.id.sta.clone()).or_insert(i);
+            }
         }
         GdmsList {
             stations,
             by_id,
             by_sta,
+            tsmip,
         }
     })
 }
@@ -1255,10 +1292,11 @@ mod tests {
             ("XX", "ALS", "HHZ"),
             ("TW", "ALS", "HHZ"),
             ("CWASN", "ALS", "HHZ"),
-            ("TSMIP", "A002(TAP002)", "HNZ"),
-            ("TW", "A002(TAP002)", "HNZ"),
+            ("TSMIP", "A002", "HLZ"),
+            ("TW", "A002", "HLZ"),
+            ("XX", "TAP002", "HLZ"),
             ("CWASN", "ANP", "HHZ"),
-            ("YY", "A002(TAP002)", "HNZ"),
+            ("PB", "B001", "EHZ"),
         ]);
         let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints);
         assert_eq!(
@@ -1266,13 +1304,34 @@ mod tests {
             [
                 r#"CWASN.ALS 23.5084 120.8134 2417 "" [.HHZ@100]"#,
                 r#"CWASN.ANP 1 2 3 "Hinted" [.HHZ@100]"#,
-                r#"TSMIP.A002(TAP002) 25.1258 121.4669 10 "" [.HNZ@100]"#,
-                r#"TW.A002(TAP002) 25.1258 121.4669 10 "" [.HNZ@100]"#,
+                r#"PB.B001 NaN NaN 0 "" [.EHZ@100]"#,
+                r#"TSMIP.A002 25.1258 121.4669 10 "TAP002" [.HLZ@100]"#,
+                r#"TW.A002 25.1258 121.4669 10 "TAP002" [.HLZ@100]"#,
                 r#"TW.ALS 23.5084 120.8134 2417 "" [.HHZ@100]"#,
                 r#"XX.ALS 23.5084 120.8134 2417 "" [.HHZ@50]"#,
-                r#"YY.A002(TAP002) 25.1258 121.4669 10 "" [.HNZ@100]"#,
+                r#"XX.TAP002 25.1258 121.4669 10 "TAP002" [.HLZ@100]"#,
             ]
         );
+    }
+
+    /// Every TSMIP station of the bundled list has a place under the code
+    /// its miniSEED carries (`TW.A002`), five characters or fewer, and its
+    /// older code leads to it.
+    #[test]
+    fn every_tsmip_station_is_found_by_its_miniseed_code() {
+        let gdms = gdms_list();
+        let tsmip: Vec<&Station> = gdms.stations.iter().filter(|s| s.id.net == TSMIP).collect();
+        assert_eq!(tsmip.len(), 533);
+        for st in tsmip {
+            let code = st.id.sta.as_str();
+            assert!(code.len() <= 5 && !code.contains('('), "{code}");
+            let found = gdms.find(&StationId::new("TW", code)).expect(code);
+            assert_eq!((found.lat, found.lon), (st.lat, st.lon), "{code}");
+            assert_eq!(tsmip_code(&st.name), Some(code), "{}", st.name);
+            assert_eq!(tsmip_code(code), None, "{code} is no older code");
+        }
+        assert_eq!(tsmip_code("ALS"), None);
+        assert_eq!(tsmip_code("TAP999"), None);
     }
 
     /// Stations come sorted by id whatever the order of the channels or the
