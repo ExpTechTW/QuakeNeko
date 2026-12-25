@@ -355,6 +355,7 @@ impl Actor {
         // Keep the current metadata until the replacement answers: a failed
         // refresh must not erase coordinates another source supplied.
         self.station_requests.remove(&idx);
+        self.coords_enriched.retain(|(source, _)| *source != idx);
         self.store.reset_fetch_ledger();
         self.coverage_dirty = true;
 

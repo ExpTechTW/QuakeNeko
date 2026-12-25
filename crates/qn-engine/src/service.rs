@@ -385,7 +385,7 @@ struct Actor {
     /// `(source_idx, station_id)` pairs already queried for FDSN metadata in the
     /// current generation, preventing duplicate cross-source enrichment requests.
     coords_enriched: BTreeSet<(usize, StationId)>,
-    /// Outstanding station batches by source. An endpoint refresh invalidates
+    /// Outstanding station requests by source. An endpoint refresh invalidates
     /// only its own previous requests, even if other endpoints are still busy.
     station_requests: HashMap<usize, BTreeSet<u64>>,
     station_request_seq: u64,
@@ -894,7 +894,8 @@ impl Actor {
                 request,
                 source_idx,
                 result,
-            } => self.on_stations(request, source_idx, result),
+                last,
+            } => self.on_stations(request, source_idx, result, last),
             JobOut::Discover {
                 generation,
                 source_idx,

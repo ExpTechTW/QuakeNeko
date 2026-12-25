@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use qn_core::{Nslc, Station, StationId};
-use qn_net::{GlobalStationCatalog, StationQuery, StreamRequest};
+use qn_net::{FdsnClient, FdsnError, GlobalStationCatalog, StationQuery, StreamRequest};
 use serde::Serialize;
 
 use super::Actor;
@@ -66,6 +66,26 @@ pub(super) fn station_queries_for(channels: &[Nslc]) -> Vec<StationQuery> {
         }
     }
     queries
+}
+
+/// Asks `queries` one after another and hands each answer to `each`, the last
+/// one with `true`. When none has reached the server, the rest are not sent:
+/// each of them would wait for the same timeout.
+pub(super) fn ask_stations(
+    client: &FdsnClient,
+    queries: &[StationQuery],
+    mut each: impl FnMut(&StationQuery, Result<Vec<Station>, FdsnError>, bool),
+) {
+    let mut reached = false;
+    for (i, query) in queries.iter().enumerate() {
+        let answer = client.stations(query);
+        reached |= !matches!(answer, Err(FdsnError::Transport(_)));
+        let last = !reached || i + 1 == queries.len();
+        each(query, answer, last);
+        if last {
+            return;
+        }
+    }
 }
 
 /// The station query when a source names no streams: Taiwan broadband
@@ -346,12 +366,86 @@ pub(super) fn sort_unique(nslcs: &mut Vec<Nslc>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     use crossbeam_channel::unbounded;
 
     use crate::service::{EngineConfig, ManualClock};
+
+    /// A loopback station service: each request target gets the status and
+    /// body `answer` has for it. Returns its base URL and the targets it saw.
+    pub(in crate::service) fn mock_stations(
+        answer: fn(&str) -> (u16, &'static str),
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let head: Vec<String> = BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                let target = head
+                    .first()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_string();
+                let (status, body) = answer(&target);
+                seen.lock().unwrap().push(target);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, log)
+    }
+
+    /// The queries after a failed one are still asked, unless no server was
+    /// reached at all: then each would wait for the same timeout.
+    #[test]
+    fn ask_stations_stops_only_when_no_server_is_there() {
+        let queries: Vec<StationQuery> = ["X1", "X2", "X3"]
+            .map(|net| StationQuery {
+                network: Some(net.into()),
+                ..StationQuery::default()
+            })
+            .to_vec();
+        let run = |url: &str| {
+            let client = FdsnClient::new_with_timeout(url, Duration::from_secs(5));
+            let mut answers = Vec::new();
+            ask_stations(&client, &queries, |query, answer, last| {
+                answers.push((query.network.clone().unwrap(), answer.is_ok(), last));
+            });
+            answers
+        };
+        let (url, _) = mock_stations(|target| {
+            if target.contains("network=X1") {
+                (500, "down")
+            } else {
+                (204, "")
+            }
+        });
+        assert_eq!(
+            run(&url),
+            [
+                ("X1".into(), false, false),
+                ("X2".into(), true, false),
+                ("X3".into(), true, true)
+            ]
+        );
+        assert_eq!(run("http://127.0.0.1:1"), [("X1".into(), false, true)]);
+    }
 
     /// An actor with no worker threads or sources.
     fn actor() -> Actor {
