@@ -48,7 +48,7 @@ import { AXIS_CHAR_PX } from "./interact.ts"
 import { VIEW_KINDS } from "./rows.ts"
 import { labelWidthPx, resolveSpectroDb } from "./spectro.ts"
 import { SpectroDbControl } from "./SpectroDbControl.tsx"
-import { gridBackground } from "./timeStrip.ts"
+import { gridLines } from "./timeStrip.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { XyChrome, XyGrid } from "./XyChrome.tsx"
 import {
@@ -405,12 +405,8 @@ export const HelicorderStage = memo(function HelicorderStage({
   })
   const grid =
     !isXy && !isSpectro
-      ? gridBackground(
-          axis.lines.flatMap((line) => (line.major ? [line.x] : [])),
-          "var(--chart-grid)",
-          window.devicePixelRatio || 1
-        )
-      : null
+      ? gridLines(axis.lines, window.devicePixelRatio || 1)
+      : []
   const spectroGrid = isSpectro ? frame?.rows[0]?.grid : undefined
   const spectroRange = spectroGrid
     ? resolveSpectroDb(spectroGrid.dbMin, spectroGrid.dbMax, effectiveSpectroDb)
@@ -668,14 +664,19 @@ export const HelicorderStage = memo(function HelicorderStage({
                 }
               }}
             >
-              {grid ? (
-                <div
-                  data-heli-grid
-                  aria-hidden
-                  className="pointer-events-none absolute inset-0"
-                  style={grid}
-                />
-              ) : null}
+              <div
+                data-heli-grid
+                aria-hidden
+                className="pointer-events-none absolute inset-0"
+              >
+                {grid.map((line) => (
+                  <div
+                    key={line.t}
+                    className="absolute inset-y-0 w-px bg-chart-grid"
+                    style={{ left: line.left }}
+                  />
+                ))}
+              </div>
               {isXy && frame?.rows[0] ? (
                 <XyGrid
                   row={frame.rows[0]}

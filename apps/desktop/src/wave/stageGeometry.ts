@@ -10,6 +10,16 @@ import { liveEdgesAt, type CoverageCaption } from "./interact.ts"
 
 export type Edges = { left: number; span: number }
 
+/** The drawn range of the wave plot, with where the clock has its left edge. */
+export interface LiveEdges extends Edges {
+  /**
+   * What `left` is taken from. On a live window `left` can be ahead of it
+   * (`heldEdges`) and is moved to a whole device pixel, as the canvas moves
+   * it, so that the canvas and what lies over it show the same instant.
+   */
+  clockLeft: number
+}
+
 /** Coverage captions, in the plot and on the row label. */
 export const CAPTION_KEY: Record<CoverageCaption, string> = {
   loading: "waves.archive_loading",

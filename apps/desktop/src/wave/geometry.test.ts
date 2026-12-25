@@ -7,12 +7,10 @@ import { expect, it } from "vitest"
 import { decodeFrame, type Frame } from "@/engine/frame.ts"
 import { fillKeptRows } from "@/state/frames.ts"
 import {
-  DrawGate,
   WaveResources,
   columnPlacement,
   coverageFloats,
   coverageInstances,
-  liveEdges,
   livePixel,
   snapLeft,
   type BufferDevice,
@@ -82,9 +80,6 @@ it("keeps the same buffers when the next frame has the same shape", () => {
   expect(device.created).toBe(created)
   expect(device.deleted).toBe(0)
 
-  const scrolled = liveEdges(frame, 1_000, 1_500)
-  expect(scrolled.span).toBe(100)
-  expect(scrolled.left).toBe(900.5)
   const placed = columnPlacement(900, 1, 900, 100)
   expect(placed.col0).toBeCloseTo(-1)
   expect(placed.colW).toBeCloseTo(0.02)
@@ -239,99 +234,6 @@ it("livePixel is the device pixel snapLeft snaps to", () => {
   expect(livePixel(10.04, 0, 1000)).toBe(10.04)
   expect(livePixel(10.04, 100, 0)).toBe(10.04)
   expect(livePixel(Number.NaN, 100, 1000)).toBeNaN()
-})
-
-/** The live loop of WaveCanvas: one call per vsync, a draw only when the key changed. */
-function liveLoop(gate: DrawGate) {
-  let draws = 0
-  const vsync = (key: readonly unknown[], ok = true) => {
-    if (gate.unchanged(key)) {
-      return
-    }
-    draws += 1
-    gate.drawn(ok ? key : null)
-  }
-  return { vsync, draws: () => draws }
-}
-
-it("a live loop draws nothing more while no input changes", () => {
-  const frame = {}
-  const span = 600
-  const width = 1336
-  const px = span / width
-  const loop = liveLoop(new DrawGate())
-  const key = (left: number) => [
-    frame,
-    width,
-    800,
-    48,
-    0,
-    span,
-    livePixel(left, span, width),
-    "inferno",
-  ]
-  const left = 1794253000 + 0.1 * px
-  for (let vsync = 0; vsync < 60; vsync += 1) {
-    loop.vsync(key(left))
-  }
-  expect(loop.draws()).toBe(1)
-  // Moving inside the same device pixel draws nothing either.
-  for (let vsync = 0; vsync < 60; vsync += 1) {
-    loop.vsync(key(left + (vsync / 60) * 0.3 * px))
-  }
-  expect(loop.draws()).toBe(1)
-})
-
-it("a live loop draws once per device pixel step", () => {
-  const frame = {}
-  const span = 600
-  const width = 1336
-  const loop = liveLoop(new DrawGate())
-  const right0 = 1794253491.805142
-  // One second of 60 Hz vsyncs while now advances 1 s: 1336 / 600 px.
-  for (let vsync = 0; vsync <= 60; vsync += 1) {
-    const left = right0 + vsync / 60 - span
-    loop.vsync([frame, width, 800, 48, 0, span, livePixel(left, span, width)])
-  }
-  const steps =
-    livePixel(right0 + 1 - span, span, width) -
-    livePixel(right0 - span, span, width)
-  expect(steps).toBeGreaterThanOrEqual(2)
-  expect(loop.draws()).toBe(1 + steps)
-
-  // A short span moves several pixels a vsync: every vsync draws.
-  const fast = liveLoop(new DrawGate())
-  for (let vsync = 0; vsync < 60; vsync += 1) {
-    const left = right0 + vsync / 60 - 10
-    fast.vsync([frame, width, 800, 48, 0, 10, livePixel(left, 10, width)])
-  }
-  expect(fast.draws()).toBe(60)
-})
-
-it("any other input change draws at once, and a failed draw is tried again", () => {
-  const gate = new DrawGate()
-  const loop = liveLoop(gate)
-  const base = [{}, 1336, 800, 48, 0, 600, 4000, "inferno", undefined, {}]
-  loop.vsync(base)
-  expect(loop.draws()).toBe(1)
-  for (let index = 0; index < base.length; index += 1) {
-    const changed = [...base]
-    changed[index] = index === 8 ? { dbMin: -10, dbMax: 40 } : Symbol(index)
-    loop.vsync(changed)
-    expect(loop.draws()).toBe(2 + index * 2)
-    loop.vsync(base)
-    expect(loop.draws()).toBe(3 + index * 2)
-  }
-  const drawn = loop.draws()
-  // A draw that found no pixels is not remembered.
-  loop.vsync([...base, "resized"], false)
-  loop.vsync([...base, "resized"])
-  expect(loop.draws()).toBe(drawn + 2)
-  // NaN equals NaN, as React compares props.
-  const nan = [...base, Number.NaN]
-  loop.vsync(nan)
-  loop.vsync([...base, Number.NaN])
-  expect(loop.draws()).toBe(drawn + 3)
 })
 
 /** `coverageFloats` as it was, with a growing `number[]`: the parity reference. */

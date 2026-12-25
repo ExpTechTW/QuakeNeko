@@ -1,8 +1,9 @@
 import { expect, it } from "vitest"
 
 import type { Tick } from "@/engine/frame.ts"
+import { snapLeft } from "./geometry.ts"
 import { AXIS_CHAR_PX, AXIS_GAP_PX, formatClock } from "./interact.ts"
-import { gridBackground, timeStrip } from "./timeStrip.ts"
+import { gridLines, liveOrigin, timeRowRuns, timeStrip } from "./timeStrip.ts"
 
 const TAIPEI = 8 * 3600
 
@@ -116,7 +117,7 @@ it("centres each label under its gridline, and keeps every tick line", () => {
   ).toMatchObject({ zone: "UTC" })
   expect(
     timeStrip(ticks, { left: 0, span: 0 }, 600, { offsetSeconds: TAIPEI })
-  ).toEqual({ lines: [], clocks: [], dates: [], zone: "UTC+8" })
+  ).toEqual({ shift: 0, lines: [], clocks: [], dates: [], zone: "UTC+8" })
   expect(
     timeStrip(ticks, { left: 0, span: 300 }, 0, { offsetSeconds: TAIPEI })
       .clocks
@@ -154,14 +155,106 @@ it("writes the date under the first tick and where the axis crosses midnight", (
   ).toEqual([])
 })
 
-it("draws gridlines as one background per row, each on a whole device pixel", () => {
-  expect(gridBackground([], "var(--chart-grid)")).toBeNull()
-  expect(gridBackground([10.3, 50.8, -2], "var(--chart-grid)", 2)).toEqual({
-    backgroundImage:
-      "linear-gradient(var(--chart-grid), var(--chart-grid)), linear-gradient(var(--chart-grid), var(--chart-grid))",
-    backgroundSize: "1px 100%",
-    backgroundPosition: "10.5px 0, 51px 0",
-    backgroundRepeat: "no-repeat",
-  })
-  expect(gridBackground([10.3], "red")?.backgroundPosition).toBe("10px 0")
+it("puts each gridline on a whole device pixel, from the plot's left edge on", () => {
+  const major = (x: number) => ({ t: x, major: true, x })
+  expect(gridLines([], 2)).toEqual([])
+  expect(
+    gridLines(
+      [major(-0.2), major(10.3), { t: 20, major: false, x: 20 }, major(50.8)],
+      2
+    )
+  ).toEqual([
+    { t: 10.3, left: 10.5 },
+    { t: 50.8, left: 51 },
+  ])
+  expect(gridLines([major(10.3)], 1)).toEqual([{ t: 10.3, left: 10 }])
+  // A ratio that is none counts as 1.
+  expect(gridLines([major(10.3)], 0)).toEqual([{ t: 10.3, left: 10 }])
+  // From an origin, "left of the plot" is left of the shift.
+  expect(gridLines([major(99.9), major(100)], 1, 100)).toEqual([
+    { t: 100, left: 100 },
+  ])
+})
+
+it("breaks the gridlines at rows without a time axis", () => {
+  const rows = ["wave", "spectrogram", "xy", "xy", "wave", "wave", "xy"].map(
+    (mode) => ({ mode })
+  )
+  expect(timeRowRuns(rows, 0, 6)).toEqual([
+    { first: 0, count: 2 },
+    { first: 4, count: 2 },
+  ])
+  // Only the visible rows, and never past the last one.
+  expect(timeRowRuns(rows, 1, 4)).toEqual([
+    { first: 1, count: 1 },
+    { first: 4, count: 1 },
+  ])
+  expect(timeRowRuns(rows, -3, 40)).toEqual(timeRowRuns(rows, 0, 6))
+  expect(timeRowRuns(rows, 2, 3)).toEqual([])
+  expect(timeRowRuns([], 0, -1)).toEqual([])
+})
+
+it("a live strip only shifts from one device pixel to the next", () => {
+  // Every pixel of 90 s at 600 s on 1336 device pixels, over a midnight.
+  const span = 600
+  const [plotWidth, dpr] = [668, 2]
+  const px = span / (plotWidth * dpr)
+  const from = Date.UTC(2026, 10, 7, 15, 58) / 1000
+  const ticks = clockTicks(1200, 60, from - 300)
+  let last: ReturnType<typeof timeStrip> | null = null
+  let moved = 0
+  for (let step = 0; step * px < 90; step += 1) {
+    const left = snapLeft(from + step * px, span, plotWidth * dpr)
+    const edges = { left, span }
+    const opts = { offsetSeconds: TAIPEI, dpr }
+    const strip = timeStrip(ticks, edges, plotWidth, {
+      ...opts,
+      origin: liveOrigin(edges),
+    })
+    // The same ticks and labels at the same places as a strip counted from
+    // the plot's left edge.
+    const plain = timeStrip(ticks, edges, plotWidth, opts)
+    expect(plain.shift).toBe(0)
+    expect(strip.lines.map((line) => line.t)).toEqual(
+      plain.lines.map((line) => line.t)
+    )
+    for (const [k, line] of strip.lines.entries()) {
+      expect(line.x - strip.shift).toBeCloseTo(plain.lines[k]!.x, 4)
+    }
+    for (const name of ["clocks", "dates"] as const) {
+      expect(strip[name].map((label) => [label.t, label.text])).toEqual(
+        plain[name].map((label) => [label.t, label.text])
+      )
+      for (const [k, label] of strip[name].entries()) {
+        expect(label.left - strip.shift).toBeCloseTo(plain[name][k]!.left, 4)
+      }
+    }
+    // The gridlines sit on device pixels, where the canvas puts their time.
+    for (const line of gridLines(strip.lines, dpr, strip.shift)) {
+      const device = (line.left - strip.shift) * dpr
+      expect(device).toBeCloseTo(Math.round(device), 6)
+      expect(Math.abs(device - (line.t - left) / px)).toBeLessThan(0.501)
+    }
+    if (last !== null) {
+      expect((strip.shift - last.shift) * dpr).toBeCloseTo(1, 6)
+      const before = new Map(last.lines.map((line) => [line.t, line.x]))
+      for (const line of strip.lines) {
+        expect(before.get(line.t) ?? line.x).toBe(line.x)
+      }
+      const lefts = new Map(last.clocks.map((label) => [label.t, label.left]))
+      moved += strip.clocks.filter(
+        (label) => (lefts.get(label.t) ?? label.left) !== label.left
+      ).length
+    }
+    last = strip
+  }
+  // A clock label itself moves only when it stops or starts being centred.
+  expect(moved).toBeGreaterThan(0)
+  expect(moved).toBeLessThanOrEqual(6)
+})
+
+it("counts a live strip from a time that stays for a whole span", () => {
+  expect(liveOrigin({ left: 1_250, span: 600 })).toBe(1_200)
+  expect(liveOrigin({ left: 1_799.9, span: 600 })).toBe(1_200)
+  expect(liveOrigin({ left: 1_800, span: 600 })).toBe(1_800)
 })

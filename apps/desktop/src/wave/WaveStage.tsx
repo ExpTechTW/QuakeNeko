@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type Ref,
 } from "react"
+import { flushSync } from "react-dom"
 import { ContextMenu } from "@base-ui/react/context-menu"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
@@ -17,7 +18,6 @@ import { clockMs, signed } from "@/event/format.ts"
 import { formatPickMethod } from "@/event/panel.ts"
 import { fill } from "@/i18n/index.ts"
 import { useRootPx } from "@/lib/density.ts"
-import { visibleInterval } from "@/lib/visibility.ts"
 import { useSection } from "@/state/config.ts"
 import { filterChipText } from "@/state/filters.ts"
 import { useChannelPrefs, usePrefsActions } from "@/state/prefs.ts"
@@ -41,7 +41,7 @@ import {
 import { cn } from "cn"
 import { usePickCommands } from "./commands.ts"
 import type { RowLayout as CanvasLayout } from "./draw.ts"
-import { livePixel } from "./geometry.ts"
+import { snapLeft } from "./geometry.ts"
 import { readRow } from "./heads.ts"
 import {
   AXIS_CHAR_PX,
@@ -73,6 +73,7 @@ import {
   PlotGrid,
   ReadOverlay,
   RowOverlay,
+  stripShift,
 } from "./RowOverlays.tsx"
 import {
   clampRowHeightPx,
@@ -101,8 +102,9 @@ import {
   selectMode,
   stationCoords,
   tipStyle,
+  type LiveEdges,
 } from "./stageGeometry.ts"
-import { timeStrip } from "./timeStrip.ts"
+import { liveOrigin, timeStrip } from "./timeStrip.ts"
 import { WaveCanvas } from "./WaveCanvas.tsx"
 import { xyReadout } from "./XyChrome.tsx"
 
@@ -112,6 +114,8 @@ type ContextMenuEvent = Parameters<
 
 /** Window changes from one wheel burst closer together than this are one history entry. */
 const GESTURE_MS = 400
+/** The DOM over the plot follows the live clock at most this often. */
+const FOLLOW_MS = 100
 const NO_MARKS: WaveMark[] = []
 const NO_AUTO_PICKS: MonitorPickItem[] = []
 
@@ -307,19 +311,25 @@ export function WaveStage({
   const empty = storeRows.length === 0
   const live = timeWindow.kind === "live"
 
+  const dpr = window.devicePixelRatio || 1
   const liveClockRef = useRef<{ span: number; right: number } | null>(null)
-  const getEdges = () => {
+  const devicePx = Math.round(plotWidth * dpr)
+  const getEdges = (): LiveEdges => {
     const raw = edgesOf(timeWindow, frame, arrivedAt, now())
-    if (timeWindow.kind !== "live") {
+    if (!live) {
       liveClockRef.current = null
-      return raw
+      return { ...raw, clockLeft: raw.left }
     }
     const held = heldEdges(raw, liveClockRef.current)
-    if (held) {
-      return held
+    if (!held) {
+      liveClockRef.current = { span: raw.span, right: raw.left + raw.span }
     }
-    liveClockRef.current = { span: raw.span, right: raw.left + raw.span }
-    return raw
+    const { left, span } = held ?? raw
+    return {
+      left: snapLeft(left, span, devicePx),
+      span,
+      clockLeft: raw.left,
+    }
   }
   const edges = getEdges()
   const edgesRef = useRef(edges)
@@ -335,27 +345,21 @@ export function WaveStage({
     drawnEdges.current = edges
   })
 
-  // A live window scrolls. WaveCanvas draws whenever the plot moves a device
-  // pixel; the DOM overlays (axis, picks, heads) follow at most 10 times a
-  // second, and only when that pixel changed since the last render. Nothing
-  // runs while the page is hidden; showing it catches up at once.
-  const plotDevicePx = Math.round(plotWidth * (window.devicePixelRatio || 1))
-  useEffect(() => {
-    if (!frame || timeWindow.kind !== "live") {
-      return undefined
+  // A live window scrolls: WaveCanvas draws on each device pixel it moves,
+  // and what lies over it (axis, picks, heads) is rendered again in the same
+  // animation frame, before the page is painted.
+  const followedAt = useRef(0)
+  const followClock = () => {
+    const at = performance.now()
+    if (
+      live &&
+      at - followedAt.current >= FOLLOW_MS &&
+      getEdges().left !== edges.left
+    ) {
+      followedAt.current = at
+      flushSync(() => setTick((value) => (value + 1) % 1_000_000))
     }
-    return visibleInterval(() => {
-      const raw = edgesOf(timeWindow, frame, arrivedAt, nowRef.current())
-      const view = heldEdges(raw, liveClockRef.current) ?? raw
-      const shown = drawnEdges.current
-      if (
-        livePixel(view.left, view.span, plotDevicePx) !==
-        livePixel(shown.left, shown.span, plotDevicePx)
-      ) {
-        setTick((value) => (value + 1) % 1_000_000)
-      }
-    }, 100)
-  }, [frame, timeWindow, arrivedAt, plotDevicePx])
+  }
 
   // The density's row minimum (`--row-min`) and time-axis text size
   // (`--ui-font-micro`): the rows lay out again when the density changes.
@@ -365,7 +369,6 @@ export function WaveStage({
   const axisCharPx = (AXIS_CHAR_PX * microPx) / 10
   /** One micro label's line (`leading-[1.3]`), for the plot's labels. */
   const labelPx = Math.ceil(microPx * 1.3)
-  const dpr = window.devicePixelRatio || 1
   const count = frame?.rows.length ?? 0
   const layout = rowLayout(count, viewportPx, {
     minPx: rowMinPx,
@@ -1195,11 +1198,10 @@ export function WaveStage({
     ? timeStrip(frame.ticks, edges, plotWidth, {
         offsetSeconds,
         charPx: axisCharPx,
+        origin: live ? liveOrigin(edges) : edges.left,
+        dpr,
       })
     : null
-  const gridXs = (strip?.lines ?? []).flatMap((line) =>
-    line.major ? [line.x] : []
-  )
   // The filter the plot is drawn with, at its top left; right of the
   // frequency axis when the row at the top is a spectrogram.
   const chipText = filterChipText(
@@ -1426,13 +1428,13 @@ export function WaveStage({
                   }
                 }}
               >
-                {frame ? (
+                {frame && strip ? (
                   <PlotGrid
                     rows={frame.rows}
                     first={range.first}
                     last={range.last}
                     rowPx={rowPx}
-                    xs={gridXs}
+                    strip={strip}
                     dpr={dpr}
                     plotWidth={plotWidth}
                   />
@@ -1440,12 +1442,14 @@ export function WaveStage({
                 <div className="sticky top-0" style={{ height: viewportPx }}>
                   <WaveCanvas
                     frame={frame}
-                    edgesRef={edgesRef}
                     getEdges={getEdges}
+                    onStep={followClock}
                     layoutRef={layoutRef}
                     scrollRef={scrollerRef}
                     animate={live}
-                    paintKey={`${edges.left}:${edges.span}:${rowPx}`}
+                    // With the width: the canvas painted a resize at once,
+                    // with the edges of the width before it.
+                    paintKey={`${live ? "live" : edges.left}:${edges.span}:${rowPx}:${devicePx}`}
                     spectroPalette={spectroPalette}
                     spectroDb={spectroDb}
                     channelSpectroDb={channelSpectroDb}
@@ -1701,49 +1705,53 @@ export function WaveStage({
           className="pointer-events-none relative h-[calc(2.6em+4px)] text-micro"
           style={{ width: plotWidth }}
         >
-          {(strip?.lines ?? []).map((line) => (
-            <div
-              key={`${line.t}-${line.major ? "m" : "n"}`}
-              className={cn(
-                "absolute top-0 w-px",
-                line.major
-                  ? "h-[3px] bg-chart-axis"
-                  : "h-[2px] bg-chart-axis/60"
-              )}
-              style={{ left: line.x }}
-            />
-          ))}
-          {(strip?.clocks ?? []).map((label) => (
-            <span
-              key={`c-${label.x}-${label.text}`}
-              data-ui="label"
-              data-tick
-              className="absolute top-[3px] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
-              style={{ left: label.left }}
-            >
-              {label.text}
-            </span>
-          ))}
           {strip ? (
-            <span
-              data-ui="label"
-              data-time-zone
-              className="absolute top-[3px] right-0 font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
-            >
-              {strip.zone}
-            </span>
+            <>
+              <div className="absolute inset-0" style={stripShift(strip.shift)}>
+                {strip.lines.map((line) => (
+                  <div
+                    key={`${line.t}-${line.major ? "m" : "n"}`}
+                    className={cn(
+                      "absolute top-0 w-px",
+                      line.major
+                        ? "h-[3px] bg-chart-axis"
+                        : "h-[2px] bg-chart-axis/60"
+                    )}
+                    style={{ left: line.x }}
+                  />
+                ))}
+                {strip.clocks.map((label) => (
+                  <span
+                    key={`c-${label.t}`}
+                    data-ui="label"
+                    data-tick
+                    className="absolute top-[3px] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+                    style={{ left: label.left }}
+                  >
+                    {label.text}
+                  </span>
+                ))}
+                {strip.dates.map((label) => (
+                  <span
+                    key={`d-${label.t}`}
+                    data-ui="label"
+                    data-tick-date
+                    className="absolute top-[calc(1.3em+3px)] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+                    style={{ left: label.left }}
+                  >
+                    {label.text}
+                  </span>
+                ))}
+              </div>
+              <span
+                data-ui="label"
+                data-time-zone
+                className="absolute top-[3px] right-0 font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
+              >
+                {strip.zone}
+              </span>
+            </>
           ) : null}
-          {(strip?.dates ?? []).map((label) => (
-            <span
-              key={`d-${label.x}-${label.text}`}
-              data-ui="label"
-              data-tick-date
-              className="absolute top-[calc(1.3em+3px)] font-mono leading-[1.3] whitespace-nowrap text-muted-foreground"
-              style={{ left: label.left }}
-            >
-              {label.text}
-            </span>
-          ))}
         </div>
       </div>
     </div>

@@ -119,9 +119,6 @@ export class FrameStore {
     }
   }
 
-  /** Nothing to note: a row's cells say what a renderer has not uploaded yet. */
-  markSynced(_kind: FrameKind, _frame: Frame): void {}
-
   set(kind: FrameKind, frame: Frame): void {
     // Grids and kept lines are filled on arrival, hidden or not, so a frame
     // that is never drawn still passes them on to the next one.

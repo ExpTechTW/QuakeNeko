@@ -69,8 +69,7 @@ const inks = new Map<ThemeName, PlotInk>()
 
 /**
  * The plot's colours for the theme on the page's root now. One object per
- * theme, so a theme change hands back another object (callers use it as a
- * redraw key) and the tokens are read again.
+ * theme: the tokens are read once for each.
  */
 export function plotInk(): PlotInk {
   const theme = documentTheme()

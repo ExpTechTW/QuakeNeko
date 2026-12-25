@@ -263,35 +263,6 @@ export function livePixel(
   return Math.round(left / (span / devicePx))
 }
 
-/**
- * Skips a redraw whose inputs equal the last drawn ones. The live loop asks
- * on every vsync, but at the default 600 s span the plot moves about 2.5
- * device pixels a second; the key holds `livePixel` instead of the edge, so
- * only a whole-pixel step (or a real input change) draws.
- */
-export class DrawGate {
-  private last: readonly unknown[] | null = null
-
-  /** True when `key` equals the last drawn key, item by item (`Object.is`). */
-  unchanged(key: readonly unknown[]): boolean {
-    const last = this.last
-    if (last === null || last.length !== key.length) {
-      return false
-    }
-    for (let index = 0; index < key.length; index += 1) {
-      if (!Object.is(key[index], last[index])) {
-        return false
-      }
-    }
-    return true
-  }
-
-  /** Remembers `key` as drawn; `null` forgets, so the next call draws. */
-  drawn(key: readonly unknown[] | null): void {
-    this.last = key
-  }
-}
-
 /** Clip-space map for times stored relative to `frameT0`. */
 export function relativePlacement(
   frameT0: number,
@@ -313,18 +284,4 @@ function coverageKind(state: string): number {
     return 2
   }
   return 0
-}
-
-/**
- * Live scroll. The right edge is the frame's `now` plus the time since the
- * frame arrived. `nowMs` is `performance.now()`.
- */
-export function liveEdges(
-  frame: Frame,
-  arrivedAt: number,
-  nowMs: number
-): { left: number; span: number } {
-  const span = frame.t1 - frame.t0
-  const right = frame.now + (nowMs - arrivedAt) / 1000
-  return { left: right - span, span }
 }

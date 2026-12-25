@@ -20,7 +20,7 @@ import {
 import { amplitudeTicks, traceInsetPx, zeroLineY } from "./rowAxis.ts"
 import { spectroAxisLayout } from "./spectro.ts"
 import type { Edges } from "./stageGeometry.ts"
-import { gridBackground } from "./timeStrip.ts"
+import { gridLines, timeRowRuns, type TimeStrip } from "./timeStrip.ts"
 import { XyChrome, XyGrid } from "./XyChrome.tsx"
 
 /** A spectrogram row at least this tall names its colour scale's reference on the plot. */
@@ -80,19 +80,31 @@ export function ReadOverlay({
 }
 
 /**
+ * The style that brings what is placed from a time strip's origin into the
+ * plot. Nothing for a strip that starts at the plot's left edge.
+ */
+export function stripShift(shift: number): { transform: string } | undefined {
+  return shift === 0 ? undefined : { transform: `translateX(${-shift}px)` }
+}
+
+/**
  * The grid behind the traces (docs/CHARTS.md 2.4), under the canvas, whose
- * clear colour is transparent: on every visible time row a 1 px line in
- * `--chart-grid` at each major time tick (`xs`, CSS pixels from the plot's
- * left), and on a time series at least 40 px tall whose range holds zero, the
- * zero line. Spectra and particle-motion rows get their own grid and frame
- * (`XyGrid`) in this same layer, so the canvas holds only data.
+ * clear colour is transparent: down the visible time rows a 1 px line in
+ * `--chart-grid` at each major tick of `strip`, and on a time series at least
+ * 40 px tall whose range holds zero, the zero line. Spectra and
+ * particle-motion rows get their own grid and frame (`XyGrid`) in this same
+ * layer, so the canvas holds only data.
+ *
+ * The time lines are plain boxes, in one box that a live step moves. A CSS
+ * gradient is no cheaper way to draw them: WebKit converts its colours anew
+ * for each one on every repaint.
  */
 export function PlotGrid({
   rows,
   first,
   last,
   rowPx,
-  xs,
+  strip,
   dpr,
   plotWidth,
 }: {
@@ -100,12 +112,12 @@ export function PlotGrid({
   first: number
   last: number
   rowPx: number
-  xs: readonly number[]
+  strip: TimeStrip
   dpr: number
   /** CSS pixels, for the XY rows' layout. */
   plotWidth: number
 }) {
-  const background = gridBackground(xs, "var(--chart-grid)", dpr)
+  const lines = gridLines(strip.lines, dpr, strip.shift)
   const inset = traceInsetPx(rowPx, dpr)
   const end = Math.min(rows.length - 1, last)
   const items = []
@@ -128,7 +140,7 @@ export function PlotGrid({
       continue
     }
     const zero = zeroLineY(row, rowPx, inset)
-    if (!background && zero === null) {
+    if (zero === null) {
       continue
     }
     items.push(
@@ -137,19 +149,41 @@ export function PlotGrid({
         data-grid-row={row.label}
         aria-hidden
         className="pointer-events-none absolute inset-x-0"
-        style={{ top: index * rowPx, height: rowPx, ...background }}
+        style={{ top: index * rowPx, height: rowPx }}
       >
-        {zero !== null ? (
-          <div
-            data-zero-line
-            className="absolute inset-x-0 h-px bg-chart-axis"
-            style={{ top: Math.round((zero - 0.5) * dpr) / dpr }}
-          />
-        ) : null}
+        <div
+          data-zero-line
+          className="absolute inset-x-0 h-px bg-chart-axis"
+          style={{ top: Math.round((zero - 0.5) * dpr) / dpr }}
+        />
       </div>
     )
   }
-  return <>{items}</>
+  return (
+    <>
+      <div
+        data-time-grid
+        aria-hidden
+        className="pointer-events-none absolute inset-0"
+        style={stripShift(strip.shift)}
+      >
+        {timeRowRuns(rows, first, last).flatMap((run, nth) =>
+          lines.map((line) => (
+            <div
+              key={`${nth}-${line.t}`}
+              className="absolute w-px bg-chart-grid"
+              style={{
+                left: line.left,
+                top: run.first * rowPx,
+                height: run.count * rowPx,
+              }}
+            />
+          ))
+        )}
+      </div>
+      {items}
+    </>
+  )
 }
 
 /**

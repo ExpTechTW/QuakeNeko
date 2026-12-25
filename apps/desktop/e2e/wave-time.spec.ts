@@ -9,6 +9,7 @@ import { decodeFrame } from "../src/engine/frame.ts"
 import {
   BHZ,
   buildFrame,
+  canvasHash,
   drag,
   fixedWindow,
   openWave,
@@ -20,6 +21,7 @@ import {
   selectedRows,
   shownWindow,
   timeAt,
+  type FrameRow,
   viewportSpec,
 } from "./helpers-wave.ts"
 
@@ -767,8 +769,41 @@ for (const width of [1280, 1920]) {
   })
 }
 
+test("a gridline is one box per major tick down each run of time rows", async ({
+  page,
+}) => {
+  await openWave(page, { query: "&fixed&span=120" })
+  const rows: FrameRow[] = BHZ.map((label, index) =>
+    index === 2 ? { label, mode: "xy", samples: [] } : { label }
+  )
+  const ticks = Array.from({ length: 13 }, (_, k) => ({
+    t: k * 10,
+    major: k % 3 === 1,
+    label: k % 3 === 1 ? `00:00:${k * 10}` : null,
+  }))
+  await pushFrame(page, buildFrame({ t0: 0, t1: 120, rows, ticks }))
+  const lines = page.locator(`${PLOT} [data-time-grid] > div`)
+  // 10, 40, 70 and 100 s, above and below the row without a time axis.
+  await expect(lines).toHaveCount(8)
+  const plot = await plotBox(page)
+  const rowPx = plot.height / BHZ.length
+  const boxes = await lines.evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const { x, y, width, height } = node.getBoundingClientRect()
+      return { x, y, width, height }
+    })
+  )
+  for (const [k, box] of boxes.entries()) {
+    const x = ((10 + 30 * (k % 4)) / 120) * plot.width
+    expect(box.x - plot.x).toBeCloseTo(Math.round(x), 1)
+    expect(box.width).toBe(1)
+    expect(box.y - plot.y).toBeCloseTo(k < 4 ? 0 : 3 * rowPx, 0)
+    expect(box.height).toBeCloseTo((k < 4 ? 2 : 5) * rowPx, 0)
+  }
+})
+
 // Live redraws (frontend audit R1). The plot is placed from its left edge
-// snapped to a whole device pixel, so the live loop draws only when that
+// snapped to a whole device pixel, so a live window draws only when that
 // pixel steps or an input changes, and nothing while the page is hidden.
 
 /** Counts clears of the wave plot's canvas, WebGL2 or the Canvas 2D fallback. */
@@ -839,6 +874,117 @@ test("a live window redraws once per device pixel it moves, not on every vsync",
   const draws = await plotClearsOver(page, 3000)
   expect(draws).toBeLessThanOrEqual(3 * (devicePx / LIVE) + 3)
   expect(draws).toBeGreaterThan(0)
+})
+
+test("a live window asks for no animation frame between two steps", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const counter = window as unknown as { __qnFrames: number }
+    counter.__qnFrames = 0
+    const request = window.requestAnimationFrame.bind(window)
+    window.requestAnimationFrame = (run) => {
+      counter.__qnFrames += 1
+      return request(run)
+    }
+  })
+  await openWave(page)
+  await waitLive(page, LIVE)
+  await page.waitForTimeout(500)
+  const plot = await plotBox(page)
+  const frames = await page.evaluate(async () => {
+    const counter = window as unknown as { __qnFrames: number }
+    const from = counter.__qnFrames
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    return counter.__qnFrames - from
+  })
+  expect(frames).toBeGreaterThan(0)
+  // One a step, and one more where a timer fired early.
+  expect(frames).toBeLessThanOrEqual(2 * (3 * (plot.width / LIVE) + 2))
+})
+
+test("the grid and the time axis move together, right after the canvas", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const seen = window as unknown as { __qnClearedAt: number }
+    seen.__qnClearedAt = 0
+    const clear = WebGL2RenderingContext.prototype.clear
+    WebGL2RenderingContext.prototype.clear = function (mask: number) {
+      const { canvas } = this
+      if (
+        canvas instanceof HTMLCanvasElement &&
+        canvas.closest("[data-pane=wave] [data-plot]")
+      ) {
+        seen.__qnClearedAt = performance.now()
+      }
+      clear.call(this, mask)
+    }
+  })
+  await openWave(page)
+  await waitLive(page, LIVE)
+  await expect(
+    page.locator("[data-pane=wave] [data-tick]").first()
+  ).toBeVisible()
+  const moves = await page.evaluate(async () => {
+    const seen = window as unknown as { __qnClearedAt: number }
+    const grid = document.querySelector<HTMLElement>("[data-time-grid]")
+    const axis = document.querySelector(
+      "[data-pane=wave] [data-tick]"
+    )?.parentElement
+    if (!grid || !axis) {
+      throw new Error("no grid or axis")
+    }
+    const out: { grid: string; axis: string; after: number }[] = []
+    const observer = new MutationObserver(() => {
+      out.push({
+        grid: grid.style.transform,
+        axis: axis.style.transform,
+        after: performance.now() - seen.__qnClearedAt,
+      })
+    })
+    observer.observe(axis, { attributes: true, attributeFilter: ["style"] })
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    observer.disconnect()
+    return out
+  })
+  expect(moves.length).toBeGreaterThan(1)
+  for (const move of moves) {
+    expect(move.grid).toMatch(/^translateX\(-\d+px\)$/)
+    expect(move.axis).toBe(move.grid)
+    // Drawn in the same animation frame.
+    expect(move.after).toBeLessThan(16)
+  }
+})
+
+test.describe("on a 2x display", () => {
+  test.use({ deviceScaleFactor: 2 })
+
+  // The canvas paints a resize before the page knows the new width. With the
+  // clock stopped no later step hides what that paint got wrong.
+  test("a resized live window is drawn for its new width", async ({ page }) => {
+    await openWave(page, { query: "&span=7200" })
+    await waitLive(page, 7200)
+    await page.evaluate(() => {
+      const stopped = performance.now()
+      performance.now = () => stopped
+    })
+    const off: number[] = []
+    for (let i = 0; i < 24; i += 1) {
+      const width = 1200 + ((i * 37) % 101)
+      await page.setViewportSize({ width, height: 800 })
+      await page.waitForTimeout(150)
+      const resized = await canvasHash(page, `${PLOT} canvas`)
+      await page
+        .locator("[data-wave-rows]")
+        .evaluate((rows) => rows.dispatchEvent(new Event("scroll")))
+      await page.waitForTimeout(50)
+      if ((await canvasHash(page, `${PLOT} canvas`)) !== resized) {
+        off.push(width)
+      }
+    }
+    expect(off).toEqual([])
+  })
 })
 
 test("a short live window still redraws on every vsync", async ({ page }) => {
@@ -913,7 +1059,7 @@ test("the live time axis follows each device pixel, and holds while the page is 
   const devicePx = await page
     .locator(`${PLOT} canvas`)
     .evaluate((canvas) => (canvas as HTMLCanvasElement).width)
-  // The overlays used to follow a 10 Hz clock; now only whole-pixel steps.
+  // Only whole-pixel steps move the overlays.
   const moves = await axisMoves(page, 3000)
   expect(moves).toBeLessThanOrEqual(3 * (devicePx / LIVE) + 3)
   expect(moves).toBeGreaterThan(0)

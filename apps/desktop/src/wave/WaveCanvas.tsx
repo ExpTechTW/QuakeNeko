@@ -1,10 +1,15 @@
-import { useEffect, useRef, useState, type RefObject } from "react"
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react"
 
 import { FrameDrawnReports } from "@/engine/client.ts"
 import type { Frame } from "@/engine/frame.ts"
 import { useDocumentVisible } from "@/lib/visibility.ts"
 import { useGeneral } from "@/state/config.ts"
-import { useFrameStore } from "@/state/provider.tsx"
 import {
   Canvas2dPlot,
   createPlot,
@@ -12,26 +17,25 @@ import {
   type PlotRenderer,
   type RowLayout,
 } from "./draw.ts"
-import { DrawGate, livePixel } from "./geometry.ts"
-import { plotInk } from "./renderer.ts"
+import { livePixel } from "./geometry.ts"
+import { msToNextPixel, stepClock } from "./liveClock.ts"
 import type { SpectroDbRange, SpectroPalette } from "./spectro.ts"
+import type { LiveEdges } from "./stageGeometry.ts"
 
 /**
  * Shared demand-driven plot canvas (WebGL2 with automatic Canvas 2D fallback)
- * for both the wave plot and the helicorder. Only runs a continuous
- * `requestAnimationFrame` loop while `animate` is true (live scroll);
- * otherwise paints on demand when `frame`, `paintKey`, size, DPR, scroll, or
- * theme changes. The live loop asks every vsync but draws only when the plot
- * has moved a whole device pixel or an input changed (`DrawGate`). Nothing
- * moves with the clock alone (the loading hatch is static), and nothing runs
- * while the page is hidden. Also recovers cleanly from WebGL context loss
- * (Windows GPU reset / sleep-wake / RDP).
+ * for both the wave plot and the helicorder. Paints when `frame`, `paintKey`,
+ * size, DPR, scroll, or theme changes, and while `animate` is true (live
+ * scroll) each time the plot has moved a whole device pixel (`stepClock`).
+ * Nothing else moves with the clock (the loading hatch is static), nothing
+ * runs between two steps, and nothing while the page is hidden. Also recovers
+ * cleanly from WebGL context loss (Windows GPU reset / sleep-wake / RDP).
  */
 export function WaveCanvas({
   mode = "wave",
   frame,
-  edgesRef,
   getEdges,
+  onStep,
   layoutRef,
   scrollRef,
   animate = false,
@@ -44,12 +48,16 @@ export function WaveCanvas({
 }: {
   mode?: "wave" | "helicorder"
   frame: Frame | null
-  edgesRef?: RefObject<{ left: number; span: number }>
-  /** Optional live edge getter evaluated on every paint (e.g. 60 FPS live scroll). */
-  getEdges?: () => { left: number; span: number }
+  /** The drawn time range of a wave plot, asked for on every paint. */
+  getEdges?: () => LiveEdges
+  /**
+   * Called in the animation frame of a paint, after it, so that what lies over
+   * the canvas can move in the same rendering update.
+   */
+  onStep?: () => void
   layoutRef?: RefObject<RowLayout | null>
   scrollRef?: RefObject<HTMLElement | null>
-  /** Run continuous rAF when live-scrolling; idle fixed views stay at 0 FPS. */
+  /** The time range moves with the clock (`getEdges().clockLeft`). */
   animate?: boolean
   /** Any value whose change requires an immediate repaint (e.g. fixed pan/zoom). */
   paintKey?: string | number
@@ -64,19 +72,19 @@ export function WaveCanvas({
   /** Plot width in device pixels and in CSS pixels, measured together. */
   onWidth: (devicePx: number, cssPx: number) => void
 }) {
-  const frames = useFrameStore()
   const visible = useDocumentVisible()
   // The engine's `general` (docs/STATE.md P18), in every window.
   const hardwareAcceleration = useGeneral().hardware_acceleration
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<PlotRenderer | null>(null)
-  const framesRef = useRef(frames)
   const frameRef = useRef(frame)
   const modeRef = useRef(mode)
   const paletteRef = useRef(spectroPalette)
   const spectroDbRef = useRef(spectroDb)
   const channelSpectroDbRef = useRef(channelSpectroDb)
   const getEdgesRef = useRef(getEdges)
+  const onStepRef = useRef(onStep)
+  const liveRef = useRef(false)
   const onDrawnRef = useRef(onDrawn)
   const onWidthRef = useRef(onWidth)
   const reportedRef = useRef<Frame | null>(null)
@@ -87,15 +95,18 @@ export function WaveCanvas({
   const contextLostRef = useRef(false)
   const widthRef = useRef(0)
   const cssRef = useRef(0)
-  /** Paints now; `gated` skips a draw whose inputs equal the last one. */
-  const paintRef = useRef<(gated: boolean) => void>(() => {})
-  framesRef.current = frames
+  /** Paints and steps now: call it in an animation frame. */
+  const stepRef = useRef<() => void>(() => {})
+  const stopClockRef = useRef<() => void>(() => {})
   frameRef.current = frame
   modeRef.current = mode
   paletteRef.current = spectroPalette
   spectroDbRef.current = spectroDb
   channelSpectroDbRef.current = channelSpectroDb
   getEdgesRef.current = getEdges
+  onStepRef.current = onStep
+  // A hidden page has no clock.
+  liveRef.current = animate && visible
   onDrawnRef.current = onDrawn
   onWidthRef.current = onWidth
 
@@ -151,24 +162,30 @@ export function WaveCanvas({
         onWidthRef.current(deviceWidth, cssWidth)
       }
     }
-    // A new renderer starts with an empty gate: its first draw always happens.
-    const gate = new DrawGate()
-    const paint = (resized = false, gated = false) => {
+    /** The device pixel of the left edge last painted; NaN without a frame. */
+    let drawnPixel = Number.NaN
+    const draw = (resized: boolean) => {
       const drawing = ensure()
       if (resized || widthRef.current === 0) {
         measure(drawing)
       }
       const current = frameRef.current
-      if (!current || !drawing) {
+      if (!current) {
+        drawnPixel = Number.NaN
+        return
+      }
+      const edges = getEdgesRef.current?.() ?? {
+        left: current.t0,
+        span: current.t1 - current.t0,
+      }
+      // Set even when nothing can be drawn: the clock goes on for `onStep`.
+      drawnPixel = livePixel(edges.left, edges.span, widthRef.current)
+      if (!drawing) {
         return
       }
       if (syncedRef.current !== current) {
         drawing.sync(current)
         syncedRef.current = current
-        framesRef.current.markSynced(
-          modeRef.current === "helicorder" ? "heli" : "wave",
-          current
-        )
       }
       let drew = false
       if (modeRef.current === "helicorder") {
@@ -180,14 +197,7 @@ export function WaveCanvas({
           paletteRef.current,
           spectroDbRef.current
         )
-        gate.drawn(null)
       } else {
-        const edges = getEdgesRef.current
-          ? getEdgesRef.current()
-          : (edgesRef?.current ?? {
-              left: current.t0,
-              span: current.t1 - current.t0,
-            })
         const base = layoutRef?.current ?? null
         const layout = base
           ? {
@@ -195,25 +205,6 @@ export function WaveCanvas({
               scrollPx: scrollRef?.current?.scrollTop ?? base.scrollPx,
             }
           : undefined
-        // Everything the draw reads. The edge enters as its device pixel:
-        // every layer is placed from the snapped edge, so the same pixel
-        // draws the same image.
-        const key = [
-          current,
-          canvas.width,
-          canvas.height,
-          layout?.rowPx,
-          layout?.scrollPx,
-          edges.span,
-          livePixel(edges.left, edges.span, canvas.width),
-          paletteRef.current,
-          spectroDbRef.current,
-          channelSpectroDbRef.current,
-          plotInk(),
-        ]
-        if (gated && gate.unchanged(key)) {
-          return
-        }
         drew = drawing.draw(
           current,
           edges.left,
@@ -223,14 +214,36 @@ export function WaveCanvas({
           spectroDbRef.current,
           channelSpectroDbRef.current
         )
-        gate.drawn(drew ? key : null)
       }
       if (drew && reportedRef.current !== current) {
         reportedRef.current = current
         reports.drawn(current)
       }
     }
-    paintRef.current = (gated) => paint(false, gated)
+    const clock = stepClock(
+      () => {
+        const view = liveRef.current ? getEdgesRef.current?.() : undefined
+        return view
+          ? msToNextPixel(
+              drawnPixel,
+              view.clockLeft,
+              view.span,
+              widthRef.current
+            )
+          : Number.POSITIVE_INFINITY
+      },
+      () => stepRef.current()
+    )
+    // Every paint, whatever asked for it, sets the clock for the next step.
+    const paint = (resized = false) => {
+      draw(resized)
+      clock.arm()
+    }
+    stepRef.current = () => {
+      paint()
+      onStepRef.current?.()
+    }
+    stopClockRef.current = clock.stop
 
     // Recover gracefully from WebGL2 context loss (Windows GPU TDR, sleep/wake,
     // monitor dock/undock, or RDP reconnect).
@@ -274,14 +287,14 @@ export function WaveCanvas({
     })
     observer.observe(canvas)
     const themeObserver = new MutationObserver(() => {
-      paint(false)
+      paint()
     })
     themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["class"],
     })
     const scroller = scrollRef?.current ?? null
-    const onScroll = () => paint(false)
+    const onScroll = () => paint()
     scroller?.addEventListener("scroll", onScroll, { passive: true })
     paint(true)
     return () => {
@@ -291,7 +304,9 @@ export function WaveCanvas({
       observer.disconnect()
       themeObserver.disconnect()
       scroller?.removeEventListener("scroll", onScroll)
-      paintRef.current = () => {}
+      clock.stop()
+      stepRef.current = () => {}
+      stopClockRef.current = () => {}
       plotRef.current?.dispose()
       plotRef.current = null
       syncedRef.current = null
@@ -299,37 +314,24 @@ export function WaveCanvas({
       widthRef.current = 0
       cssRef.current = 0
     }
-  }, [edgesRef, hardwareAcceleration, layoutRef, reports, scrollRef])
+  }, [hardwareAcceleration, layoutRef, reports, scrollRef])
 
-  // A hidden page runs no loop and paints nothing; showing it paints at once.
-  const needsLoop = animate && visible
-  useEffect(() => {
-    if (!needsLoop) {
+  // Paints when an input changes, on an animation frame, so that WebGL never
+  // paints mid-commit out of sync with the compositor. A layout effect asks for
+  // the frame that shows this commit; a passive one often runs after it, and
+  // the canvas would trail the marks over it. A hidden page paints nothing;
+  // showing it paints at once.
+  useLayoutEffect(() => {
+    if (!visible) {
       return undefined
     }
-    let raf = 0
-    const loop = () => {
-      // Asked every vsync for smooth live scrolling; draws only on a pixel step.
-      paintRef.current(true)
-      raf = requestAnimationFrame(loop)
+    const raf = requestAnimationFrame(() => stepRef.current())
+    return () => {
+      cancelAnimationFrame(raf)
+      stopClockRef.current()
     }
-    raf = requestAnimationFrame(loop)
-    return () => cancelAnimationFrame(raf)
-  }, [needsLoop])
-
-  useEffect(() => {
-    // When the rAF loop is active it already reads the latest refs on the next
-    // vsync; otherwise coalesce on-demand repaints onto one rAF callback so
-    // WebGL never paints mid-commit out of sync with the compositor.
-    if (needsLoop || !visible) {
-      return undefined
-    }
-    const raf = requestAnimationFrame(() => {
-      paintRef.current(false)
-    })
-    return () => cancelAnimationFrame(raf)
   }, [
-    needsLoop,
+    animate,
     visible,
     frame,
     paintKey,
