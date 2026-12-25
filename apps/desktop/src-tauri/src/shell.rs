@@ -203,11 +203,14 @@ impl Shell {
         if let Some(hook) = lock(&self.subscribe_hook).take() {
             hook();
         }
-        for notice in replay {
-            let _sent = send_notice(&channel, &notice);
+        for notice in &replay {
+            let _sent = send_notice(&channel, notice);
         }
+        // Once only: the page counts each `problem` it gets.
         let last = lock(&self.last_notice).clone();
-        if let Some(last) = last {
+        if let Some(last) = last
+            && !replay.iter().any(|sent| Arc::ptr_eq(sent, &last))
+        {
             let _sent = send_notice(&channel, &last);
         }
         let handoff = lock(&self.handoffs).remove(label);

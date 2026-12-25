@@ -428,9 +428,11 @@ mod tests {
         let (counted, replayed) = mpsc::channel();
         let counting = Arc::clone(&shell2);
         *lock(&shell2.subscribe_hook) = Some(Box::new(move || {
-            let retained = lock(&counting.retained).in_order().len();
-            let last = usize::from(lock(&counting.last_notice).is_some());
-            counted.send(retained + last).expect("the test waits");
+            let retained = lock(&counting.retained).in_order();
+            let last = lock(&counting.last_notice).clone();
+            let more = last.is_some_and(|last| !retained.iter().any(|n| Arc::ptr_eq(n, &last)));
+            let count = retained.len() + usize::from(more);
+            counted.send(count).expect("the test waits");
         }));
         let (page2, rx2) = page_channel();
         shell2.subscribe_events(&label2, page2).expect("subscribe");

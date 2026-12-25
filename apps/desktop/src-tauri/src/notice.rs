@@ -1454,6 +1454,14 @@ pub(crate) mod tests {
         let mut want = replayed.clone();
         want.push(stats);
         assert_eq!(got, want);
+
+        // A last notice that is among them comes once: a page counts the
+        // problems it gets.
+        publish_notice(&shell, json!({"type": "problem", "n": 200}));
+        let (page, rx) = page_channel();
+        shell.subscribe_events("main", page).expect("subscribe");
+        let kinds: Vec<String> = rx.try_iter().map(|n| kind_of(&n)).collect();
+        assert_eq!(kinds, REPLAY_ORDER);
         shell.shutdown();
     }
 
@@ -1497,9 +1505,8 @@ pub(crate) mod tests {
         assert_eq!(last_of("config"), Some(config(2)), "{kinds:?}");
         assert_eq!(last_of("stations"), Some(stations(2)), "{kinds:?}");
         assert_eq!(shell.retained_notice("config").as_deref(), Some(&config(2)));
-        // The replay first, whole: the retained kinds, then the last notice.
-        assert_eq!(kinds[..3], ["config", "stations", "stations"], "{got:?}");
-        assert_eq!(got[0], config(1));
+        // The replay first, whole, then what was published meanwhile.
+        assert_eq!(got[..2], [config(1), stations(1)], "{got:?}");
         shell.shutdown();
     }
 
@@ -1535,11 +1542,7 @@ pub(crate) mod tests {
         let (late, late_rx) = text_channel();
         shell.subscribe_events("manual-9", late).expect("subscribe");
         let got: Vec<String> = late_rx.try_iter().collect();
-        assert_eq!(
-            got,
-            [expected.clone(), expected.clone()],
-            "retained, then last"
-        );
+        assert_eq!(got, [expected.as_str()]);
 
         shell.hand_off("main", notice.clone());
         assert_eq!(main_rx.try_recv().ok().as_deref(), Some(expected.as_str()));
