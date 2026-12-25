@@ -1,38 +1,36 @@
 import { FolderOpenIcon } from "lucide-react"
 
-import type { Theme } from "@/components/theme-provider.tsx"
+import { useTheme, type Theme } from "@/components/theme-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
-import type { EngineClient, GeneralSettings } from "@/engine/client.ts"
 import { LOCALES, type Locale } from "@/i18n/index.ts"
-import type { SavedEventsView } from "@/state/page.ts"
-import type { PrefsActions } from "@/state/prefs.ts"
-import { useLocale } from "@/state/provider.tsx"
+import { useGeneral } from "@/state/config.ts"
+import { usePrefsActions } from "@/state/prefs.ts"
+import { useEngine, useLocale, useSessionSelector } from "@/state/provider.tsx"
 import { restartApp } from "@/monitor/alert.ts"
 import { Label } from "./ModalShell.tsx"
 
-/** Settings → General. `SettingsModal` owns the state and the effects. */
+/**
+ * Settings → General. `SettingsModal` fetches `gpuActive` and `logFolder`
+ * once, so they stay while another tab shows.
+ */
 export function GeneralSettingsSection({
-  theme,
-  setTheme,
-  general,
-  prefs,
-  gpuRestartRequired,
-  saved,
-  engine,
+  gpuActive,
   logFolder,
 }: {
-  theme: Theme
-  setTheme: (theme: Theme) => void
-  general: GeneralSettings
-  prefs: PrefsActions
-  gpuRestartRequired: boolean
-  saved: SavedEventsView | null
-  engine: EngineClient
+  /** What the process started with; null outside the desktop shell. */
+  gpuActive: boolean | null
   logFolder: string | null
 }) {
   const { t, locale, setLocale } = useLocale()
+  const { theme, setTheme } = useTheme()
+  // The shell follows `run_in_background` at once and reads
+  // `hardware_acceleration` at the next launch (docs/STATE.md P17, P18).
+  const general = useGeneral()
+  const prefs = usePrefsActions()
+  const engine = useEngine()
+  const eventFolder = useSessionSelector((state) => state.savedEvents?.dir)
   return (
     <>
       <Label>{t("settings.theme")}</Label>
@@ -107,7 +105,7 @@ export function GeneralSettingsSection({
       <p className="mt-0.5 pl-5 text-ui-sm text-muted-foreground">
         {t("settings.hardware_acceleration_tip")}
       </p>
-      {gpuRestartRequired ? (
+      {gpuActive !== null && general.hardware_acceleration !== gpuActive ? (
         <div className="mt-1.5 ml-5 flex items-center gap-2 rounded-[3px] border border-accent/40 bg-accent/10 px-2 py-1 text-ui-sm text-foreground">
           <span className="min-w-0 flex-1">
             {t("settings.hardware_acceleration_restart")}
@@ -130,7 +128,7 @@ export function GeneralSettingsSection({
         data-event-folder
         className="mt-1 rounded-[2px] border bg-raised/50 px-2 py-1 font-mono text-ui-sm break-all text-muted-foreground"
       >
-        {saved?.dir || "—"}
+        {eventFolder || "—"}
       </p>
       <div className="mt-3 flex items-center justify-between gap-2">
         <SectionLabel as="span" data-ui="label">

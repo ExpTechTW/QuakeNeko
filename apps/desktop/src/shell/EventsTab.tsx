@@ -28,14 +28,10 @@ import type {
   SavedEvent,
 } from "@/engine/client.ts"
 import { fixed, localStamp } from "@/event/format.ts"
-import {
-  eventFocusWindow,
-  locatedEventRows,
-  magnitudeRowTitle,
-  rowDepth,
-} from "@/event/list.ts"
+import { locatedEventRows, magnitudeRowTitle, rowDepth } from "@/event/list.ts"
 import { MagnitudeWarning } from "@/event/MagnitudeWarning.tsx"
 import { magnitudeWarnings } from "@/event/panel.ts"
+import { useGoToEvent } from "@/event/useGoToEvent.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
@@ -55,16 +51,15 @@ import {
   EVENT_GROUPS,
   groupCounts,
   groupErrors,
+  monitorFailure,
   type EventGroup,
   type GroupError,
 } from "@/panes/eventSummary.ts"
 import { useReviewOpenEvent } from "@/panes/useOpenInManual.ts"
 import {
-  savedEventsOf,
   useActions,
   useAppMode,
   useEngine,
-  useEngineNow,
   useEventActions,
   useLocale,
   useSessionSelector,
@@ -152,12 +147,12 @@ export function EventGroupFilter({
   const { t } = useLocale()
   const autoEvents = useSessionSelector((state) => state.autoEvents)
   const catalog = useSessionSelector((state) => state.catalog)
-  const saved = useSessionSelector(savedEventsOf)
-  const monitor = useSessionSelector((state) => state.monitor)
+  const saved = useSessionSelector((state) => state.savedEvents)
+  const failure = useSessionSelector((state) => monitorFailure(state.monitor))
   const autoSeen = useWorkspace((state) => state.autoSeen)
   useAskSavedOnce()
   const counts = groupCounts({ autoEvents, catalog, saved })
-  const errors = groupErrors(catalog, monitor)
+  const errors = groupErrors(catalog, failure)
   const unread = group === "auto" ? 0 : unreadAutoCount(autoEvents, autoSeen)
   return (
     <Segmented<EventGroup>
@@ -229,9 +224,9 @@ export function LiveEventLists({ group }: { group: EventGroup }) {
 function GroupErrorLines({ group }: { group: EventGroup }) {
   const { t } = useLocale()
   const catalog = useSessionSelector((state) => state.catalog)
-  const monitor = useSessionSelector((state) => state.monitor)
+  const failure = useSessionSelector((state) => monitorFailure(state.monitor))
   const events = useEventActions()
-  const errors = groupErrors(catalog, monitor)
+  const errors = groupErrors(catalog, failure)
   const shown = EVENT_GROUPS.filter((id) => id !== group && errors[id])
   if (shown.length === 0) {
     return null
@@ -287,20 +282,10 @@ function DetectedSection() {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
   const actions = useActions()
-  const events = useEventActions()
-  const now = useEngineNow()
+  const { goTo } = useGoToEvent()
   const event = useSessionSelector((state) => state.event)
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
   const locked = event?.pending != null
   const rows = event ? locatedEventRows(event) : []
-
-  const bounds =
-    history?.state === "ready" && history.t0 !== null && history.t1 !== null
-      ? { t0: history.t0, t1: history.t1 }
-      : mseed && mseed.t0 !== null && mseed.t1 !== null
-        ? { t0: mseed.t0, t1: mseed.t1 }
-        : null
 
   return (
     <section data-section="detected" className="flex min-h-0 flex-[2] flex-col">
@@ -337,16 +322,7 @@ function DetectedSection() {
                   row.current && "bg-raised"
                 )}
                 onClick={() => {
-                  if (!row.current) {
-                    events.command({ type: "select_event", id: row.id })
-                  }
-                  const win = eventFocusWindow(row.time, bounds)
-                  if (win) {
-                    actions.enterEventWindow(
-                      { kind: "fixed", t0: win.t0, t1: win.t1 },
-                      { push: true, now: now() }
-                    )
-                  }
+                  goTo(row)
                   actions.setEventPanel({ tab: "event", collapsed: false })
                   actions.focusMap(
                     row.lat !== null && row.lon !== null
@@ -463,16 +439,20 @@ function AutoSection({ onReview }: { onReview: () => void }) {
   const engine = useEngine()
   const opened = useSessionSelector((state) => state.event?.auto_id ?? null)
   const items = useSessionSelector((state) => state.autoEvents)
-  const monitor = useSessionSelector((state) => state.monitor)
-  const saved = useSessionSelector(savedEventsOf)
+  const state = useSessionSelector((session) => session.monitor?.state ?? null)
+  const failure = useSessionSelector((session) =>
+    monitorFailure(session.monitor)
+  )
+  const replaying = useSessionSelector(
+    (session) => (session.monitor?.replay ?? null) !== null
+  )
+  const saved = useSessionSelector((state) => state.savedEvents)
   const reviewed = useMemo(() => reviewedAutoIds(saved?.items), [saved])
   const events = useEventActions()
   const actions = useActions()
   const store = useWorkspaceStore()
   const [baseline] = useState(() => store.getState().autoSeen)
-  const state = monitor?.state ?? null
   const stateKey = monitorStateKey(state)
-  const failure = state === "error" ? (monitor?.error?.trim() ?? "") : ""
 
   useEffect(() => {
     actions.markAutoSeen(items)
@@ -501,7 +481,7 @@ function AutoSection({ onReview }: { onReview: () => void }) {
               {failure}
             </span>
           ) : null}
-          {monitor?.replay ? (
+          {replaying ? (
             <span className="shrink-0 text-accent">{t("monitor.replay")}</span>
           ) : null}
         </span>
@@ -1035,7 +1015,7 @@ function CatalogRow({
 
 /** The engine sends the saved list at startup; this asks once if it has not arrived. */
 function useAskSavedOnce() {
-  const saved = useSessionSelector(savedEventsOf)
+  const saved = useSessionSelector((state) => state.savedEvents)
   const engine = useEngine()
   const asked = useRef(false)
   useEffect(() => {
@@ -1053,7 +1033,7 @@ function useAskSavedOnce() {
  */
 function SavedHeaderTools({ count = 0 }: { count?: number }) {
   const { t } = useLocale()
-  const saved = useSessionSelector(savedEventsOf)
+  const saved = useSessionSelector((state) => state.savedEvents)
   const engine = useEngine()
   const events = useEventActions()
   return (
@@ -1105,7 +1085,7 @@ function SavedHeaderTools({ count = 0 }: { count?: number }) {
  */
 function SavedRows({ onReview }: { onReview?: () => void }) {
   const { t } = useLocale()
-  const saved = useSessionSelector(savedEventsOf)
+  const saved = useSessionSelector((state) => state.savedEvents)
   const eventPath = useSessionSelector((state) => state.event?.path ?? null)
   const actions = useActions()
   const events = useEventActions()
@@ -1139,7 +1119,7 @@ function SavedRows({ onReview }: { onReview?: () => void }) {
 
 function SavedSection() {
   const { t } = useLocale()
-  const saved = useSessionSelector(savedEventsOf)
+  const saved = useSessionSelector((state) => state.savedEvents)
   const [open, setOpen] = useState(false)
   const count = saved?.items.length ?? 0
   useAskSavedOnce()

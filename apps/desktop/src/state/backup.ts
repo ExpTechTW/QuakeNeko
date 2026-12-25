@@ -48,14 +48,14 @@ export const PROBLEM_CODES = [
   "applies_on_restart",
 ] as const
 
-export type ProblemCode = (typeof PROBLEM_CODES)[number]
+type ProblemCode = (typeof PROBLEM_CODES)[number]
 
 export function isProblemCode(code: string): code is ProblemCode {
   return (PROBLEM_CODES as readonly string[]).includes(code)
 }
 
 /** What a failed command said: a known code, or none, and the engine's text. */
-export interface BackupFailure {
+interface BackupFailure {
   /** A problem code, `expired` for a stale preview, or null. */
   code: ProblemCode | "expired" | null
   /** The engine's message, without a leading code. */
@@ -346,7 +346,7 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export interface BackupActions {
+interface BackupActions {
   inventory(): Promise<BackupSectionInfo[]>
   /** Opens the save dialog; null when it was closed. */
   export(

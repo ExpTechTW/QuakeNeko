@@ -131,9 +131,8 @@ export class BridgeEngine implements EngineClient {
     return this.call("unsubscribe_channels", { nslcs })
   }
 
-  async testSource(source: DataSourceConfig): Promise<SourceTestResult> {
-    const value = await this.request("test_source", { source })
-    return value as SourceTestResult
+  testSource(source: DataSourceConfig): Promise<SourceTestResult> {
+    return this.request("test_source", { source })
   }
 
   subscribeFrames(handler: (bytes: ArrayBuffer) => void): Promise<void> {
@@ -173,15 +172,13 @@ export class BridgeEngine implements EngineClient {
     return this.call("quit", {})
   }
 
-  async config(cmd: ConfigCommand): Promise<ConfigView> {
-    const value = await this.request("config_command", { cmd })
-    return value as ConfigView
+  config(cmd: ConfigCommand): Promise<ConfigView> {
+    return this.request("config_command", { cmd })
   }
 
   /** The bridge shows no dialogs: export and preview need a `path`. */
-  async backup(cmd: BackupCommand): Promise<BackupReply> {
-    const value = await this.request("backup_command", { cmd })
-    return value as BackupReply
+  backup(cmd: BackupCommand): Promise<BackupReply> {
+    return this.request("backup_command", { cmd })
   }
 
   monitor(cmd: MonitorCommand): Promise<void> {
@@ -296,46 +293,39 @@ export class BridgeEngine implements EngineClient {
     })
   }
 
-  async analyzeChannel(
+  analyzeChannel(
     nslc: string,
     opts?: { t0?: number; t1?: number; calibration?: CalibrationMode }
   ): Promise<ChannelAnalysisReport> {
-    const value = await this.request("analyze_channel", {
+    return this.request("analyze_channel", {
       nslc,
       t0: opts?.t0 ?? null,
       t1: opts?.t1 ?? null,
       calibration: opts?.calibration ?? "auto",
     })
-    return value as ChannelAnalysisReport
   }
 
-  async intensityMap(t0: number, t1: number): Promise<IntensityMapView> {
-    const value = await this.request("intensity_map", { t0, t1 })
-    return value as IntensityMapView
+  intensityMap(t0: number, t1: number): Promise<IntensityMapView> {
+    return this.request("intensity_map", { t0, t1 })
   }
 
-  async inspectChannel(
+  inspectChannel(
     nslc: string,
     opts?: { t0?: number; t1?: number }
   ): Promise<ChannelDetailsReport> {
-    const value = await this.request("inspect_channel", {
+    return this.request("inspect_channel", {
       nslc,
       t0: opts?.t0 ?? null,
       t1: opts?.t1 ?? null,
     })
-    return value as ChannelDetailsReport
   }
 
-  async getResponsesSummary(): Promise<ResponseInventorySummary> {
-    const value = await this.request("get_responses_summary", {})
-    return value as ResponseInventorySummary
+  getResponsesSummary(): Promise<ResponseInventorySummary> {
+    return this.request("get_responses_summary", {})
   }
 
-  async importResponseFiles(
-    paths: string[]
-  ): Promise<ResponseInventorySummary> {
-    const value = await this.request("import_response_files", { paths })
-    return value as ResponseInventorySummary
+  importResponseFiles(paths: string[]): Promise<ResponseInventorySummary> {
+    return this.request("import_response_files", { paths })
   }
 
   async pickAndImportResponseFiles(): Promise<ResponseInventorySummary | null> {
@@ -348,103 +338,90 @@ export class BridgeEngine implements EngineClient {
     return (value as ResponseInventorySummary | null) ?? null
   }
 
-  async queryResponses(
-    filter = "",
-    limit = 100
-  ): Promise<ResponseEpochEntry[]> {
-    const value = await this.request("query_responses", { filter, limit })
-    return value as ResponseEpochEntry[]
+  queryResponses(filter = "", limit = 100): Promise<ResponseEpochEntry[]> {
+    return this.request("query_responses", { filter, limit })
   }
 
-  async deleteResponseEpoch(
+  deleteResponseEpoch(
     net: string,
     sta: string,
     loc: string,
     cha: string,
     startMs: number
   ): Promise<ResponseInventorySummary> {
-    const value = await this.request("delete_response_epoch", {
+    return this.request("delete_response_epoch", {
       net,
       sta,
       loc,
       cha,
       startMs,
     })
-    return value as ResponseInventorySummary
   }
 
-  async clearResponses(): Promise<ResponseInventorySummary> {
-    const value = await this.request("clear_responses", {})
-    return value as ResponseInventorySummary
+  clearResponses(): Promise<ResponseInventorySummary> {
+    return this.request("clear_responses", {})
   }
 
-  async classifyDroppedPaths(paths: string[]): Promise<DroppedPaths> {
-    const value = await this.request("classify_dropped_paths", { paths })
-    return value as DroppedPaths
+  classifyDroppedPaths(paths: string[]): Promise<DroppedPaths> {
+    return this.request("classify_dropped_paths", { paths })
   }
 
-  async importTemporaryResponseFiles(
+  importTemporaryResponseFiles(
     paths: string[]
   ): Promise<ResponseInventorySummary> {
-    const value = await this.request("import_temporary_response_files", {
+    return this.request("import_temporary_response_files", {
       paths,
     })
-    return value as ResponseInventorySummary
   }
 
-  async queryTemporaryResponses(
+  queryTemporaryResponses(
     filter?: string,
     limit?: number
   ): Promise<ResponseEpochEntry[]> {
-    const value = await this.request("query_temporary_responses", {
+    return this.request("query_temporary_responses", {
       filter,
       limit,
     })
-    return value as ResponseEpochEntry[]
   }
 
-  async deleteTemporaryResponseEpoch(
+  deleteTemporaryResponseEpoch(
     net: string,
     sta: string,
     loc: string,
     cha: string,
     startMs: number
   ): Promise<ResponseInventorySummary> {
-    const value = await this.request("delete_temporary_response_epoch", {
+    return this.request("delete_temporary_response_epoch", {
       net,
       sta,
       loc,
       cha,
       startMs,
     })
-    return value as ResponseInventorySummary
   }
 
-  async clearTemporaryResponses(): Promise<ResponseInventorySummary> {
-    const value = await this.request("clear_temporary_responses", {})
-    return value as ResponseInventorySummary
+  clearTemporaryResponses(): Promise<ResponseInventorySummary> {
+    return this.request("clear_temporary_responses", {})
   }
 
-  async saveTemporaryResponseEpoch(
+  saveTemporaryResponseEpoch(
     net: string,
     sta: string,
     loc: string,
     cha: string,
     startMs: number
   ): Promise<ResponseInventorySummary> {
-    const value = await this.request("save_temporary_response_epoch", {
+    return this.request("save_temporary_response_epoch", {
       net,
       sta,
       loc,
       cha,
       startMs,
     })
-    return value as ResponseInventorySummary
   }
 
-  async saveTemporaryResponses(): Promise<ResponseInventorySummary> {
-    const value = await this.request("save_temporary_responses", {})
-    return value as ResponseInventorySummary
+  saveTemporaryResponses(): Promise<ResponseInventorySummary> {
+    return this.request("save_temporary_responses", {})
   }
 
   openManualWindow(opts?: ManualWindowOptions): Promise<void> {
@@ -501,17 +478,20 @@ export class BridgeEngine implements EngineClient {
     return this.request(cmd, args).then(() => undefined)
   }
 
-  private request(
+  private request<T = unknown>(
     cmd: string,
     args: Record<string, unknown>
-  ): Promise<unknown> {
+  ): Promise<T> {
     if (this.failed) {
       return Promise.reject(this.failed)
     }
     const id = this.nextId
     this.nextId += 1
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+      })
       this.ready
         .then(() => {
           if (this.socket.readyState !== WebSocket.OPEN) {

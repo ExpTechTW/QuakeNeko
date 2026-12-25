@@ -14,7 +14,7 @@ import { civilFromDays } from "@/event/format.ts"
  * measured yet; `empty` when the shown reading measured none, or the
  * request failed before any answered.
  */
-export type IntensityShareState = "ready" | "reading" | "empty"
+type IntensityShareState = "ready" | "reading" | "empty"
 
 export function intensityShareState(
   view: Pick<IntensityMapView, "measured"> | null,

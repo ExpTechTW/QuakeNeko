@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react"
 
 import { INTENSITY_SUPERSEDED, type IntensityMapView } from "@/engine/client.ts"
+import { visibleInterval } from "@/lib/visibility.ts"
 import { useEngine, useEngineNow, useWorkspace } from "@/state/provider.tsx"
 import { noticeHub } from "@/state/hub.ts"
+import { shareEqual } from "@/state/page.ts"
 import {
   measuredWindow,
   SCHEDULE_START,
@@ -11,7 +13,7 @@ import {
 } from "./intensity.ts"
 
 /** What the 震度 mode knows of the engine's readings. */
-export interface IntensityState {
+interface IntensityState {
   /** The last reading the engine answered; null before any. */
   view: IntensityMapView | null
   /** A request is running. */
@@ -36,8 +38,9 @@ const CHECK_MS = 250
  * Asks the engine for the intensities of the window the waveform panel
  * shows while `enabled` (the map shows its 震度 mode): a live window at most
  * every 5 s and never over a running request, a fixed one once it settles
- * (`scheduleRequest`). The progress is the engine's own count of stations
- * read (`intensity_progress`), never a timer.
+ * (`scheduleRequest`), and nothing while the page is hidden. The progress is
+ * the engine's own count of stations read (`intensity_progress`), never a
+ * timer.
  */
 export function useIntensityMap(enabled: boolean): IntensityState {
   const engine = useEngine()
@@ -94,7 +97,14 @@ export function useIntensityMap(enabled: boolean): IntensityState {
       }
       engine.intensityMap(wanted.t0, wanted.t1).then(
         (view) =>
-          settle(() => ({ view, pending: false, progress: null, error: null })),
+          // The same reading again (a fixed window without new data) keeps
+          // its marks.
+          settle((prev) => ({
+            view: shareEqual(prev.view, view),
+            pending: false,
+            progress: null,
+            error: null,
+          })),
         (failure: unknown) => {
           const message =
             failure instanceof Error ? failure.message : String(failure)
@@ -107,10 +117,10 @@ export function useIntensityMap(enabled: boolean): IntensityState {
       )
     }
     check()
-    const timer = setInterval(check, CHECK_MS)
+    const stop = visibleInterval(check, CHECK_MS)
     return () => {
       disposed = true
-      clearInterval(timer)
+      stop()
       detach()
       setState((prev) => ({ ...prev, pending: false, progress: null }))
     }

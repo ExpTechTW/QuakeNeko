@@ -144,7 +144,7 @@ export function formatLogTick(value: number): string {
 }
 
 /** Major (labelled) and minor (grid only) ticks of a log axis. */
-export interface LogTicks {
+interface LogTicks {
   major: Tick[]
   minor: number[]
 }
@@ -210,7 +210,7 @@ export const TIME_STEPS_S: readonly number[] = [
 ]
 
 /** A clock tick: when, its `HH:MM:SS` label, and its date when it carries one. */
-export interface TimeTick {
+interface TimeTick {
   epoch: number
   label: string
   /**
@@ -221,7 +221,7 @@ export interface TimeTick {
   date: string | null
 }
 
-export interface TimeTicks {
+interface TimeTicks {
   step: number
   ticks: TimeTick[]
   /** `UTC+8` / `UTC`: written once, at the end of the axis. */

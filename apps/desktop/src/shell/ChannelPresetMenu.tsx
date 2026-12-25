@@ -23,43 +23,37 @@ import {
   sameChannelSet,
   selectChannels,
   shownStationsOf,
-  type ChannelBandFilter,
-  type ChannelComponentFilter,
   type ChannelFilterSpec,
-  type ChannelSensorFilter,
 } from "./channels.ts"
 
 /**
- * Composable channel-combination popover used in both the left Channels tab
- * and the wave toolbar: freely combine Scope (all vs shown stations),
- * Component (All / Z / Horizontal), Sensor (All / Velocity / Accel),
- * Band (All / B / H / S-E), and Primary-instrument-only, or clear all rows.
- */
-/**
  * What the trigger shows: the label (none, all, vertical Z or the count),
  * whether there is anything to choose from, and the tooltip. The toolbar's
- * overflow `⋯` reads it for its entry.
+ * overflow `⋯` reads it for its entry. With them, every channel there is and
+ * whether the rows show all of them, or all the verticals.
  */
-export function useChannelPresetSummary(): {
-  label: string
-  disabled: boolean
-  title: string
-} {
+export function useChannelPresetSummary() {
   const { t } = useLocale()
   const stations = useSessionSelector((state) => state.stations)
   const rows = useWorkspace((state) => state.rows)
   const allChannels = useMemo(() => allChannelsOf(stations), [stations])
   const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
+  const isAll = allChannels.length > 0 && sameChannelSet(rows, allChannels)
+  const isVerticals =
+    allVerticals.length > 0 && sameChannelSet(rows, allVerticals)
   const disabled = allChannels.length === 0 && rows.length === 0
   const label =
     rows.length === 0
       ? t("wave.channels_none")
-      : allChannels.length > 0 && sameChannelSet(rows, allChannels)
+      : isAll
         ? t("wave.all_channels")
-        : allVerticals.length > 0 && sameChannelSet(rows, allVerticals)
+        : isVerticals
           ? t("wave.all_channels_only_z")
           : fill(t("wave.channels_shown"), { n: String(rows.length) })
   return {
+    allChannels,
+    isAll,
+    isVerticals,
     label,
     disabled,
     title: disabled
@@ -68,6 +62,12 @@ export function useChannelPresetSummary(): {
   }
 }
 
+/**
+ * Composable channel-combination popover used in both the left Channels tab
+ * and the wave toolbar: freely combine Scope (all vs shown stations),
+ * Component (All / Z / Horizontal), Sensor (All / Velocity / Accel),
+ * Band (All / B / H / S-E), and Primary-instrument-only, or clear all rows.
+ */
 export function ChannelPresetMenu({
   variant = "outline",
   align = "end",
@@ -90,10 +90,8 @@ export function ChannelPresetMenu({
   const store = useWorkspaceStore()
   const stations = useSessionSelector((state) => state.stations)
   const rows = useWorkspace((state) => state.rows)
-  const summary = useChannelPresetSummary()
-
-  const allChannels = useMemo(() => allChannelsOf(stations), [stations])
-  const allVerticals = useMemo(() => allVerticalsOf(stations), [stations])
+  const { allChannels, isAll, isVerticals, ...summary } =
+    useChannelPresetSummary()
   const stationsWithChannelsCount = useMemo(
     () => stations.filter((st) => channelsOf(st).length > 0).length,
     [stations]
@@ -108,9 +106,6 @@ export function ChannelPresetMenu({
   const sensors = useMemo(() => availableSensorsOf(stations), [stations])
   const bands = useMemo(() => availableBandsOf(stations), [stations])
 
-  const isAll = allChannels.length > 0 && sameChannelSet(rows, allChannels)
-  const isVerticals =
-    allVerticals.length > 0 && sameChannelSet(rows, allVerticals)
   const isEmpty = rows.length === 0
 
   /** The choice the popover opens with: the one the rows show, if any. */
@@ -178,6 +173,36 @@ export function ChannelPresetMenu({
   const isFilterSynced =
     !isEmpty && sameChannelSet(rows, selectChannels(activeStations, spec))
 
+  /** The pills of one part of the filter, each with how many channels it gives. */
+  function choiceRow<K extends keyof ChannelFilterSpec>(
+    part: K,
+    label: string,
+    choices: readonly (readonly [ChannelFilterSpec[K], string, string])[]
+  ) {
+    const chosen = choices.find(([value]) => value === spec[part])
+    return (
+      <FilterRow
+        label={label}
+        value={isFilterSynced ? (chosen?.[1] ?? null) : null}
+      >
+        {choices.map(([value, dataId, name]) => {
+          const nextSpec = { ...spec, [part]: value }
+          const count = selectChannels(activeStations, nextSpec).length
+          return (
+            <Pill
+              key={dataId}
+              dataId={dataId}
+              disabled={count === 0}
+              label={name}
+              count={count}
+              onClick={() => applySpec(nextSpec)}
+            />
+          )
+        })}
+      </FilterRow>
+    )
+  }
+
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
       {anchor ? null : (
@@ -232,139 +257,54 @@ export function ChannelPresetMenu({
                 </FilterRow>
               ) : null}
 
-              <FilterRow
-                label={t("wave.preset_group_component")}
-                value={isFilterSynced ? `comp-${spec.component}` : null}
-              >
-                {(
-                  [
-                    ["all", t("wave.preset_opt_all")],
-                    ["z", t("wave.preset_opt_z")],
-                    ["horizontal", t("wave.preset_opt_horizontal")],
-                  ] as [ChannelComponentFilter, string][]
-                ).map(([value, label]) => {
-                  const nextSpec = { ...spec, component: value }
-                  const count = selectChannels(activeStations, nextSpec).length
-                  return (
-                    <Pill
-                      key={value}
-                      dataId={`comp-${value}`}
-                      disabled={count === 0}
-                      label={label}
-                      count={count}
-                      onClick={() => applySpec(nextSpec)}
-                    />
+              {choiceRow("component", t("wave.preset_group_component"), [
+                ["all", "comp-all", t("wave.preset_opt_all")],
+                ["z", "comp-z", t("wave.preset_opt_z")],
+                [
+                  "horizontal",
+                  "comp-horizontal",
+                  t("wave.preset_opt_horizontal"),
+                ],
+              ])}
+              {sensors.length > 0
+                ? choiceRow(
+                    "sensor",
+                    t("wave.preset_group_sensor"),
+                    (
+                      [
+                        ["all", "sensor-all", t("wave.preset_opt_all")],
+                        [
+                          "velocity",
+                          "sensor-velocity",
+                          t("wave.preset_opt_velocity"),
+                        ],
+                        ["accel", "sensor-accel", t("wave.preset_opt_accel")],
+                      ] as const
+                    ).filter(([id]) => id === "all" || sensors.includes(id))
                   )
-                })}
-              </FilterRow>
-
-              {sensors.length > 0 ? (
-                <FilterRow
-                  label={t("wave.preset_group_sensor")}
-                  value={isFilterSynced ? `sensor-${spec.sensor}` : null}
-                >
-                  {(
-                    [
-                      ["all", t("wave.preset_opt_all")],
-                      ...(sensors.includes("velocity")
-                        ? ([
-                            ["velocity", t("wave.preset_opt_velocity")],
-                          ] as const)
-                        : []),
-                      ...(sensors.includes("accel")
-                        ? ([["accel", t("wave.preset_opt_accel")]] as const)
-                        : []),
-                    ] as [ChannelSensorFilter, string][]
-                  ).map(([value, label]) => {
-                    const nextSpec = { ...spec, sensor: value }
-                    const count = selectChannels(
-                      activeStations,
-                      nextSpec
-                    ).length
-                    return (
-                      <Pill
-                        key={value}
-                        dataId={`sensor-${value}`}
-                        disabled={count === 0}
-                        label={label}
-                        count={count}
-                        onClick={() => applySpec(nextSpec)}
-                      />
-                    )
-                  })}
-                </FilterRow>
-              ) : null}
-
-              {bands.length > 1 ? (
-                <FilterRow
-                  label={t("wave.preset_group_band")}
-                  value={isFilterSynced ? `band-${spec.band}` : null}
-                >
-                  {(
-                    [
-                      ["all", t("wave.preset_opt_all")],
-                      ...(bands.includes("broadband")
-                        ? ([
-                            ["broadband", t("wave.preset_opt_band_b")],
-                          ] as const)
-                        : []),
-                      ...(bands.includes("high")
-                        ? ([["high", t("wave.preset_opt_band_h")]] as const)
-                        : []),
-                      ...(bands.includes("short")
-                        ? ([["short", t("wave.preset_opt_band_s")]] as const)
-                        : []),
-                    ] as [ChannelBandFilter, string][]
-                  ).map(([value, label]) => {
-                    const nextSpec = { ...spec, band: value }
-                    const count = selectChannels(
-                      activeStations,
-                      nextSpec
-                    ).length
-                    return (
-                      <Pill
-                        key={value}
-                        dataId={`band-${value}`}
-                        disabled={count === 0}
-                        label={label}
-                        count={count}
-                        onClick={() => applySpec(nextSpec)}
-                      />
-                    )
-                  })}
-                </FilterRow>
-              ) : null}
-
-              <FilterRow
-                label={t("wave.preset_group_instrument")}
-                value={
-                  isFilterSynced
-                    ? spec.primaryOnly
-                      ? "inst-primary"
-                      : "inst-all"
-                    : null
-                }
-              >
-                {(
-                  [
-                    [false, t("wave.preset_opt_all_instruments")],
-                    [true, t("wave.preset_opt_primary_only")],
-                  ] as [boolean, string][]
-                ).map(([value, label]) => {
-                  const nextSpec = { ...spec, primaryOnly: value }
-                  const count = selectChannels(activeStations, nextSpec).length
-                  return (
-                    <Pill
-                      key={String(value)}
-                      dataId={value ? "inst-primary" : "inst-all"}
-                      disabled={count === 0}
-                      label={label}
-                      count={count}
-                      onClick={() => applySpec(nextSpec)}
-                    />
+                : null}
+              {bands.length > 1
+                ? choiceRow(
+                    "band",
+                    t("wave.preset_group_band"),
+                    (
+                      [
+                        ["all", "band-all", t("wave.preset_opt_all")],
+                        [
+                          "broadband",
+                          "band-broadband",
+                          t("wave.preset_opt_band_b"),
+                        ],
+                        ["high", "band-high", t("wave.preset_opt_band_h")],
+                        ["short", "band-short", t("wave.preset_opt_band_s")],
+                      ] as const
+                    ).filter(([id]) => id === "all" || bands.includes(id))
                   )
-                })}
-              </FilterRow>
+                : null}
+              {choiceRow("primaryOnly", t("wave.preset_group_instrument"), [
+                [false, "inst-all", t("wave.preset_opt_all_instruments")],
+                [true, "inst-primary", t("wave.preset_opt_primary_only")],
+              ])}
 
               <div className="flex items-center justify-between gap-2 border-t border-border/70 pt-2">
                 <span className="font-mono text-micro text-muted-foreground">

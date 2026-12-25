@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useState } from "react"
 import {
   ActivityIcon,
   ArchiveRestoreIcon,
@@ -12,20 +12,9 @@ import {
   WebhookIcon,
 } from "lucide-react"
 
-import { useTheme } from "@/components/theme-provider.tsx"
-import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
-import { configActions, useConfig, useGeneral } from "@/state/config.ts"
-import { usePrefsActions } from "@/state/prefs.ts"
 import { useAppUpdater } from "@/state/updater.ts"
-import {
-  savedEventsOf,
-  useActions,
-  useEngine,
-  useLocale,
-  useSessionSelector,
-  useWorkspace,
-} from "@/state/provider.tsx"
+import { useEngine, useLocale } from "@/state/provider.tsx"
 import type { SettingsTab } from "@/state/workspace.ts"
 import { getHardwareAcceleration } from "@/monitor/alert.ts"
 import { cn } from "cn"
@@ -76,39 +65,12 @@ export function SettingsModal({
   initialTab?: SettingsTab
 }) {
   const { t } = useLocale()
-  const { theme, setTheme } = useTheme()
-  const { zone, setZone } = useTimeZone()
-  const actions = useActions()
-  // The engine keeps both for every window (docs/STATE.md P12).
-  const spectroPalette = useConfig((view) => view.display.spectro_palette)
-  const startupSpanS = useConfig((view) => view.display.startup_span_s)
-  const prefs = usePrefsActions()
-  // Both are the engine's `general` (docs/STATE.md P17, P18): the shell
-  // follows `run_in_background` at once and reads `hardware_acceleration`
-  // at the next launch.
-  const general = useGeneral()
-  const waveWindow = useWorkspace((state) => state.window)
-  // The server the user chose (null: the built-in one), from the settings,
-  // and the one the shared clock uses, from the stats.
-  const ntpConfigured = useConfig((view) => view.time.ntp_server)
-  // Primitives: every stats notice carries a new `ntp` object.
-  const ntpServer = useSessionSelector((state) => state.ntp.server)
-  const ntpSynced = useSessionSelector((state) => state.ntp.synced)
-  const ntpOffsetS = useSessionSelector((state) => state.ntp.offset_s)
-  const version = useSessionSelector((state) => state.version)
-  const saved = useSessionSelector(savedEventsOf)
   const engine = useEngine()
-  const config = useMemo(() => configActions(engine), [engine])
   const updater = useAppUpdater()
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   // What the process started with: a stored choice that differs from it
   // applies after a restart. Null outside the desktop shell.
   const [gpuActive, setGpuActive] = useState<boolean | null>(null)
-  const gpuRestartRequired =
-    gpuActive !== null && general.hardware_acceleration !== gpuActive
-  useEffect(() => {
-    setTab(initialTab)
-  }, [initialTab])
   useEffect(() => {
     let active = true
     void getHardwareAcceleration().then((status) => {
@@ -180,13 +142,7 @@ export function SettingsModal({
           >
             {tab === "general" ? (
               <GeneralSettingsSection
-                theme={theme}
-                setTheme={setTheme}
-                general={general}
-                prefs={prefs}
-                gpuRestartRequired={gpuRestartRequired}
-                saved={saved}
-                engine={engine}
+                gpuActive={gpuActive}
                 logFolder={logFolder}
               />
             ) : tab === "sources" ? (
@@ -194,37 +150,19 @@ export function SettingsModal({
             ) : tab === "responses" ? (
               <ResponsesSettingsSection engine={engine} t={t} />
             ) : tab === "display" ? (
-              <DisplaySettingsSection
-                startupSpanS={startupSpanS}
-                spectroPalette={spectroPalette}
-                prefs={prefs}
-                waveWindow={waveWindow}
-                actions={actions}
-              />
+              <DisplaySettingsSection />
             ) : tab === "monitor" ? (
               <MonitorSettingsSection embedded />
             ) : tab === "discord" ? (
               <DiscordSettingsSection />
             ) : tab === "time" ? (
-              <TimeSettingsSection
-                zone={zone}
-                setZone={setZone}
-                ntpConfigured={ntpConfigured}
-                ntpServer={ntpServer}
-                ntpSynced={ntpSynced}
-                ntpOffsetS={ntpOffsetS}
-                config={config}
-              />
+              <TimeSettingsSection />
             ) : tab === "shortcuts" ? (
               <ShortcutsSection />
             ) : tab === "backup" ? (
               <BackupSettingsSection />
             ) : (
-              <AboutSettingsSection
-                updater={updater}
-                version={version}
-                engine={engine}
-              />
+              <AboutSettingsSection updater={updater} />
             )}
           </div>
         </TabsPanel>

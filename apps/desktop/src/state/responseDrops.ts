@@ -129,7 +129,7 @@ export function fileName(path: string): string {
 }
 
 /** The most file names the response dialog lists. */
-export const LISTED_FILES = 3
+const LISTED_FILES = 3
 
 /**
  * `{count}` and `{names}` of the response dialog: how many files, and the

@@ -100,7 +100,7 @@ export function maskWebhookUrl(url: string): string {
 }
 
 /** One broken rule: where (`webhooks[1].url`) and why, never the URL. */
-export interface DiscordIssue {
+interface DiscordIssue {
   path: string
   message: string
 }

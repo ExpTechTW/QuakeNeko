@@ -30,8 +30,8 @@ export type SelectMode = "only" | "toggle" | "range"
  * is the review desk's only: the manual window's layout is not stored, so
  * a stored layout never names it.
  */
-export type LeftTab = "data" | "map" | "channels" | "log"
-export type RightTab = "locate" | "event"
+export type LeftTab = "data" | "map" | "channels"
+type RightTab = "locate" | "event"
 export type MapBase = "standard" | "terrain" | "streets"
 /**
  * The folds of the manual window's review inspector: its four numbered
@@ -77,10 +77,9 @@ export type SettingsTab =
   | "backup"
   | "about"
 
-export type Modal =
+type Modal =
   | null
   | { kind: "settings"; tab?: SettingsTab }
-  | { kind: "shortcuts" }
   | { kind: "confirm"; then: ConfirmAction }
   | {
       kind: "confirm_autopick"
@@ -240,7 +239,7 @@ export interface WorkspaceState {
     | null
   /**
    * A one-shot request for the review inspector to scroll a section into
-   * view (`revealSection`); `seq` makes repeats distinct. The inspector
+   * view (`showAutoPickLayout`); `seq` makes repeats distinct. The inspector
    * clears it once it has scrolled (`clearReveal`). Not persisted.
    */
   inspectorReveal: { section: EventSection; seq: number } | null
@@ -258,14 +257,14 @@ export const STARTUP_SPAN_PRESETS = [
 export const LINE_SECONDS = [300, 600, 900, 1800, 3600]
 export const SPAN_HOURS = [2, 6, 12, 24, 48]
 
-export const NO_FILTER: WaveFilter = { kind: "none" }
+const NO_FILTER: WaveFilter = { kind: "none" }
 export const DEFAULT_LAST_FILTER: WaveFilter = {
   kind: "bandpass",
   low_hz: 1,
   high_hz: 10,
 }
 
-export function defaultRows(): WaveRow[] {
+function defaultRows(): WaveRow[] {
   return taiwanBhzRows().map((row) => ({
     nslc: nslcKey(row.nslc),
     kind: row.kind,
@@ -1102,12 +1101,12 @@ function askResponses(
 }
 
 /**
- * True while Settings is open (also on its shortcuts tab). Settings owns
- * every file dropped on the window then: its responses panel saves them,
- * and the review desk's own drop handler does nothing.
+ * True while Settings is open. Settings owns every file dropped on the
+ * window then: its responses panel saves them, and the review desk's own
+ * drop handler does nothing.
  */
 export function settingsOpen(state: Pick<WorkspaceState, "modal">): boolean {
-  return state.modal?.kind === "settings" || state.modal?.kind === "shortcuts"
+  return state.modal?.kind === "settings"
 }
 
 /** Flies the map camera to a point without changing which left tab is open. */
@@ -1141,29 +1140,6 @@ function showOnMap(
   return focusMap(shown, at)
 }
 
-function openLog(state: WorkspaceState): WorkspaceState {
-  return setLeft(state, { tab: "log", collapsed: false })
-}
-
-/**
- * Unfolds the event column and `section`, and asks the review inspector to
- * scroll the section into view once it is drawn. The other sections keep
- * their folds.
- */
-function revealSection(
-  state: WorkspaceState,
-  section: EventSection
-): WorkspaceState {
-  const shown = setEventPanel(state, {
-    collapsed: false,
-    open: { [section]: true },
-  })
-  return {
-    ...shown,
-    inspectorReveal: { section, seq: (state.inspectorReveal?.seq ?? 0) + 1 },
-  }
-}
-
 /** The inspector has scrolled for request `seq`: the request is done. */
 function clearReveal(state: WorkspaceState, seq: number): WorkspaceState {
   return state.inspectorReveal?.seq === seq
@@ -1179,10 +1155,14 @@ function clearReveal(state: WorkspaceState, seq: number): WorkspaceState {
  * to "nothing reorganises itself" (docs/DESIGN.md, principle 5).
  */
 function showAutoPickLayout(state: WorkspaceState): WorkspaceState {
-  return revealSection(
-    setLeft(state, { tab: "map", collapsed: false }),
-    "locate"
-  )
+  const mapped = setLeft(state, { tab: "map", collapsed: false })
+  return {
+    ...setEventPanel(mapped, { collapsed: false, open: { locate: true } }),
+    inspectorReveal: {
+      section: "locate",
+      seq: (state.inspectorReveal?.seq ?? 0) + 1,
+    },
+  }
 }
 
 export const actions = {
@@ -1228,8 +1208,6 @@ export const actions = {
   focusMap,
   resetMapFocus,
   showOnMap,
-  openLog,
-  revealSection,
   clearReveal,
   showAutoPickLayout,
 }
@@ -1399,11 +1377,7 @@ function readLeft(value: unknown, fallback: LeftState): LeftState {
     return fallback
   }
   return {
-    tab: readOneOf(
-      value.tab,
-      ["map", "channels", "log"] as const,
-      fallback.tab
-    ),
+    tab: readOneOf(value.tab, ["map", "channels"] as const, fallback.tab),
     collapsed: readBool(value.collapsed, fallback.collapsed),
   }
 }
@@ -1480,6 +1454,18 @@ export function defaultLayout(): WorkspaceLayout {
   return layoutOf(defaultWorkspace(), DEFAULT_LIVE_SPAN_S)
 }
 
+/** What a layout keeps of the helicorder: all but its end time. */
+function heliLayout({
+  nslc,
+  follow,
+  line_s,
+  span_h,
+  filter,
+  kind,
+}: WorkspaceState["heli"]): WorkspaceLayout["heli"] {
+  return { nslc, follow, line_s, span_h, filter, kind }
+}
+
 /**
  * A layout in the page's camelCase (a `workspace` section through
  * `fromSection`), each field read with its own checks and falling back to
@@ -1492,7 +1478,6 @@ export function readLayout(raw: unknown): WorkspaceLayout {
     return base
   }
   const lastFilter = readFilter(raw.lastFilter)
-  const heli = readHeli(raw.heli, { ...base.heli, end: null })
   return {
     rows: groupStationRows(readRows(raw.rows) ?? base.rows),
     liveSpan:
@@ -1507,14 +1492,7 @@ export function readLayout(raw: unknown): WorkspaceLayout {
     mapLegend: readMapLegend(raw.mapLegend, base.mapLegend),
     leftWidthPx: readSideWidth(raw.leftWidthPx, LEFT_WIDTH),
     rightWidthPx: readSideWidth(raw.rightWidthPx, RIGHT_WIDTH),
-    heli: {
-      nslc: heli.nslc,
-      follow: heli.follow,
-      line_s: heli.line_s,
-      span_h: heli.span_h,
-      filter: heli.filter,
-      kind: heli.kind,
-    },
+    heli: heliLayout(readHeli(raw.heli, { ...base.heli, end: null })),
     autoSeen: readSeen(raw.autoSeen),
   }
 }
@@ -1535,14 +1513,7 @@ export function layoutOf(
     mapLegend: state.mapLegend,
     leftWidthPx: state.leftWidthPx,
     rightWidthPx: state.rightWidthPx,
-    heli: {
-      nslc: state.heli.nslc,
-      follow: state.heli.follow,
-      line_s: state.heli.line_s,
-      span_h: state.heli.span_h,
-      filter: state.heli.filter,
-      kind: state.heli.kind,
-    },
+    heli: heliLayout(state.heli),
     autoSeen: state.autoSeen,
   }
 }
@@ -1556,41 +1527,11 @@ export function withLayout(
   layout: WorkspaceLayout,
   slices: readonly LayoutSlice[] = LAYOUT_SLICES
 ): WorkspaceState {
-  const next: WorkspaceState = { ...state }
-  for (const slice of slices) {
-    switch (slice) {
-      case "rows":
-        next.rows = layout.rows
-        break
-      case "filter":
-        next.filter = layout.filter
-        break
-      case "lastFilter":
-        next.lastFilter = layout.lastFilter
-        break
-      case "left":
-        next.left = layout.left
-        break
-      case "eventPanel":
-        next.eventPanel = layout.eventPanel
-        break
-      case "mapLegend":
-        next.mapLegend = layout.mapLegend
-        break
-      case "leftWidthPx":
-        next.leftWidthPx = layout.leftWidthPx
-        break
-      case "rightWidthPx":
-        next.rightWidthPx = layout.rightWidthPx
-        break
-      case "heli":
-        next.heli = { ...layout.heli, end: null }
-        break
-      case "autoSeen":
-        next.autoSeen = layout.autoSeen
-        break
-    }
-  }
+  const taken = slices.map((slice) => [
+    slice,
+    slice === "heli" ? { ...layout.heli, end: null } : layout[slice],
+  ])
+  const next: WorkspaceState = { ...state, ...Object.fromEntries(taken) }
   if (next.rows !== state.rows) {
     const shown = new Set(next.rows.map((row) => row.nslc))
     next.selection = state.selection.filter((nslc) => shown.has(nslc))

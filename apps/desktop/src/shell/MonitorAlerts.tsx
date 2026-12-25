@@ -29,6 +29,7 @@ import {
   useMonitor,
   useMonitorAlerts,
   useSessionSelector,
+  useSessionStore,
 } from "@/state/provider.tsx"
 
 /**
@@ -45,7 +46,10 @@ export function MonitorAlerts() {
   const { settings } = useMonitor()
   const { offsetSeconds } = useTimeZone()
   const autoEvents = useSessionSelector((state) => state.autoEvents)
-  const monitor = useSessionSelector((state) => state.monitor)
+  // Null until the monitor reports; its other values change with every cycle.
+  const replaying = useSessionSelector((state) =>
+    state.monitor ? state.monitor.replay !== null : null
+  )
   const seenIds = useRef<Set<string> | null>(null)
   const alertedIds = useRef<Set<string>>(new Set())
   const poppedIds = useRef<Set<string>>(new Set())
@@ -53,7 +57,7 @@ export function MonitorAlerts() {
   // Play a softer chime and optionally pop up the main window when a brand-new
   // live auto-location arrives (startup-restored and replay events never trigger).
   useEffect(() => {
-    if (monitor === null) {
+    if (replaying === null) {
       return
     }
     if (seenIds.current === null) {
@@ -63,7 +67,7 @@ export function MonitorAlerts() {
       }
       return
     }
-    if (monitor.replay) {
+    if (replaying) {
       for (const item of autoEvents) {
         seenIds.current.add(item.id)
         poppedIds.current.add(item.id)
@@ -104,7 +108,7 @@ export function MonitorAlerts() {
     }
   }, [
     autoEvents,
-    monitor,
+    replaying,
     settings.notify_magnitude,
     settings.popup,
     settings.sound,
@@ -151,7 +155,7 @@ export function AlertBanner() {
   const actions = useActions()
   const { offsetSeconds } = useTimeZone()
   const autoEvents = useSessionSelector((state) => state.autoEvents)
-  const monitorPicks = useSessionSelector((state) => state.monitorPicks)
+  const sessions = useSessionStore()
   const queue = useAlertQueue()
   const view = bannerOf(queue, autoEvents)
   if (!view) {
@@ -161,7 +165,7 @@ export function AlertBanner() {
   const text = (key: string, args: Record<string, string>) => fill(t(key), args)
   const review = () => {
     const id = item.id
-    reviewEvent(engine, alertReviewRef(item, monitorPicks))
+    reviewEvent(engine, alertReviewRef(item, sessions.getState().monitorPicks))
       .then(() => alertStore.dismiss(id))
       .catch((error: unknown) => {
         reportToEngine("error", `openManualWindow: ${String(error)}`)

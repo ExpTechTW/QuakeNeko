@@ -35,17 +35,19 @@ import {
   useWorkspace,
 } from "@/state/provider.tsx"
 import { useReferenceOrigin } from "@/state/review.ts"
+import { toggled } from "@/lib/toggled.ts"
 import { cn } from "cn"
 import { ChannelPresetMenu } from "./ChannelPresetMenu.tsx"
 import {
-  channelsOf,
   distanceText,
   filterStations,
   instrumentsOf,
   networksOf,
+  shownStationsOf,
   sourcesOf,
   stationId,
   stationsByDistance,
+  verticalChannelsOf,
   verticalsOf,
 } from "./channels.ts"
 import { MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
@@ -121,15 +123,10 @@ export const ChannelsTab = memo(function ChannelsTab() {
   const deferredQuery = useDeferredValue(query)
   const [serverStreams, setServerStreams] = useState<string[]>([])
   const [browserOpen, setBrowserOpen] = useState(false)
-  const availableStationCount = useMemo(() => {
-    let max = 0
-    for (const src of sources) {
-      if ((src.available_stations ?? 0) > max) {
-        max = src.available_stations ?? 0
-      }
-    }
-    return max
-  }, [sources])
+  const availableStationCount = Math.max(
+    0,
+    ...sources.map((source) => source.available_stations ?? 0)
+  )
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [closedSources, setClosedSources] = useState<Set<string>>(
     () => new Set()
@@ -287,17 +284,6 @@ export const ChannelsTab = memo(function ChannelsTab() {
       })
       .catch(() => undefined)
   }
-  const withRows = useMemo(
-    () =>
-      new Set(
-        stations
-          .filter((station) =>
-            channelsOf(station).some((nslc) => shown.has(nslc))
-          )
-          .map(stationId)
-      ),
-    [stations, shown]
-  )
   // The stations that have wave rows when the list first arrives start open.
   // After that only the user opens or closes a station (DESIGN.md principle
   // 5): turning off its last chip keeps it open, so the chip does not vanish
@@ -308,9 +294,8 @@ export const ChannelsTab = memo(function ChannelsTab() {
       return
     }
     seeded.current = true
-    setExpanded(new Set(withRows))
-  }, [stations.length, withRows])
-  const open = expanded
+    setExpanded(new Set(shownStationsOf(rows, stations).map(stationId)))
+  }, [rows, stations])
   const byId = useMemo(
     () => new Map(stations.map((station) => [stationId(station), station])),
     [stations]
@@ -348,27 +333,59 @@ export const ChannelsTab = memo(function ChannelsTab() {
         })
       : ""
 
-  function toggleSource(id: string) {
-    setClosedSources((current) => {
-      const next = new Set(current)
-      if (next.has(id)) {
-        next.delete(id)
-      } else {
-        next.add(id)
-      }
-      return next
-    })
+  /** A station; `source` when its group is a source's, `km` when sorted by it. */
+  function stationNode(station: Station, source?: string, km?: number | null) {
+    const sid = stationId(station)
+    const key = source === undefined ? sid : `${source}/${sid}`
+    return (
+      <StationNode
+        key={key}
+        station={station}
+        treeKey={key}
+        nested={source !== undefined}
+        open={searching || expanded.has(key) || expanded.has(sid)}
+        shownKey={shownKeyOf(station)}
+        health={health?.get(sid)?.level ?? null}
+        healthTip={healthTip(health?.get(sid))}
+        distanceKm={km}
+        onToggle={toggleStation}
+        onAddVertical={addVertical}
+        onChip={toggleChip}
+        chipLabel={chipLabel}
+      />
+    )
   }
 
-  function toggleNet(netKey: string) {
-    setClosedNets((current) => {
-      const next = new Set(current)
-      if (next.has(netKey)) {
-        next.delete(netKey)
-      } else {
-        next.add(netKey)
-      }
-      return next
+  /** The networks of `list` with their stations, under `source` if given. */
+  function networkNodes(
+    networks: ReturnType<typeof networksOf>,
+    source?: string
+  ) {
+    return networks.map(({ net, stations: list }) => {
+      const key = source === undefined ? net : `${source}/${net}`
+      const open = narrowing || !closedNets.has(key)
+      const Chevron = open ? ChevronDownIcon : ChevronRightIcon
+      return (
+        <div key={key} data-network={net}>
+          <button
+            type="button"
+            tabIndex={0}
+            data-ui="control"
+            className={cn(
+              "flex h-(--list-row) w-full items-center gap-1 text-left hover:bg-raised",
+              source === undefined ? "px-1.5" : "pr-1.5 pl-3"
+            )}
+            onClick={() => setClosedNets((current) => toggled(current, key))}
+          >
+            <Chevron className="size-3 text-muted-foreground" />
+            <span className="font-mono font-medium">{net}</span>
+            <span className="text-muted-foreground">
+              {fill(t("channels.station_count"), { n: String(list.length) })}
+            </span>
+          </button>
+          {open ? list.map((station) => stationNode(station, source)) : null}
+        </div>
+      )
     })
   }
 
@@ -492,29 +509,14 @@ export const ChannelsTab = memo(function ChannelsTab() {
                   <p className="flex h-(--list-row) items-center px-1.5 text-micro font-medium text-muted-foreground">
                     {t("review.shell.by_distance")}
                   </p>
-                  {byDistance.map(({ station, km }) => {
-                    const sid = stationId(station)
-                    return (
-                      <StationNode
-                        key={sid}
-                        station={station}
-                        treeKey={sid}
-                        open={searching || open.has(sid)}
-                        shownKey={shownKeyOf(station)}
-                        health={health?.get(sid)?.level ?? null}
-                        healthTip={healthTip(health?.get(sid))}
-                        distanceKm={km}
-                        onToggle={toggleStation}
-                        onAddVertical={addVertical}
-                        onChip={toggleChip}
-                        chipLabel={chipLabel}
-                      />
-                    )
-                  })}
+                  {byDistance.map(({ station, km }) =>
+                    stationNode(station, undefined, km)
+                  )}
                 </div>
               ) : useSourceTree ? (
                 sourceNetworks.map(({ group: srcGroup, networks }) => {
                   const srcOpen = narrowing || !closedSources.has(srcGroup.id)
+                  const Chevron = srcOpen ? ChevronDownIcon : ChevronRightIcon
                   const dotClass =
                     srcGroup.phase === "connected"
                       ? "bg-live"
@@ -531,13 +533,13 @@ export const ChannelsTab = memo(function ChannelsTab() {
                         tabIndex={0}
                         data-ui="control"
                         className="flex h-(--list-row) w-full items-center gap-1.5 border-b border-border/50 bg-panel/70 px-1.5 text-left hover:bg-raised"
-                        onClick={() => toggleSource(srcGroup.id)}
+                        onClick={() =>
+                          setClosedSources((current) =>
+                            toggled(current, srcGroup.id)
+                          )
+                        }
                       >
-                        {srcOpen ? (
-                          <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" />
-                        )}
+                        <Chevron className="size-3 shrink-0 text-muted-foreground" />
                         <span
                           className={cn(
                             "size-1.5 shrink-0 rounded-full",
@@ -553,119 +555,12 @@ export const ChannelsTab = memo(function ChannelsTab() {
                           })}
                         </span>
                       </button>
-                      {srcOpen
-                        ? networks.map((group) => {
-                            const netKey = `${srcGroup.id}/${group.net}`
-                            const netOpen = narrowing || !closedNets.has(netKey)
-                            return (
-                              <div key={netKey} data-network={group.net}>
-                                <button
-                                  type="button"
-                                  tabIndex={0}
-                                  data-ui="control"
-                                  className="flex h-(--list-row) w-full items-center gap-1 pr-1.5 pl-3 text-left hover:bg-raised"
-                                  onClick={() => toggleNet(netKey)}
-                                >
-                                  {netOpen ? (
-                                    <ChevronDownIcon className="size-3 text-muted-foreground" />
-                                  ) : (
-                                    <ChevronRightIcon className="size-3 text-muted-foreground" />
-                                  )}
-                                  <span className="font-mono font-medium">
-                                    {group.net}
-                                  </span>
-                                  <span className="text-muted-foreground">
-                                    {fill(t("channels.station_count"), {
-                                      n: String(group.stations.length),
-                                    })}
-                                  </span>
-                                </button>
-                                {netOpen
-                                  ? group.stations.map((station) => {
-                                      const sid = stationId(station)
-                                      const stationKey = `${srcGroup.id}/${sid}`
-                                      return (
-                                        <StationNode
-                                          key={stationKey}
-                                          station={station}
-                                          treeKey={stationKey}
-                                          nested
-                                          open={
-                                            searching ||
-                                            open.has(stationKey) ||
-                                            open.has(sid)
-                                          }
-                                          shownKey={shownKeyOf(station)}
-                                          health={
-                                            health?.get(sid)?.level ?? null
-                                          }
-                                          healthTip={healthTip(
-                                            health?.get(sid)
-                                          )}
-                                          onToggle={toggleStation}
-                                          onAddVertical={addVertical}
-                                          onChip={toggleChip}
-                                          chipLabel={chipLabel}
-                                        />
-                                      )
-                                    })
-                                  : null}
-                              </div>
-                            )
-                          })
-                        : null}
+                      {srcOpen ? networkNodes(networks, srcGroup.id) : null}
                     </div>
                   )
                 })
               ) : (
-                matchNetworks.map((group) => {
-                  const netOpen = narrowing || !closedNets.has(group.net)
-                  return (
-                    <div key={group.net} data-network={group.net}>
-                      <button
-                        type="button"
-                        tabIndex={0}
-                        data-ui="control"
-                        className="flex h-(--list-row) w-full items-center gap-1 px-1.5 text-left hover:bg-raised"
-                        onClick={() => toggleNet(group.net)}
-                      >
-                        {netOpen ? (
-                          <ChevronDownIcon className="size-3 text-muted-foreground" />
-                        ) : (
-                          <ChevronRightIcon className="size-3 text-muted-foreground" />
-                        )}
-                        <span className="font-mono font-medium">
-                          {group.net}
-                        </span>
-                        <span className="text-muted-foreground">
-                          {fill(t("channels.station_count"), {
-                            n: String(group.stations.length),
-                          })}
-                        </span>
-                      </button>
-                      {netOpen
-                        ? group.stations.map((station) => {
-                            const sid = stationId(station)
-                            return (
-                              <StationNode
-                                key={sid}
-                                station={station}
-                                treeKey={sid}
-                                open={searching || open.has(sid)}
-                                shownKey={shownKeyOf(station)}
-                                health={health?.get(sid)?.level ?? null}
-                                healthTip={healthTip(health?.get(sid))}
-                                onToggle={toggleStation}
-                                onAddVertical={addVertical}
-                                onChip={toggleChip}
-                                chipLabel={chipLabel}
-                              />
-                            )
-                          })
-                        : null}
-                    </div>
-                  )
-                })
+                networkNodes(matchNetworks)
               )}
               {searching && serverGroups.length > 0 ? (
                 <div
@@ -682,11 +577,6 @@ export const ChannelsTab = memo(function ChannelsTab() {
                   </div>
                   {serverGroups.map((group) => {
                     const allNslcs = group.items.map((item) => item.nslc)
-                    const zNslcs = allNslcs.filter((n) =>
-                      n.toUpperCase().endsWith("Z")
-                    )
-                    const showTargets =
-                      zNslcs.length > 0 ? zNslcs : allNslcs.slice(0, 1)
                     return (
                       <div
                         key={group.key}
@@ -705,7 +595,10 @@ export const ChannelsTab = memo(function ChannelsTab() {
                             variant="ghost"
                             className="h-[calc(var(--control-h)-2px)] gap-0.5 px-1.5 text-micro text-accent hover:text-accent"
                             onClick={() =>
-                              subscribeAndShow(allNslcs, showTargets)
+                              subscribeAndShow(
+                                allNslcs,
+                                verticalChannelsOf(allNslcs)
+                              )
                             }
                           >
                             <PlusIcon className="size-2.5" />
@@ -722,9 +615,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                               data-subscribe-channel={item.nslc}
                               title={item.nslc}
                               className="inline-flex h-[calc(var(--list-row)-6px)] items-center justify-center rounded-[2px] border border-border px-1 font-mono text-micro leading-none text-muted-foreground transition-colors hover:border-accent hover:bg-accent/15 hover:text-foreground"
-                              onClick={() =>
-                                subscribeAndShow([item.nslc], [item.nslc])
-                              }
+                              onClick={() => subscribeAndShow([item.nslc])}
                             >
                               {item.label}
                             </button>
@@ -837,6 +728,7 @@ const StationNode = memo(function StationNode({
   const instruments = useMemo(() => instrumentsOf(station), [station])
   const shown = useMemo(() => new Set(shownKey.split("\n")), [shownKey])
   const inWaves = shownKey !== ""
+  const Chevron = open ? ChevronDownIcon : ChevronRightIcon
   return (
     <div data-station={id}>
       <div
@@ -851,11 +743,7 @@ const StationNode = memo(function StationNode({
           onAddVertical(station)
         }}
       >
-        {open ? (
-          <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
-        ) : (
-          <ChevronRightIcon className="size-3 shrink-0 text-muted-foreground" />
-        )}
+        <Chevron className="size-3 shrink-0 text-muted-foreground" />
         <span className="shrink-0 font-mono">{station.id.sta}</span>
         <span className="min-w-0 flex-1 truncate text-muted-foreground">
           {station.name}

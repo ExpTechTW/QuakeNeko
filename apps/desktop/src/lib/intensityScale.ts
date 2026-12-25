@@ -31,7 +31,7 @@ export const INTENSITY_STEPS = [
   "7",
 ] as const
 
-export type IntensityStep = (typeof INTENSITY_STEPS)[number]
+type IntensityStep = (typeof INTENSITY_STEPS)[number]
 
 /** TREM palette, index = step. */
 const STEP_STYLES: readonly ScaleStyle[] = [

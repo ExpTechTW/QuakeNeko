@@ -59,7 +59,7 @@ export function depthKm(
  * A depth's mark ({@link markDepth}), its short form and its tooltip
  * ({@link depthHint}).
  */
-export interface DepthMark {
+interface DepthMark {
   /** `{depth}（區域歷史深度）` and the like. */
   key: string
   /** `區域歷史深度` and the like, where the depth is shown beside it. */

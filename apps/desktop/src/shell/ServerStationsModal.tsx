@@ -33,6 +33,7 @@ import { fill } from "@/i18n/index.ts"
 import { token } from "@/lib/tokens.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
+import { toggled } from "@/lib/toggled.ts"
 import { cn } from "cn"
 import { preferredChannelsForStation, verticalChannelsOf } from "./channels.ts"
 
@@ -622,15 +623,7 @@ export function ServerStationsModal({
   }, [draftSelected, initialSelected, byKey])
 
   const toggleKey = useCallback((key: string) => {
-    setDraftSelected((prev) => {
-      const next = new Set(prev)
-      if (next.has(key)) {
-        next.delete(key)
-      } else {
-        next.add(key)
-      }
-      return next
-    })
+    setDraftSelected((prev) => toggled(prev, key))
   }, [])
 
   const selectMany = useCallback((keys: readonly string[]) => {
@@ -644,15 +637,7 @@ export function ServerStationsModal({
   }, [])
 
   function toggleNet(net: string) {
-    setOpenNets((prev) => {
-      const next = new Set(prev)
-      if (next.has(net)) {
-        next.delete(net)
-      } else {
-        next.add(net)
-      }
-      return next
-    })
+    setOpenNets((prev) => toggled(prev, net))
   }
 
   async function applyChanges() {
@@ -721,38 +706,30 @@ export function ServerStationsModal({
         </div>
         <div className="flex items-center gap-1.5">
           <div className="inline-flex rounded-[3px] border border-border bg-background p-0.5">
-            <button
-              type="button"
-              tabIndex={0}
-              data-ui="control"
-              data-browser-mode="list"
-              className={cn(
-                "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
-                mode === "list"
-                  ? "bg-accent/20 text-accent"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-              onClick={() => setMode("list")}
-            >
-              <ListIcon className="size-3" />
-              {t("history.picker_list")}
-            </button>
-            <button
-              type="button"
-              tabIndex={0}
-              data-ui="control"
-              data-browser-mode="map"
-              className={cn(
-                "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
-                mode === "map"
-                  ? "bg-accent/20 text-accent"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-              onClick={() => setMode("map")}
-            >
-              <MapIcon className="size-3" />
-              {t("history.picker_map")}
-            </button>
+            {(
+              [
+                ["list", ListIcon, t("history.picker_list")],
+                ["map", MapIcon, t("history.picker_map")],
+              ] as const
+            ).map(([id, Icon, label]) => (
+              <button
+                key={id}
+                type="button"
+                tabIndex={0}
+                data-ui="control"
+                data-browser-mode={id}
+                className={cn(
+                  "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[2px] px-2 text-ui-sm transition-colors",
+                  mode === id
+                    ? "bg-accent/20 text-accent"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                onClick={() => setMode(id)}
+              >
+                <Icon className="size-3" />
+                {label}
+              </button>
+            ))}
           </div>
           <DialogClose
             className="inline-flex size-[calc(var(--control-h)+2px)] items-center justify-center rounded-[3px] text-muted-foreground hover:bg-raised hover:text-foreground"

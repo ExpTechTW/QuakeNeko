@@ -15,19 +15,11 @@ import { Button } from "@/components/ui/button.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import {
-  emptyEventView,
-  type EventCommand,
-  type EventView,
-} from "@/engine/client.ts"
+import { emptyEventView, type EventView } from "@/engine/client.ts"
 import { autoLocateStore, locateNow } from "@/event/autoLocate.ts"
 import { MessageLine } from "@/event/controls.tsx"
 import { EventsTabView } from "@/event/EventsSection.tsx"
-import {
-  eventFocusWindow,
-  eventListRows,
-  unassociatedRows,
-} from "@/event/list.ts"
+import { eventListRows, unassociatedRows } from "@/event/list.ts"
 import {
   ArrivalTableView,
   LocateDetailsCard,
@@ -45,10 +37,10 @@ import {
   globalStationsAction,
   headerChip,
   runningSection,
-  type Section,
   type Translate,
 } from "@/event/panel.ts"
 import { PicksTabView } from "@/event/PicksSection.tsx"
+import { useGoToEvent } from "@/event/useGoToEvent.ts"
 import { EventsTab } from "@/shell/EventsTab.tsx"
 import { jobText, type JobProgress } from "@/shell/job.ts"
 import { MENU_ITEM, MENU_POPUP, MENU_SEPARATOR } from "@/shell/menu.ts"
@@ -56,7 +48,6 @@ import { useSection, useVelocityModels } from "@/state/config.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
   useActions,
-  useEngineNow,
   useEventActions,
   useLocale,
   useSessionSelector,
@@ -115,10 +106,8 @@ export function EventPane() {
   const { t } = useLocale()
   const actions = useActions()
   const events = useEventActions()
-  const now = useEngineNow()
+  const { step } = useGoToEvent()
   const event = useSessionSelector((state) => state.event)
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
   const open = useWorkspace((state) => state.eventPanel.open)
   const reveal = useWorkspace((state) => state.inspectorReveal)
   const hasSavedEvent = useWorkspace(
@@ -162,10 +151,6 @@ export function EventPane() {
     view.auto_id !== null || view.reference !== null || view.path !== null
   const canExitEvent = hasSavedEvent || eventHasSource
 
-  const send = (_section: Section, cmd: EventCommand) => {
-    events.command(cmd)
-  }
-
   const toggle = (section: EventSection) =>
     actions.setEventPanel({ open: { [section]: !open[section] } })
 
@@ -184,35 +169,7 @@ export function EventPane() {
       ? disabledReason("locate", view.pending, view.prerequisites.locate, t)
       : null
 
-  const bounds =
-    history?.state === "ready" && history.t0 !== null && history.t1 !== null
-      ? { t0: history.t0, t1: history.t1 }
-      : mseed && mseed.t0 !== null && mseed.t1 !== null
-        ? { t0: mseed.t0, t1: mseed.t1 }
-        : null
-
   const currentIdx = eventRows.findIndex((r) => r.current)
-  const stepEvent = (delta: number) => {
-    if (locked || eventRows.length <= 1) {
-      return
-    }
-    const base = currentIdx < 0 ? 0 : currentIdx
-    const next = eventRows[(base + delta + eventRows.length) % eventRows.length]
-    if (!next) {
-      return
-    }
-    if (!next.current) {
-      send("events", { type: "select_event", id: next.id })
-    }
-    const win = eventFocusWindow(next.time, bounds)
-    if (win) {
-      actions.enterEventWindow(
-        { kind: "fixed", t0: win.t0, t1: win.t1 },
-        { push: true, now: now() }
-      )
-    }
-  }
-
   const body: Record<ReviewSection, ReactNode> = {
     summary: hasOrigin ? (
       <div className="pb-2">
@@ -229,10 +186,10 @@ export function EventPane() {
     ),
     picks: (
       <div className="flex max-h-[50vh] flex-col">
-        <PicksTabView event={view} t={t} send={send} />
+        <PicksTabView event={view} t={t} />
       </div>
     ),
-    locate: <LocateBody event={view} t={t} send={send} />,
+    locate: <LocateBody event={view} t={t} />,
     magnitude: <MagnitudeBody event={view} t={t} />,
   }
 
@@ -272,7 +229,7 @@ export function EventPane() {
               aria-label={t("events.prev_event")}
               title={t("events.prev_event")}
               className="inline-flex h-[18px] w-4 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
-              onClick={() => stepEvent(-1)}
+              onClick={() => step(eventRows, -1)}
             >
               <ChevronLeftIcon className="size-3" />
             </button>
@@ -295,7 +252,7 @@ export function EventPane() {
               aria-label={t("events.next_event")}
               title={t("events.next_event")}
               className="inline-flex h-[18px] w-4 items-center justify-center text-muted-foreground hover:text-foreground disabled:opacity-40"
-              onClick={() => stepEvent(1)}
+              onClick={() => step(eventRows, 1)}
             >
               <ChevronRightIcon className="size-3" />
             </button>
@@ -390,7 +347,7 @@ export function EventPane() {
             data-review-event-list
             className="flex min-h-0 shrink flex-col border-b"
           >
-            <EventsTabView event={view} t={t} send={send} />
+            <EventsTabView event={view} t={t} />
           </div>
         ) : null}
         <div className="flex min-h-0 shrink flex-col">
@@ -485,15 +442,7 @@ function InspectorSection({
  * countdown), 加入全球測站's offer after a location in a global table, then
  * the details and arrivals of the location.
  */
-function LocateBody({
-  event,
-  t,
-  send,
-}: {
-  event: EventView
-  t: Translate
-  send: (section: Section, cmd: EventCommand) => void
-}) {
+function LocateBody({ event, t }: { event: EventView; t: Translate }) {
   const events = useEventActions()
   // The engine keeps them for every window (docs/STATE.md P12).
   const { model, station_terms: stationTerms } = useSection("locate")
@@ -509,13 +458,7 @@ function LocateBody({
     )
   return (
     <div className="flex min-w-0 flex-col gap-2 px-2 pb-2">
-      <LocateDetailsCard
-        event={event}
-        t={t}
-        showDetails={false}
-        showSolver
-        send={send}
-      />
+      <LocateDetailsCard event={event} t={t} showDetails={false} showSolver />
       <div className="flex min-w-0 items-center gap-1.5">
         <Button
           data-ui="control"
@@ -546,7 +489,7 @@ function LocateBody({
         </div>
       ) : null}
       <UnlocatedStatus event={event} t={t} />
-      <LocateDetailsCard event={event} t={t} showSolver={false} send={send} />
+      <LocateDetailsCard event={event} t={t} showSolver={false} />
       {event.origin !== null ? (
         <section className="flex max-h-[40vh] min-w-0 flex-col rounded-[5px] border bg-panel">
           <SectionLabel as="h4" className="shrink-0 px-2.5 pt-2">

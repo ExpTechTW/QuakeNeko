@@ -7,13 +7,9 @@ import type {
   MonitorSettings,
 } from "@/engine/client.ts"
 import type { Locale } from "@/i18n/index.ts"
+import type { FrameStore } from "./frames.ts"
 import type { KeyRegistry } from "./keys.ts"
-import type {
-  AppMode,
-  FrameStore,
-  LoadSignal,
-  SessionStore,
-} from "./provider.tsx"
+import type { AppMode, LoadSignal, SessionStore } from "./provider.tsx"
 import type { ConfirmAction, OpenAction, WorkspaceStore } from "./workspace.ts"
 
 export interface LocaleState {

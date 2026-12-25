@@ -31,7 +31,7 @@ export function dragWidth(
   return clampSideWidth(grown, limits)
 }
 
-export interface SideWidth {
+interface SideWidth {
   /** Put on the panel: a drag writes its width straight to the element. */
   panelRef: RefObject<HTMLElement | null>
   dragging: boolean

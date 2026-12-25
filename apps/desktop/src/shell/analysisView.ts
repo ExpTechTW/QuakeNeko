@@ -35,8 +35,8 @@ export interface AnalysisUiState {
   engineering: EngineeringTab
 }
 
-export type ResponseSpectrumMode = "sv" | "sa"
-export type EngineeringTab = "lpgm" | "hvsr" | "husid"
+type ResponseSpectrumMode = "sv" | "sa"
+type EngineeringTab = "lpgm" | "hvsr" | "husid"
 
 export const DEFAULT_ANALYSIS_UI: AnalysisUiState = {
   spectrum: "sv",
@@ -44,7 +44,7 @@ export const DEFAULT_ANALYSIS_UI: AnalysisUiState = {
 }
 
 /** What the view is built with: the window's language and display zone. */
-export interface AnalysisViewContext {
+interface AnalysisViewContext {
   t: (key: string) => string
   offsetSeconds: number
 }
@@ -129,7 +129,7 @@ export interface AmplitudePanel {
   note: string | null
 }
 
-export interface SpectrumCurve {
+interface SpectrumCurve {
   label: string
   values: number[]
   color: CurveColor

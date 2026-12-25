@@ -13,7 +13,7 @@ export type ThemeName = "dark" | "light"
 export type Rgba = [number, number, number, number]
 
 /** `--name` → value, aliases resolved. */
-export type TokenTable = Readonly<Record<string, string>>
+type TokenTable = Readonly<Record<string, string>>
 
 /** The custom properties declared directly in the rule whose selector is `selector`. */
 function declarations(source: string, selector: RegExp): Map<string, string> {
@@ -70,11 +70,6 @@ export function parseThemeTokens(
 }
 
 const TOKENS = parseThemeTokens(css)
-
-/** Every token of `theme`, aliases resolved. */
-export function themeTokens(theme: ThemeName): TokenTable {
-  return TOKENS[theme]
-}
 
 /** `--name` in `theme` as written in the stylesheet (`#rrggbb`), aliases resolved. */
 export function token(theme: ThemeName, name: `--${string}`): string {

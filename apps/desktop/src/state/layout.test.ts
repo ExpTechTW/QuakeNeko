@@ -206,13 +206,13 @@ describe("the main window's layout (docs/STATE.md P18)", () => {
     mirror.receive({ type: "config", config: view(2) })
 
     // The user changes a slice before the reply.
-    store.actions.setLeft({ tab: "log" })
+    store.actions.setLeft({ tab: "channels" })
     await vi.advanceTimersByTimeAsync(5 * LAYOUT_SAVE_DELAY_MS)
     expect(sets).toEqual([])
 
     gets[0]?.resolve(view(2, { workspace: STORED }))
     await vi.advanceTimersByTimeAsync(0)
-    expect(store.getState().left.tab).toBe("log")
+    expect(store.getState().left.tab).toBe("channels")
     expect(store.getState().rows).toEqual([
       { nslc: "TW.SSLB..BHZ", kind: "spectrogram" },
     ])
@@ -221,7 +221,7 @@ describe("the main window's layout (docs/STATE.md P18)", () => {
     await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
     expect(sets).toHaveLength(1)
     expect(sets[0]).toMatchObject({
-      left: { tab: "log" },
+      left: { tab: "channels" },
       filter: BANDPASS(10),
     })
     stop()
@@ -443,13 +443,13 @@ describe("the main window loads an imported layout again (docs/STATE.md P20)", (
     expect(sets).toEqual([])
 
     // The next change is saved on top of the imported layout.
-    store.actions.setLeft({ tab: "log" })
+    store.actions.setLeft({ tab: "map" })
     await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
     expect(sets).toHaveLength(1)
     expect(sets[0]).toMatchObject({
       rows: IMPORTED.rows,
       filter: { kind: "highpass", low_hz: 2 },
-      left: { collapsed: true, tab: "log" },
+      left: { collapsed: true, tab: "map" },
     })
     expect(config.get).toHaveBeenCalledTimes(2)
     stop()
@@ -602,12 +602,12 @@ describe("the main window loads an imported layout again (docs/STATE.md P20)", (
     // Loading it saves nothing back; the next change saves on top of it.
     expect(sets).toHaveLength(1)
     config.setWorkspace.mockImplementation(t.commit)
-    store.actions.setLeft({ tab: "log" })
+    store.actions.setLeft({ tab: "map" })
     await vi.advanceTimersByTimeAsync(LAYOUT_SAVE_DELAY_MS)
     expect(bases).toEqual([2, 3])
     expect(t.stored()).toMatchObject({
       filter: { kind: "highpass", low_hz: 2 },
-      left: { collapsed: true, tab: "log" },
+      left: { collapsed: true, tab: "map" },
     })
     stop()
   })

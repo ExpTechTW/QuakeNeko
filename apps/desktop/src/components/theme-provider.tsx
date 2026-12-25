@@ -7,7 +7,7 @@ import { useSetGeneral } from "@/state/prefs.ts"
 
 export type Theme = GeneralSettings["theme"]
 /** The theme the page shows: `system` resolved to the OS's light or dark. */
-export type ResolvedTheme = "dark" | "light"
+type ResolvedTheme = "dark" | "light"
 
 const COLOR_SCHEME_QUERY = "(prefers-color-scheme: dark)"
 

@@ -20,7 +20,7 @@ export function sectionNumber(section: ReviewSection): number {
 }
 
 /** The inspector's scrolling area: offset, visible height, content height (CSS px). */
-export interface ScrollView {
+interface ScrollView {
   scrollTop: number
   height: number
   scrollHeight: number

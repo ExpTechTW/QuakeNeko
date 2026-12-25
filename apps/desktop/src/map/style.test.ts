@@ -8,13 +8,34 @@ import {
   MARKS,
   ORIGIN_STAR,
   OVERLAY_COLORS,
-  OVERLAY_LAYERS,
   type MapBase,
   type MapTheme,
 } from "./style.ts"
 
 const BASES: MapBase[] = ["standard", "terrain", "streets"]
 const THEMES: MapTheme[] = ["dark", "light"]
+
+/** The overlay layers, bottom to top. */
+const OVERLAY_LAYERS = [
+  "catalog",
+  "catalog-loaded",
+  "auto",
+  "auto-newest",
+  "auto-opened",
+  "workspace",
+  "workspace-current",
+  "arrival-s",
+  "arrival-p",
+  "arrival-erh",
+  "origin-erh",
+  "origin-erh-line",
+  "stations-mag-ring",
+  "stations-located-ring",
+  "stations",
+  "stations-health",
+  "reference",
+  "origin",
+]
 
 const BASEMAP_TILES =
   "https://static.lb.exptech.dev/api/v1/map/tiles/{z}/{x}/{y}.pbf"
@@ -133,27 +154,7 @@ it("ends every style with the catalogue, event and station overlays", () => {
     for (const theme of THEMES) {
       const style = mapStyle(base, theme)
       const ids = style.layers.map((layer) => layer.id)
-      expect(ids.slice(-OVERLAY_LAYERS.length)).toEqual([...OVERLAY_LAYERS])
-      expect(OVERLAY_LAYERS).toEqual([
-        "catalog",
-        "catalog-loaded",
-        "auto",
-        "auto-newest",
-        "auto-opened",
-        "workspace",
-        "workspace-current",
-        "arrival-s",
-        "arrival-p",
-        "arrival-erh",
-        "origin-erh",
-        "origin-erh-line",
-        "stations-mag-ring",
-        "stations-located-ring",
-        "stations",
-        "stations-health",
-        "reference",
-        "origin",
-      ])
+      expect(ids.slice(-OVERLAY_LAYERS.length)).toEqual(OVERLAY_LAYERS)
       expect(style.sources.catalog?.type).toBe("geojson")
       expect(style.sources.auto?.type).toBe("geojson")
       expect(style.sources.workspace?.type).toBe("geojson")

@@ -36,10 +36,10 @@ import { clampSpan } from "./workspace.ts"
  * window draws what the engine sends back.
  */
 
-export type LocateSettings = ConfigView["locate"]
+type LocateSettings = ConfigView["locate"]
 
 /** Longest `display.startup_span_s` the engine accepts, s (format 4.8). */
-export const MAX_STARTUP_SPAN_S = 86_400
+const MAX_STARTUP_SPAN_S = 86_400
 
 const pageKeyed = new WeakMap<object, ChannelPrefsPrefs>()
 
@@ -206,7 +206,7 @@ export function mapPatch(
 }
 
 /** A change of one channel's overrides: a value sets it, `null` clears it. */
-export interface ChannelPrefsChange {
+interface ChannelPrefsChange {
   spectro_db?: SpectroDbRange | null
   spectro_window_s?: number | null
 }
@@ -266,7 +266,7 @@ export function channelPrefsPatch(
  * engine's reply (or the engine refused it, which is logged): it never
  * rejects.
  */
-export interface PrefsActions {
+interface PrefsActions {
   /** Theme, locale, timezone and the shell's toggles, for every window. */
   setGeneral(patch: Partial<GeneralSettings>): Promise<void>
   setMap(patch: Partial<MapSettings>): Promise<void>

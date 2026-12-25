@@ -14,7 +14,7 @@ import type {
  */
 
 /** The association window must hold at least this many cycles. */
-export const WINDOW_STEPS = 2
+const WINDOW_STEPS = 2
 
 export type Checked<T> = { value: T } | { error: MessageView }
 

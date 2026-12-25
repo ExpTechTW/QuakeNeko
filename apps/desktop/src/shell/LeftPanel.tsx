@@ -22,10 +22,8 @@ import { ChannelsTab } from "./ChannelsTab.tsx"
 import { ManualSourceBar } from "./ManualSourceBar.tsx"
 import { useSideWidth } from "./useSideWidth.ts"
 
-type ShownTab = Exclude<LeftTab, "log">
-
 interface TabDef {
-  id: ShownTab
+  id: LeftTab
   label: string
   Icon: typeof MapIcon
 }
@@ -61,12 +59,8 @@ export function LeftPanel() {
   const desk = useAppMode() === "manual"
   const TABS = desk ? DESK_TABS : LIVE_TABS
   const left = useWorkspace((state) => state.left)
-  const activeTab: ShownTab =
-    left.tab === "map"
-      ? "map"
-      : left.tab === "data" && desk
-        ? "data"
-        : "channels"
+  // Only the desk has 資料.
+  const activeTab = left.tab === "data" && !desk ? "channels" : left.tab
 
   const width = useWorkspace((state) => state.leftWidthPx)
   const { panelRef, dragging, handle } = useSideWidth(
@@ -91,8 +85,7 @@ export function LeftPanel() {
     setDataMounted(true)
   }
 
-  const selectTab = (tab: ShownTab) =>
-    actions.setLeft({ tab, collapsed: false })
+  const selectTab = (tab: LeftTab) => actions.setLeft({ tab, collapsed: false })
 
   if (left.collapsed) {
     return (
@@ -133,7 +126,7 @@ export function LeftPanel() {
   return (
     <Tabs
       value={activeTab}
-      onValueChange={(tab: ShownTab) => selectTab(tab)}
+      onValueChange={(tab: LeftTab) => selectTab(tab)}
       render={<aside ref={panelRef} />}
       data-left-panel
       data-panel-collapsed="false"

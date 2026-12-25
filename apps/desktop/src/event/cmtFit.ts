@@ -110,8 +110,8 @@ export function shiftText(shiftS: number): string {
 }
 
 /** CC from this up fits well; below the fair threshold it fits poorly. */
-export const CC_GOOD = 0.6
-export const CC_FAIR = 0.3
+const CC_GOOD = 0.6
+const CC_FAIR = 0.3
 
 /**
  * How well a component fits, as a status level shown with its icon

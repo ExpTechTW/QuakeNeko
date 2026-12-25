@@ -10,7 +10,7 @@ const DASH = "—"
 const SEP = " · "
 
 /** The status bar's event summary: `ML 4.6 · 23.95N 121.60E 14.6 km · B`. */
-export interface StatusEventSummary {
+interface StatusEventSummary {
   /** `ML 4.6` (`Mw ≥6.6` for a lower bound), or null without one. */
   magnitude: string | null
   /** Why the magnitude may be inaccurate (the engine's); empty when none. */

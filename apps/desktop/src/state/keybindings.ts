@@ -58,7 +58,7 @@ export type BindingId =
   | "heli.scroll_right"
   | "heli.now"
 
-export interface BindingDef {
+interface BindingDef {
   id: BindingId
   group: ShortcutGroup
   /** i18n key of the action description. */
@@ -346,7 +346,7 @@ export function matchesCombo(event: KeyLike, combo: KeyCombo): boolean {
 }
 
 /** Canonical equality between two combos (ignoring `anyShift`). */
-export function sameCombo(a: KeyCombo, b: KeyCombo): boolean {
+function sameCombo(a: KeyCombo, b: KeyCombo): boolean {
   return (
     a.key === b.key &&
     Boolean(a.mod) === Boolean(b.mod) &&
@@ -562,7 +562,7 @@ export function useKeybindings(
  * `overrides` with `combo` for `id`. A combo equal to the sole default
  * clears the override, so the reset state stays clean.
  */
-export function withKeybinding(
+function withKeybinding(
   overrides: KeybindingOverrides,
   id: BindingId,
   combo: KeyCombo
@@ -578,7 +578,7 @@ export function withKeybinding(
 }
 
 /** Changes the overrides in the store; every window gets them back. */
-export interface KeybindingActions {
+interface KeybindingActions {
   set(id: BindingId, combo: KeyCombo): Promise<void>
   reset(id: BindingId): Promise<void>
   resetAll(): Promise<void>

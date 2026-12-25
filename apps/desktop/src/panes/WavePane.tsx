@@ -7,11 +7,8 @@ import { ProgressLabel, ProgressTrack } from "@/components/ProgressBar.tsx"
 import type { EventView, RowSpec } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { localStamp } from "@/event/format.ts"
-import {
-  eventFocusWindow,
-  locatedEventRows,
-  magnitudeRowTitle,
-} from "@/event/list.ts"
+import { locatedEventRows, magnitudeRowTitle } from "@/event/list.ts"
+import { useGoToEvent } from "@/event/useGoToEvent.ts"
 import { fill } from "@/i18n/index.ts"
 import { magnitudeLabel } from "@/monitor/format.ts"
 import { JobBar } from "@/shell/JobBar.tsx"
@@ -19,6 +16,7 @@ import { AlertBanner } from "@/shell/MonitorAlerts.tsx"
 import { historyProgressDisplay, progressFigures } from "@/shell/job.ts"
 import { useConfig } from "@/state/config.ts"
 import { getKeybindingOverrides } from "@/state/keybindings.ts"
+import { loadedSpan } from "@/state/page.ts"
 import { useChannelPrefs } from "@/state/prefs.ts"
 import {
   useActions,
@@ -66,7 +64,7 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
   const events = useEventActions()
   const now = useEngineNow()
   const picks = usePickCommands()
-  const { t, locale } = useLocale()
+  const { locale } = useLocale()
   const { offsetSeconds } = useTimeZone()
   const rows = useWorkspace((state) => state.rows)
   const timeWindow = useWorkspace((state) => state.window)
@@ -75,10 +73,11 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
   const { channelSpectroWindowS } = useChannelPrefs()
   const frames = useFrameStore()
   const event = useSessionSelector((state) => state.event)
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
-  const lastProblem = useSessionSelector((state) =>
-    state.problems.length > 0 ? state.problems[state.problems.length - 1] : null
+  const empty = useSessionSelector(
+    (state) =>
+      mode === "manual" &&
+      state.mseed === null &&
+      state.history?.state !== "ready"
   )
   const eventRef = useRef(event)
   eventRef.current = event
@@ -271,81 +270,8 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
           ) : null}
         </>
       ) : null}
-      {mode === "manual" && mseed === null && history?.state !== "ready" ? (
-        <div
-          data-manual-empty
-          className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center"
-        >
-          {history?.state === "loading" ? (
-            (() => {
-              const info = historyProgressDisplay(history.progress, t)
-              // The shared progress bar and label (no spinner: the bar is
-              // the one indicator), then the engine's time estimate.
-              const figures = progressFigures(info.done, info.total)
-              return (
-                <div
-                  data-history-progress
-                  className="flex w-72 max-w-full flex-col gap-2"
-                >
-                  <ProgressLabel
-                    stage={info.stageLabel}
-                    figures={figures}
-                    className="flex-wrap justify-center text-ui"
-                    stageClassName="text-center font-medium text-foreground"
-                    countData={{ "data-history-progress-count": "" }}
-                    percentData={{ "data-history-progress-percent": "" }}
-                  />
-                  <ProgressTrack
-                    fraction={figures.fraction}
-                    label={info.stageLabel}
-                  />
-                  <span className="text-center font-mono text-ui-sm text-muted-foreground tabular-nums">
-                    {info.etaLabel ?? t("history.eta_estimating")}
-                  </span>
-                </div>
-              )
-            })()
-          ) : (
-            <>
-              <HistoryIcon className="size-6 text-muted-foreground" />
-              <p className="text-ui-lg font-medium text-foreground">
-                {t("mode.manual_empty_title")}
-              </p>
-              <p className="max-w-md text-ui-sm text-muted-foreground">
-                {t("review.shell.empty_hint")}
-              </p>
-              {history?.state === "error" && history.error ? (
-                <p className="max-w-md text-ui-sm text-danger">
-                  {history.error}
-                </p>
-              ) : lastProblem ? (
-                <p className="max-w-md text-ui-sm text-danger">{lastProblem}</p>
-              ) : null}
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                <Button
-                  data-ui="control"
-                  data-file-empty-import
-                  size="sm"
-                  variant="default"
-                  className="h-[calc(var(--control-h)+6px)] gap-1.5 px-3 text-ui"
-                  onClick={() => {
-                    void engine
-                      .pickMseedFiles(false)
-                      .catch((error: unknown) => {
-                        reportToEngine(
-                          "error",
-                          `pickMseedFiles: ${String(error)}`
-                        )
-                      })
-                  }}
-                >
-                  <FileUpIcon className="size-3.5" />
-                  {t("file.import")}
-                </Button>
-              </div>
-            </>
-          )}
-        </div>
+      {empty ? (
+        <ManualEmpty />
       ) : (
         <WaveStage
           handle={stage}
@@ -362,6 +288,83 @@ export function WavePane({ compact = false }: { compact?: boolean }) {
   )
 }
 
+/** The review desk's wave pane without data: the fetch's progress, or how to load some. */
+function ManualEmpty() {
+  const { t } = useLocale()
+  const engine = useEngine()
+  const history = useSessionSelector((state) => state.history)
+  const lastProblem = useSessionSelector((state) => state.problems.at(-1))
+  return (
+    <div
+      data-manual-empty
+      className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center"
+    >
+      {history?.state === "loading" ? (
+        (() => {
+          const info = historyProgressDisplay(history.progress, t)
+          // The shared progress bar and label (no spinner: the bar is
+          // the one indicator), then the engine's time estimate.
+          const figures = progressFigures(info.done, info.total)
+          return (
+            <div
+              data-history-progress
+              className="flex w-72 max-w-full flex-col gap-2"
+            >
+              <ProgressLabel
+                stage={info.stageLabel}
+                figures={figures}
+                className="flex-wrap justify-center text-ui"
+                stageClassName="text-center font-medium text-foreground"
+                countData={{ "data-history-progress-count": "" }}
+                percentData={{ "data-history-progress-percent": "" }}
+              />
+              <ProgressTrack
+                fraction={figures.fraction}
+                label={info.stageLabel}
+              />
+              <span className="text-center font-mono text-ui-sm text-muted-foreground tabular-nums">
+                {info.etaLabel ?? t("history.eta_estimating")}
+              </span>
+            </div>
+          )
+        })()
+      ) : (
+        <>
+          <HistoryIcon className="size-6 text-muted-foreground" />
+          <p className="text-ui-lg font-medium text-foreground">
+            {t("mode.manual_empty_title")}
+          </p>
+          <p className="max-w-md text-ui-sm text-muted-foreground">
+            {t("review.shell.empty_hint")}
+          </p>
+          {history?.state === "error" && history.error ? (
+            <p className="max-w-md text-ui-sm text-danger">{history.error}</p>
+          ) : lastProblem ? (
+            <p className="max-w-md text-ui-sm text-danger">{lastProblem}</p>
+          ) : null}
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+            <Button
+              data-ui="control"
+              data-file-empty-import
+              size="sm"
+              variant="default"
+              className="h-[calc(var(--control-h)+6px)] gap-1.5 px-3 text-ui"
+              onClick={() => {
+                void engine.pickMseedFiles(false).catch((error: unknown) => {
+                  reportToEngine("error", `pickMseedFiles: ${String(error)}`)
+                })
+              }}
+            >
+              <FileUpIcon className="size-3.5" />
+              {t("file.import")}
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 /**
  * Horizontal multi-earthquake switcher shown above the waveforms whenever
  * the workspace holds 2+ events (e.g. a 30-min / 1-hour historical scan or
@@ -372,19 +375,12 @@ function MultiEventStrip({ event }: { event: EventView }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
   const actions = useActions()
-  const events = useEventActions()
+  const { goTo } = useGoToEvent()
   const now = useEngineNow()
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
+  const t0 = useSessionSelector((state) => loadedSpan(state)?.t0)
+  const t1 = useSessionSelector((state) => loadedSpan(state)?.t1)
   const rows = locatedEventRows(event)
   const locked = event.pending !== null
-
-  const bounds =
-    history?.state === "ready" && history.t0 !== null && history.t1 !== null
-      ? { t0: history.t0, t1: history.t1 }
-      : mseed && mseed.t0 !== null && mseed.t1 !== null
-        ? { t0: mseed.t0, t1: mseed.t1 }
-        : null
 
   return (
     <div
@@ -423,18 +419,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
                   ? "border-accent bg-accent/15 text-foreground"
                   : "border-border bg-raised/50 text-muted-foreground hover:border-foreground/30 hover:text-foreground"
               )}
-              onClick={() => {
-                if (!row.current) {
-                  events.command({ type: "select_event", id: row.id })
-                }
-                const win = eventFocusWindow(row.time, bounds)
-                if (win) {
-                  actions.enterEventWindow(
-                    { kind: "fixed", t0: win.t0, t1: win.t1 },
-                    { push: true, now: now() }
-                  )
-                }
-              }}
+              onClick={() => goTo(row)}
             >
               <span className="font-semibold">{row.label}</span>
               <span>{timeText}</span>
@@ -447,7 +432,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
           )
         })}
       </div>
-      {bounds ? (
+      {t0 !== undefined && t1 !== undefined ? (
         <Button
           data-ui="control"
           data-strip-fit-all
@@ -457,7 +442,7 @@ function MultiEventStrip({ event }: { event: EventView }) {
           title={t("history.fit_range_tip")}
           onClick={() => {
             actions.setWindow(
-              { kind: "fixed", t0: bounds.t0, t1: bounds.t1 },
+              { kind: "fixed", t0, t1 },
               { push: true, now: now() }
             )
           }}

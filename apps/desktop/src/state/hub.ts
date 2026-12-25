@@ -1,7 +1,7 @@
 import type { EngineClient, EngineNotice } from "@/engine/client.ts"
 
 /** Receives every notice of the webview's engine. */
-export type NoticeListener = (notice: EngineNotice) => void
+type NoticeListener = (notice: EngineNotice) => void
 
 /**
  * The notice kinds the engine keeps for a page that subscribes late, in the

@@ -98,7 +98,7 @@ function compressionalPath(mt: readonly number[]): string {
 }
 
 /** A principal axis: trend clockwise from north and plunge below the horizontal, degrees. */
-export interface PrincipalAxis {
+interface PrincipalAxis {
   trend: number
   plunge: number
   /** Unit vector (north, east, down), pointing into the lower hemisphere. */

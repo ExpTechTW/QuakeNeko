@@ -50,7 +50,7 @@ export function progressFigures(
   }
 }
 
-export interface JobText extends ProgressFigures {
+interface JobText extends ProgressFigures {
   stage: string
 }
 
@@ -118,7 +118,7 @@ export function shownProgress(
 }
 
 /** What the bar draws now, and until when it holds it (null: not holding). */
-export interface Handover {
+interface Handover {
   progress: JobProgress | null
   until: number | null
 }
@@ -154,7 +154,7 @@ export function stageHandover(
   return { progress: { ...drawn, done: drawn.total }, until }
 }
 
-export interface HistoryProgressDisplay {
+interface HistoryProgressDisplay {
   stageLabel: string
   fraction: number | null
   percent: number | null

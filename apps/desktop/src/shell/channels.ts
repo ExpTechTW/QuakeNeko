@@ -1,5 +1,5 @@
 import type { SourceStatusView, Station } from "@/engine/client.ts"
-import { nslcKey, stationId } from "@/engine/nslc.ts"
+import { nslcKey, stationId, stationNslcs } from "@/engine/nslc.ts"
 import type { WaveRow } from "@/state/workspace.ts"
 import { distanceKm, type LatLon } from "@/wave/rows.ts"
 
@@ -80,11 +80,7 @@ export function verticalsOf(station: Station): string[] {
  */
 export function stationClickChannels(station: Station): string[] {
   const verticals = verticalsOf(station)
-  if (verticals.length > 0) {
-    return verticals
-  }
-  const first = instrumentsOf(station)[0]?.components[0]?.nslc
-  return first ? [first] : []
+  return verticals.length > 0 ? verticals : channelsOf(station).slice(0, 1)
 }
 
 /** Prefer broadband / short-period seismic channels when subscribing a whole station. */
@@ -122,115 +118,17 @@ export function channelsOf(station: Station): string[] {
 
 /** Every unique channel across all stations, ordered per station (Z, N, E). */
 export function allChannelsOf(stations: readonly Station[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const station of stations) {
-    for (const nslc of channelsOf(station)) {
-      if (!seen.has(nslc)) {
-        seen.add(nslc)
-        out.push(nslc)
-      }
-    }
-  }
-  return out
+  return [...new Set(stations.flatMap(channelsOf))]
 }
 
 /** One vertical (`Z`) channel per station (falling back to first channel). */
 export function allVerticalsOf(stations: readonly Station[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const station of stations) {
-    const verts = verticalsOf(station)
-    const chosen = verts.length > 0 ? verts : channelsOf(station).slice(0, 1)
-    for (const nslc of chosen) {
-      if (!seen.has(nslc)) {
-        seen.add(nslc)
-        out.push(nslc)
-      }
-    }
-  }
-  return out
+  return [...new Set(stations.flatMap(stationClickChannels))]
 }
 
-/** Primary three components (first instrument) per station. */
-export function allPrimaryThreeOf(stations: readonly Station[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const station of stations) {
-    for (const nslc of threeComponentsOf(station)) {
-      if (!seen.has(nslc)) {
-        seen.add(nslc)
-        out.push(nslc)
-      }
-    }
-  }
-  return out
-}
-
-/** All horizontal (`N`, `E`, `1`, `2`, ...) components across stations. */
-export function allHorizontalsOf(stations: readonly Station[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const station of stations) {
-    for (const instrument of instrumentsOf(station)) {
-      for (const item of instrument.components) {
-        if (item.code.toUpperCase() === "Z") {
-          continue
-        }
-        if (!seen.has(item.nslc)) {
-          seen.add(item.nslc)
-          out.push(item.nslc)
-        }
-      }
-    }
-  }
-  return out
-}
-
-/** Velocity channels (2nd channel code `H`, e.g. `BH?`, `HH?`, `SH?`, `EH?`). */
-export function allVelocityOf(stations: readonly Station[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const station of stations) {
-    for (const instrument of instrumentsOf(station)) {
-      if (instrument.band[1]?.toUpperCase() !== "H") {
-        continue
-      }
-      for (const item of instrument.components) {
-        if (!seen.has(item.nslc)) {
-          seen.add(item.nslc)
-          out.push(item.nslc)
-        }
-      }
-    }
-  }
-  return out
-}
-
-/** Accelerometer / strong-motion channels (2nd channel code `N` or `L`, e.g. `EN?`, `HN?`, `HL?`). */
-export function allAccelOf(stations: readonly Station[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const station of stations) {
-    for (const instrument of instrumentsOf(station)) {
-      const kind = instrument.band[1]?.toUpperCase()
-      if (kind !== "N" && kind !== "L") {
-        continue
-      }
-      for (const item of instrument.components) {
-        if (!seen.has(item.nslc)) {
-          seen.add(item.nslc)
-          out.push(item.nslc)
-        }
-      }
-    }
-  }
-  return out
-}
-
-export type ChannelComponentFilter = "all" | "z" | "horizontal"
-export type ChannelSensorFilter = "all" | "velocity" | "accel"
-export type ChannelBandFilter = "all" | "broadband" | "high" | "short"
+type ChannelComponentFilter = "all" | "z" | "horizontal"
+type ChannelSensorFilter = "all" | "velocity" | "accel"
+type ChannelBandFilter = "all" | "broadband" | "high" | "short"
 
 export interface ChannelFilterSpec {
   component: ChannelComponentFilter
@@ -284,63 +182,38 @@ export function selectChannels(
   stations: readonly Station[],
   spec: ChannelFilterSpec
 ): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
+  const out = new Set<string>()
   for (const station of stations) {
-    const instruments = instrumentsOf(station)
-    let pickedForStation = false
-    for (const instrument of instruments) {
-      if (spec.primaryOnly && pickedForStation) {
+    const before = out.size
+    for (const instrument of instrumentsOf(station)) {
+      if (spec.primaryOnly && out.size > before) {
         break
       }
       if (
-        spec.sensor !== "all" &&
-        sensorCategoryOf(instrument.band) !== spec.sensor
+        (spec.sensor !== "all" &&
+          sensorCategoryOf(instrument.band) !== spec.sensor) ||
+        (spec.band !== "all" && bandCategoryOf(instrument.band) !== spec.band)
       ) {
         continue
       }
-      if (
-        spec.band !== "all" &&
-        bandCategoryOf(instrument.band) !== spec.band
-      ) {
-        continue
-      }
-      let addedFromInstrument = false
       for (const item of instrument.components) {
-        const isZ = item.code.toUpperCase() === "Z"
-        if (spec.component === "z" && !isZ) {
-          continue
+        const component = item.code.toUpperCase() === "Z" ? "z" : "horizontal"
+        if (spec.component === "all" || spec.component === component) {
+          out.add(item.nslc)
         }
-        if (spec.component === "horizontal" && isZ) {
-          continue
-        }
-        if (!seen.has(item.nslc)) {
-          seen.add(item.nslc)
-          out.push(item.nslc)
-          addedFromInstrument = true
-        }
-      }
-      if (addedFromInstrument) {
-        pickedForStation = true
       }
     }
   }
-  return out
+  return [...out]
 }
 
 /** Distinct sensor categories actually present across `stations`. */
 export function availableSensorsOf(
   stations: readonly Station[]
 ): Exclude<ChannelSensorFilter, "all">[] {
-  const found = new Set<Exclude<ChannelSensorFilter, "all">>()
-  for (const station of stations) {
-    for (const instrument of instrumentsOf(station)) {
-      const cat = sensorCategoryOf(instrument.band)
-      if (cat) {
-        found.add(cat)
-      }
-    }
-  }
+  const found = new Set(
+    stations.flatMap(instrumentsOf).map((item) => sensorCategoryOf(item.band))
+  )
   return (["velocity", "accel"] as const).filter((cat) => found.has(cat))
 }
 
@@ -348,15 +221,9 @@ export function availableSensorsOf(
 export function availableBandsOf(
   stations: readonly Station[]
 ): Exclude<ChannelBandFilter, "all">[] {
-  const found = new Set<Exclude<ChannelBandFilter, "all">>()
-  for (const station of stations) {
-    for (const instrument of instrumentsOf(station)) {
-      const cat = bandCategoryOf(instrument.band)
-      if (cat) {
-        found.add(cat)
-      }
-    }
-  }
+  const found = new Set(
+    stations.flatMap(instrumentsOf).map((item) => bandCategoryOf(item.band))
+  )
   return (["broadband", "high", "short"] as const).filter((cat) =>
     found.has(cat)
   )
@@ -388,19 +255,6 @@ export function sameChannelSet(
   return target.every((nslc) => shown.has(nslc))
 }
 
-/** True when every available station channel is currently displayed in `rows`. */
-export function allChannelsShown(
-  rows: readonly WaveRow[],
-  stations: readonly Station[]
-): boolean {
-  const all = allChannelsOf(stations)
-  if (all.length === 0) {
-    return false
-  }
-  const shown = new Set(rows.map((row) => row.nslc))
-  return all.every((nslc) => shown.has(nslc))
-}
-
 /** Stations grouped by network, networks in first-seen order. */
 export function networksOf(
   stations: Station[]
@@ -414,11 +268,23 @@ export function networksOf(
   return [...groups.entries()].map(([net, list]) => ({ net, stations: list }))
 }
 
-export interface SourceStationGroup {
+interface SourceStationGroup {
   id: string
   name: string
   phase?: SourceStatusView["phase"]
   stations: Station[]
+}
+
+/** The stations with only the channels whose key passes, without the empty ones. */
+function withChannels(
+  stations: readonly Station[],
+  keep: (key: string) => boolean
+): Station[] {
+  return stations.flatMap((station) => {
+    const keys = stationNslcs(station)
+    const channels = station.channels.filter((_, i) => keep(keys[i] ?? ""))
+    return channels.length > 0 ? [{ ...station, channels }] : []
+  })
 }
 
 /**
@@ -431,43 +297,11 @@ export function sourcesOf(
   stations: Station[],
   sources: readonly SourceStatusView[]
 ): SourceStationGroup[] {
-  const withStreams = sources.filter((src) => (src.streams?.length ?? 0) > 0)
-  if (withStreams.length === 0 || stations.length === 0) {
-    return []
-  }
   const claimed = new Set<string>()
   const groups: SourceStationGroup[] = []
   for (const source of sources) {
     const allowed = new Set(source.streams ?? [])
-    if (allowed.size === 0) {
-      continue
-    }
-    const list: Station[] = []
-    for (const station of stations) {
-      const matched = station.channels.filter((ch) =>
-        allowed.has(
-          nslcKey({
-            net: station.id.net,
-            sta: station.id.sta,
-            loc: ch.loc,
-            cha: ch.cha,
-          })
-        )
-      )
-      if (matched.length > 0) {
-        for (const ch of matched) {
-          claimed.add(
-            nslcKey({
-              net: station.id.net,
-              sta: station.id.sta,
-              loc: ch.loc,
-              cha: ch.cha,
-            })
-          )
-        }
-        list.push({ ...station, channels: matched })
-      }
-    }
+    const list = withChannels(stations, (key) => allowed.has(key))
     if (list.length > 0) {
       groups.push({
         id: source.id,
@@ -475,32 +309,16 @@ export function sourcesOf(
         phase: source.phase,
         stations: list,
       })
+      for (const key of list.flatMap(stationNslcs)) {
+        claimed.add(key)
+      }
     }
   }
-  if (groups.length === 0) {
-    return []
-  }
-  // Keep any stations/channels not yet claimed by a source status snapshot so
-  // nothing ever disappears from the channel tree.
-  const leftover: Station[] = []
-  for (const station of stations) {
-    const rest = station.channels.filter(
-      (ch) =>
-        !claimed.has(
-          nslcKey({
-            net: station.id.net,
-            sta: station.id.sta,
-            loc: ch.loc,
-            cha: ch.cha,
-          })
-        )
-    )
-    if (rest.length > 0) {
-      leftover.push({ ...station, channels: rest })
-    }
-  }
-  if (leftover.length > 0 && groups[0]) {
-    const first = groups[0]
+  const first = groups[0]
+  if (first) {
+    // Keep any stations/channels not yet claimed by a source status snapshot
+    // so nothing ever disappears from the channel tree.
+    const leftover = withChannels(stations, (key) => !claimed.has(key))
     const byKey = new Map(first.stations.map((s) => [stationId(s), s]))
     for (const extra of leftover) {
       const existing = byKey.get(stationId(extra))
@@ -534,7 +352,7 @@ export function filterStations(stations: Station[], query: string): Station[] {
 }
 
 /** A station and its epicentral distance, km; null without coordinates. */
-export interface StationDistance {
+interface StationDistance {
   station: Station
   km: number | null
 }

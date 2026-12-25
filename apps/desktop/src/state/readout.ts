@@ -1,8 +1,8 @@
 import { stationOf } from "./workspace.ts"
 
 /** Crustal P velocity and Vp/Vs the status bar's S−P distance assumes. */
-export const VP_KM_S = 6.0
-export const VP_VS = 1.73
+const VP_KM_S = 6.0
+const VP_VS = 1.73
 
 /**
  * S−P time of the hovered row's station and the distance it implies,

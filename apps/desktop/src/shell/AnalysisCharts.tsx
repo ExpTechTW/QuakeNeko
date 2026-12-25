@@ -145,7 +145,7 @@ export function withAlpha(color: string, alpha: number): string {
   return `rgba(${byte(rgba[0])}, ${byte(rgba[1])}, ${byte(rgba[2])}, ${alpha})`
 }
 
-export function curveColor(pal: AnalysisPalette, color: CurveColor): string {
+function curveColor(pal: AnalysisPalette, color: CurveColor): string {
   switch (color) {
     case "ns":
       return pal.ns
@@ -400,16 +400,40 @@ function labelWidth(
   return labels.reduce((w, s) => Math.max(w, ctx.measureText(s).width), 0)
 }
 
-/** The left gutter: the rotated title, the tick labels (at least `minChars` wide). */
-function gutter(
+/**
+ * The plot between `top` and `bottom`: on its left the rotated title and the
+ * labels of `ticks` (at least `minChars` wide), on its right `right` px.
+ */
+function plotRect(
   ctx: CanvasRenderingContext2D,
-  labels: readonly string[],
+  w: number,
+  top: number,
+  bottom: number,
+  ticks: readonly Tick[],
   minChars: number,
+  right: number,
   m: Metrics
-): number {
-  return (
-    4 + m.line + Math.max(minChars * m.charPx, labelWidth(ctx, labels, m)) + 6
+): Rect {
+  const labels = labelWidth(
+    ctx,
+    ticks.map((t) => t.label),
+    m
   )
+  const x = 4 + m.line + Math.max(minChars * m.charPx, labels) + 6
+  return {
+    x,
+    y: top,
+    w: Math.max(1, w - x - right),
+    h: Math.max(1, bottom - top),
+  }
+}
+
+/** Saves the context and clips it to `plot`, until its `restore`. */
+function clipTo(ctx: CanvasRenderingContext2D, plot: Rect) {
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(plot.x, plot.y, plot.w, plot.h)
+  ctx.clip()
 }
 
 /** Horizontal gridlines at `ys`, inside `plot`. */
@@ -429,13 +453,11 @@ function drawHGrid(
   }
 }
 
-/** Vertical gridlines at `xs`, from `top` to `bottom`. */
+/** Vertical gridlines at `xs`, inside `plot`. */
 function drawVGrid(
   ctx: CanvasRenderingContext2D,
   xs: readonly number[],
   plot: Rect,
-  top: number,
-  bottom: number,
   color: string
 ) {
   ctx.strokeStyle = color
@@ -443,7 +465,7 @@ function drawVGrid(
   ctx.setLineDash([])
   for (const x of xs) {
     if (x > plot.x + 0.5 && x < plot.x + plot.w - 0.5) {
-      vLine(ctx, x, top, bottom)
+      vLine(ctx, x, plot.y, plot.y + plot.h)
     }
   }
 }
@@ -455,17 +477,21 @@ function drawVGrid(
  */
 function drawYLabels(
   ctx: CanvasRenderingContext2D,
-  ticks: readonly { y: number; text: string }[],
+  ticks: readonly Tick[],
+  yOf: (v: number) => number,
   plot: Rect,
   pal: AnalysisPalette,
   m: Metrics,
   overhang = 3
 ) {
-  const kept = placeVertical(ticks, {
-    top: plot.y - overhang,
-    bottom: plot.y + plot.h + overhang,
-    heightPx: m.labelH,
-  })
+  const kept = placeVertical(
+    ticks.map((t) => ({ y: yOf(t.value), text: t.label })),
+    {
+      top: plot.y - overhang,
+      bottom: plot.y + plot.h + overhang,
+      heightPx: m.labelH,
+    }
+  )
   ctx.font = m.fonts.font("micro", "mono")
   ctx.fillStyle = pal.muted
   ctx.textAlign = "right"
@@ -497,6 +523,26 @@ function drawXLabels(
   for (const label of kept) {
     ctx.fillText(label.text, label.left, y)
   }
+}
+
+/** An axis of values under the plot: its tick labels, then its title. */
+function drawXAxis(
+  ctx: CanvasRenderingContext2D,
+  ticks: readonly Tick[],
+  xOf: (v: number) => number,
+  title: string,
+  plot: Rect,
+  pal: AnalysisPalette,
+  m: Metrics
+) {
+  const y = plot.y + plot.h + 3
+  const labels = ticks.map((t) => ({ x: xOf(t.value), text: t.label }))
+  drawXLabels(ctx, labels, plot, y, 0, pal, m)
+  ctx.font = m.fonts.font("micro", "sans")
+  ctx.fillStyle = pal.muted
+  ctx.textAlign = "center"
+  ctx.textBaseline = "top"
+  ctx.fillText(fitText(ctx, title, plot.w), plot.x + plot.w / 2, y + m.line)
 }
 
 /** The clock axis of a time chart: tick positions and labels, the zone at the end. */
@@ -627,7 +673,7 @@ function referenceStroke(ctx: CanvasRenderingContext2D, pal: AnalysisPalette) {
 }
 
 /** A class band's fill at the palette's band opacity (at most 8 %). */
-export function bandTint(style: ScaleStyle, pal: AnalysisPalette): string {
+function bandTint(style: ScaleStyle, pal: AnalysisPalette): string {
   return withAlpha(style.bg, pal.bandAlpha)
 }
 
@@ -852,18 +898,7 @@ function drawTriaxial(
     p.yLimit,
     Math.max(3, maxTicksFor(stripH, m.labelH * 2))
   ).ticks
-  const left = gutter(
-    ctx,
-    ticks.map((t) => t.label),
-    7,
-    m
-  )
-  const plot: Rect = {
-    x: left,
-    y: top,
-    w: Math.max(1, w - left - 12),
-    h: bottom - top,
-  }
+  const plot = plotRect(ctx, w, top, bottom, ticks, 7, 12, m)
   const dur = Math.max(p.time.durationS, 1e-3)
   const xOf = (t: number) => plot.x + (t / dur) * plot.w
   const axis = timeAxis(p.time, plot, m)
@@ -900,8 +935,6 @@ function drawTriaxial(
       ctx,
       axis.ticks.map((t) => t.x),
       strip,
-      strip.y,
-      strip.y + strip.h,
       pal.grid
     )
     ctx.strokeStyle = pal.axis
@@ -909,10 +942,7 @@ function drawTriaxial(
     hLine(ctx, strip.x, strip.x + strip.w, mid)
 
     if (row.values.length > 1) {
-      ctx.save()
-      ctx.beginPath()
-      ctx.rect(strip.x, strip.y, strip.w, strip.h)
-      ctx.clip()
+      clipTo(ctx, strip)
       ctx.strokeStyle = curveColor(pal, row.color)
       ctx.lineWidth = 1
       strokeSeries(
@@ -927,14 +957,7 @@ function drawTriaxial(
     if (row.peak) {
       drawPeak(ctx, xOf(row.peak.x), yOf(row.peak.y), row.peak, strip, pal, m)
     }
-    drawYLabels(
-      ctx,
-      ticks.map((t) => ({ y: yOf(t.value), text: t.label })),
-      strip,
-      pal,
-      m,
-      0
-    )
+    drawYLabels(ctx, ticks, yOf, strip, pal, m, 0)
   })
 
   drawYTitle(ctx, p.yTitle, 4 + m.line / 2, plot, h - 2, pal, m)
@@ -966,18 +989,7 @@ function drawAmplitude(
     maxTicksFor(plotH, m.labelH * 2),
     p.integerTicks ? 1 : 0
   ).ticks
-  const left = gutter(
-    ctx,
-    ticks.map((t) => t.label),
-    7,
-    m
-  )
-  const plot: Rect = {
-    x: left,
-    y: top,
-    w: Math.max(1, w - left - 12),
-    h: plotH,
-  }
+  const plot = plotRect(ctx, w, top, bottom, ticks, 7, 12, m)
   const dur = Math.max(p.time.durationS, 1e-3)
   const xOf = (t: number) => plot.x + (t / dur) * plot.w
   const yOf = (v: number) =>
@@ -995,16 +1007,11 @@ function drawAmplitude(
     ctx,
     axis.ticks.map((t) => t.x),
     plot,
-    plot.y,
-    plot.y + plot.h,
     pal.grid
   )
 
   if (p.values.length > 1) {
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(plot.x, plot.y, plot.w, plot.h)
-    ctx.clip()
+    clipTo(ctx, plot)
     ctx.beginPath()
     ctx.moveTo(xOf(p.t_s[0] ?? 0), plot.y + plot.h)
     for (let i = 0; i < p.values.length; i += 1) {
@@ -1055,13 +1062,7 @@ function drawAmplitude(
     drawPeak(ctx, xOf(p.peak.x), yOf(p.peak.y), p.peak, plot, pal, m)
   }
 
-  drawYLabels(
-    ctx,
-    ticks.map((t) => ({ y: yOf(t.value), text: t.label })),
-    plot,
-    pal,
-    m
-  )
+  drawYLabels(ctx, ticks, yOf, plot, pal, m)
   drawYTitle(ctx, p.yTitle, 4 + m.line / 2, plot, h - 2, pal, m)
   drawTimeLabels(ctx, axis, plot, pal, m)
 }
@@ -1102,18 +1103,7 @@ function drawSpectrum(
   } else {
     yTicks = linearTicks(yLo, yHi, maxTicksFor(plotH, m.labelH * 2.2)).ticks
   }
-  const left = gutter(
-    ctx,
-    yTicks.map((t) => t.label),
-    3,
-    m
-  )
-  const plot: Rect = {
-    x: left,
-    y: top,
-    w: Math.max(1, w - left - 14),
-    h: plotH,
-  }
+  const plot = plotRect(ctx, w, top, bottom, yTicks, 3, 14, m)
   const xOf = logScale(xMin, xMax, plot.x, plot.x + plot.w)
   const yOf = yLog
     ? logScale(yLo, yHi, plot.y + plot.h, plot.y)
@@ -1135,21 +1125,12 @@ function drawSpectrum(
     )
   }
 
-  drawVGrid(
-    ctx,
-    xTicks.minor.map(xOf),
-    plot,
-    plot.y,
-    plot.y + plot.h,
-    pal.gridMinor
-  )
+  drawVGrid(ctx, xTicks.minor.map(xOf), plot, pal.gridMinor)
   drawHGrid(ctx, yMinor.map(yOf), plot, pal.gridMinor)
   drawVGrid(
     ctx,
     xTicks.major.map((t) => xOf(t.value)),
     plot,
-    plot.y,
-    plot.y + plot.h,
     pal.grid
   )
   drawHGrid(
@@ -1159,10 +1140,7 @@ function drawSpectrum(
     pal.grid
   )
 
-  ctx.save()
-  ctx.beginPath()
-  ctx.rect(plot.x, plot.y, plot.w, plot.h)
-  ctx.clip()
+  clipTo(ctx, plot)
   for (const curve of p.curves) {
     ctx.strokeStyle = curveColor(pal, curve.color)
     ctx.lineWidth = curve.width
@@ -1214,31 +1192,8 @@ function drawSpectrum(
     )
   }
 
-  drawYLabels(
-    ctx,
-    yTicks.map((t) => ({ y: yOf(t.value), text: t.label })),
-    plot,
-    pal,
-    m
-  )
-  drawXLabels(
-    ctx,
-    xTicks.major.map((t) => ({ x: xOf(t.value), text: t.label })),
-    plot,
-    plot.y + plot.h + 3,
-    0,
-    pal,
-    m
-  )
-  ctx.font = m.fonts.font("micro", "sans")
-  ctx.fillStyle = pal.muted
-  ctx.textAlign = "center"
-  ctx.textBaseline = "top"
-  ctx.fillText(
-    fitText(ctx, p.xTitle, plot.w),
-    plot.x + plot.w / 2,
-    plot.y + plot.h + 3 + m.line
-  )
+  drawYLabels(ctx, yTicks, yOf, plot, pal, m)
+  drawXAxis(ctx, xTicks.major, xOf, p.xTitle, plot, pal, m)
   drawYTitle(ctx, p.yTitle, 4 + m.line / 2, plot, h - 2, pal, m)
 }
 
@@ -1256,18 +1211,7 @@ function drawHusid(
   const bottom = h - timeAxisHeight(m)
   const plotH = Math.max(1, bottom - top)
   const ticks = linearTicks(0, 100, maxTicksFor(plotH, m.labelH * 2.2)).ticks
-  const left = gutter(
-    ctx,
-    ticks.map((t) => t.label),
-    3,
-    m
-  )
-  const plot: Rect = {
-    x: left,
-    y: top,
-    w: Math.max(1, w - left - 14),
-    h: plotH,
-  }
+  const plot = plotRect(ctx, w, top, bottom, ticks, 3, 14, m)
   const dur = Math.max(p.time.durationS, 1e-3)
   const xOf = (t: number) =>
     plot.x + (Math.min(Math.max(t, 0), dur) / dur) * plot.w
@@ -1294,16 +1238,11 @@ function drawHusid(
     ctx,
     axis.ticks.map((t) => t.x),
     plot,
-    plot.y,
-    plot.y + plot.h,
     pal.grid
   )
 
   if (p.values.length > 1) {
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(plot.x, plot.y, plot.w, plot.h)
-    ctx.clip()
+    clipTo(ctx, plot)
     ctx.strokeStyle = pal.wave
     ctx.lineWidth = 1.5
     strokeSeries(
@@ -1362,13 +1301,7 @@ function drawHusid(
   }
 
   frameRect(ctx, plot, pal)
-  drawYLabels(
-    ctx,
-    ticks.map((t) => ({ y: yOf(t.value), text: t.label })),
-    plot,
-    pal,
-    m
-  )
+  drawYLabels(ctx, ticks, yOf, plot, pal, m)
   drawYTitle(ctx, p.yTitle, 4 + m.line / 2, plot, h - 2, pal, m)
   drawTimeLabels(ctx, axis, plot, pal, m)
 }
@@ -1391,18 +1324,7 @@ function drawLpgm(
     p.yMax,
     maxTicksFor(plotH, m.labelH * 2.2)
   ).ticks
-  const left = gutter(
-    ctx,
-    yTicks.map((t) => t.label),
-    3,
-    m
-  )
-  const plot: Rect = {
-    x: left,
-    y: top,
-    w: Math.max(1, w - left - 14),
-    h: plotH,
-  }
+  const plot = plotRect(ctx, w, top, bottom, yTicks, 3, 14, m)
   const xOf = (period: number) =>
     plot.x + ((period - p.pMin) / (p.pMax - p.pMin)) * plot.w
   const yOf = (v: number) =>
@@ -1424,15 +1346,10 @@ function drawLpgm(
     ctx,
     xTicks.map((t) => xOf(t.value)),
     plot,
-    plot.y,
-    plot.y + plot.h,
     pal.grid
   )
   if (p.periods.length > 1) {
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(plot.x, plot.y, plot.w, plot.h)
-    ctx.clip()
+    clipTo(ctx, plot)
     ctx.strokeStyle = pal.wave
     ctx.lineWidth = 1.5
     strokeSeries(
@@ -1457,31 +1374,8 @@ function drawLpgm(
   if (p.peak) {
     drawPeak(ctx, xOf(p.peak.x), yOf(p.peak.y), p.peak, plot, pal, m)
   }
-  drawYLabels(
-    ctx,
-    yTicks.map((t) => ({ y: yOf(t.value), text: t.label })),
-    plot,
-    pal,
-    m
-  )
-  drawXLabels(
-    ctx,
-    xTicks.map((t) => ({ x: xOf(t.value), text: t.label })),
-    plot,
-    plot.y + plot.h + 3,
-    0,
-    pal,
-    m
-  )
-  ctx.font = m.fonts.font("micro", "sans")
-  ctx.fillStyle = pal.muted
-  ctx.textAlign = "center"
-  ctx.textBaseline = "top"
-  ctx.fillText(
-    fitText(ctx, p.xTitle, plot.w),
-    plot.x + plot.w / 2,
-    plot.y + plot.h + 3 + m.line
-  )
+  drawYLabels(ctx, yTicks, yOf, plot, pal, m)
+  drawXAxis(ctx, xTicks, xOf, p.xTitle, plot, pal, m)
   drawYTitle(ctx, p.yTitle, 4 + m.line / 2, plot, h - 2, pal, m)
 }
 

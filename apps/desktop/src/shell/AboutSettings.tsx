@@ -1,21 +1,18 @@
 import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import type { EngineClient } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
-import { useLocale } from "@/state/provider.tsx"
+import { useEngine, useLocale, useSessionSelector } from "@/state/provider.tsx"
 import { versionLabel, type useAppUpdater } from "@/state/updater.ts"
 
 /** Settings → About: version, updates and Quit. */
 export function AboutSettingsSection({
   updater,
-  version,
-  engine,
 }: {
   updater: ReturnType<typeof useAppUpdater>
-  version: string
-  engine: EngineClient
 }) {
   const { t } = useLocale()
+  const engine = useEngine()
+  const version = useSessionSelector((state) => state.version)
   const pct =
     updater.progress && updater.progress.total && updater.progress.total > 0
       ? Math.min(

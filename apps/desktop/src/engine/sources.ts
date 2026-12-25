@@ -159,7 +159,7 @@ export function protocolLabel(protocol: SourceProtocol): string {
   }
 }
 
-export function isSourceProtocol(value: unknown): value is SourceProtocol {
+function isSourceProtocol(value: unknown): value is SourceProtocol {
   return (
     typeof value === "string" &&
     (SOURCE_PROTOCOLS as readonly string[]).includes(value)

@@ -6,16 +6,11 @@ import { useSetGeneral } from "@/state/prefs.ts"
 export type TimeZone = "utc" | "taipei"
 
 const TAIPEI_OFFSET_S = 8 * 3600
-const ZONES: TimeZone[] = ["utc", "taipei"]
 
 type TimeZoneState = {
   zone: TimeZone
   offsetSeconds: number
   setZone: (zone: TimeZone) => void
-}
-
-export function isTimeZone(value: string | null): value is TimeZone {
-  return value !== null && ZONES.includes(value as TimeZone)
 }
 
 /** Seconds east of UTC. Taipei is the default zone. */

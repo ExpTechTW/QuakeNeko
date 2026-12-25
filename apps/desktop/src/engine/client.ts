@@ -149,7 +149,7 @@ export interface HelicorderSpec {
 
 export const HELICORDER_ID = "helicorder"
 
-export interface StationChannel {
+interface StationChannel {
   loc: string
   cha: string
   sensitivity?: number | null
@@ -433,7 +433,7 @@ export function isQcFault(reason: string | null | undefined): boolean {
   return Boolean(reason) && reason !== "teleseismic"
 }
 
-export interface QcMetrics {
+interface QcMetrics {
   issue: QcReason | null
   sample_count: number
   finite_count: number
@@ -464,7 +464,7 @@ export interface QcMetrics {
 /** Where a channel's samples came from; each has its label `cd.mode_<mode>`. */
 export type ChannelSourceMode = "live" | "file" | "history"
 
-export interface ChannelSourceInfo {
+interface ChannelSourceInfo {
   mode: ChannelSourceMode | string
   name: string
   protocol: string
@@ -473,7 +473,7 @@ export interface ChannelSourceInfo {
   latency_s: number | null
 }
 
-export interface ChannelBufferInfo {
+interface ChannelBufferInfo {
   start: number | null
   end: number | null
   duration_s: number
@@ -488,7 +488,7 @@ export interface ChannelBufferInfo {
 export type ResponseMatchStatus =
   "matched_db" | "matched_metadata" | "out_of_range" | "missing"
 
-export interface ChannelResponseDetails {
+interface ChannelResponseDetails {
   status: ResponseMatchStatus | string
   format: string
   source_file: string
@@ -512,7 +512,7 @@ export interface ChannelResponseDetails {
   temporary: boolean
 }
 
-export interface ChannelEventPickInfo {
+interface ChannelEventPickInfo {
   phase: string
   time: number
   nslc: string
@@ -522,7 +522,7 @@ export interface ChannelEventPickInfo {
   used: boolean
 }
 
-export interface ChannelEventInfo {
+interface ChannelEventInfo {
   has_origin: boolean
   dist_km: number | null
   azimuth_deg: number | null
@@ -570,12 +570,12 @@ export interface CmtFitView {
   syn: [number[] | null, number[] | null, number[] | null]
 }
 
-export interface StationQcIssue {
+interface StationQcIssue {
   station: string
   reason: string
 }
 
-export interface ChannelQcIssue {
+interface ChannelQcIssue {
   nslc: string
   reason: string
 }
@@ -825,7 +825,7 @@ export interface EventView {
 }
 
 /** Mirrors `GlobalStationsView`: 加入全球測站 (`add_global_stations`) in the view. */
-export interface GlobalStationsView {
+interface GlobalStationsView {
   /**
    * Why it cannot run now: `event.busy`, `event.locate_first`,
    * `event.global_stations_all_in_scope` (every station listed for this
@@ -1312,7 +1312,7 @@ export interface BackupSectionPreview {
 }
 
 /** One section `apply` imported. */
-export interface BackupAppliedSection {
+interface BackupAppliedSection {
   section: SectionName
   mode: ImportMode
   added: number
@@ -2084,7 +2084,7 @@ export interface MonitorView {
 }
 
 /** One active teleseismic detection in {@link MonitorView}. */
-export interface TeleseismItem {
+interface TeleseismItem {
   id: number
   origin_time: number
   lat: number
@@ -2121,7 +2121,7 @@ export interface MonitorPickItem {
 }
 
 /** One station arrival location circle (gdms-eq style: P solid, S dashed). */
-export interface ArrivalCircleItem {
+interface ArrivalCircleItem {
   station: string
   lat: number
   lon: number
@@ -2153,7 +2153,7 @@ export interface MseedLoadedView {
 }
 
 /** Live progress snapshot emitted during a historical waveform fetch. */
-export interface HistoryProgressView {
+interface HistoryProgressView {
   /** `fallback` while other sources are tried for stations left without data. */
   stage: "discovering" | "waveforms" | "responses" | "fallback" | string
   done: number
@@ -2168,7 +2168,7 @@ export interface HistoryProgressView {
  * timeout, data outside the window (`empty`), no channels in the station
  * service (`no_channels`), or another error.
  */
-export type HistoryOutcome =
+type HistoryOutcome =
   | "ok"
   | "no_data"
   | "http"
@@ -2188,7 +2188,7 @@ export interface HistoryAttemptView {
 }
 
 /** A station its chosen source gave no samples. */
-export interface HistoryStationReportView {
+interface HistoryStationReportView {
   station: { net: string; sta: string }
   /** Sources in the order tried; the last is `ok` when one delivered. */
   attempts: HistoryAttemptView[]
@@ -2337,7 +2337,7 @@ export interface ResponseEpochEntry {
   temporary: boolean
 }
 
-export interface ResponseEpochSpan {
+interface ResponseEpochSpan {
   start: number
   end: number | null
   source_file: string
@@ -2370,7 +2370,7 @@ export interface AxisPeaks {
   ud: number
 }
 
-export interface TierDuration {
+interface TierDuration {
   level: string
   cwa_s: number
   jma_s: number
@@ -2510,7 +2510,7 @@ export interface ChannelAnalysisReport {
 }
 
 /** Why a station of the intensity map has no reading, or `ok` (`qn_engine::IntensityStatus`). */
-export type IntensityStatus = "ok" | "no_data" | "no_response" | "too_short"
+type IntensityStatus = "ok" | "no_data" | "no_response" | "too_short"
 
 /** One scale's reading at a station (`qn_engine::ScaleReading`). */
 export interface ScaleReading {

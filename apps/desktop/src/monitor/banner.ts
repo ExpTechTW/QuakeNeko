@@ -35,7 +35,7 @@ export function dismissAlert(queue: AlertQueue, id: string): AlertQueue {
 }
 
 /** What the banner draws: one event and how many more alerts wait. */
-export interface BannerView {
+interface BannerView {
   item: AutoEventItem
   more: number
 }
@@ -81,7 +81,7 @@ export function alertReviewRef(
 }
 
 /** The page's alert queue: one per window, shared by its handler and banner. */
-export interface AlertStore {
+interface AlertStore {
   get(): AlertQueue
   push(item: AutoEventItem): void
   dismiss(id: string): void

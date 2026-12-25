@@ -40,19 +40,25 @@ export interface GroupError {
   text: string | null
 }
 
+/** The monitor's error text in its error state (it may be empty), else null. */
+export function monitorFailure(
+  monitor: Pick<MonitorView, "state" | "error"> | null
+): string | null {
+  return monitor?.state === "error" ? (monitor.error?.trim() ?? "") : null
+}
+
 /**
  * The groups that failed: the catalogue fetch (its message; 重試 refreshes
- * it) and the auto monitor in its error state (its error text, which may be
- * missing). The saved list has no failure of its own.
+ * it) and the auto monitor (`monitorFailure`). The saved list has no failure
+ * of its own.
  */
 export function groupErrors(
   catalog: Pick<CatalogView, "message"> | null,
-  monitor: Pick<MonitorView, "state" | "error"> | null
+  failure: string | null
 ): Partial<Record<EventGroup, GroupError>> {
   const out: Partial<Record<EventGroup, GroupError>> = {}
-  if (monitor?.state === "error") {
-    const text = monitor.error?.trim()
-    out.auto = { message: null, text: text ? text : null }
+  if (failure !== null) {
+    out.auto = { message: null, text: failure || null }
   }
   if (catalog?.message) {
     out.catalog = { message: catalog.message, text: null }
@@ -81,10 +87,10 @@ export function hasOpenedEvent(
 }
 
 /** Where the open event came from, in `reviewRefOf`'s order. */
-export type SummarySource = EventGroup
+type SummarySource = EventGroup
 
 /** What the summary card shows of the open event. */
-export interface EventSummary {
+interface EventSummary {
   source: SummarySource | null
   /** `ML 3.4` (`Mw ≥6.6` for a lower bound), or an em dash. */
   magnitude: string

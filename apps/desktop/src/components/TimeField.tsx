@@ -23,7 +23,7 @@ import { cn } from "cn"
  */
 
 /** What the field allows; nothing given allows every time. */
-export interface TimeLimits {
+interface TimeLimits {
   /** The earliest time (inclusive, to the second below). */
   min?: number | null
   /** The latest time (inclusive, to the second above). */
@@ -33,13 +33,13 @@ export interface TimeLimits {
 }
 
 /** Why an entry did not commit. */
-export type TimeFieldError = "invalid" | "range" | "future"
+type TimeFieldError = "invalid" | "range" | "future"
 
 /** What asked for the commit: Enter, leaving the field, or a host button. */
-export type TimeFieldVia = "enter" | "blur" | "submit"
+type TimeFieldVia = "enter" | "blur" | "submit"
 
 /** What a commit does with the field's text. */
-export type TimeFieldOutcome =
+type TimeFieldOutcome =
   /** Leaving an untouched field: nothing happens. */
   | { kind: "keep" }
   /** An emptied field shows its value again. */
@@ -180,7 +180,7 @@ export const TIME_FIELD_ERROR_KEY: Record<TimeFieldError, string> = {
   future: "top.goto_future",
 }
 
-export interface TimeFieldOptions {
+interface TimeFieldOptions {
   /** The time the field follows until the user types; null shows nothing. */
   value: number | null
   offsetSeconds: number
@@ -191,7 +191,7 @@ export interface TimeFieldOptions {
   onCommit: (epoch: number, info: { via: TimeFieldVia; now: boolean }) => void
 }
 
-export interface TimeFieldState {
+interface TimeFieldState {
   text: string
   dirty: boolean
   /** The last refused commit's reason, until the next edit. */

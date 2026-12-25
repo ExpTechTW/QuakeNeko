@@ -3,16 +3,17 @@ import { expect, it } from "vitest"
 import {
   emptyEventItem,
   emptyEventView,
+  type AutoEventItem,
+  type EngineNotice,
   type EventView,
   type PickItem,
   type ProgressView,
 } from "@/engine/client.ts"
 import {
   initialPage,
+  loadedSpan,
   reducePage,
-  savedEventsOf,
   shareEqual,
-  workspaceView,
   type PageSession,
 } from "./page.ts"
 
@@ -23,74 +24,45 @@ it("keeps the latest event view", () => {
   expect(next.version).toBe("")
 })
 
-it("fills the workspace fields an older sender leaves out", () => {
-  const { other_picks, events, current_id, unassociated, ...old } =
-    emptyEventView({
-      revision: 4,
-      dirty: true,
-      picks: [
+it("shares what a repeated notice repeats, and changes nothing for it", () => {
+  const notices: EngineNotice[] = [
+    { type: "status", source: "EarthScope", phase: "connected", detail: "" },
+    {
+      type: "stations",
+      stations: [
         {
-          nslc: "TW.NACB..BHZ",
-          phase: "P",
-          time: 12.5,
-          uncertainty: null,
-          weight: 0,
-          polarity: "up",
-          source: "manual",
-        } as EventView["picks"][number],
+          id: { net: "TW", sta: "NACB" },
+          name: "NACB",
+          channels: [{ loc: "", cha: "BHZ" }],
+        },
       ],
-    })
-  void [other_picks, events, current_id, unassociated]
-  const view = workspaceView(old as EventView)
-  expect(view.other_picks).toEqual([])
-  expect(view.unassociated).toBe(0)
-  expect(view.current_id).toBe("current")
-  expect(view.picks[0]).toMatchObject({
-    id: "TW.NACB..BHZ|P|12.5",
-    event_id: "current",
-  })
-  expect(view.events).toHaveLength(1)
-  expect(view.events[0]).toMatchObject({
-    id: "current",
-    number: 1,
-    n_picks: 1,
-    n_stations: 1,
-    dirty: true,
-    located: false,
-  })
-  // A complete view is kept as it is.
-  expect(workspaceView(view)).toBe(view)
-})
+    },
+    {
+      type: "catalog",
+      catalog: { state: "ready", items: [], fetched_at: 5, message: null },
+    },
+    { type: "saved_events", dir: "/events", items: [] },
+    { type: "auto_events", items: [{ id: "auto-1" } as AutoEventItem] },
+    { type: "monitor_picks", picks: [] },
+    {
+      type: "station_qc",
+      issues: [{ station: "TW.NACB", reason: "flatline" }],
+      channels: [{ nslc: "TW.NACB..BHZ", reason: "flatline" }],
+    },
+    { type: "sources", sources: [] },
+  ]
+  const first = notices.reduce(reducePage, initialPage)
+  expect(first.savedEvents).toEqual({ dir: "/events", items: [] })
+  expect(structuredClone(notices).reduce(reducePage, first)).toBe(first)
 
-it("counts unassociated picks when the sender does not", () => {
-  const view = workspaceView({
-    ...emptyEventView(),
-    other_picks: [
-      { nslc: "TW.A..BHZ", phase: "P", time: 1, event_id: null },
-      { nslc: "TW.B..BHZ", phase: "S", time: 2, event_id: "e2" },
-    ],
-    unassociated: undefined,
-  } as unknown as EventView)
-  expect(view.unassociated).toBe(1)
-  expect(view.other_picks.map((pick) => pick.id)).toEqual([
-    "TW.A..BHZ|P|1",
-    "TW.B..BHZ|S|2",
-  ])
-})
-
-it("folds saved_events and reads it defensively", () => {
-  expect(savedEventsOf(initialPage)).toBeNull()
-  const next = reducePage(initialPage, {
-    type: "saved_events",
-    dir: "/Users/x/Documents/QuakeNeko/events",
-    items: [],
+  // A change keeps the parts beside it.
+  const next = reducePage(first, {
+    type: "catalog",
+    catalog: { state: "ready", items: [], fetched_at: 6, message: null },
   })
-  expect(savedEventsOf(next)).toEqual({
-    dir: "/Users/x/Documents/QuakeNeko/events",
-    items: [],
-  })
-  const broken = { ...initialPage, savedEvents: { dir: "x" } } as never
-  expect(savedEventsOf(broken)).toBeNull()
+  expect(next.catalog?.fetched_at).toBe(6)
+  expect(next.catalog?.items).toBe(first.catalog?.items)
+  expect(next.stations).toBe(first.stations)
 })
 
 it("passes other notices to the engine reducer", () => {
@@ -369,4 +341,16 @@ it("shareEqual keeps equal values and rebuilds only what changed", () => {
   expect(shareEqual({ day }, { day: new Date(0) }).day).not.toBe(day)
   expect(shareEqual<unknown>([1], { 0: 1 })).toEqual({ 0: 1 })
   expect(shareEqual<unknown>(null, {})).toEqual({})
+})
+
+it("takes the loaded span from a finished fetch, else from the files", () => {
+  const span = (history: object | null, mseed: object | null) =>
+    loadedSpan({ history, mseed } as Pick<PageSession, "history" | "mseed">)
+  const ready = { state: "ready", t0: 10, t1: 20 }
+  const files = { t0: 1, t1: 2 }
+  expect(span(ready, files)).toEqual({ t0: 10, t1: 20 })
+  expect(span({ ...ready, state: "loading" }, files)).toEqual(files)
+  expect(span({ ...ready, t1: null }, files)).toEqual(files)
+  expect(span(null, { t0: 1, t1: null })).toBeNull()
+  expect(span(null, null)).toBeNull()
 })

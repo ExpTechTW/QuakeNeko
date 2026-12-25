@@ -391,8 +391,8 @@ describe("filter", () => {
 describe("panels and transient state", () => {
   it("setters merge and return the same state when nothing changes", () => {
     const state = defaultWorkspace()
-    expect(a.setLeft(state, { tab: "log" }).left).toEqual({
-      tab: "log",
+    expect(a.setLeft(state, { tab: "channels" }).left).toEqual({
+      tab: "channels",
       collapsed: false,
     })
     const panel = a.setEventPanel(state, { open: { locate: false } })
@@ -431,7 +431,9 @@ describe("panels and transient state", () => {
     const settings = a.openModal(defaultWorkspace(), { kind: "settings" })
     expect(settings.modal).toEqual({ kind: "settings" })
     expect(a.openModal(settings, details)).toBe(settings)
-    expect(a.openModal(settings, { kind: "shortcuts" })).toBe(settings)
+    expect(a.openModal(settings, { kind: "settings", tab: "shortcuts" })).toBe(
+      settings
+    )
     const closed = a.closeModal(settings)
     expect(closed.modal).toBeNull()
 
@@ -487,7 +489,6 @@ describe("panels and transient state", () => {
     expect(
       settingsOpen(a.openModal(state, { kind: "settings", tab: "responses" }))
     ).toBe(true)
-    expect(settingsOpen(a.openModal(state, { kind: "shortcuts" }))).toBe(true)
     expect(settingsOpen(a.askResponses(state, ["/r/a.xml"]))).toBe(false)
   })
 
@@ -519,10 +520,6 @@ describe("panels and transient state", () => {
     expect(map.left).toEqual({ tab: "map", collapsed: false })
     expect(map.mapFocus).toEqual({ lat: 24, lon: 121, seq: 1 })
     expect(a.showOnMap(map, { lat: 24, lon: 121 }).mapFocus?.seq).toBe(2)
-    expect(a.openLog(defaultWorkspace()).left).toEqual({
-      tab: "log",
-      collapsed: false,
-    })
   })
 
   it("focusMap updates mapFocus without switching the left pane tab", () => {
@@ -575,22 +572,11 @@ describe("panels and transient state", () => {
     expect(again.inspectorReveal).toEqual({ section: "locate", seq: 2 })
   })
 
-  it("revealSection asks once; clearReveal ends only the request it names", () => {
-    expect(defaultWorkspace().inspectorReveal).toBeNull()
-    const base = a.setEventPanel(defaultWorkspace(), {
-      collapsed: true,
-      open: { magnitude: false, picks: false },
-    })
-    const asked = a.revealSection(base, "magnitude")
-    expect(asked.eventPanel.collapsed).toBe(false)
-    expect(asked.eventPanel.open).toEqual({
-      ...base.eventPanel.open,
-      magnitude: true,
-    })
-    expect(asked.left).toBe(base.left)
-    expect(asked.inspectorReveal).toEqual({ section: "magnitude", seq: 1 })
-    const next = a.revealSection(asked, "locate")
-    expect(next.inspectorReveal).toEqual({ section: "locate", seq: 2 })
+  it("clearReveal ends only the request it names", () => {
+    const base = defaultWorkspace()
+    expect(base.inspectorReveal).toBeNull()
+    const next = a.showAutoPickLayout(a.showAutoPickLayout(base))
+    expect(next.inspectorReveal?.seq).toBe(2)
     // A stale clear leaves the newer request.
     expect(a.clearReveal(next, 1)).toBe(next)
     expect(a.clearReveal(next, 2).inspectorReveal).toBeNull()

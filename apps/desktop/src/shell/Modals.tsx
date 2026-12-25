@@ -20,8 +20,6 @@ export function Modals() {
   switch (modal.kind) {
     case "settings":
       return <SettingsModal initialTab={modal.tab} />
-    case "shortcuts":
-      return <SettingsModal initialTab="shortcuts" />
     case "confirm":
       return <ConfirmDiscard then={modal.then} />
     case "confirm_autopick":

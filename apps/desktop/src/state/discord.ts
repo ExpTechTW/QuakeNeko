@@ -32,7 +32,7 @@ export interface WebhookDraft {
 let rowSeq = 0
 
 /** A key for a new row. */
-export function newRowId(): string {
+function newRowId(): string {
   rowSeq += 1
   return `webhook-${rowSeq}`
 }
@@ -85,7 +85,7 @@ export function rowsOf(
 }
 
 /** A row never saved and still without a URL: there is nothing to send. */
-export function isUnstarted(row: WebhookDraft): boolean {
+function isUnstarted(row: WebhookDraft): boolean {
   return row.saved === null && row.url.trim() === ""
 }
 
@@ -189,7 +189,7 @@ export function syncRows(
 }
 
 /** One problem of a refused `set`: its path in the section, and why. */
-export interface SettingsProblem {
+interface SettingsProblem {
   /** `webhooks[1].url`; null for a problem of the whole section or no path. */
   path: string | null
   message: string
@@ -362,7 +362,7 @@ export function mergeDiscordErrors(
 }
 
 /** Sends one `webhooks` list; rejects with the engine's error. */
-export type SendWebhooks = (webhooks: WebhookConfig[]) => Promise<unknown>
+type SendWebhooks = (webhooks: WebhookConfig[]) => Promise<unknown>
 
 /**
  * Saves `rows`: sends the list they make unless the store already holds it

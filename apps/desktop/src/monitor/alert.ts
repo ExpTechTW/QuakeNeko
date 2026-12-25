@@ -17,7 +17,7 @@ export interface Notifier {
   sendNotification(options: { title: string; body: string }): void
 }
 
-export const tauriNotifier: Notifier = {
+const tauriNotifier: Notifier = {
   isPermissionGranted,
   requestPermission,
   sendNotification,
@@ -51,12 +51,6 @@ export async function deliverAlert(
   }
 }
 
-/** The alert tone spec (synthesized and played natively in Rust via rodio). */
-export const TONE = [
-  { hz: 880, at: 0, length: 0.12 },
-  { hz: 1320, at: 0.16, length: 0.14 },
-] as const
-
 /**
  * Plays an alert or detection chime natively in Rust (`rodio`), bypassing
  * WebView autoplay/background suspension and keeping OBS capture clean.
@@ -77,7 +71,7 @@ export function focusMainWindow(critical = false): void {
   void invoke("window_request_attention", { critical }).catch(() => undefined)
 }
 
-export interface HardwareAccelerationStatus {
+interface HardwareAccelerationStatus {
   enabled: boolean
   active: boolean
   restart_required: boolean

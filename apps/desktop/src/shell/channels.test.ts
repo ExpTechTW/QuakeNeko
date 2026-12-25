@@ -2,12 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import type { SourceStatusView, Station } from "@/engine/client.ts"
 import {
-  allAccelOf,
   allChannelsOf,
-  allChannelsShown,
-  allHorizontalsOf,
-  allPrimaryThreeOf,
-  allVelocityOf,
   allVerticalsOf,
   availableBandsOf,
   availableSensorsOf,
@@ -114,7 +109,7 @@ it("searches code, name and channel", () => {
   expect(filterStations(all, "00 bhz")).toEqual([tato])
 })
 
-it("collects all channels, all verticals, and detects full channel display", () => {
+it("collects all channels, all verticals and the shown stations", () => {
   const stations = [nacb, tato, kmnb]
   const all = allChannelsOf(stations)
   expect(all).toEqual([
@@ -127,32 +122,6 @@ it("collects all channels, all verticals, and detects full channel display", () 
     "IU.TATO.00.BHZ",
   ])
   expect(allVerticalsOf(stations)).toEqual(["TW.NACB..BHZ", "IU.TATO.00.BHZ"])
-  expect(allPrimaryThreeOf(stations)).toEqual([
-    "TW.NACB..BHZ",
-    "TW.NACB..BHN",
-    "TW.NACB..BHE",
-    "IU.TATO.10.LH2",
-  ])
-  expect(allHorizontalsOf(stations)).toEqual([
-    "TW.NACB..BHN",
-    "TW.NACB..BHE",
-    "TW.NACB..HH1",
-    "IU.TATO.10.LH2",
-  ])
-  expect(allVelocityOf(stations)).toEqual(all)
-  expect(
-    allAccelOf([
-      {
-        id: { net: "ET", sta: "KHH1" },
-        name: "Kaohsiung",
-        channels: [
-          { loc: "", cha: "SHZ" },
-          { loc: "", cha: "ENZ" },
-          { loc: "", cha: "ENN" },
-        ],
-      },
-    ])
-  ).toEqual(["ET.KHH1..ENZ", "ET.KHH1..ENN"])
   expect(
     shownStationsOf([{ nslc: "TW.NACB..BHZ", kind: "wave" }], stations)
   ).toEqual([nacb])
@@ -160,19 +129,6 @@ it("collects all channels, all verticals, and detects full channel display", () 
   expect(
     sameChannelSet([{ nslc: "TW.NACB..BHZ", kind: "wave" }], ["TW.NACB..BHZ"])
   ).toBe(true)
-  expect(
-    allChannelsShown(
-      allVerticalsOf(stations).map((nslc) => ({ nslc, kind: "wave" })),
-      stations
-    )
-  ).toBe(false)
-  expect(
-    allChannelsShown(
-      all.map((nslc) => ({ nslc, kind: "spectrogram" })),
-      stations
-    )
-  ).toBe(true)
-  expect(allChannelsShown([], [])).toBe(false)
 })
 
 it("composes component, sensor, band, and primary-only channel filters", () => {

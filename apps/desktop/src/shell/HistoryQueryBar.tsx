@@ -52,6 +52,7 @@ import {
 import type { OpenAction } from "@/state/workspace.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
 import { formatSpan } from "@/wave/span.ts"
+import { toggled } from "@/lib/toggled.ts"
 import { cn } from "cn"
 import { HistoryReportChip } from "./HistoryReportChip.tsx"
 import { HistoryStationPicker } from "./HistoryStationPicker.tsx"
@@ -532,13 +533,7 @@ export function HistoryQueryBar({
   }
 
   function toggleStation(key: string) {
-    const next = new Set(shownKeys)
-    if (next.has(key)) {
-      next.delete(key)
-    } else {
-      next.add(key)
-    }
-    updateSelection(next)
+    updateSelection(toggled(shownKeys, key))
   }
 
   function batchSelectKeys(keys: string[]) {

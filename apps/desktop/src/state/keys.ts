@@ -43,7 +43,7 @@ export class KeyRegistry {
   }
 }
 
-export type GlobalKey =
+type GlobalKey =
   | "undo"
   | "redo"
   | "save"

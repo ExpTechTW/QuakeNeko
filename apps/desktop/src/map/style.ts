@@ -156,13 +156,6 @@ function gsiLayers(theme: MapTheme): LayerSpecification[] {
       },
     },
     {
-      id: "gsi-water",
-      type: "fill",
-      source: "gsi",
-      "source-layer": "water",
-      paint: { "fill-color": "rgba(0, 0, 0, 0)" },
-    },
-    {
       id: "gsi-waterway",
       type: "line",
       source: "gsi",
@@ -457,14 +450,7 @@ function basemapLayers(theme: MapTheme): LayerSpecification[] {
       type: "fill",
       source: "map",
       "source-layer": "town",
-      paint: {
-        "fill-color": expression([
-          "coalesce",
-          ["feature-state", "color"],
-          colors.fill,
-        ]),
-        "fill-opacity": 1,
-      },
+      paint: { "fill-color": colors.fill, "fill-opacity": 1 },
     },
   ]
 }
@@ -490,18 +476,11 @@ function frameLayers(theme: MapTheme): LayerSpecification[] {
       "source-layer": "city",
       paint: { "line-color": colors.outline, "line-width": 1 },
     },
-    {
-      id: "tsunami",
-      type: "line",
-      source: "map",
-      "source-layer": "tsunami",
-      paint: { "line-opacity": 0, "line-width": 3 },
-    },
   ]
 }
 
 /** The colours the overlays draw with. */
-export interface OverlayInk {
+interface OverlayInk {
   accent: string
   muted: string
   foreground: string
@@ -527,7 +506,7 @@ export interface OverlayInk {
  * time gives (`dist_km + residual / dtdd`, `circle_radius` in
  * `qn-pipeline/src/locate.rs`), not a predicted wavefront.
  */
-export function overlayInk(theme: MapTheme): OverlayInk {
+function overlayInk(theme: MapTheme): OverlayInk {
   return {
     accent: token(theme, "--accent"),
     muted: token(theme, "--muted-foreground"),
@@ -548,7 +527,7 @@ export const OVERLAY_COLORS: Record<MapTheme, OverlayInk> = {
 }
 
 /** A station's health ring colour (`StationCollection`'s `health`). */
-export function healthInk(ink: OverlayInk): ExpressionSpecification {
+function healthInk(ink: OverlayInk): ExpressionSpecification {
   return expression([
     "match",
     ["get", "health"],
@@ -610,30 +589,53 @@ export const MARKS = {
   star: { size: 22 },
 } as const
 
-/** Overlay layer ids, bottom to top. */
-export const OVERLAY_LAYERS = [
-  "catalog",
-  "catalog-loaded",
-  "auto",
-  "auto-newest",
-  "auto-opened",
-  "workspace",
-  "workspace-current",
-  "arrival-s",
-  "arrival-p",
-  "arrival-erh",
-  "origin-erh",
-  "origin-erh-line",
-  "stations-mag-ring",
-  "stations-located-ring",
-  "stations",
-  "stations-health",
-  "reference",
-  "origin",
-] as const
+/** The features whose property `key` is `value`. */
+function having(key: string, value: string | boolean): FilterSpecification {
+  return filter(["==", ["get", key], value])
+}
 
-function kindIs(kind: string): FilterSpecification {
-  return filter(["==", ["get", "kind"], kind])
+/** The accent ring on the event of `source` the current one came from (`flag`). */
+function sourceRing(
+  id: string,
+  source: string,
+  flag: string,
+  ink: OverlayInk
+): LayerSpecification {
+  return {
+    id,
+    type: "circle",
+    source,
+    filter: having(flag, true),
+    paint: {
+      "circle-radius": expression(["+", ["get", "radius"], MARKS.source.gap]),
+      "circle-color": "rgba(0,0,0,0)",
+      "circle-stroke-width": MARKS.source.ring,
+      "circle-stroke-color": ink.accent,
+    },
+  }
+}
+
+/** gdms-eq arrival location circles of one phase; a dense bundle is thinner and fainter. */
+function arrivalCircles(
+  phase: "P" | "S",
+  color: string,
+  opacity: number,
+  dash?: readonly number[]
+): LayerSpecification {
+  const dense = (thin: number, value: number) =>
+    expression(["case", ["get", "dense"], thin, value])
+  return {
+    id: `arrival-${phase.toLowerCase()}`,
+    type: "line",
+    source: "circles",
+    filter: having("phase", phase),
+    paint: {
+      "line-color": color,
+      ...(dash ? { "line-dasharray": [...dash] } : {}),
+      "line-width": dense(0.8, MARKS.arrival.width),
+      "line-opacity": dense(0.48, opacity),
+    },
+  }
 }
 
 function overlayLayers(theme: MapTheme): LayerSpecification[] {
@@ -655,19 +657,8 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
         "circle-stroke-opacity": m.catalog.ringOpacity,
       },
     },
-    {
-      // The current event was loaded from this earthquake: the accent ring.
-      id: "catalog-loaded",
-      type: "circle",
-      source: "catalog",
-      filter: filter(["==", ["get", "loaded"], true]),
-      paint: {
-        "circle-radius": expression(["+", ["get", "radius"], m.source.gap]),
-        "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-width": m.source.ring,
-        "circle-stroke-color": ink.accent,
-      },
-    },
+    // The current event was loaded from this earthquake.
+    sourceRing("catalog-loaded", "catalog", "loaded", ink),
     {
       // Automatic events: final solid, open outlined, in the foreground.
       id: "auto",
@@ -702,7 +693,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "auto-newest",
       type: "circle",
       source: "auto",
-      filter: filter(["==", ["get", "newest"], true]),
+      filter: having("newest", true),
       paint: {
         "circle-radius": expression(["+", ["get", "radius"], m.newest.gap]),
         "circle-color": "rgba(0,0,0,0)",
@@ -711,19 +702,8 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
         "circle-stroke-opacity": m.newest.ringOpacity,
       },
     },
-    {
-      // The current event was opened from this automatic event: the accent ring.
-      id: "auto-opened",
-      type: "circle",
-      source: "auto",
-      filter: filter(["==", ["get", "opened"], true]),
-      paint: {
-        "circle-radius": expression(["+", ["get", "radius"], m.source.gap]),
-        "circle-color": "rgba(0,0,0,0)",
-        "circle-stroke-width": m.source.ring,
-        "circle-stroke-color": ink.accent,
-      },
-    },
+    // The current event was opened from this automatic event.
+    sourceRing("auto-opened", "auto", "opened", ink),
     {
       // Workspace events other than the current one: muted, translucent.
       id: "workspace",
@@ -743,7 +723,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "workspace-current",
       type: "circle",
       source: "workspace",
-      filter: filter(["==", ["get", "current"], true]),
+      filter: having("current", true),
       paint: {
         "circle-radius": expression(["get", "radius"]),
         "circle-color": ink.accent,
@@ -752,57 +732,15 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
         "circle-stroke-color": ink.accent,
       },
     },
-    {
-      // gdms-eq S arrival location circles (dashed, drawn under P).
-      id: "arrival-s",
-      type: "line",
-      source: "circles",
-      filter: filter(["==", ["get", "phase"], "S"]),
-      paint: {
-        "line-color": ink.phaseS,
-        "line-dasharray": [...m.arrival.dash],
-        "line-width": expression([
-          "case",
-          ["get", "dense"],
-          0.8,
-          m.arrival.width,
-        ]),
-        "line-opacity": expression([
-          "case",
-          ["get", "dense"],
-          0.48,
-          m.arrival.opacityS,
-        ]),
-      },
-    },
-    {
-      // gdms-eq P arrival location circles (solid, drawn on top of S).
-      id: "arrival-p",
-      type: "line",
-      source: "circles",
-      filter: filter(["==", ["get", "phase"], "P"]),
-      paint: {
-        "line-color": ink.phaseP,
-        "line-width": expression([
-          "case",
-          ["get", "dense"],
-          0.8,
-          m.arrival.width,
-        ]),
-        "line-opacity": expression([
-          "case",
-          ["get", "dense"],
-          0.48,
-          m.arrival.opacityP,
-        ]),
-      },
-    },
+    // S dashed, drawn under the solid P.
+    arrivalCircles("S", ink.phaseS, m.arrival.opacityS, m.arrival.dash),
+    arrivalCircles("P", ink.phaseP, m.arrival.opacityP),
     {
       // Dotted ERH circle for the live auto-monitor event's circles fallback.
       id: "arrival-erh",
       type: "line",
       source: "circles",
-      filter: kindIs("erh"),
+      filter: having("kind", "erh"),
       paint: {
         "line-color": ink.foreground,
         "line-dasharray": [1.5, 2.5],
@@ -814,14 +752,14 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "origin-erh",
       type: "fill",
       source: "origin",
-      filter: kindIs("erh"),
+      filter: having("kind", "erh"),
       paint: { "fill-color": ink.accent, "fill-opacity": m.erh.fillOpacity },
     },
     {
       id: "origin-erh-line",
       type: "line",
       source: "origin",
-      filter: kindIs("erh"),
+      filter: having("kind", "erh"),
       paint: {
         "line-color": ink.accent,
         "line-dasharray": [...m.erh.dash],
@@ -833,7 +771,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "stations-mag-ring",
       type: "circle",
       source: "stations",
-      filter: filter(["==", ["get", "mag"], true]),
+      filter: having("mag", true),
       paint: {
         "circle-radius": m.magRing.radius,
         "circle-color": ink.foreground,
@@ -848,7 +786,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "stations-located-ring",
       type: "circle",
       source: "stations",
-      filter: filter(["==", ["get", "located"], true]),
+      filter: having("located", true),
       paint: {
         "circle-radius": m.locatedRing.radius,
         "circle-color": "rgba(0,0,0,0)",
@@ -914,7 +852,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "reference",
       type: "circle",
       source: "origin",
-      filter: kindIs("reference"),
+      filter: having("kind", "reference"),
       paint: {
         "circle-radius": m.reference.radius,
         "circle-color": "rgba(0,0,0,0)",
@@ -926,7 +864,7 @@ function overlayLayers(theme: MapTheme): LayerSpecification[] {
       id: "origin",
       type: "symbol",
       source: "origin",
-      filter: kindIs("origin"),
+      filter: having("kind", "origin"),
       layout: {
         "icon-image": ORIGIN_STAR,
         "icon-allow-overlap": true,
@@ -944,7 +882,6 @@ export function mapStyle(base: MapBase, theme: MapTheme): StyleSpecification {
       tiles: [BASEMAP_TILES],
       minzoom: 0,
       maxzoom: BASEMAP_MAX_ZOOM,
-      promoteId: { town: "CODE" },
     },
     catalog: { type: "geojson", data: EMPTY },
     auto: { type: "geojson", data: EMPTY },

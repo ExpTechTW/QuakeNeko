@@ -17,6 +17,7 @@ import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Input } from "@/components/ui/input.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
+import { Switch } from "@/components/ui/switch.tsx"
 import type { ConfigSource } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import {
@@ -594,6 +595,43 @@ export function SourcesSettingsSection() {
       .finally(() => setDragOrder(null))
   }
 
+  /** A row's edit button and, for the user's own source, its delete button. */
+  function rowTools(src: ConfigSource, className?: string) {
+    return (
+      <div className={cn("flex shrink-0 items-center gap-0.5", className)}>
+        <Button
+          data-ui="control"
+          data-source-edit={src.id}
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("sources.edit_title")}
+          onClick={() => {
+            setIsNew(false)
+            setEditing({ ...src })
+            setOriginalKey(probeKey(src))
+            setTestResult(null)
+            setVerifiedKey(null)
+          }}
+        >
+          <PencilIcon className="size-3" />
+        </Button>
+        {!isBuiltin(src) ? (
+          <Button
+            data-ui="control"
+            data-source-delete={src.id}
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("sources.delete")}
+            className="text-muted-foreground hover:text-danger"
+            onClick={() => remove(src.id)}
+          >
+            <Trash2Icon className="size-3" />
+          </Button>
+        ) : null}
+      </div>
+    )
+  }
+
   function renderEnabledRow(src: ConfigSource, rank: number) {
     const live = statusById.get(src.id)
     const dual = hasDualTransports(src)
@@ -763,67 +801,16 @@ export function SourcesSettingsSection() {
           ) : null}
         </div>
 
-        <button
-          type="button"
-          tabIndex={0}
-          role="switch"
-          aria-checked={src.auto_connect}
-          data-ui="control"
+        <Switch
           data-source-auto-toggle={src.id}
+          checked={src.auto_connect}
           title={t("sources.auto_connect_hint")}
           onClick={() => void save({ ...src, auto_connect: !src.auto_connect })}
-          className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[3px] px-1.5 py-0.5 text-micro text-muted-foreground transition-colors hover:bg-panel/80 hover:text-foreground"
         >
-          <span>{t("sources.auto_connect")}</span>
-          <span
-            aria-hidden="true"
-            className={cn(
-              "relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full border transition-colors",
-              src.auto_connect
-                ? "border-accent/60 bg-accent/80"
-                : "border-border bg-panel"
-            )}
-          >
-            <span
-              className={cn(
-                "block size-2.5 rounded-full bg-background transition-transform",
-                src.auto_connect ? "translate-x-2.5" : "translate-x-0.5"
-              )}
-            />
-          </span>
-        </button>
+          {t("sources.auto_connect")}
+        </Switch>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          <Button
-            data-ui="control"
-            data-source-edit={src.id}
-            size="icon-xs"
-            variant="ghost"
-            aria-label={t("sources.edit_title")}
-            onClick={() => {
-              setIsNew(false)
-              setEditing({ ...src })
-              setOriginalKey(probeKey(src))
-              setTestResult(null)
-              setVerifiedKey(null)
-            }}
-          >
-            <PencilIcon className="size-3" />
-          </Button>
-          {!isBuiltin(src) ? (
-            <Button
-              data-ui="control"
-              data-source-delete={src.id}
-              size="icon-xs"
-              variant="ghost"
-              aria-label={t("sources.delete")}
-              className="text-muted-foreground hover:text-danger"
-              onClick={() => remove(src.id)}
-            >
-              <Trash2Icon className="size-3" />
-            </Button>
-          ) : null}
-        </div>
+        {rowTools(src)}
       </div>
     )
   }
@@ -870,37 +857,7 @@ export function SourcesSettingsSection() {
           </p>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5 opacity-35 transition-opacity group-hover:opacity-75">
-          <Button
-            data-ui="control"
-            data-source-edit={src.id}
-            size="icon-xs"
-            variant="ghost"
-            aria-label={t("sources.edit_title")}
-            onClick={() => {
-              setIsNew(false)
-              setEditing({ ...src })
-              setOriginalKey(probeKey(src))
-              setTestResult(null)
-              setVerifiedKey(null)
-            }}
-          >
-            <PencilIcon className="size-3" />
-          </Button>
-          {!isBuiltin(src) ? (
-            <Button
-              data-ui="control"
-              data-source-delete={src.id}
-              size="icon-xs"
-              variant="ghost"
-              aria-label={t("sources.delete")}
-              className="text-muted-foreground hover:text-danger"
-              onClick={() => remove(src.id)}
-            >
-              <Trash2Icon className="size-3" />
-            </Button>
-          ) : null}
-        </div>
+        {rowTools(src, "opacity-35 transition-opacity group-hover:opacity-75")}
       </div>
     )
   }

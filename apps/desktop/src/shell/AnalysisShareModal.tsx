@@ -1,15 +1,8 @@
-import { useEffect, useRef, useState } from "react"
-import {
-  CheckIcon,
-  CopyIcon,
-  DownloadIcon,
-  MoonIcon,
-  SunIcon,
-} from "lucide-react"
+import { useEffect, useState } from "react"
+import { CheckIcon, CopyIcon, DownloadIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button.tsx"
-import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
-import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
+import { Dialog } from "@/components/ui/dialog.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { EngineClient, ReportTheme } from "@/engine/client.ts"
 import { cn } from "cn"
@@ -20,15 +13,7 @@ import {
   renderAnalysisSharePng,
 } from "./analysisShareImage.ts"
 import type { AnalysisView } from "./analysisView.ts"
-
-function base64ToPngBlob(b64: string): Blob {
-  const bin = atob(b64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i += 1) {
-    bytes[i] = bin.charCodeAt(i)
-  }
-  return new Blob([bytes], { type: "image/png" })
-}
+import { ShareHeader, useSharePng } from "./sharePng.tsx"
 
 /**
  * Preview & export dialog for the 2400×1760 detailed ground-motion &
@@ -54,12 +39,11 @@ export function AnalysisShareModal({
   const [pngBase64, setPngBase64] = useState<string | null>(null)
   const [rendering, setRendering] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [status, setStatus] = useState<string | null>(null)
-  const copyTimer = useRef(0)
-
-  useEffect(() => () => window.clearTimeout(copyTimer.current), [])
+  const { copied, saving, status, setStatus, copy, save } = useSharePng(
+    t,
+    t("analysis.share_copied"),
+    t("share.saved_notice")
+  )
 
   useEffect(() => {
     setRendering(true)
@@ -77,52 +61,7 @@ export function AnalysisShareModal({
       }
     })
     return () => window.cancelAnimationFrame(id)
-  }, [view, reportTheme])
-
-  const copyImage = async () => {
-    if (!pngBase64) {
-      return
-    }
-    try {
-      const blob = base64ToPngBlob(pngBase64)
-      if (
-        typeof ClipboardItem !== "undefined" &&
-        navigator.clipboard &&
-        typeof navigator.clipboard.write === "function"
-      ) {
-        await navigator.clipboard.write([
-          new ClipboardItem({ "image/png": blob }),
-        ])
-        setCopied(true)
-        setStatus(t("analysis.share_copied"))
-        window.clearTimeout(copyTimer.current)
-        copyTimer.current = window.setTimeout(() => setCopied(false), 1800)
-      } else {
-        setStatus(t("share.copy_unsupported"))
-      }
-    } catch (err) {
-      setStatus(err instanceof Error ? err.message : t("share.copy_failed"))
-    }
-  }
-
-  const saveImage = async () => {
-    if (!pngBase64) {
-      return
-    }
-    setSaving(true)
-    setStatus(null)
-    try {
-      const defaultName = buildAnalysisShareFileName(view, reportTheme)
-      const saved = await engine.savePngBytes(pngBase64, defaultName)
-      if (saved) {
-        setStatus(t("share.saved_notice"))
-      }
-    } catch (err) {
-      setStatus(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSaving(false)
-    }
-  }
+  }, [view, reportTheme, setStatus])
 
   return (
     <Dialog
@@ -135,64 +74,14 @@ export function AnalysisShareModal({
       data-modal="share_analysis"
       className="flex max-h-[92vh] flex-col p-0 text-xs"
     >
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <DialogTitle className="text-ui-lg font-semibold">
-            {t("analysis.share_title")}
-          </DialogTitle>
-          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground">
-            {ANALYSIS_SHARE_WIDTH} × {ANALYSIS_SHARE_HEIGHT} PNG
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <Segmented<ReportTheme>
-            aria-label={t("share.theme")}
-            value={reportTheme}
-            className="inline-flex items-center rounded border bg-background p-0.5"
-          >
-            {(
-              [
-                {
-                  id: "dark",
-                  label: t("share.theme_dark"),
-                  Icon: MoonIcon,
-                },
-                {
-                  id: "light",
-                  label: t("share.theme_light"),
-                  Icon: SunIcon,
-                },
-              ] as const
-            ).map(({ id, label, Icon }) => (
-              <SegmentedItem
-                key={id}
-                value={id}
-                plain
-                data-analysis-share-theme={id}
-                onClick={() => setReportTheme(id)}
-                className={(pressed) =>
-                  cn(
-                    "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[3px] px-2 text-ui-sm font-medium transition-colors",
-                    pressed
-                      ? "bg-[var(--accent)] text-black"
-                      : "text-muted-foreground hover:text-foreground"
-                  )
-                }
-              >
-                <Icon className="size-3" />
-                {label}
-              </SegmentedItem>
-            ))}
-          </Segmented>
-          <DialogClose
-            data-ui="control"
-            className="rounded px-1.5 py-0.5 text-ui-sm text-muted-foreground hover:bg-raised hover:text-foreground"
-          >
-            {t("action.close")}
-          </DialogClose>
-        </div>
-      </div>
+      <ShareHeader
+        t={t}
+        title={t("analysis.share_title")}
+        size={`${ANALYSIS_SHARE_WIDTH} × ${ANALYSIS_SHARE_HEIGHT}`}
+        theme={reportTheme}
+        themeAttr="data-analysis-share-theme"
+        onTheme={setReportTheme}
+      />
 
       {/* Preview */}
       <div className="min-h-0 flex-1 overflow-auto p-3.5">
@@ -237,7 +126,7 @@ export function AnalysisShareModal({
             size="xs"
             variant="outline"
             disabled={!pngBase64 || rendering}
-            onClick={() => void copyImage()}
+            onClick={() => void copy(pngBase64 ?? "")}
             className="gap-1.5"
           >
             {copied ? (
@@ -252,7 +141,14 @@ export function AnalysisShareModal({
             size="xs"
             variant="default"
             disabled={!pngBase64 || rendering || saving}
-            onClick={() => void saveImage()}
+            onClick={() =>
+              void save(() =>
+                engine.savePngBytes(
+                  pngBase64 ?? "",
+                  buildAnalysisShareFileName(view, reportTheme)
+                )
+              )
+            }
             className="gap-1.5"
           >
             <DownloadIcon className="size-3.5" />

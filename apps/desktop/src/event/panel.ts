@@ -9,16 +9,9 @@ import type {
 } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { clockLabel } from "@/lib/chartAxis.ts"
-import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
+import { LOWER_BOUND } from "@/monitor/format.ts"
 import { toNslc, windowEdges } from "@/state/workspace.ts"
-import {
-  componentLetter,
-  depthText,
-  fixed,
-  preferredMagnitude,
-  stationCode,
-  stationKey,
-} from "./format.ts"
+import { componentLetter, fixed, stationCode, stationKey } from "./format.ts"
 
 /**
  * Pure logic of the event panel (docs/DESIGN.md, "Event panel"). Nothing
@@ -26,9 +19,6 @@ import {
  */
 
 export type Section = "events" | "picks" | "locate" | "magnitude"
-
-/** Where an engine message is shown: under a section, or under the header. */
-export type MessagePlace = Section | "header"
 
 export type Translate = (key: string) => string
 
@@ -47,7 +37,7 @@ const REGION_KEYS: Readonly<Record<string, string>> = {
 }
 
 /** A region's name in the page's language, or the catalogue's word for one the page does not know. */
-export function regionLabel(region: string, t: Translate): string {
+function regionLabel(region: string, t: Translate): string {
   const key = REGION_KEYS[region]
   return key === undefined ? region : t(key)
 }
@@ -66,7 +56,7 @@ export function modelName(
 }
 
 /** One region's models in the model menu. */
-export interface ChoiceGroup {
+interface ChoiceGroup {
   label: string
   choices: { value: string; label: string }[]
 }
@@ -207,7 +197,7 @@ export function runningSection(pending: string | null): Section | null {
   }
 }
 
-export type ChipState = "empty" | "dirty" | "saved" | "clean"
+type ChipState = "empty" | "dirty" | "saved" | "clean"
 
 /**
  * Header chip: `未儲存 ●` when there are unsaved edits, `已儲存 <file>` after a
@@ -239,45 +229,6 @@ export function pickSummary(picks: { nslc: string }[], t: Translate): string {
     picks: String(picks.length),
     stations: String(stationCount(picks)),
   })
-}
-
-/**
- * `23.95 N 121.60 E · 深 14.6 km · B` (`深 33 km（固定）` for a held depth),
- * or an em dash without an origin.
- */
-export function originSummary(
-  origin: Pick<
-    NonNullable<EventView["origin"]>,
-    "lat" | "lon" | "depth_km" | "depth_fixed" | "depth_source" | "quality"
-  > | null,
-  t: Translate
-): string {
-  if (!origin) {
-    return DASH
-  }
-  const line = fill(t("inspector.result_origin"), {
-    lat: fixed(origin.lat, 2),
-    lon: fixed(origin.lon, 2),
-    depth: depthText(
-      origin.depth_km,
-      origin.depth_fixed,
-      origin.depth_source,
-      1,
-      t
-    ),
-  })
-  return origin.quality === "" ? line : `${line} · ${origin.quality}`
-}
-
-/**
- * `ML 4.5` (the headline magnitude the engine marks; `Mw ≥6.6` for a lower
- * bound), or an em dash.
- */
-export function magnitudeSummary(magnitudes: EventView["magnitudes"]): string {
-  const chosen = preferredMagnitude(magnitudes)
-  return chosen
-    ? magnitudeLabel(chosen.value, chosen.mag_type, chosen.lower_bound === true)
-    : DASH
 }
 
 type MagnitudeRow = EventView["magnitudes"][number]
@@ -684,96 +635,6 @@ export function staleBanners(
   }
 }
 
-const HEADER_KEYS = new Set([
-  "event.saved",
-  "event.save_failed",
-  "event.opened",
-  "event.open_failed",
-  "event.exported",
-  "event.export_failed",
-  "event.no_events_dir",
-  "event.unknown_catalog_id",
-])
-
-const EVENTS_KEYS = new Set(["event.no_such_event"])
-
-const PICK_KEYS = new Set([
-  "event.auto_result",
-  "event.auto_result_missing",
-  "event.far_picks_relocated",
-  "event.far_picks_relocated_again",
-  "event.no_earthquake",
-  "event.no_earthquake_missing",
-  "event.loading",
-  "event.no_channels",
-  "event.no_data",
-  "event.picker_not_built",
-  "event.picker_model",
-  "event.no_such_pick",
-  "event.nothing_to_undo",
-  "event.nothing_to_redo",
-  "event.open_analyze_window",
-])
-
-const LOCATE_KEYS = new Set([
-  "event.fallback_1d",
-  "event.located_far",
-  "event.global_model",
-  "event.global_model_only",
-  "event.global_model_outside",
-  "event.other_model",
-  "event.other_model_only",
-  "event.other_model_outside",
-  "event.unknown_model",
-  "event.building_tables",
-  "event.no_stations_for_tables",
-  "event.need_picks",
-])
-
-const MAGNITUDE_KEYS = new Set([
-  "event.no_magnitude",
-  "event.locate_first",
-  "event.global_stations_added",
-  "event.global_stations_added_missing",
-  "event.global_stations_relocated",
-  "event.global_stations_relocated_missing",
-  "event.global_stations_relocated_again",
-  "event.global_stations_relocated_missing_again",
-  "event.global_stations_failed",
-  "event.global_stations_fetch_failed",
-  "event.global_stations_none",
-  "event.global_stations_no_data",
-  "event.global_stations_all_in_scope",
-  "event.global_stations_no_fdsn",
-])
-
-/**
- * Where the engine's message for the last action goes. Keys that belong to
- * one place go there; the rest (errors, cancel) go under the section of the
- * last action or job, `fallback`.
- */
-export function messagePlace(
-  key: string,
-  fallback: MessagePlace
-): MessagePlace {
-  if (HEADER_KEYS.has(key)) {
-    return "header"
-  }
-  if (EVENTS_KEYS.has(key)) {
-    return "events"
-  }
-  if (PICK_KEYS.has(key)) {
-    return "picks"
-  }
-  if (LOCATE_KEYS.has(key)) {
-    return "locate"
-  }
-  if (MAGNITUDE_KEYS.has(key)) {
-    return "magnitude"
-  }
-  return fallback
-}
-
 const FAILURE_KEYS = new Set([
   "event.error",
   "event.no_such_event",
@@ -889,7 +750,7 @@ const GLOBAL_STATIONS = "global_stations"
 const ALL_IN_SCOPE = "event.global_stations_all_in_scope"
 
 /** How 加入全球測站 is drawn: the 2 規模 button and the 4 定位 offer. */
-export interface GlobalStationsAction {
+interface GlobalStationsAction {
   /** Disabled: running, or refused for `title`'s reason. */
   disabled: boolean
   /** Running: listing or fetching the stations. */
@@ -1065,7 +926,7 @@ export function rowForPick(rows: string[], nslc: string): string | null {
   return rows.find((row) => stationKey(row) === station) ?? null
 }
 
-export interface ArrivalRow {
+interface ArrivalRow {
   key: string
   code: string
   component: string

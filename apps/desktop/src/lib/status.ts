@@ -5,7 +5,7 @@
  */
 export type StatusLevel = "ok" | "warn" | "danger" | "none"
 
-export interface StatusLevelStyle {
+interface StatusLevelStyle {
   /** The token, for inline styles. */
   token: string
   /** The token's CSS variable name, for canvas and map colours. */

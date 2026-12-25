@@ -78,7 +78,7 @@ export function deskDirty(
   )
 }
 
-export interface RoleChipView {
+interface RoleChipView {
   /** `審閱 #1`, or `審閱` when the window's number is unknown. */
   role: string
   /** `ML 3.4` (`Mw ≥6.6` for a lower bound), or null without a magnitude. */
@@ -157,9 +157,9 @@ export function roleChipView(
  * Where the desk's data stands: nothing loaded, a fetch asked for and not
  * reported yet, reported loading, landed, failed; or files loaded.
  */
-export type ScopeState = "none" | "requested" | "loading" | "ready" | "error"
+type ScopeState = "none" | "requested" | "loading" | "ready" | "error"
 
-export interface ScopeChipView {
+interface ScopeChipView {
   kind: DeskScope["kind"] | "none"
   state: ScopeState
   /** What was loaded: `自動事件 qn-a · 8 站 · 03:42:50–03:45:50`. */

@@ -23,6 +23,24 @@ import {
 } from "@/monitor/format.ts"
 import { ModalShell } from "./ModalShell.tsx"
 
+/** Every confirm dialog's 取消. */
+function CancelButton({ disabled }: { disabled?: boolean }) {
+  const { t } = useLocale()
+  const actions = useActions()
+  return (
+    <Button
+      data-ui="control"
+      data-confirm="cancel"
+      size="xs"
+      variant="ghost"
+      disabled={disabled}
+      onClick={() => actions.closeModal()}
+    >
+      {t("confirm.cancel")}
+    </Button>
+  )
+}
+
 /**
  * `事件 #n 有未儲存的變更。` before a remove or clear that would lose them.
  * 儲存後繼續 saves each of those events (selecting it first when it is not
@@ -94,15 +112,7 @@ export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
         </p>
       ) : null}
       <div className="mt-4 flex items-center justify-end gap-1">
-        <Button
-          data-ui="control"
-          data-confirm="cancel"
-          size="xs"
-          variant="ghost"
-          onClick={() => actions.closeModal()}
-        >
-          {t("confirm.cancel")}
-        </Button>
+        <CancelButton />
         <Button
           data-ui="control"
           data-confirm="discard"
@@ -172,16 +182,7 @@ export function ConfirmDeleteAuto({ event }: { event: AutoEventItem }) {
         </div>
       </div>
       <div className="mt-4 flex items-center justify-end gap-1">
-        <Button
-          data-ui="control"
-          data-confirm="cancel"
-          size="xs"
-          variant="ghost"
-          disabled={deleting}
-          onClick={() => actions.closeModal()}
-        >
-          {t("confirm.cancel")}
-        </Button>
+        <CancelButton disabled={deleting} />
         <Button
           data-ui="control"
           data-confirm="delete"
@@ -219,15 +220,7 @@ export function ConfirmAutoPick({
         {fill(t("confirm.autopick_body"), { n: String(manualCount) })}
       </p>
       <div className="mt-4 flex items-center justify-end gap-1.5">
-        <Button
-          data-ui="control"
-          data-confirm="cancel"
-          size="xs"
-          variant="ghost"
-          onClick={() => actions.closeModal()}
-        >
-          {t("confirm.cancel")}
-        </Button>
+        <CancelButton />
         <Button
           data-ui="control"
           data-confirm="autopick"

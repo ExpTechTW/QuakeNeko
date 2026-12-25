@@ -194,7 +194,7 @@ export function createAutoLocateStore(): AutoLocateStore {
 export const autoLocateStore: AutoLocateStore = createAutoLocateStore()
 
 /** What `useAutoLocate` reads on every change. */
-export interface AutoLocateInputs {
+interface AutoLocateInputs {
   /** Manual mode with the engine's `locate` settings in (config `ready`). */
   active: boolean
   event: EventView | null

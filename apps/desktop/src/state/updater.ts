@@ -2,7 +2,7 @@ import { useEffect, useSyncExternalStore } from "react"
 import { Channel, invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 
-export type UpdateStatus =
+type UpdateStatus =
   | "idle"
   | "checking"
   | "downloading"
@@ -10,12 +10,12 @@ export type UpdateStatus =
   | "staged"
   | "error"
 
-export interface UpdateProgress {
+interface UpdateProgress {
   downloaded: number
   total: number | null
 }
 
-export interface UpdaterSnapshot {
+interface UpdaterSnapshot {
   supported: boolean
   stagedVersion: string | null
   status: UpdateStatus
@@ -112,7 +112,7 @@ function ensureInit(): void {
   }).catch(() => undefined)
 }
 
-export async function checkForUpdates(): Promise<void> {
+async function checkForUpdates(): Promise<void> {
   if (!inTauri()) {
     return
   }
@@ -150,7 +150,7 @@ export async function checkForUpdates(): Promise<void> {
   }
 }
 
-export function restartForUpdate(): void {
+function restartForUpdate(): void {
   if (!inTauri()) {
     return
   }

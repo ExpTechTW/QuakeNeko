@@ -20,7 +20,7 @@ import { translate } from "@/i18n/index.ts"
 import { useGeneral } from "@/state/config.ts"
 import { cn } from "cn"
 
-export type LogLevel = "error" | "warn" | "info" | "debug" | "trace"
+type LogLevel = "error" | "warn" | "info" | "debug" | "trace"
 type FilterLevel = "all" | "error" | "warn" | "info" | "debug"
 
 export interface LogEntry {

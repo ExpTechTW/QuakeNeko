@@ -5,12 +5,12 @@ import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
-import type { EventCommand, EventView } from "@/engine/client.ts"
+import type { EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { LOWER_BOUND, magnitudeLabel } from "@/monitor/format.ts"
 import { useSection, useVelocityModels } from "@/state/config.ts"
 import { usePrefsActions } from "@/state/prefs.ts"
-import { useActions } from "@/state/provider.tsx"
+import { useActions, useEventActions } from "@/state/provider.tsx"
 import { stationOf } from "@/state/workspace.ts"
 import { cn } from "cn"
 import { ChoiceMenu, StaleBanner } from "./controls.tsx"
@@ -38,7 +38,6 @@ import {
   modelLabel,
   runningSection,
   staleBanners,
-  type Section,
   type Translate,
 } from "./panel.ts"
 import { useFocusPick } from "./PicksSection.tsx"
@@ -501,18 +500,17 @@ export function LocateDetailsCard({
   t,
   showDetails = true,
   showSolver = true,
-  send,
 }: {
   event: EventView
   t: Translate
   showDetails?: boolean
   showSolver?: boolean
-  send: (section: Section, cmd: EventCommand) => void
 }) {
   // The engine keeps them for every window (docs/STATE.md P12).
   const { model, station_terms: stationTerms } = useSection("locate")
   const models = useVelocityModels()
   const prefs = usePrefsActions()
+  const events = useEventActions()
   const locked = event.pending !== null
   const terms = hasStationTerms(model, models)
   const origin = event.origin
@@ -643,7 +641,7 @@ export function LocateDetailsCard({
               event={event}
               t={t}
               locked={locked}
-              onBuild={() => send("locate", { type: "build_tables3d" })}
+              onBuild={() => events.command({ type: "build_tables3d" })}
             />
           ) : null}
         </section>

@@ -351,17 +351,6 @@ export async function viewportRows(page: Page): Promise<string[]> {
   })
 }
 
-/** The helicorder's channel as last sent to the engine, or "". */
-export async function heliChannel(page: Page): Promise<string> {
-  return page.evaluate(() => {
-    const engine = window.__QN_ENGINE as MockEngine | undefined
-    const spec = engine?.helicorders.get("helicorder")
-    return spec
-      ? `${spec.nslc.net}.${spec.nslc.sta}.${spec.nslc.loc}.${spec.nslc.cha}`
-      : ""
-  })
-}
-
 /** UTC offset the wave viewport (or the helicorder) was last sent with. */
 export async function displayOffset(
   page: Page,

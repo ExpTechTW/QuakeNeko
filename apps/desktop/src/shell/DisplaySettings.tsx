@@ -1,10 +1,10 @@
 import { useDensity } from "@/components/theme-provider.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
-import type { TimeWindow } from "@/engine/client.ts"
 import { DENSITIES, type Density } from "@/lib/density.ts"
-import type { PrefsActions } from "@/state/prefs.ts"
-import { useLocale } from "@/state/provider.tsx"
-import { STARTUP_SPAN_PRESETS, type BoundActions } from "@/state/workspace.ts"
+import { useSection } from "@/state/config.ts"
+import { usePrefsActions } from "@/state/prefs.ts"
+import { useActions, useLocale, useWorkspaceStore } from "@/state/provider.tsx"
+import { STARTUP_SPAN_PRESETS } from "@/state/workspace.ts"
 import { formatSpan } from "@/wave/span.ts"
 import { LiveSpectroDbEditor } from "@/wave/SpectroDbControl.tsx"
 import {
@@ -22,25 +22,15 @@ const DENSITY_LABELS: Record<Density, string> = {
   spacious: "settings.density_spacious",
 }
 
-/**
- * Settings → Display. `SettingsModal` reads the values, except the density,
- * read here from the engine's `display` (docs/UI_REDESIGN.md section 5).
- */
-export function DisplaySettingsSection({
-  startupSpanS,
-  spectroPalette,
-  prefs,
-  waveWindow,
-  actions,
-}: {
-  startupSpanS: number
-  spectroPalette: SpectroPalette
-  prefs: PrefsActions
-  waveWindow: TimeWindow
-  actions: BoundActions
-}) {
+/** Settings → Display: the engine's `display` (docs/STATE.md P12). */
+export function DisplaySettingsSection() {
   const { t } = useLocale()
   const density = useDensity()
+  const { spectro_palette: spectroPalette, startup_span_s: startupSpanS } =
+    useSection("display")
+  const prefs = usePrefsActions()
+  const actions = useActions()
+  const store = useWorkspaceStore()
   const startupPreset = STARTUP_SPAN_PRESETS.find(
     (secs) => Math.abs(startupSpanS - secs) < 1
   )
@@ -87,7 +77,7 @@ export function DisplaySettingsSection({
               data-startup-span-opt={secs}
               onClick={() => {
                 void prefs.setDisplay({ startup_span_s: secs })
-                if (waveWindow.kind === "live") {
+                if (store.getState().window.kind === "live") {
                   actions.setWindow({ kind: "live", span_s: secs })
                 }
               }}

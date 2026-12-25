@@ -242,44 +242,33 @@ export function MonitorSettingsSection({
       </button>
       {advanced ? (
         <div className="mt-1 flex flex-col gap-1 pl-4">
-          <Row
-            field="step"
-            label={t("settings.monitor_step")}
-            error={draft.errors.step}
-          >
-            <Input
-              id="monitor-step"
-              data-ui="control"
-              data-monitor-setting="step"
-              type="number"
-              inputMode="numeric"
-              step={1}
-              className={cn(
-                "w-20 font-mono",
-                draft.errors.step && "border-danger"
-              )}
-              {...edit("step")}
-            />
-          </Row>
-          <Row
-            field="window"
-            label={t("settings.monitor_window")}
-            error={draft.errors.window}
-          >
-            <Input
-              id="monitor-window"
-              data-ui="control"
-              data-monitor-setting="window"
-              type="number"
-              inputMode="numeric"
-              step={1}
-              className={cn(
-                "w-20 font-mono",
-                draft.errors.window && "border-danger"
-              )}
-              {...edit("window")}
-            />
-          </Row>
+          {(
+            [
+              ["step", t("settings.monitor_step")],
+              ["window", t("settings.monitor_window")],
+            ] as const
+          ).map(([field, label]) => (
+            <Row
+              key={field}
+              field={field}
+              label={label}
+              error={draft.errors[field]}
+            >
+              <Input
+                id={`monitor-${field}`}
+                data-ui="control"
+                data-monitor-setting={field}
+                type="number"
+                inputMode="numeric"
+                step={1}
+                className={cn(
+                  "w-20 font-mono",
+                  draft.errors[field] && "border-danger"
+                )}
+                {...edit(field)}
+              />
+            </Row>
+          ))}
           <label
             data-ui="label"
             htmlFor="monitor-exclude"

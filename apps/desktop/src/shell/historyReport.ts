@@ -7,7 +7,7 @@ import { fill } from "@/i18n/index.ts"
  */
 
 /** Pieces shown after the loaded summary; `null` pieces are hidden. */
-export interface HistoryReportSummary {
+interface HistoryReportSummary {
   /** Stations without samples from any source (shown in `--danger`). */
   missing: string | null
   /** Stations loaded from a fallback source (muted). */
@@ -15,7 +15,7 @@ export interface HistoryReportSummary {
 }
 
 /** One source tried for a station that its chosen source left empty. */
-export interface HistoryReportAttempt {
+interface HistoryReportAttempt {
   source: string
   reason: string
   /** Server message or error text; empty when there is none. */
@@ -23,7 +23,7 @@ export interface HistoryReportAttempt {
 }
 
 /** One popover row. */
-export interface HistoryReportRow {
+interface HistoryReportRow {
   /** `NET.STA`. */
   station: string
   /** `改由 <source> 取得`, or `無資料` when no source delivered. */

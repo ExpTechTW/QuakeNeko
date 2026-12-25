@@ -18,7 +18,7 @@ import { useCallback, useState } from "react"
  * keeps what it shows. Values are compared with `Object.is`, so an object must
  * keep its identity while it means the same thing (memoise it).
  */
-export interface FollowedDraft<T> {
+interface FollowedDraft<T> {
   /** What the input shows. */
   draft: T
   /** True from `edit` until `commit` or `cancel`. */

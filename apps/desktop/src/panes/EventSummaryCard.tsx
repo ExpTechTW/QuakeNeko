@@ -4,7 +4,7 @@ import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { SectionLabel } from "@/components/ui/section-label.tsx"
-import type { EventCommand, EventView } from "@/engine/client.ts"
+import type { EventView } from "@/engine/client.ts"
 import { MessageLine } from "@/event/controls.tsx"
 import { MagnitudeWarning } from "@/event/MagnitudeWarning.tsx"
 import {
@@ -18,7 +18,6 @@ import {
   WaveformFitCard,
 } from "@/event/MagnitudeSection.tsx"
 import { depthText } from "@/event/format.ts"
-import type { Section } from "@/event/panel.ts"
 import { PicksTabView } from "@/event/PicksSection.tsx"
 import { fill } from "@/i18n/index.ts"
 import { countText, originStamp } from "@/monitor/format.ts"
@@ -247,11 +246,6 @@ export function EventSummaryCard({
 function EventDetails({ event }: { event: EventView }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
-  const events = useEventActions()
-  // Read-only: nothing here edits, but the shared cards take a sender.
-  const send = (_section: Section, cmd: EventCommand) => {
-    events.command(cmd)
-  }
   return (
     <div
       data-event-details
@@ -269,12 +263,7 @@ function EventDetails({ event }: { event: EventView }) {
           <MagnitudeCard event={event} t={t} offsetSeconds={offsetSeconds} />
           <FocalMechanismCard event={event} t={t} />
           <WaveformFitCard event={event} t={t} />
-          <LocateDetailsCard
-            event={event}
-            t={t}
-            showSolver={false}
-            send={send}
-          />
+          <LocateDetailsCard event={event} t={t} showSolver={false} />
         </div>
       </DetailCard>
       <DetailCard
@@ -282,7 +271,7 @@ function EventDetails({ event }: { event: EventView }) {
         title={t("eventpanel.tab_picks")}
         count={event.picks.length}
       >
-        <PicksTabView event={event} t={t} send={send} />
+        <PicksTabView event={event} t={t} />
       </DetailCard>
       <DetailCard
         id="arrivals"

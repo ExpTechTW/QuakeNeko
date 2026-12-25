@@ -4,7 +4,6 @@ import {
   documentTheme,
   hexRgba,
   parseThemeTokens,
-  themeTokens,
   token,
   tokenCss,
   tokenRgba,
@@ -56,7 +55,7 @@ it("reads the page's stylesheet: each theme's tokens, aliases resolved", () => {
   expect(token("dark", "--card")).toBe(token("dark", "--panel"))
   expect(token("light", "--chart-3")).toBe(token("light", "--phase-s"))
   expect(token("dark", "--accent")).not.toBe(token("light", "--accent"))
-  expect(themeTokens("light")["--ok"]).toBe(token("light", "--live"))
+  expect(token("light", "--ok")).toBe(token("light", "--live"))
   expect(() => token("dark", "--no-such-token")).toThrow()
 })
 

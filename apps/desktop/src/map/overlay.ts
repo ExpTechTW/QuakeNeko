@@ -19,7 +19,7 @@ export { stationClickChannels } from "@/shell/channels.ts"
 type Point = [number, number]
 type Ring = Point[]
 
-export type StationStatus = "unused" | "used" | "mag" | "anomaly"
+type StationStatus = "unused" | "used" | "mag" | "anomaly"
 
 export interface StationCollection {
   type: "FeatureCollection"
@@ -451,7 +451,7 @@ export function circleRing(
   return ring
 }
 
-export type EventFeature =
+type EventFeature =
   | {
       type: "Feature"
       geometry: { type: "Polygon"; coordinates: Ring[] }
@@ -513,7 +513,7 @@ export function eventCollection(event: EventPlaces | null): EventCollection {
   return { type: "FeatureCollection", features }
 }
 
-export type CircleFeature =
+type CircleFeature =
   | {
       type: "Feature"
       geometry: { type: "LineString"; coordinates: Ring }
@@ -679,7 +679,8 @@ export function arrivalCirclesCollection(
 /** `[[west, south], [east, north]]`. */
 export type Bounds = [Point, Point]
 
-function boundsOf(points: Point[]): Bounds | null {
+/** The box around `points`; null without any. */
+export function boundsOf(points: Point[]): Bounds | null {
   if (points.length === 0) {
     return null
   }
@@ -711,7 +712,7 @@ export function stationBounds(stations: Station[]): Bounds | null {
 }
 
 /** Where the 事件 button and the automatic fit go. */
-export interface EventFocus {
+interface EventFocus {
   lat: number
   lon: number
   radiusKm: number
@@ -750,7 +751,7 @@ export function focusBounds(focus: EventFocus): Bounds {
 }
 
 /** What the automatic fit has seen: the active event key, catalogue id, and whether an origin existed. */
-export interface FitMemo {
+interface FitMemo {
   eventKey: string | null
   catalogId: string | null
   located: boolean
@@ -762,7 +763,7 @@ export const FIT_START: FitMemo = {
   located: false,
 }
 
-export type FitEvent = EventPlaces & {
+type FitEvent = EventPlaces & {
   current_id?: string | null
   auto_id?: string | null
   path?: string | null

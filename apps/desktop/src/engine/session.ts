@@ -6,14 +6,12 @@ import type {
   MonitorPickItem,
   MonitorScanView,
   MonitorView,
-  Nslc,
-  RowSpec,
   SavedEvent,
   Station,
 } from "./client.ts"
 import { liveChannelKey } from "./nslc.ts"
 
-export interface NtpStatus {
+interface NtpStatus {
   server: string
   synced: boolean
   offset_s: number
@@ -206,24 +204,4 @@ export function alertRouter(
     alerted.add(item.id)
     onAlert(item)
   }
-}
-
-export function sameNslc(a: Nslc, b: Nslc): boolean {
-  return (
-    a.net === b.net && a.sta === b.sta && a.loc === b.loc && a.cha === b.cha
-  )
-}
-
-/** Adds a wave row unless that channel is already in the view. */
-export function addRow(rows: RowSpec[], nslc: Nslc): RowSpec[] {
-  if (rows.some((row) => sameNslc(row.nslc, nslc))) {
-    return rows
-  }
-  return [...rows, { nslc, kind: "wave" }]
-}
-
-/** Drops the matching row. An unknown channel leaves the list as it was. */
-export function removeRow(rows: RowSpec[], nslc: Nslc): RowSpec[] {
-  const next = rows.filter((row) => !sameNslc(row.nslc, nslc))
-  return next.length === rows.length ? rows : next
 }

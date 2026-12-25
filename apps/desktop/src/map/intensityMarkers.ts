@@ -4,6 +4,7 @@ import { SCALE_RING, scaleNeedsRing } from "@/lib/intensityScale.ts"
 import { tokenCss } from "@/lib/tokens.ts"
 import { uiFontPx, uiFontVar } from "@/lib/uiFont.ts"
 import type { IntensityPoint } from "./intensity.ts"
+import { OverlayLayer, type Mark } from "./overlayLayer.ts"
 import { basemapSurfaces, OVERLAY_COLORS, type MapTheme } from "./style.ts"
 
 /** A ball's diameter in `micro` type sizes: about 19 px in compact density. */
@@ -35,12 +36,11 @@ export function markShadow(fill: string, theme: MapTheme): string {
   return `0 0 0 1px ${OVERLAY_COLORS[theme].background}, ${drop}`
 }
 
-interface Drawn {
+interface Drawn extends Mark {
   point: IntensityPoint
-  el: HTMLSpanElement
+  /** Where the map last drew it. */
   x: number
   y: number
-  transform: string
 }
 
 function markElement(point: IntensityPoint, theme: MapTheme): HTMLSpanElement {
@@ -84,27 +84,18 @@ function markElement(point: IntensityPoint, theme: MapTheme): HTMLSpanElement {
 }
 
 /**
- * The 震度 mode's marks: one overlay layer over the canvas, as the station
- * codes are, placed by one `move` listener. The points come lowest first,
- * so the layer's children stack the higher levels on top. The marks take
- * no pointer events; `hit` finds the topmost one under a point for the
- * map's own hover and menu handlers.
+ * The 震度 mode's marks. The points come lowest first, so the layer's
+ * children stack the higher levels on top. The marks take no pointer events;
+ * `hit` finds the topmost one under a point for the map's own hover and menu
+ * handlers.
  */
-export class IntensityMarkers {
-  private drawn: Drawn[] = []
+export class IntensityMarkers extends OverlayLayer<Drawn> {
   private points: readonly IntensityPoint[] | null = null
   private theme: MapTheme | null = null
-  private map: MaplibreMap | null = null
-  private readonly layer = document.createElement("div")
-  private readonly onMove = () => this.place(false)
-  private readonly onMoveEnd = () => this.place(true)
 
   constructor() {
+    super("translate(-50%,-50%)", 0)
     this.layer.dataset.intensityMarkers = ""
-    this.layer.style.position = "absolute"
-    this.layer.style.left = "0"
-    this.layer.style.top = "0"
-    this.layer.style.pointerEvents = "none"
   }
 
   update(map: MaplibreMap, points: readonly IntensityPoint[], theme: MapTheme) {
@@ -112,78 +103,44 @@ export class IntensityMarkers {
     if (points === this.points && theme === this.theme) {
       return
     }
-    for (const item of this.drawn) {
-      item.el.remove()
-    }
-    this.drawn = points.map((point) => {
+    this.marks = points.map((point) => {
+      const { lng, lat } = point
       const el = markElement(point, theme)
-      this.layer.append(el)
-      return { point, el, x: Number.NaN, y: Number.NaN, transform: "" }
+      return {
+        point,
+        el,
+        lng,
+        lat,
+        x: Number.NaN,
+        y: Number.NaN,
+        transform: "",
+      }
     })
+    this.layer.replaceChildren(...this.marks.map((mark) => mark.el))
     this.points = points
     this.theme = theme
     this.place(true)
   }
 
-  clear() {
-    for (const item of this.drawn) {
-      item.el.remove()
-    }
-    this.drawn = []
+  override clear() {
+    super.clear()
     this.points = null
     this.theme = null
-    if (this.map) {
-      this.map.off("move", this.onMove)
-      this.map.off("moveend", this.onMoveEnd)
-      this.map = null
-    }
-    this.layer.remove()
+  }
+
+  protected override placed(mark: Drawn, x: number, y: number) {
+    mark.x = x
+    mark.y = y
   }
 
   /** The code of the topmost mark under `(x, y)` (map pixels), or null. */
   hit(x: number, y: number): string | null {
     const micro = uiFontPx("micro")
-    for (let i = this.drawn.length - 1; i >= 0; i -= 1) {
-      const item = this.drawn[i]
-      if (!item) {
-        continue
-      }
-      const reach =
+    const mark = this.marks.findLast(
+      (item) =>
+        Math.hypot(item.x - x, item.y - y) <=
         (item.point.mark.kind === "dot" ? DOT_EM : BALL_EM) * micro * 0.5 + 2
-      if (Math.hypot(item.x - x, item.y - y) <= reach) {
-        return item.point.code
-      }
-    }
-    return null
-  }
-
-  private attach(map: MaplibreMap) {
-    if (this.map === map) {
-      return
-    }
-    this.clear()
-    this.map = map
-    map.getCanvasContainer().append(this.layer)
-    map.on("move", this.onMove)
-    map.on("moveend", this.onMoveEnd)
-  }
-
-  private place(round: boolean) {
-    const map = this.map
-    if (!map) {
-      return
-    }
-    for (const item of this.drawn) {
-      const at = map.project([item.point.lng, item.point.lat])
-      item.x = at.x
-      item.y = at.y
-      const x = round ? Math.round(at.x) : at.x
-      const y = round ? Math.round(at.y) : at.y
-      const transform = `translate(-50%,-50%) translate(${x}px, ${y}px)`
-      if (item.transform !== transform) {
-        item.transform = transform
-        item.el.style.transform = transform
-      }
-    }
+    )
+    return mark?.point.code ?? null
   }
 }

@@ -38,17 +38,9 @@ export function StatusBar() {
   const mseed = useSessionSelector((state) => state.mseed)
   const history = useSessionSelector((state) => state.history)
   const problems = useSessionSelector((state) => state.problemCount)
-  const packetsPerS = useSessionSelector((state) => state.packetsPerS)
-  const medianLatencyS = useSessionSelector((state) => state.medianLatencyS)
   const actions = useActions()
   const summary = statusEventSummary(event, t)
   const warned = summary.magnitude !== null && summary.warnings.length > 0
-  const packets = fill(t("status.packets"), {
-    n: packetsPerS.toFixed(1),
-  })
-  const latency = fill(t("status.latency"), {
-    t: medianLatencyS === null ? "—" : `${medianLatencyS.toFixed(1)} s`,
-  })
   return (
     <footer
       data-status-bar
@@ -94,14 +86,7 @@ export function StatusBar() {
         </button>
       ) : null}
       {mode === "live" ? (
-        <>
-          <span data-ui="label" className="shrink-0">
-            {packets}
-          </span>
-          <span data-ui="label" className="shrink-0">
-            {latency}
-          </span>
-        </>
+        <LinkStats />
       ) : mseed ? (
         <span data-ui="label" className="shrink-0">
           {fill(t("file.loaded_summary"), {
@@ -132,6 +117,25 @@ export function StatusBar() {
       )}
       <Clocks />
     </footer>
+  )
+}
+
+/** Packet rate and latency: every stats notice moves them, so they render alone. */
+function LinkStats() {
+  const { t } = useLocale()
+  const packets = useSessionSelector((state) => state.packetsPerS.toFixed(1))
+  const latency = useSessionSelector((state) =>
+    state.medianLatencyS === null ? "—" : `${state.medianLatencyS.toFixed(1)} s`
+  )
+  return (
+    <>
+      <span data-ui="label" className="shrink-0">
+        {fill(t("status.packets"), { n: packets })}
+      </span>
+      <span data-ui="label" className="shrink-0">
+        {fill(t("status.latency"), { t: latency })}
+      </span>
+    </>
   )
 }
 
@@ -203,7 +207,6 @@ function Clocks() {
   const { t } = useLocale()
   const sessions = useSessionStore()
   const hasClock = useSessionSelector((state) => state.now !== null)
-  // Primitives: every stats notice carries a new `ntp` object.
   const synced = useSessionSelector((state) => state.ntp.synced)
   const offsetMs = useSessionSelector((state) =>
     state.ntp.synced ? Math.round(state.ntp.offset_s * 1000) : null

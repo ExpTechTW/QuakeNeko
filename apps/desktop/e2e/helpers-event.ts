@@ -166,8 +166,6 @@ export const LIVE = splitFrame(
 )
 export const LIVE_T0 = LIVE.meta.t0
 export const LIVE_T1 = LIVE.meta.t1
-/** The clock the harness starts with (the live frame's `now`). */
-export const LIVE_NOW = LIVE.meta.now
 
 export const DEFAULT_ROWS = [
   "TW.KMNB..BHZ",
@@ -179,29 +177,6 @@ export const DEFAULT_ROWS = [
   "TW.YULB..BHZ",
   "IU.TATO.00.BHZ",
 ]
-
-/** The live frame with these picks (and theoretical arrivals) on each station's row. */
-export function liveFrameWithPicks(
-  picks: EventView["picks"],
-  arrivals: { nslc: string; phase: string; time: number }[] = []
-): Buffer {
-  const meta = structuredClone(LIVE.meta)
-  for (const row of meta.rows) {
-    const station = row.label.split(".").slice(0, 2).join(".")
-    row.picks = picks
-      .filter((pick) => pick.nslc.startsWith(`${station}.`))
-      .map((pick) => ({
-        phase: pick.phase,
-        time: pick.time,
-        polarity: pick.polarity,
-        weight: pick.weight,
-      }))
-    row.arrivals = arrivals
-      .filter((item) => item.nslc.startsWith(`${station}.`))
-      .map((item) => ({ phase: item.phase, time: item.time }))
-  }
-  return joinFrame(meta, LIVE.payload)
-}
 
 // ----------------------------------------------------------- stations
 

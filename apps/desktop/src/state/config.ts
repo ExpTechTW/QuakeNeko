@@ -26,7 +26,7 @@ import type { NoticeHub } from "./hub.ts"
 import type { KeyValueStore } from "./workspace.ts"
 
 /** The `status` notice: the live engine's overall connection state. */
-export interface AggregateStatus {
+interface AggregateStatus {
   source: string
   phase: string
   detail: string
@@ -47,17 +47,14 @@ export interface ConfigState {
 }
 
 /** The responses summary the mirror holds. */
-export interface ResponsesState {
+interface ResponsesState {
   summary: ResponseInventorySummary
   /** The store revision it was read at; null for one fetched before any notice. */
   revision: number | null
 }
 
 /** The sections a `ConfigView` carries. */
-export type ViewSection = Exclude<
-  SectionName,
-  "workspace" | "window" | "responses"
->
+type ViewSection = Exclude<SectionName, "workspace" | "window" | "responses">
 
 /**
  * The section each part of the view comes from. A part keeps its object
@@ -126,10 +123,10 @@ export function mergeView(
 export const BOOT_CACHE_KEY = "qn.boot.v1"
 
 /** The part of `general` the cache keeps: what the first frame draws with. */
-export type BootGeneral = Pick<GeneralSettings, "locale" | "timezone" | "theme">
+type BootGeneral = Pick<GeneralSettings, "locale" | "timezone" | "theme">
 
 /** The part of `display` the cache keeps: the density the first frame is laid out in. */
-export type BootDisplay = Pick<DisplaySettings, "density">
+type BootDisplay = Pick<DisplaySettings, "density">
 
 export interface BootCache {
   revision: number
@@ -201,7 +198,7 @@ export function readBootCache(storage: KeyValueStore | null): BootCache | null {
  * Rewrites the cache with `change`, which gets the cache as it is (null
  * when missing or broken) and returns the new one, or null to leave it.
  */
-export function updateBootCache(
+function updateBootCache(
   storage: KeyValueStore | null,
   change: (old: BootCache | null) => BootCache | null
 ): void {
@@ -513,7 +510,7 @@ export function useHistorySources(
 }
 
 /** A configured source joined with the engine's status of the same id. */
-export interface SourceRow {
+interface SourceRow {
   id: string
   /** Null for a status whose source is not configured. */
   config: ConfigSource | null

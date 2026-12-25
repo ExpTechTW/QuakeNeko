@@ -16,14 +16,15 @@ import {
   romanLevelStyle,
   type ScaleStyle,
 } from "@/lib/intensityScale.ts"
-import type {
-  AutoCollection,
-  Bounds,
-  CatalogCollection,
-  CircleCollection,
-  EventCollection,
-  StationCollection,
-  WorkspaceCollection,
+import {
+  boundsOf,
+  type AutoCollection,
+  type Bounds,
+  type CatalogCollection,
+  type CircleCollection,
+  type EventCollection,
+  type StationCollection,
+  type WorkspaceCollection,
 } from "./overlay.ts"
 
 /**
@@ -73,7 +74,7 @@ export function badgeLabel(label: string): string {
 }
 
 /** What a station gets on the map. */
-export type IntensityMark =
+type IntensityMark =
   /** A ball filled with the level's colour, the level inside. */
   | { kind: "ball"; label: string; style: ScaleStyle; rank: number }
   /** Measured something, but below the scale's first felt step. */
@@ -214,7 +215,7 @@ const ROMAN = [
 ] as const
 
 /** One step of the legend: its label and colours. */
-export interface LegendStep {
+interface LegendStep {
   label: string
   style: ScaleStyle
 }
@@ -273,11 +274,6 @@ const EMPTY_OVERLAYS: Omit<MapOverlays, "origin"> = {
   auto: { type: "FeatureCollection", features: [] },
   workspace: { type: "FeatureCollection", features: [] },
 }
-
-/** The sources 震度 empties: every overlay but the selected event's epicentre. */
-export const LOCATE_ONLY_SOURCES = Object.keys(EMPTY_OVERLAYS) as readonly (
-  "stations" | "catalog" | "circles" | "auto" | "workspace"
-)[]
 
 /**
  * What the overlay sources draw in `mode`. 定位 draws `all`, the very
@@ -410,28 +406,13 @@ export function intensityFrame(
       Number.isFinite(item.lat) &&
       Number.isFinite(item.lon)
   )
-  if (placed.length === 0) {
+  const bounds = boundsOf(placed.map((item) => [item.lon, item.lat]))
+  if (!bounds) {
     return null
-  }
-  let west = Infinity
-  let south = Infinity
-  let east = -Infinity
-  let north = -Infinity
-  for (const item of placed) {
-    west = Math.min(west, item.lon)
-    east = Math.max(east, item.lon)
-    south = Math.min(south, item.lat)
-    north = Math.max(north, item.lat)
   }
   const key = placed
     .map((item) => item.station)
     .sort()
     .join(",")
-  return {
-    key,
-    bounds: [
-      [west, south],
-      [east, north],
-    ],
-  }
+  return { key, bounds }
 }

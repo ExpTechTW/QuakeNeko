@@ -23,20 +23,17 @@ import {
   magnitudeDiagnosticText,
   magnitudeNotes,
   magnitudeOutOfRegion,
-  magnitudeSummary,
   magnitudeValueText,
   magnitudeValueTip,
   magnitudeWarningLabel,
   magnitudeWarningLines,
   magnitudeWarnings,
-  messagePlace,
   messageText,
   modelGroups,
   modelLabel,
   modelName,
   nextPolarity,
   nextWeight,
-  originSummary,
   pickRows,
   pickSummary,
   polarityGlyph,
@@ -49,7 +46,6 @@ import {
 const t = (key: string) =>
   ({
     "inspector.result_picks": "{picks} picks · {stations} stations",
-    "inspector.result_origin": "{lat} N {lon} E · depth {depth}",
     "eventpanel.depth_fixed": "{depth} (fixed)",
     "event.need_picks": "needs {picks} on {stations}",
     "event.busy": "wait",
@@ -181,74 +177,6 @@ describe("section summaries", () => {
       )
     ).toBe("3 picks · 2 stations")
     expect(pickSummary([], t)).toBe("0 picks · 0 stations")
-  })
-
-  it("summarises the origin with its quality, or a dash", () => {
-    expect(originSummary(origin(), t)).toBe(
-      "23.95 N 121.60 E · depth 14.6 km · B"
-    )
-    expect(originSummary(origin({ quality: "", depth_km: null }), t)).toBe(
-      "23.95 N 121.60 E · depth —"
-    )
-    // A depth the locator held: as held, marked fixed.
-    expect(originSummary(origin({ depth_km: 33, depth_fixed: true }), t)).toBe(
-      "23.95 N 121.60 E · depth 33 km (fixed) · B"
-    )
-    expect(originSummary(null, t)).toBe("—")
-  })
-
-  it("summarises the headline magnitude the engine marks, or a dash", () => {
-    expect(
-      magnitudeSummary([
-        { mag_type: "Mw", value: 4.31, uncertainty: null, n_used: 3 },
-        { ...magnitude, preferred: true },
-      ])
-    ).toBe("ML 4.5")
-    expect(
-      magnitudeSummary([
-        {
-          mag_type: "Mw",
-          value: 4.31,
-          uncertainty: null,
-          n_used: 3,
-          preferred: true,
-        },
-        { ...magnitude, preferred: false },
-      ])
-    ).toBe("Mw 4.3")
-    expect(magnitudeSummary([])).toBe("—")
-    expect(magnitudeSummary([{ ...magnitude, value: null }])).toBe("—")
-    expect(
-      magnitudeSummary([
-        {
-          mag_type: "Mw",
-          value: 6.58,
-          uncertainty: null,
-          n_used: 9,
-          lower_bound: true,
-          out_of_region: false,
-          bound_reason: "spectral_saturation",
-        },
-      ])
-    ).toBe("Mw ≥6.6")
-    // Whatever the engine marks: a teleseismic moment magnitude too.
-    const tele: EventView["magnitudes"] = [
-      {
-        mag_type: "Mj",
-        value: 7.51,
-        uncertainty: null,
-        n_used: 20,
-        preferred: false,
-      },
-      {
-        mag_type: "Mwp",
-        value: 7.15,
-        uncertainty: null,
-        n_used: 30,
-        preferred: true,
-      },
-    ]
-    expect(magnitudeSummary(tele)).toBe("Mwp 7.2")
   })
 })
 
@@ -688,40 +616,6 @@ it("shows a stale banner only for a result that exists", () => {
 })
 
 describe("messages", () => {
-  it("puts a message under the section it concerns", () => {
-    expect(messagePlace("event.saved", "picks")).toBe("header")
-    expect(messagePlace("event.exported", "locate")).toBe("header")
-    expect(messagePlace("event.open_failed", "locate")).toBe("header")
-    expect(messagePlace("event.auto_result", "locate")).toBe("picks")
-    expect(messagePlace("event.no_earthquake", "magnitude")).toBe("picks")
-    expect(messagePlace("event.auto_result_missing", "locate")).toBe("picks")
-    expect(messagePlace("event.no_earthquake_missing", "header")).toBe("picks")
-    expect(messagePlace("event.fallback_1d", "picks")).toBe("locate")
-    expect(messagePlace("event.global_model", "picks")).toBe("locate")
-    expect(messagePlace("event.global_model_only", "picks")).toBe("locate")
-    expect(messagePlace("event.global_model_outside", "picks")).toBe("locate")
-    expect(messagePlace("event.other_model", "picks")).toBe("locate")
-    expect(messagePlace("event.other_model_only", "picks")).toBe("locate")
-    expect(messagePlace("event.other_model_outside", "picks")).toBe("locate")
-    expect(messagePlace("event.no_magnitude", "picks")).toBe("magnitude")
-    expect(messagePlace("event.no_such_event", "picks")).toBe("events")
-    expect(messagePlace("event.no_such_pick", "locate")).toBe("picks")
-    expect(messagePlace("event.error", "locate")).toBe("locate")
-    expect(messagePlace("event.cancelled", "magnitude")).toBe("magnitude")
-    for (const key of [
-      "event.global_stations_added",
-      "event.global_stations_added_missing",
-      "event.global_stations_failed",
-      "event.global_stations_fetch_failed",
-      "event.global_stations_none",
-      "event.global_stations_no_data",
-      "event.global_stations_all_in_scope",
-      "event.global_stations_no_fdsn",
-    ]) {
-      expect(messagePlace(key, "picks"), key).toBe("magnitude")
-    }
-  })
-
   it("marks failures", () => {
     expect(isFailure("event.error")).toBe(true)
     expect(isFailure("event.save_failed")).toBe(true)
@@ -1283,7 +1177,6 @@ describe("the note when the engine used another model", () => {
     expect(messageText(far, tw, models)).toBe(
       "以 JMA2001（1000 km 外用 AK135） 定位，含 8 筆 1000 km 外的到時，權重只看挑選品質（誤差 0.64 s）"
     )
-    expect(messagePlace("event.located_far", "picks")).toBe("locate")
     // The far picks' relocation notes, the global table alone when it was
     // kept.
     const added = note("event.global_stations_relocated_missing", {
@@ -1300,7 +1193,6 @@ describe("the note when the engine used another model", () => {
     expect(messageText(added, tw, models)).toBe(
       "已加入 25 個全球測站（26°–88°），方位涵蓋 12/12；5 站沒有資料；25 站讀到 P 波，已重新定位（台灣 H14 1-D + 測站校正（1000 km 外用 AK135））"
     )
-    expect(messagePlace(added.key, "picks")).toBe("magnitude")
     const auto = note("event.far_picks_relocated", {
       picked: "3",
       model: "AK135",
@@ -1308,7 +1200,6 @@ describe("the note when the engine used another model", () => {
     expect(messageText(auto, en)).toBe(
       "3 distant stations read a P; relocated in AK135"
     )
-    expect(messagePlace(auto.key, "locate")).toBe("picks")
     // A second pass round the new location read some of the P.
     const again = note("event.global_stations_relocated_missing_again", {
       ...added.args,
@@ -1317,7 +1208,6 @@ describe("the note when the engine used another model", () => {
     expect(messageText(again, tw, models)).toBe(
       "已加入 25 個全球測站（26°–88°），方位涵蓋 12/12；5 站沒有資料；25 站讀到 P 波，其中 4 站是依新震源再挑一次讀到的，已重新定位（台灣 H14 1-D + 測站校正（1000 km 外用 AK135））"
     )
-    expect(messagePlace(again.key, "picks")).toBe("magnitude")
     const autoAgain = note("event.far_picks_relocated_again", {
       picked: "7",
       again: "2",
@@ -1326,7 +1216,6 @@ describe("the note when the engine used another model", () => {
     expect(messageText(autoAgain, en)).toBe(
       "7 distant stations read a P, 2 of them on a second pass round the new location; relocated in AK135"
     )
-    expect(messagePlace(autoAgain.key, "locate")).toBe("picks")
     for (const locale of ["zh-TW", "zh-CN", "en", "ja"] as const) {
       for (const message of [
         far,

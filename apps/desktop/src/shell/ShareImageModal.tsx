@@ -1,21 +1,15 @@
 import { useEffect, useRef, useState } from "react"
-import {
-  CheckIcon,
-  CopyIcon,
-  DownloadIcon,
-  MoonIcon,
-  SunIcon,
-} from "lucide-react"
+import { CheckIcon, CopyIcon, DownloadIcon } from "lucide-react"
 
 import { useTheme } from "@/components/theme-provider.tsx"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
-import { Dialog, DialogClose, DialogTitle } from "@/components/ui/dialog.tsx"
-import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
+import { Dialog } from "@/components/ui/dialog.tsx"
 import { Spinner } from "@/components/ui/spinner.tsx"
 import type { ReportTheme } from "@/engine/client.ts"
 import { useActions, useLocale } from "@/state/provider.tsx"
 import { cn } from "cn"
+import { ShareHeader, useSharePng } from "./sharePng.tsx"
 
 /** The image starts light only when the app is set to light; else dark. */
 function resolveInitialReportTheme(
@@ -24,16 +18,7 @@ function resolveInitialReportTheme(
   return appTheme === "light" ? "light" : "dark"
 }
 
-function base64ToPngBlob(b64: string): Blob {
-  const bin = atob(b64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i += 1) {
-    bytes[i] = bin.charCodeAt(i)
-  }
-  return new Blob([bytes], { type: "image/png" })
-}
-
-export interface ShareImageModalProps {
+interface ShareImageModalProps {
   /** The dialog's `data-modal`. */
   kind: string
   title: string
@@ -85,12 +70,14 @@ export function ShareImageModal({
   const [pngBase64, setPngBase64] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [status, setStatus] = useState<string | null>(null)
-  const copyTimer = useRef(0)
-
-  useEffect(() => () => window.clearTimeout(copyTimer.current), [])
+  const {
+    copied,
+    saving,
+    status,
+    setStatus,
+    copy,
+    save: write,
+  } = useSharePng(t, copiedNotice, savedNotice)
 
   useEffect(() => {
     let active = true
@@ -122,48 +109,7 @@ export function ShareImageModal({
     return () => {
       active = false
     }
-  }, [reportTheme, offsetSeconds, ready, drawKey])
-
-  const copyImage = async () => {
-    if (!pngBase64) {
-      return
-    }
-    try {
-      const blob = base64ToPngBlob(pngBase64)
-      if (
-        typeof ClipboardItem !== "undefined" &&
-        navigator.clipboard &&
-        typeof navigator.clipboard.write === "function"
-      ) {
-        await navigator.clipboard.write([
-          new ClipboardItem({ "image/png": blob }),
-        ])
-        setCopied(true)
-        setStatus(copiedNotice)
-        window.clearTimeout(copyTimer.current)
-        copyTimer.current = window.setTimeout(() => setCopied(false), 1800)
-      } else {
-        setStatus(t("share.copy_unsupported"))
-      }
-    } catch (err) {
-      setStatus(err instanceof Error ? err.message : t("share.copy_failed"))
-    }
-  }
-
-  const saveImage = async () => {
-    setSaving(true)
-    setStatus(null)
-    try {
-      const saved = await save(reportTheme, offsetSeconds)
-      if (saved) {
-        setStatus(savedNotice)
-      }
-    } catch (err) {
-      setStatus(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSaving(false)
-    }
-  }
+  }, [reportTheme, offsetSeconds, ready, drawKey, setStatus])
 
   return (
     <Dialog
@@ -176,56 +122,14 @@ export function ShareImageModal({
       data-modal={kind}
       className="flex flex-col p-0 text-xs"
     >
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <DialogTitle className="text-ui-lg font-semibold">
-            {title}
-          </DialogTitle>
-          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground">
-            1920 × 1080 PNG
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <Segmented<ReportTheme>
-            aria-label={t("share.theme")}
-            value={reportTheme}
-            className="inline-flex items-center rounded border bg-background p-0.5"
-          >
-            {(
-              [
-                { id: "dark", label: t("share.theme_dark"), Icon: MoonIcon },
-                { id: "light", label: t("share.theme_light"), Icon: SunIcon },
-              ] as const
-            ).map(({ id, label, Icon }) => (
-              <SegmentedItem
-                key={id}
-                value={id}
-                plain
-                data-share-theme={id}
-                onClick={() => setReportTheme(id)}
-                className={(pressed) =>
-                  cn(
-                    "inline-flex h-[calc(var(--control-h)+2px)] items-center gap-1 rounded-[3px] px-2 text-ui-sm font-medium transition-colors",
-                    pressed
-                      ? "bg-[var(--accent)] text-black"
-                      : "text-muted-foreground hover:text-foreground"
-                  )
-                }
-              >
-                <Icon className="size-3" />
-                {label}
-              </SegmentedItem>
-            ))}
-          </Segmented>
-          <DialogClose
-            data-ui="control"
-            className="rounded px-1.5 py-0.5 text-ui-sm text-muted-foreground hover:bg-raised hover:text-foreground"
-          >
-            {t("action.close")}
-          </DialogClose>
-        </div>
-      </div>
+      <ShareHeader
+        t={t}
+        title={title}
+        size="1920 × 1080"
+        theme={reportTheme}
+        themeAttr="data-share-theme"
+        onTheme={setReportTheme}
+      />
 
       {/* 16:9 Live Preview */}
       <div className="p-3.5">
@@ -270,7 +174,7 @@ export function ShareImageModal({
             size="sm"
             variant="outline"
             disabled={loading || !pngBase64}
-            onClick={() => void copyImage()}
+            onClick={() => void copy(pngBase64 ?? "")}
           >
             {copied ? (
               <CheckIcon className="size-3.5 text-ok" />
@@ -284,7 +188,7 @@ export function ShareImageModal({
             data-share-save
             size="sm"
             disabled={loading || saving || !pngBase64}
-            onClick={() => void saveImage()}
+            onClick={() => void write(() => save(reportTheme, offsetSeconds))}
           >
             {saving ? (
               <Spinner className="size-3.5" />

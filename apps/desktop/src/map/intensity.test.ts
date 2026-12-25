@@ -28,7 +28,6 @@ import {
   intensityPoints,
   legendSteps,
   LIVE_REFRESH_S,
-  LOCATE_ONLY_SOURCES,
   measuredWindow,
   overlaysForMode,
   SCALE_LABEL_KEYS,
@@ -414,6 +413,15 @@ function locateOverlays(): MapOverlays {
     workspace: workspaceCollection([], null),
   }
 }
+
+/** The sources 震度 empties: every overlay but the selected event's epicentre. */
+const LOCATE_ONLY_SOURCES = [
+  "stations",
+  "catalog",
+  "circles",
+  "auto",
+  "workspace",
+] as const
 
 it("震度 empties every locate-only source and keeps only the epicentre", () => {
   const all = locateOverlays()

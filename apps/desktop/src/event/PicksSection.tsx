@@ -3,7 +3,7 @@ import { Redo2Icon, Undo2Icon, XIcon } from "lucide-react"
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Kbd } from "@/components/ui/kbd.tsx"
-import type { EventCommand, EventView } from "@/engine/client.ts"
+import type { EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
 import {
@@ -12,6 +12,7 @@ import {
   useEngineNow,
   useSessionSelector,
   useWorkspace,
+  useEventActions,
   useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
@@ -29,26 +30,17 @@ import {
   polarityGlyph,
   rowForPick,
   type PickRow,
-  type Section,
   type Translate,
 } from "./panel.ts"
 
 /** Full-height Picks sub-tab: pick table, undo/redo, and unassociated tray. */
-export function PicksTabView({
-  event,
-  t,
-  send,
-}: {
-  event: EventView
-  t: Translate
-  send: (section: Section, cmd: EventCommand) => void
-}) {
+export function PicksTabView({ event, t }: { event: EventView; t: Translate }) {
   const mode = useAppMode()
   const readOnly = mode !== "manual"
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
-  const showAutoPick =
-    mode === "manual" && (mseed !== null || history?.state === "ready")
+  const loaded = useSessionSelector(
+    (state) => state.mseed !== null || state.history?.state === "ready"
+  )
+  const showAutoPick = mode === "manual" && loaded
   const selectedPick = useWorkspace((state) => state.selectedPick)
   const locked = event.pending !== null
   const rows = pickRows(event)
@@ -56,24 +48,25 @@ export function PicksTabView({
   const mod = keyCap("Mod", mac)
   const shift = keyCap("Shift", mac)
 
+  const events = useEventActions()
   const focus = useFocusPick()
 
   const edit = (row: PickRow, cmd: "polarity" | "weight" | "delete") => {
     const id = row.id
     if (cmd === "polarity") {
-      send("picks", {
+      events.command({
         type: "set_polarity",
         id,
         polarity: nextPolarity(row.polarity),
       })
     } else if (cmd === "weight") {
-      send("picks", {
+      events.command({
         type: "set_weight",
         id,
         weight: nextWeight(row.weight),
       })
     } else {
-      send("picks", { type: "delete_pick", id })
+      events.command({ type: "delete_pick", id })
     }
   }
 
@@ -97,7 +90,7 @@ export function PicksTabView({
               disabled={locked}
               aria-label={t("keys.undo")}
               title={locked ? t("event.busy") : `${t("keys.undo")}  ${mod}Z`}
-              onClick={() => send("picks", { type: "undo" })}
+              onClick={() => events.command({ type: "undo" })}
             >
               <Undo2Icon />
             </Button>
@@ -111,7 +104,7 @@ export function PicksTabView({
               title={
                 locked ? t("event.busy") : `${t("keys.redo")}  ${shift}${mod}Z`
               }
-              onClick={() => send("picks", { type: "redo" })}
+              onClick={() => events.command({ type: "redo" })}
             >
               <Redo2Icon />
             </Button>
@@ -200,12 +193,7 @@ export function PicksTabView({
       )}
 
       {!readOnly ? (
-        <UnassociatedTray
-          event={event}
-          t={t}
-          send={send}
-          defaultOpen={rows.length === 0}
-        />
+        <UnassociatedTray event={event} t={t} defaultOpen={rows.length === 0} />
       ) : null}
     </div>
   )

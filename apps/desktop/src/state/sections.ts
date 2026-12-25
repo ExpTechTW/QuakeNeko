@@ -83,7 +83,7 @@ export interface WorkspaceLayout {
 }
 
 /** A key combination as the store keeps it. */
-export interface StoredKeyCombo {
+interface StoredKeyCombo {
   key: string
   mod?: boolean
   shift?: boolean
@@ -91,7 +91,7 @@ export interface StoredKeyCombo {
   any_shift?: boolean
 }
 
-export interface WorkspaceDoc {
+interface WorkspaceDoc {
   rows: WaveRow[]
   live_span_s: number
   filter: WaveFilter
@@ -106,7 +106,7 @@ export interface WorkspaceDoc {
 }
 
 /** Each converted section: the page's shape and the store's. */
-export interface SectionShapes {
+interface SectionShapes {
   general: { page: GeneralPrefs; store: GeneralSettings }
   locate: { page: LocatePrefs; store: ConfigView["locate"] }
   display: { page: DisplayPrefs; store: DisplaySettings }

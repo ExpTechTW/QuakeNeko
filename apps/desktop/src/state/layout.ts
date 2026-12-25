@@ -106,7 +106,7 @@ function sameSlices(a: WorkspaceLayout, b: WorkspaceLayout): boolean {
   )
 }
 
-export interface LayoutSyncOptions {
+interface LayoutSyncOptions {
   store: WorkspaceStore
   config: Pick<ConfigActions, "get" | "setWorkspace">
   mirror?: ConfigMirror

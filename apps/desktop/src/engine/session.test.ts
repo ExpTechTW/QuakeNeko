@@ -2,12 +2,10 @@ import { expect, it } from "vitest"
 
 import type { AutoEventItem, MonitorView } from "./client.ts"
 import {
-  addRow,
   alertRouter,
   initialSession,
   monitorAlertOf,
   reduceNotice,
-  removeRow,
 } from "./session.ts"
 
 it("keeps status, stats and stations from engine notices", () => {
@@ -101,29 +99,6 @@ it("stores the catalogue and a later notice replaces it", () => {
   expect(state.catalog?.state).toBe("failed")
   expect(state.catalog?.items.map((item) => item.id)).toEqual(["us2", "us1"])
   expect(state.catalog?.message?.key).toBe("catalog.fetch_failed")
-})
-
-it("adds a channel once", () => {
-  const nslc = { net: "TW", sta: "NACB", loc: "", cha: "BHZ" }
-  const once = addRow([], nslc)
-  const twice = addRow(once, nslc)
-  expect(once).toHaveLength(1)
-  expect(twice).toBe(once)
-})
-
-it("removes the matching row and ignores an unknown channel", () => {
-  const nacb = { net: "TW", sta: "NACB", loc: "", cha: "BHZ" }
-  const kmnb = { net: "TW", sta: "KMNB", loc: "", cha: "BHZ" }
-  const rows = [
-    { nslc: nacb, kind: "wave" as const },
-    { nslc: kmnb, kind: "spectrogram" as const },
-  ]
-  const removed = removeRow(rows, nacb)
-  expect(removed).toEqual([{ nslc: kmnb, kind: "spectrogram" }])
-  expect(removeRow(removed, nacb)).toBe(removed)
-  expect(
-    removeRow(rows, { net: "IU", sta: "TATO", loc: "00", cha: "BHZ" })
-  ).toBe(rows)
 })
 
 it("keeps the event folder listing and a later notice replaces it", () => {

@@ -13,6 +13,7 @@ import {
   groupCounts,
   groupErrors,
   hasOpenedEvent,
+  monitorFailure,
 } from "./eventSummary.ts"
 
 /** 2026-11-10 03:43:20 in Taipei. */
@@ -126,22 +127,27 @@ it("counts each group's rows, 0 for a list not received yet", () => {
 
 it("a failed catalogue fetch and a monitor in error are group errors", () => {
   expect(groupErrors(null, null)).toEqual({})
-  expect(
-    groupErrors({ message: null }, { state: "running", error: null })
-  ).toEqual({})
+  expect(monitorFailure(null)).toBeNull()
+  expect(monitorFailure({ state: "running", error: null })).toBeNull()
+  expect(groupErrors({ message: null }, null)).toEqual({})
   const message = { key: "catalog.fetch_failed", args: { text: "HTTP 502" } }
-  expect(groupErrors({ message }, { state: "error", error: " boom " })).toEqual(
-    {
-      auto: { message: null, text: "boom" },
-      catalog: { message, text: null },
-    }
-  )
+  expect(
+    groupErrors(
+      { message },
+      monitorFailure({ state: "error", error: " boom " })
+    )
+  ).toEqual({
+    auto: { message: null, text: "boom" },
+    catalog: { message, text: null },
+  })
   // An error state without its text still counts; the page words it.
-  expect(groupErrors(null, { state: "error", error: "" })).toEqual({
+  expect(
+    groupErrors(null, monitorFailure({ state: "error", error: null }))
+  ).toEqual({
     auto: { message: null, text: null },
   })
   // A stale error text outside the error state does not.
-  expect(groupErrors(null, { state: "stopped", error: "old" })).toEqual({})
+  expect(monitorFailure({ state: "stopped", error: "old" })).toBeNull()
 })
 
 it("an event is open once it has a source, an origin or picks", () => {

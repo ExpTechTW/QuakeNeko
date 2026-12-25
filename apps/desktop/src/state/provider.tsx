@@ -14,6 +14,7 @@ import type {
   EngineClient,
   EngineNotice,
   EventCommand,
+  HistoryView,
 } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { reportToEngine } from "@/engine/report.ts"
@@ -50,7 +51,6 @@ import { bootLayout, syncLayout } from "./layout.ts"
 import { initialPage, reducePage, type PageSession } from "./page.ts"
 import { prefsActions, startupSpanOf } from "./prefs.ts"
 import { routeWindowDrop } from "./responseDrops.ts"
-import type { WorkspaceLayout } from "./sections.ts"
 import { versionLabel } from "./updater.ts"
 import {
   activeRowKind,
@@ -70,13 +70,6 @@ import {
 } from "./workspace.ts"
 
 export type AppMode = "live" | "manual" | "helicorder"
-
-export {
-  savedEventsOf,
-  type PageSession,
-  type SavedEventsView,
-} from "./page.ts"
-export { FrameStore, type FrameSlot } from "./frames.ts"
 
 /**
  * Engine session state outside React state so 1 Hz stats updates only re-render
@@ -118,7 +111,7 @@ export interface LoadSignal {
 }
 
 /** True when removing (or clearing) would lose unsaved edits. */
-export function losesEdits(
+function losesEdits(
   event: PageSession["event"],
   action: ConfirmAction
 ): boolean {
@@ -134,15 +127,31 @@ export function losesEdits(
   )
 }
 
-/**
- * The layout the main window draws its first frame with, and a new
- * helicorder window seeds its view from (docs/STATE.md 3.6): the boot
- * cache's, written by the main window from the engine's replies. Null when
- * the cache holds none (the defaults are drawn until the store's layout
- * loads).
- */
-export function firstLayout(boot = configMirror.boot): WorkspaceLayout | null {
-  return bootLayout(boot)
+/** The wave pane on the data a file or a fetch brought: its verticals, else every channel. */
+function withLoadedData(
+  state: WorkspaceState,
+  { channels, t0, t1 }: Pick<HistoryView, "channels" | "t0" | "t1">
+): WorkspaceState {
+  const verticals = channels.filter((c) => c.cha.toUpperCase().endsWith("Z"))
+  const chosen = verticals.length > 0 ? verticals : channels
+  const kind = activeRowKind(state.rows)
+  const rows = groupStationRows(chosen.map((c) => ({ nslc: nslcKey(c), kind })))
+  return {
+    ...state,
+    rows,
+    selection: rows.length > 0 ? [rows[0].nslc] : [],
+    anchor: rows[0]?.nslc ?? null,
+    left: { ...state.left, collapsed: false },
+    window:
+      t0 !== null &&
+      t1 !== null &&
+      Number.isFinite(t0) &&
+      Number.isFinite(t1) &&
+      t1 > t0
+        ? { kind: "fixed", t0, t1 }
+        : state.window,
+    history: [],
+  }
 }
 
 function need<T>(value: T | null, name: string): T {
@@ -186,7 +195,10 @@ export function WorkspaceProvider({
       })
     }
     const base = defaultWorkspace()
-    const layout = firstLayout()
+    // The boot cache's layout (docs/STATE.md 3.6), written by the main window
+    // from the engine's replies: the main window's first frame and a new
+    // helicorder window's seed. Null when the cache holds none.
+    const layout = bootLayout(configMirror.boot)
     if (mode === "helicorder") {
       // Its own view, seeded from the main window's; never persisted.
       return new WorkspaceStore({
@@ -335,60 +347,15 @@ export function WorkspaceProvider({
           ? { ...reduced, clockAt: performance.now() }
           : reduced
       })
-      if (mode !== "helicorder" && notice.type === "mseed_loaded") {
-        const { channels, t0, t1 } = notice.mseed
-        const verticals = channels.filter((c) =>
-          c.cha.toUpperCase().endsWith("Z")
-        )
-        const chosen = verticals.length > 0 ? verticals : channels
-        const keys = chosen.map((c) => nslcKey(c))
-        store.update((state) => {
-          const kind = activeRowKind(state.rows)
-          const rows = groupStationRows(keys.map((nslc) => ({ nslc, kind })))
-          return {
-            ...state,
-            rows,
-            selection: rows.length > 0 ? [rows[0].nslc] : [],
-            anchor: rows[0]?.nslc ?? null,
-            left: { ...state.left, collapsed: false },
-            window:
-              Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
-                ? { kind: "fixed", t0, t1 }
-                : state.window,
-            history: [],
-          }
-        })
-      } else if (
-        mode !== "helicorder" &&
-        notice.type === "history" &&
-        notice.history.state === "ready"
-      ) {
-        const { channels, t0, t1 } = notice.history
-        const verticals = channels.filter((c) =>
-          c.cha.toUpperCase().endsWith("Z")
-        )
-        const chosen = verticals.length > 0 ? verticals : channels
-        const keys = chosen.map((c) => nslcKey(c))
-        store.update((state) => {
-          const kind = activeRowKind(state.rows)
-          const rows = groupStationRows(keys.map((nslc) => ({ nslc, kind })))
-          return {
-            ...state,
-            rows,
-            selection: rows.length > 0 ? [rows[0].nslc] : [],
-            anchor: rows[0]?.nslc ?? null,
-            left: { ...state.left, collapsed: false },
-            window:
-              t0 !== null &&
-              t1 !== null &&
-              Number.isFinite(t0) &&
-              Number.isFinite(t1) &&
-              t1 > t0
-                ? { kind: "fixed", t0, t1 }
-                : state.window,
-            history: [],
-          }
-        })
+      if (mode !== "helicorder") {
+        if (notice.type === "mseed_loaded") {
+          store.update((state) => withLoadedData(state, notice.mseed))
+        } else if (
+          notice.type === "history" &&
+          notice.history.state === "ready"
+        ) {
+          store.update((state) => withLoadedData(state, notice.history))
+        }
       }
       // An open the engine has answered becomes a load signal: the event
       // panel then moves the wave pane to the event's scope, once.
@@ -695,10 +662,6 @@ export function useSessionSelector<T>(selector: (state: PageSession) => T): T {
 
 function noopSubscribe(): () => void {
   return () => {}
-}
-
-export function useSession(): PageSession {
-  return useSessionSelector((state) => state)
 }
 
 export function useFrameStore(): FrameStore {

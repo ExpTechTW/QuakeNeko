@@ -16,7 +16,7 @@ import {
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
-import type { EventCommand, EventView } from "@/engine/client.ts"
+import type { EventView } from "@/engine/client.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   MENU_ITEM,
@@ -25,18 +25,11 @@ import {
   MENU_POSITIONER,
 } from "@/shell/menu.ts"
 import { isMac, keyCap } from "@/state/keys.ts"
-import {
-  useActions,
-  useEngineNow,
-  useEventActions,
-  useSessionSelector,
-  useWorkspace,
-} from "@/state/provider.tsx"
+import { useActions, useEventActions, useWorkspace } from "@/state/provider.tsx"
 import { probabilityText } from "@/wave/marks.ts"
 import { cn } from "cn"
 import { clockMs, localStamp } from "./format.ts"
 import {
-  eventFocusWindow,
   eventListRows,
   magnitudeRowTitle,
   rowDepth,
@@ -46,8 +39,9 @@ import {
   type UnassociatedRow,
 } from "./list.ts"
 import { MagnitudeWarning } from "./MagnitudeWarning.tsx"
-import { formatPickMethod, type Section, type Translate } from "./panel.ts"
+import { formatPickMethod, type Translate } from "./panel.ts"
 import { useFocusPick } from "./PicksSection.tsx"
+import { useGoToEvent } from "./useGoToEvent.ts"
 
 const CHIP_TEXT: Record<EventChip, string> = {
   unlocated: "events.chip_unlocated",
@@ -66,56 +60,16 @@ const CHIP_TEXT: Record<EventChip, string> = {
 export function EventsTabView({
   event,
   t,
-  send,
 }: {
   event: EventView
   t: Translate
-  send: (section: Section, cmd: EventCommand) => void
 }) {
   const actions = useActions()
   const events = useEventActions()
-  const now = useEngineNow()
-  const mseed = useSessionSelector((state) => state.mseed)
-  const history = useSessionSelector((state) => state.history)
+  const { focusWave, goTo, step } = useGoToEvent()
   const locked = event.pending !== null
   const rows = eventListRows(event)
   const mod = keyCap("Mod", isMac())
-
-  const bounds =
-    history?.state === "ready" && history.t0 !== null && history.t1 !== null
-      ? { t0: history.t0, t1: history.t1 }
-      : mseed && mseed.t0 !== null && mseed.t1 !== null
-        ? { t0: mseed.t0, t1: mseed.t1 }
-        : null
-
-  const focusWave = (row: EventListRow) => {
-    const win = eventFocusWindow(row.time, bounds)
-    if (win) {
-      actions.enterEventWindow(
-        { kind: "fixed", t0: win.t0, t1: win.t1 },
-        { push: true, now: now() }
-      )
-    }
-  }
-
-  const selectAndFocus = (row: EventListRow) => {
-    if (!row.current) {
-      send("events", { type: "select_event", id: row.id })
-    }
-    focusWave(row)
-  }
-
-  const currentIdx = rows.findIndex((r) => r.current)
-  const stepEvent = (delta: number) => {
-    if (locked || rows.length <= 1) {
-      return
-    }
-    const base = currentIdx < 0 ? 0 : currentIdx
-    const next = rows[(base + delta + rows.length) % rows.length]
-    if (next) {
-      selectAndFocus(next)
-    }
-  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -134,7 +88,7 @@ export function EventsTabView({
                 disabled={locked}
                 aria-label={t("events.prev_event")}
                 title={t("events.prev_event")}
-                onClick={() => stepEvent(-1)}
+                onClick={() => step(rows, -1)}
               >
                 <ChevronLeftIcon />
               </Button>
@@ -146,7 +100,7 @@ export function EventsTabView({
                 disabled={locked}
                 aria-label={t("events.next_event")}
                 title={t("events.next_event")}
-                onClick={() => stepEvent(1)}
+                onClick={() => step(rows, 1)}
               >
                 <ChevronRightIcon />
               </Button>
@@ -159,7 +113,7 @@ export function EventsTabView({
             variant="ghost"
             aria-label={t("eventpanel.new")}
             title={`${t("eventpanel.new")}  ${mod}N`}
-            onClick={() => send("events", { type: "new_event" })}
+            onClick={() => events.command({ type: "new_event" })}
           >
             <PlusIcon />
           </Button>
@@ -205,7 +159,7 @@ export function EventsTabView({
             row={row}
             t={t}
             locked={locked}
-            onSelect={() => selectAndFocus(row)}
+            onSelect={() => goTo(row)}
             onFocusWave={() => focusWave(row)}
             onShowMap={
               row.lat !== null && row.lon !== null
@@ -237,12 +191,10 @@ export function EventsTabView({
 export function UnassociatedTray({
   event,
   t,
-  send,
   defaultOpen = false,
 }: {
   event: EventView
   t: Translate
-  send: (section: Section, cmd: EventCommand) => void
   defaultOpen?: boolean
 }) {
   const events = useEventActions()
@@ -332,8 +284,8 @@ export function UnassociatedTray({
           rows={loose}
           t={t}
           locked={locked}
-          onAssociate={(id) => send("events", { type: "associate_pick", id })}
-          onDelete={(id) => send("events", { type: "delete_pick", id })}
+          onAssociate={(id) => events.command({ type: "associate_pick", id })}
+          onDelete={(id) => events.command({ type: "delete_pick", id })}
         />
       ) : null}
     </div>

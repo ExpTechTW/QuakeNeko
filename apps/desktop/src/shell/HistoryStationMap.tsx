@@ -50,12 +50,12 @@ const MAX_LABEL_MARKERS = 40
  * neutral (`--foreground` at reduced opacity; `--ok` means healthy
  * elsewhere), the selected ones the accent. The legend copies these.
  */
-export const PICKER_MARKS = {
+const PICKER_MARKS = {
   available: { radius: 6, opacity: 0.55, ring: 1.5 },
   selected: { radius: 7.5, ring: 2 },
 } as const
 
-export interface MapStationPoint {
+interface MapStationPoint {
   key: string
   code: string
   sta: string

@@ -677,7 +677,7 @@ used to follow a cycle was removed in `6a0b6e2`.
 
 ### Right column, live window: one 事件 column
 
-No tabs (UI redesign phase 6z; `LiveRightColumn` in `src/panes/RightColumn.tsx`). Top to
+No tabs (UI redesign phase 6z; `RightColumn` in `src/panes/RightColumn.tsx`). Top to
 bottom:
 - **Header (30 px):** `事件`, the segmented filter `自動 n │ 目錄 n │ 已存 n`
   (`EventGroupFilter`, `src/shell/EventsTab.tsx`; every group always listed with its row
@@ -712,7 +712,7 @@ bottom:
 
 ### Right column, manual window: the review inspector
 
-No tabs (`ManualRightColumn` in `src/panes/RightColumn.tsx`, `src/panes/EventPane.tsx`,
+No tabs (`RightColumn` in `src/panes/RightColumn.tsx`, `src/panes/EventPane.tsx`,
 docs/UI_REDESIGN.md 3.2). It starts folded; the user, a review hand-off or 自動挑選 (below)
 unfolds it, and only the user folds it.
 
@@ -1216,7 +1216,7 @@ mapFocus: { lat; lon; seq } | { reset: true; seq } | null
 inspectorReveal: { section; seq } | null            // one-shot: the inspector scrolls a section into view, then clears it
 ```
 
-Panes read the store and the session through hooks (`useWorkspace`, `useSession`,
+Panes read the store and the session through hooks (`useWorkspace`, `useSessionSelector`,
 `useEngine`, `useSection`) and take no props from `App.tsx` (the wave pane only `compact`).
 `App.tsx` only hands the panes to `AppShell`.
 

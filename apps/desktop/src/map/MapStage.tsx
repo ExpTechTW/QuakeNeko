@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ContextMenu } from "@base-ui/react/context-menu"
 import { Share2Icon } from "lucide-react"
 import {
@@ -8,7 +8,6 @@ import {
   ScaleControl,
   setWorkerUrl,
   type MapMouseEvent,
-  type PaddingOptions,
   type PointLike,
 } from "maplibre-gl"
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url"
@@ -30,7 +29,8 @@ import {
 } from "@/engine/client.ts"
 import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
-import { canvasFont, uiFontPx, uiFontVar } from "@/lib/uiFont.ts"
+import { uiFontVar } from "@/lib/uiFont.ts"
+import { useShared } from "@/lib/useShared.ts"
 import { MENU_POPUP } from "@/shell/menu.ts"
 import { StationMenuItems } from "@/shell/StationMenu.tsx"
 import { healthByStation } from "@/shell/stationHealth.ts"
@@ -77,15 +77,11 @@ import {
   stationClickChannels,
   stationCollection,
   workspaceCollection,
-  type AutoCollection,
   type Bounds,
-  type CatalogCollection,
-  type CircleCollection,
-  type EventCollection,
-  type StationCollection,
   type WorkspaceCollection,
 } from "./overlay.ts"
 import { MapTip, type Hit, type SetHover } from "./MapTip.tsx"
+import { codesFitPadding, FIT_PADDING, StationCodes } from "./stationCodes.ts"
 import { mapStyle, OVERLAY_COLORS, type MapTheme } from "./style.ts"
 
 const BASES: MapBase[] = ["standard", "terrain", "streets"]
@@ -101,10 +97,18 @@ const HIT_LAYERS = [
   "auto",
   "catalog",
 ]
+/** The GeoJSON sources the overlays fill. */
+const SOURCES = [
+  "catalog",
+  "stations",
+  "origin",
+  "circles",
+  "auto",
+  "workspace",
+] as const
 const WORKSPACE_LAYERS = new Set(["workspace-current", "workspace"])
 /** The 24 h window of automatic events moves in whole minutes, not every stats tick. */
 const AUTO_CLOCK_STEP_S = 60
-const FIT_PADDING = 28
 const STATIONS_FIT_MAX_ZOOM = 6.8
 /** Cap event-mode map auto-fit zoom at 6.8 around the epicentre. */
 const EVENT_FIT_MAX_ZOOM = 6.8
@@ -125,248 +129,6 @@ declare global {
 
 function reducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches
-}
-
-function writeSource(
-  map: MaplibreMap,
-  id: "catalog" | "stations" | "origin" | "auto" | "workspace" | "circles",
-  data:
-    | CatalogCollection
-    | StationCollection
-    | EventCollection
-    | AutoCollection
-    | WorkspaceCollection
-    | CircleCollection
-) {
-  const source = map.getSource(id)
-  if (source instanceof GeoJSONSource) {
-    void source.setData(data)
-  }
-}
-
-type SourceId = Parameters<typeof writeSource>[1]
-
-type CodeFeature = StationCollection["features"][number]
-
-/** One station-code label and what it was drawn from. */
-interface CodeLabel {
-  code: string
-  status: CodeFeature["properties"]["status"]
-  lng: number
-  lat: number
-  el: HTMLSpanElement
-  /** The transform last written, to skip writing the same one. */
-  transform: string
-}
-
-/** The code's left edge sits this far right of its dot, centred on it. */
-const CODE_OFFSET_PX = 8
-/** The codes' font family; their size is the `micro` type size. */
-const CODE_FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, monospace'
-/**
- * A monospace cell's advance in em, for measuring a code where the page has
- * no canvas to measure it with: SF Mono (`ui-monospace` on macOS) draws
- * about 0.62 em, Menlo 0.6 em; the wider one keeps the codes on the map.
- */
-const MONO_ADVANCE_EM = 0.62
-
-/** The text drawn for a station code: the station part of `NET.STA`. */
-function codeText(code: string): string {
-  return code.split(".").at(-1) ?? code
-}
-
-/** The codes of the magnitude stations and the excluded ones are bold. */
-function codeWeight(status: CodeFeature["properties"]["status"]): number {
-  return status === "mag" || status === "anomaly" ? 600 : 400
-}
-
-let measureContext: CanvasRenderingContext2D | null | undefined
-
-/**
- * The widest of these station codes as the code labels draw it, in CSS px:
- * measured in the labels' own font (family, the `micro` size now, weight).
- */
-function widestCodePx(features: readonly CodeFeature[]): number {
-  if (measureContext === undefined) {
-    measureContext = document.createElement("canvas").getContext("2d")
-  }
-  const context = measureContext
-  let widest = 0
-  for (const feature of features) {
-    const text = codeText(feature.properties.code)
-    let width: number
-    if (context) {
-      context.font = canvasFont(
-        "micro",
-        CODE_FONT_FAMILY,
-        codeWeight(feature.properties.status)
-      )
-      width = context.measureText(text).width
-    } else {
-      width = text.length * MONO_ADVANCE_EM * uiFontPx("micro")
-    }
-    widest = Math.max(widest, width)
-  }
-  return widest
-}
-
-/**
- * The padding of a fit to every station while the codes are drawn: each code
- * hangs CODE_OFFSET_PX right of its dot, so the right side also leaves room
- * for that offset and the widest code, and the easternmost codes stay wholly
- * on the map. A code is centred on its dot's height and starts right of it,
- * so the top, bottom and left keep the flat padding.
- */
-function codesFitPadding(features: readonly CodeFeature[]): PaddingOptions {
-  return {
-    top: FIT_PADDING,
-    bottom: FIT_PADDING,
-    left: FIT_PADDING,
-    right: FIT_PADDING + CODE_OFFSET_PX + Math.ceil(widestCodePx(features)),
-  }
-}
-
-function codeLabel(feature: CodeFeature, theme: MapTheme): CodeLabel {
-  const code = feature.properties.code
-  const el = document.createElement("span")
-  el.dataset.stationCode = code
-  el.dataset.ui = "label"
-  el.textContent = codeText(code)
-  el.style.position = "absolute"
-  el.style.left = "0"
-  el.style.top = "0"
-  el.style.pointerEvents = "none"
-  el.style.fontFamily = CODE_FONT_FAMILY
-  el.style.fontSize = uiFontVar("micro")
-  el.style.lineHeight = "1"
-  el.style.whiteSpace = "nowrap"
-  const ink = OVERLAY_COLORS[theme]
-  const status = feature.properties.status
-  // The codes follow the event's use: excluded in the danger token (and
-  // bold), used (or shown, with no event) in the foreground, the rest muted.
-  // The accent is the current event's alone (docs/CHARTS.md section 1.2).
-  el.style.color =
-    status === "anomaly"
-      ? ink.danger
-      : status === "mag" || status === "used"
-        ? ink.foreground
-        : ink.muted
-  const weight = codeWeight(status)
-  if (weight !== 400) {
-    el.style.fontWeight = String(weight)
-  }
-  el.style.textShadow = `0 0 2px ${ink.background}, 0 0 2px ${ink.background}, 0 1px 1px ${ink.background}`
-  const [lng, lat] = feature.geometry.coordinates
-  return { code, status, lng, lat, el, transform: "" }
-}
-
-/**
- * The station codes beside the dots, in one overlay layer over the canvas
- * rather than a MapLibre `Marker` (its own compositing layer and five
- * listeners) per code. One `move` listener places them all: unrounded while
- * the map moves, on whole pixels once it stops, as a `Marker` does. Labels
- * whose code, status, place and theme are unchanged keep their node; the
- * layer's children stay in feature order (the stacking).
- */
-class StationCodes {
-  private labels: CodeLabel[] = []
-  private theme: MapTheme | null = null
-  private map: MaplibreMap | null = null
-  private readonly layer = document.createElement("div")
-  private readonly onMove = () => this.place(false)
-  private readonly onMoveEnd = () => this.place(true)
-
-  constructor() {
-    this.layer.dataset.stationCodes = ""
-    this.layer.style.position = "absolute"
-    this.layer.style.left = "0"
-    this.layer.style.top = "0"
-    this.layer.style.pointerEvents = "none"
-  }
-
-  update(map: MaplibreMap, stations: StationCollection, theme: MapTheme) {
-    this.attach(map)
-    const features = stations.features
-    const previous = new Map<string, CodeLabel>()
-    if (theme === this.theme) {
-      for (const label of this.labels) {
-        previous.set(label.code, label)
-      }
-    }
-    const next = features.map((feature) => {
-      const { code, status } = feature.properties
-      const [lng, lat] = feature.geometry.coordinates
-      const label = previous.get(code)
-      if (
-        label &&
-        label.status === status &&
-        label.lng === lng &&
-        label.lat === lat
-      ) {
-        previous.delete(code)
-        return label
-      }
-      return codeLabel(feature, theme)
-    })
-    const keep = new Set(next)
-    for (const label of this.labels) {
-      if (!keep.has(label)) {
-        label.el.remove()
-      }
-    }
-    next.forEach((label, index) => {
-      const at = this.layer.children[index]
-      if (at !== label.el) {
-        this.layer.insertBefore(label.el, at ?? null)
-      }
-    })
-    this.labels = next
-    this.theme = theme
-    this.place(true)
-  }
-
-  clear() {
-    for (const label of this.labels) {
-      label.el.remove()
-    }
-    this.labels = []
-    if (this.map) {
-      this.map.off("move", this.onMove)
-      this.map.off("moveend", this.onMoveEnd)
-      this.map = null
-    }
-    this.layer.remove()
-  }
-
-  private attach(map: MaplibreMap) {
-    if (this.map === map) {
-      return
-    }
-    this.clear()
-    this.map = map
-    map.getCanvasContainer().append(this.layer)
-    map.on("move", this.onMove)
-    map.on("moveend", this.onMoveEnd)
-  }
-
-  private place(round: boolean) {
-    const map = this.map
-    if (!map) {
-      return
-    }
-    for (const label of this.labels) {
-      const at = map.project([label.lng, label.lat])
-      const x = round
-        ? Math.round(at.x + CODE_OFFSET_PX)
-        : at.x + CODE_OFFSET_PX
-      const y = round ? Math.round(at.y) : at.y
-      const transform = `translate(0,-50%) translate(${x}px, ${y}px)`
-      if (label.transform !== transform) {
-        label.transform = transform
-        label.el.style.transform = transform
-      }
-    }
-  }
 }
 
 /**
@@ -444,17 +206,7 @@ function hitAt(map: MaplibreMap, point: PointLike): Hit | null {
  * when they have a wave row), the catalogue and the current event. Reads the
  * workspace and session through hooks.
  */
-export function MapStage({
-  visible,
-  toolbarStart = null,
-  toolbarEnd = null,
-}: {
-  visible: boolean
-  /** The top pane's tab switch, drawn at the toolbar's left. */
-  toolbarStart?: ReactNode
-  /** The top pane's collapse control, drawn at the toolbar's right. */
-  toolbarEnd?: ReactNode
-}) {
+export function MapStage({ visible }: { visible: boolean }) {
   const { t } = useLocale()
   const { offsetSeconds } = useTimeZone()
   const mode = useAppMode()
@@ -593,25 +345,27 @@ export function MapStage({
   // so 定位 draws exactly what it drew before.
   const intensityMode = settings.mode === "intensity"
   const legendOpen = intensityMode ? legend.intensity : legend.locate
-  const overlays = useMemo(
-    () =>
-      overlaysForMode(settings.mode, {
-        stations: stationData,
-        catalog: catalogData,
-        origin: originData,
-        circles: circlesData,
-        auto: autoData,
-        workspace: workspaceData,
-      }),
-    [
-      settings.mode,
-      stationData,
-      catalogData,
-      originData,
-      circlesData,
-      autoData,
-      workspaceData,
-    ]
+  const overlays = useShared(
+    useMemo(
+      () =>
+        overlaysForMode(settings.mode, {
+          stations: stationData,
+          catalog: catalogData,
+          origin: originData,
+          circles: circlesData,
+          auto: autoData,
+          workspace: workspaceData,
+        }),
+      [
+        settings.mode,
+        stationData,
+        catalogData,
+        originData,
+        circlesData,
+        autoData,
+        workspaceData,
+      ]
+    )
   )
   const intensity = useIntensityMap(intensityMode && visible)
   const intensityView = intensityMode ? intensity.view : null
@@ -697,60 +451,46 @@ export function MapStage({
     events.open({ kind: "load_catalog_event", id: hit.id })
   }
 
-  // What each GeoJSON source last got, so that a hidden map writes nothing
-  // and showing it again writes only what changed meanwhile. A style load
-  // empties the sources and clears this.
-  const writtenRef = useRef(new Map<SourceId, object>())
-  function write(
-    map: MaplibreMap,
-    id: SourceId,
-    data: Parameters<typeof writeSource>[2]
-  ) {
-    if (writtenRef.current.get(id) === data) {
-      return
+  // What each GeoJSON source and the `#n` labels last got, so that showing a
+  // hidden map again writes only what changed meanwhile. A style load empties
+  // the sources and clears this.
+  const drawnRef = useRef(new Map<string, unknown>())
+  /** Brings the map's sources, station codes and event labels up to date. */
+  const draw = useCallback((map: MaplibreMap) => {
+    const drawn = drawnRef.current
+    const overlays = overlaysRef.current
+    const theme = themeRef.current
+    for (const id of SOURCES) {
+      const data = overlays[id]
+      if (drawn.get(id) !== data) {
+        drawn.set(id, data)
+        const source = map.getSource(id)
+        if (source instanceof GeoJSONSource) {
+          void source.setData(data)
+        }
+      }
     }
-    writtenRef.current.set(id, data)
-    writeSource(map, id, data)
-  }
-  const writeRef = useRef(write)
-  writeRef.current = write
-
-  function placeCodes(map: MaplibreMap) {
     codesRef.current.update(
       map,
       labelsRef.current
-        ? overlaysRef.current.stations
+        ? overlays.stations
         : { type: "FeatureCollection", features: [] },
-      themeRef.current
+      theme
     )
-  }
-  const placeCodesRef = useRef(placeCodes)
-  placeCodesRef.current = placeCodes
-
-  const workspaceDrawnRef = useRef<{
-    data: WorkspaceCollection
-    theme: MapTheme
-  } | null>(null)
-  function showWorkspace(map: MaplibreMap) {
-    const drawn = workspaceDrawnRef.current
-    const workspace = overlaysRef.current.workspace
-    if (drawn && drawn.data === workspace && drawn.theme === themeRef.current) {
-      return
+    if (
+      drawn.get("labels") !== overlays.workspace ||
+      drawn.get("theme") !== theme
+    ) {
+      drawn.set("labels", overlays.workspace)
+      drawn.set("theme", theme)
+      workspaceMarkersRef.current = placeWorkspaceLabels(
+        map,
+        overlays.workspace,
+        theme,
+        workspaceMarkersRef.current
+      )
     }
-    workspaceDrawnRef.current = {
-      data: workspace,
-      theme: themeRef.current,
-    }
-    write(map, "workspace", workspace)
-    workspaceMarkersRef.current = placeWorkspaceLabels(
-      map,
-      workspace,
-      themeRef.current,
-      workspaceMarkersRef.current
-    )
-  }
-  const showWorkspaceRef = useRef(showWorkspace)
-  showWorkspaceRef.current = showWorkspace
+  }, [])
 
   useEffect(() => {
     const container = containerRef.current
@@ -786,18 +526,10 @@ export function MapStage({
       window.__QN_MAP = map
     }
     const restore = () => {
-      writtenRef.current.clear()
-      workspaceDrawnRef.current = null
+      drawnRef.current.clear()
       addStar(map, themeRef.current)
       addHealthBadges(map, themeRef.current)
-      const write = writeRef.current
-      write(map, "catalog", overlaysRef.current.catalog)
-      write(map, "stations", overlaysRef.current.stations)
-      write(map, "origin", overlaysRef.current.origin)
-      write(map, "circles", overlaysRef.current.circles)
-      write(map, "auto", overlaysRef.current.auto)
-      showWorkspaceRef.current(map)
-      placeCodesRef.current(map)
+      draw(map)
     }
     map.on("style.load", restore)
     map.on("styleimagemissing", (missing) => {
@@ -857,7 +589,7 @@ export function MapStage({
       map.remove()
       setMapInstance(null)
     }
-  }, [])
+  }, [draw])
 
   useEffect(() => {
     const map = mapRef.current
@@ -874,50 +606,13 @@ export function MapStage({
   }, [settings.base, theme, resolvedStyle, mapInstance])
 
   // A hidden map is left alone: no source writes, labels or repaints. When it
-  // shows again these effects run once and write what changed meanwhile.
-  useEffect(() => {
-    const map = mapRef.current
-    if (!map || !visible) {
-      return
-    }
-    writeRef.current(map, "stations", overlays.stations)
-    placeCodesRef.current(map)
-  }, [overlays.stations, settings.show_labels, theme, mapInstance, visible])
-
+  // shows again this effect runs once and writes what changed meanwhile.
   useEffect(() => {
     const map = mapRef.current
     if (map && visible) {
-      writeRef.current(map, "catalog", overlays.catalog)
+      draw(map)
     }
-  }, [overlays.catalog, mapInstance, visible])
-
-  useEffect(() => {
-    const map = mapRef.current
-    if (map && visible) {
-      writeRef.current(map, "origin", overlays.origin)
-    }
-  }, [overlays.origin, mapInstance, visible])
-
-  useEffect(() => {
-    const map = mapRef.current
-    if (map && visible) {
-      writeRef.current(map, "circles", overlays.circles)
-    }
-  }, [overlays.circles, mapInstance, visible])
-
-  useEffect(() => {
-    const map = mapRef.current
-    if (map && visible) {
-      writeRef.current(map, "auto", overlays.auto)
-    }
-  }, [overlays.auto, mapInstance, visible])
-
-  useEffect(() => {
-    const map = mapRef.current
-    if (map && visible) {
-      showWorkspaceRef.current(map)
-    }
-  }, [overlays.workspace, theme, mapInstance, visible])
+  }, [draw, overlays, settings.show_labels, theme, mapInstance, visible])
 
   // The 震度 marks: drawn while the mode shows, removed on leaving it. A
   // hidden map keeps what it drew and catches up when it shows again.
@@ -1117,7 +812,6 @@ export function MapStage({
       data-map-mode={settings.mode}
     >
       <div className="flex min-h-(--toolbar-h) shrink-0 flex-wrap items-center gap-x-1 gap-y-1 border-b bg-panel px-2 py-1">
-        {toolbarStart}
         <Segmented<MapMode>
           aria-label={t("map.mode")}
           title={t("map.mode")}
@@ -1256,12 +950,6 @@ export function MapStage({
             />
           </>
         )}
-        {toolbarEnd ? (
-          <>
-            <div className="min-w-0 flex-1" />
-            {toolbarEnd}
-          </>
-        ) : null}
       </div>
       <ContextMenu.Root>
         <ContextMenu.Trigger

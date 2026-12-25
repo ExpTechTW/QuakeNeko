@@ -1,36 +1,21 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
-import type { TimeZone } from "@/components/timezone-provider.tsx"
+import { useTimeZone, type TimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import { Input } from "@/components/ui/input.tsx"
 import { signed } from "@/event/format.ts"
 import { fill } from "@/i18n/index.ts"
-import type { ConfigActions } from "@/state/config.ts"
-import { useLocale } from "@/state/provider.tsx"
+import { configActions, useConfig } from "@/state/config.ts"
+import { useEngine, useLocale, useSessionSelector } from "@/state/provider.tsx"
 import { Label } from "./ModalShell.tsx"
 
 const ZONES: TimeZone[] = ["utc", "taipei"]
 
-/** Settings → Time. `SettingsModal` reads the values. */
-export function TimeSettingsSection({
-  zone,
-  setZone,
-  ntpConfigured,
-  ntpServer,
-  ntpSynced,
-  ntpOffsetS,
-  config,
-}: {
-  zone: TimeZone
-  setZone: (zone: TimeZone) => void
-  ntpConfigured: string | null
-  ntpServer: string
-  ntpSynced: boolean
-  ntpOffsetS: number
-  config: ConfigActions
-}) {
+/** Settings → Time. */
+export function TimeSettingsSection() {
   const { t } = useLocale()
+  const { zone, setZone } = useTimeZone()
   return (
     <>
       <Label>{t("settings.timezone")}</Label>
@@ -56,17 +41,7 @@ export function TimeSettingsSection({
         ))}
       </Segmented>
       <div className="mt-3">
-        <NtpServer
-          configured={ntpConfigured}
-          inUse={ntpServer}
-          synced={ntpSynced}
-          offsetS={ntpOffsetS}
-          onSet={async (host) => {
-            // The engine stores it and points the one clock at it,
-            // from any window (docs/STATE.md P11).
-            await config.set("time", { ntp_server: host })
-          }}
-        />
+        <NtpServer />
       </div>
     </>
   )
@@ -78,28 +53,23 @@ export function TimeSettingsSection({
  * edited; below it, the server the shared clock uses and its sync state
  * (`stats.ntp`).
  */
-function NtpServer({
-  configured,
-  inUse,
-  synced,
-  offsetS,
-  onSet,
-}: {
-  configured: string | null
-  inUse: string
-  synced: boolean
-  offsetS: number
-  /** `null` goes back to the built-in server. */
-  onSet: (host: string | null) => Promise<void>
-}) {
+function NtpServer() {
   const { t } = useLocale()
-  const stored = configured ?? ""
+  const engine = useEngine()
+  const config = useMemo(() => configActions(engine), [engine])
+  const stored = useConfig((view) => view.time.ntp_server) ?? ""
+  const {
+    server: inUse,
+    synced,
+    offset_s: offsetS,
+  } = useSessionSelector((state) => state.ntp)
   const [host, setHost] = useState(stored)
   const [invalid, setInvalid] = useState(false)
   const followed = useRef(stored)
   useEffect(() => {
-    setHost((current) => (current === followed.current ? stored : current))
+    const before = followed.current
     followed.current = stored
+    setHost((current) => (current === before ? stored : current))
   }, [stored])
   const trimmed = host.trim()
   const unchanged = trimmed === stored
@@ -131,7 +101,10 @@ function NtpServer({
           disabled={unchanged}
           onClick={() => {
             setInvalid(false)
-            void onSet(trimmed === "" ? null : trimmed)
+            // The engine stores it (null: the built-in server) and points the
+            // one clock at it, from any window (docs/STATE.md P11).
+            config
+              .set("time", { ntp_server: trimmed === "" ? null : trimmed })
               .then(() => {
                 followed.current = trimmed
                 setHost(trimmed)

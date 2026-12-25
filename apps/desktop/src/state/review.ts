@@ -93,7 +93,7 @@ export function reviewRefOf(
 }
 
 /** What the review desk loads for an event. */
-export interface ReviewScope {
+interface ReviewScope {
   /** Origin time − 30 s. */
   t0: number
   /** Origin time + 150 s. */
@@ -173,7 +173,7 @@ export function scopeQuery(
 }
 
 /** The catalogue's earthquake, as the review desk keeps it. */
-export type ReferenceOrigin = Pick<
+type ReferenceOrigin = Pick<
   CatalogItem,
   "time" | "lat" | "lon" | "depth_km" | "magnitude" | "mag_type"
 >
@@ -185,7 +185,7 @@ export type ReferenceOrigin = Pick<
  * creates no event. `origin` comes from the catalogue the desk mirrors
  * (null until it lists `id`); `time` is the hand-off's.
  */
-export interface DeskReference {
+interface DeskReference {
   id: string
   time: number | null
   origin: ReferenceOrigin | null
@@ -360,7 +360,7 @@ export type DeskScope =
 export type DeskSource = "history" | "file"
 
 /** What the review desk opened with (`open_manual_window`'s init params). */
-export interface DeskParams {
+interface DeskParams {
   source: DeskSource
   /** The range to fetch at once (`t0`, `t1`), or null. */
   range: { t0: number; t1: number } | null
@@ -377,7 +377,7 @@ export interface DeskParams {
  * the tab is folded or on 測站 waits here, and nothing loads twice when it
  * mounts again.
  */
-export interface DeskState {
+interface DeskState {
   source: DeskSource
   /** The opening range: the query's first window. */
   range: { t0: number; t1: number } | null
@@ -432,7 +432,7 @@ function tauriLabel(): string | null {
  * URL's `mode`, `tab`, `t0`, `t1`): an event to review shows the history
  * source.
  */
-export function readDeskParams(): DeskParams {
+function readDeskParams(): DeskParams {
   if (typeof window === "undefined") {
     return { source: "history", range: null, event: null, label: null }
   }

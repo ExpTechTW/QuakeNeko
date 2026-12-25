@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 
-import { deliverAlert, TONE, type Notifier } from "./alert.ts"
+import { deliverAlert, type Notifier } from "./alert.ts"
 
 const MESSAGE = {
   title: "M3.4 自動定位",
@@ -60,10 +60,4 @@ it("falls back to the toast when the plugin fails", async () => {
     sendNotification: () => undefined,
   }
   expect(await deliverAlert(MESSAGE, true, broken)).toBe("toast")
-})
-
-it("keeps the tone short", () => {
-  const end = Math.max(...TONE.map((beep) => beep.at + beep.length))
-  expect(end).toBeLessThanOrEqual(0.5)
-  expect(TONE.every((beep) => beep.hz >= 200 && beep.hz <= 2000)).toBe(true)
 })
