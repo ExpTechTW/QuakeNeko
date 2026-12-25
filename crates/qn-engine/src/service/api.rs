@@ -628,8 +628,7 @@ pub struct ChannelQcIssue {
     pub reason: String,
 }
 
-/// What the engine tells the app. `DataChanged` and `CoverageChanged` are
-/// coalesced to at most one of each per tick.
+/// What the engine tells the app.
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Status {
@@ -642,11 +641,6 @@ pub enum EngineEvent {
     StationsUpdated {
         stations: Vec<Station>,
     },
-    DataChanged {
-        nslcs: Vec<Nslc>,
-        version: u64,
-    },
-    CoverageChanged,
     /// One viewport frame, in the versioned layout documented in `frame`.
     Frame(Vec<u8>),
     /// The whole event: scope, reference, picks, origin, magnitudes, prerequisites.

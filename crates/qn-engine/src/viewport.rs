@@ -11,12 +11,13 @@
 //! display filter applies to all row kinds.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use qn_core::{Epoch, Nslc, Trace, TraceBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::FreqTick;
-use crate::pyramid::{ColumnGrid, EnvelopeCache, MinMaxPyramid, RangeStats};
+use crate::pyramid::{ColumnGrid, Dirty, EnvelopeCache, MinMaxPyramid, RangeStats};
 use crate::scale::{AmplitudeScale, AmplitudeTransform, HeldRange, ScaleInputs};
 use crate::spectro::{GridLayout, PayloadChoice, SpectroCache};
 use crate::store::{ChannelStore, CoverageSpan, VisibleWindow};
@@ -479,7 +480,7 @@ pub(crate) struct RowDraw {
     pub dt: f64,
     /// First cached column. Column `k` covers `[k·dt, (k+1)·dt)`.
     pub k0: i64,
-    pub lo_hi: Vec<(i64, f32, f32)>,
+    pub lo_hi: Arc<Vec<(i64, f32, f32)>>,
     /// `(time, value)` when [`DrawMode::Polyline`].
     pub points: Vec<(f64, f32)>,
     /// Columns computed by this draw (0 when a scroll stays inside the margin).
@@ -527,13 +528,16 @@ pub(crate) struct TickMark {
 struct FilteredCache {
     band: DisplayBand,
     version: u64,
+    /// The row's pyramid generation, when the pyramid mirrored the buffer at
+    /// that draw: its log then says what changed since.
+    generation: Option<u64>,
     dt: f64,
     pk0: i64,
     pk1: i64,
     /// The time window the samples were filtered over, before the settle time.
     window: TimeView,
     polyline: bool,
-    lo_hi: Vec<(i64, f32, f32)>,
+    lo_hi: Arc<Vec<(i64, f32, f32)>>,
     points: Vec<(f64, f32)>,
 }
 
@@ -551,6 +555,8 @@ impl FilteredCache {
 struct RowCache {
     nslc: Nslc,
     kind: RowKind,
+    /// The buffers behind everything below, see [`buffer_ids`].
+    buffers: Vec<Option<u64>>,
     pyramid: MinMaxPyramid,
     env: EnvelopeCache,
     filtered: Option<FilteredCache>,
@@ -578,6 +584,7 @@ impl RowCache {
         Self {
             nslc: row.nslc.clone(),
             kind: row.kind,
+            buffers: Vec::new(),
             pyramid: MinMaxPyramid::new(),
             env: EnvelopeCache::new(),
             filtered: None,
@@ -587,6 +594,24 @@ impl RowCache {
             spectro: SpectroCache::new(),
             xy: crate::xy::XyCache::new(),
             deps: None,
+        }
+    }
+
+    /// Drops what was drawn from the row's samples.
+    fn forget_drawn(&mut self) {
+        self.env = EnvelopeCache::new();
+        self.filtered = None;
+        self.spectro = SpectroCache::new();
+        self.xy = crate::xy::XyCache::new();
+    }
+
+    /// Starts over when `buffers` are not the ones drawn last: a channel was
+    /// dropped, and what came back may be other samples at the same times.
+    fn follow_buffers(&mut self, buffers: Vec<Option<u64>>) {
+        if self.buffers != buffers {
+            self.buffers = buffers;
+            self.pyramid = MinMaxPyramid::new();
+            self.forget_drawn();
         }
     }
 }
@@ -657,12 +682,9 @@ impl Viewports {
             }
             if filter_changed {
                 for row in &mut slot.rows {
-                    row.env = EnvelopeCache::new();
-                    row.filtered = None;
+                    row.forget_drawn();
                     row.held = HeldRange::default();
                     row.last_half = None;
-                    row.spectro = SpectroCache::new();
-                    row.xy = crate::xy::XyCache::new();
                 }
                 slot.filter_reported.clear();
             }
@@ -779,6 +801,10 @@ impl Viewports {
         let allow_zero_phase = matches!(slot.spec.window, TimeWindow::Fixed { .. });
         let mut rows = Vec::with_capacity(slot.rows.len());
         for row in &mut slot.rows {
+            row.follow_buffers(buffer_ids(store, row.kind, &row.nslc));
+            // Its columns may be of samples that others have replaced since.
+            let shortened_at = store.shortened_at(&row.nslc);
+            row.filtered.take_if(|c| c.version < shortened_at);
             let ranges: Vec<(Epoch, Epoch)> = pending
                 .iter()
                 .filter(|(n, _, _)| row_watches(row.kind, &row.nslc, n))
@@ -1077,10 +1103,23 @@ fn row_deps(
     }
 }
 
+/// The [`ChannelStore::buffer_id`] of every channel a row of `kind` for `nslc`
+/// may read.
+pub(crate) fn buffer_ids(store: &ChannelStore, kind: RowKind, nslc: &Nslc) -> Vec<Option<u64>> {
+    match kind {
+        RowKind::ParticleMotion => crate::xy::candidates(nslc)
+            .iter()
+            .map(|name| store.buffer_id(name))
+            .collect(),
+        _ => vec![store.buffer_id(nslc)],
+    }
+}
+
 /// Fingerprint of what the buffers `kind` and `nslc` read hold over `[t0, t1]`
 /// (a particle-motion row reads every component it may use).
 fn samples_key(store: &ChannelStore, kind: RowKind, nslc: &Nslc, t0: Epoch, t1: Epoch) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    buffer_ids(store, kind, nslc).hash(&mut hasher);
     match kind {
         RowKind::ParticleMotion => {
             for name in crate::xy::candidates(nslc) {
@@ -1092,17 +1131,16 @@ fn samples_key(store: &ChannelStore, kind: RowKind, nslc: &Nslc, t0: Epoch, t1: 
     hasher.finish()
 }
 
-/// Feeds `hasher` whether `buf` exists, its newest rate (a frame reports it),
-/// and for each segment overlapping `[t0, t1]` its rate, the time of its first
-/// sample in range (to the microsecond) and how many samples fall in range.
-/// Samples are never rewritten in place: an insert only fills empty time and
-/// a removal drops samples, so the same fingerprint means the same samples.
+/// Feeds `hasher` the newest rate of `buf` (a frame reports it), and for each
+/// segment overlapping `[t0, t1]` its rate, the time of its first sample in
+/// range (to the microsecond) and how many samples fall in range. Samples are
+/// never rewritten in place: an insert only fills empty time and a removal
+/// drops samples, so for one buffer the same fingerprint means the same
+/// samples.
 fn hash_samples(buf: Option<&TraceBuffer>, t0: Epoch, t1: Epoch, hasher: &mut impl Hasher) {
     let Some(buf) = buf else {
-        0u8.hash(hasher);
         return;
     };
-    1u8.hash(hasher);
     buf.rate().map(f64::to_bits).hash(hasher);
     let segments = buf.segments();
     let first = segments.partition_point(|seg| seg.end_exclusive() < t0);
@@ -1251,7 +1289,8 @@ fn encode_draw(
         .or(wave)
         .map(|row| row.k0)
         .unwrap_or(0);
-    let mut samples = Vec::new();
+    let columns: usize = draw.rows.iter().map(|row| row.lo_hi.len()).sum();
+    let mut samples: Vec<f32> = Vec::with_capacity(2 * columns);
     let mut rows = Vec::with_capacity(draw.rows.len());
     for (index, row) in draw.rows.iter().enumerate() {
         let buf = store.buffer(&row.nslc);
@@ -1266,53 +1305,43 @@ fn encode_draw(
                 t1: span.t1,
             })
             .collect();
-        let (mode, count, pairs, grid, xy) = match row.mode {
+        let at = samples.len();
+        let (mode, grid, xy) = match row.mode {
             DrawMode::Columns => {
-                if row.lo_hi.is_empty() {
-                    ("columns", 0, Vec::new(), None, None)
-                } else if row.k0 == frame_k0 {
-                    let pairs: Vec<f32> = row
-                        .lo_hi
-                        .iter()
-                        .flat_map(|(_, lo, hi)| [*lo, *hi])
-                        .collect();
-                    ("columns", row.lo_hi.len(), pairs, None, None)
-                } else if row.k0 > frame_k0 {
-                    let pad = (row.k0 - frame_k0) as usize;
-                    let total = pad + row.lo_hi.len();
-                    let mut pairs = Vec::with_capacity(total * 2);
-                    pairs.resize(pad * 2, f32::NAN);
-                    pairs.extend(row.lo_hi.iter().flat_map(|(_, lo, hi)| [*lo, *hi]));
-                    ("columns", total, pairs, None, None)
-                } else {
-                    let skip = (frame_k0 - row.k0) as usize;
-                    let slice = row.lo_hi.get(skip..).unwrap_or(&[]);
-                    let pairs: Vec<f32> = slice.iter().flat_map(|(_, lo, hi)| [*lo, *hi]).collect();
-                    ("columns", slice.len(), pairs, None, None)
+                if !row.lo_hi.is_empty() {
+                    let pad = usize::try_from(row.k0 - frame_k0).unwrap_or(0);
+                    let skip = usize::try_from(frame_k0 - row.k0).unwrap_or(0);
+                    let held = row.lo_hi.get(skip..).unwrap_or_default();
+                    let first = at + 2 * pad;
+                    samples.resize(first + 2 * held.len(), f32::NAN);
+                    let pairs = samples[first..].as_chunks_mut::<2>().0;
+                    for (pair, &(_, lo, hi)) in pairs.iter_mut().zip(held) {
+                        *pair = [lo, hi];
+                    }
                 }
+                ("columns", None, None)
             }
             DrawMode::Polyline => {
-                let pairs: Vec<f32> = row
-                    .points
-                    .iter()
-                    .flat_map(|(t, value)| [(*t - draw.view.t0) as f32, *value])
-                    .collect();
-                ("polyline", row.points.len(), pairs, None, None)
+                let pair = |&(t, value): &(f64, f32)| [(t - draw.view.t0) as f32, value];
+                samples.extend(row.points.iter().flat_map(pair));
+                ("polyline", None, None)
             }
             DrawMode::Spectrogram => {
-                let (mode, count, pairs, grid) = spectro_payload(row.spectro.as_ref());
-                (mode, count, pairs, grid, None)
+                let (values, grid) = spectro_payload(row.spectro.as_ref());
+                samples.extend_from_slice(values);
+                ("spectrogram", grid, None)
             }
             DrawMode::Xy => {
                 let drawn = row.xy.as_ref();
-                let pairs = drawn.map(|item| item.points.clone()).unwrap_or_default();
-                let count = pairs.len() / 2;
+                if let Some(item) = drawn {
+                    samples.extend_from_slice(&item.points);
+                }
                 let bearing = overlay.bearing(&row.nslc.station_id());
                 let meta = drawn.map(|item| item.meta.clone().with_event(bearing));
-                ("xy", count, pairs, None, meta)
+                ("xy", None, meta)
             }
         };
-        samples.extend(pairs);
+        let count = (samples.len() - at) / 2;
         let station = row.nslc.station_id().to_string();
         rows.push(crate::frame::RowMeta {
             label: row.nslc.to_string(),
@@ -1423,7 +1452,7 @@ fn draw_row(
                 .map(|(i, c)| (query.0 + i as i64, c.lo, c.hi))
                 .collect::<Vec<_>>()
         };
-        (lo_hi, env.last_computed())
+        (Arc::new(lo_hi), env.last_computed())
     };
     let stats = pyramid
         .view(buf)
@@ -1482,50 +1511,31 @@ fn draw_filtered(
         0
     } else {
         let window = geom.pad;
-        let points = filtered_points(buf, window.t0, window.t1, band);
-        let rate = buf.rate().unwrap_or(1.0);
-        let polyline = geom.dt * rate < 1.0;
+        let polyline = geom.dt * buf.rate().unwrap_or(1.0) < 1.0;
         let mut lo_hi = Vec::new();
-        if !polyline {
-            lo_hi.reserve((geom.pk1 - geom.pk0).max(0) as usize);
-            // Points are in time order. A non-empty column also takes the point
-            // just before its first one, so neighbouring columns meet, unless that
-            // is a pen-up point (a gap between runs, or a missing sample).
-            let mut i = 0usize;
-            for k in geom.pk0..geom.pk1 {
-                let a = k as f64 * geom.dt;
-                let b = (k + 1) as f64 * geom.dt;
-                while i < points.len() && points[i].t < a {
-                    i += 1;
-                }
-                let first = i;
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                while i < points.len() && points[i].t < b {
-                    if points[i].v.is_finite() {
-                        let v = points[i].v as f32;
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
-                    i += 1;
-                }
-                if lo.is_finite() && first > 0 {
-                    let prev = &points[first - 1];
-                    if prev.v.is_finite() {
-                        let v = prev.v as f32;
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
-                }
-                if lo.is_finite() {
-                    lo_hi.push((k, lo, hi));
-                } else {
-                    lo_hi.push((k, f32::NAN, f32::NAN));
-                }
-            }
+        let (mut k, mut t0) = (geom.pk0, window.t0);
+        let mut start = window.t0 - filter_settle_s(band.band);
+        // A causal filter carries a change forward only, so columns before
+        // the first change can stay.
+        let kept = row.filtered.take().filter(|cache| {
+            let columns = !polyline && !cache.polyline;
+            columns && !band.zero_phase && cache.band == band && cache.dt == geom.dt
+        });
+        if let Some(cache) = kept
+            && let Some((from, begin)) =
+                unchanged_columns(&cache, &mut row.pyramid, buf, geom, band)
+        {
+            lo_hi = Arc::unwrap_or_clone(cache.lo_hi);
+            lo_hi.truncate((from - cache.pk0) as usize);
+            lo_hi.drain(..(geom.pk0 - cache.pk0) as usize);
+            // From a column earlier, for the point before `from`.
+            (k, start, t0) = (from, begin, geom.grid.start(from - 1));
         }
-        let line: Vec<(f64, f32)> = if polyline {
-            let mut line = Vec::with_capacity(points.len());
+        let points = filtered_points(buf, start, t0, window.t1, band);
+        let mut line = Vec::new();
+        let mut n = 0;
+        if polyline {
+            line.reserve(points.len());
             for point in &points {
                 if point.v.is_finite() {
                     line.push((point.t, point.v as f32));
@@ -1533,20 +1543,20 @@ fn draw_filtered(
                     push_pen_up(&mut line, point.t);
                 }
             }
-            line
         } else {
-            Vec::new()
-        };
-        let n = lo_hi.len();
+            push_filtered_columns(&points, geom.dt, k..geom.pk1, &mut lo_hi);
+            n = (geom.pk1 - k).max(0) as usize;
+        }
         row.filtered = Some(FilteredCache {
             band,
             version,
+            generation: (row.pyramid.view(buf).is_some()).then(|| row.pyramid.generation()),
             dt: geom.dt,
             pk0: geom.pk0,
             pk1: geom.pk1,
             window,
             polyline,
-            lo_hi,
+            lo_hi: Arc::new(lo_hi),
             points: line,
         });
         n
@@ -1576,7 +1586,7 @@ fn draw_filtered(
         let mut max = f32::NEG_INFINITY;
         let mut sum = 0.0;
         let mut count = 0usize;
-        for &(k, lo, hi) in &cached.lo_hi {
+        for &(k, lo, hi) in cached.lo_hi.iter() {
             if k >= geom.vk0 && k < geom.vk1 && lo.is_finite() && hi.is_finite() {
                 min = min.min(lo);
                 max = max.max(hi);
@@ -1619,7 +1629,7 @@ fn draw_filtered(
         },
         dt: geom.dt,
         k0,
-        lo_hi: cached.lo_hi.clone(),
+        lo_hi: Arc::clone(&cached.lo_hi),
         points: cached.points.clone(),
         recomputed,
         y_min,
@@ -1631,21 +1641,166 @@ fn draw_filtered(
     }
 }
 
-/// The display-filtered samples over `[t0, t1]`, in time order. The filter
-/// runs continuously through each stitched run (clock-tear seams included)
-/// and restarts after a real gap. A `NaN` point separates runs and stands in
-/// for a non-finite input sample (held at the last value for the filter).
+/// The columns `[geom.pk0, k)` of `cache` that a new pass would only repeat,
+/// as `k`, and the time to start the filter for the ones from `k` on. `None`
+/// when all have to be computed. `cache` is of the same causal `band` and
+/// column spacing.
+///
+/// The columns before the first change hold. The later ones need the
+/// filter's state at `k`, and that is whatever start it had once the start
+/// is forgotten ([`filter_memory_s`]). What stays different, besides the last
+/// bit of the `f32` drawn, is the rounding of the filter's `f64` state. It
+/// follows the size of the samples and not that of the filtered trace, and
+/// stays under 1e-9 of the largest sample: a trace as small as 1e-6 of its
+/// channel's offset moves by at most 0.03 px on a row 60 px high. The
+/// filtered trace of a constant channel is nothing but such rounding, and
+/// moves with it.
+///
+/// `pyramid` is brought up to date only when its change log decides: a row
+/// that never keeps columns (a file, a zoom to single samples, a filter with
+/// a memory longer than the window) needs none.
+fn unchanged_columns(
+    cache: &FilteredCache,
+    pyramid: &mut MinMaxPyramid,
+    buf: &TraceBuffer,
+    geom: &DrawGeom,
+    band: DisplayBand,
+) -> Option<(i64, Epoch)> {
+    let full_start = geom.pad.t0 - filter_settle_s(band.band);
+    // Each segment is filtered at its own rate, and a slower one may
+    // remember for longer.
+    let (mut memory, mut rate) = (0.0f64, None);
+    for seg in buf.segments() {
+        if seg.end_exclusive() >= full_start && rate.replace(seg.rate) != Some(seg.rate) {
+            let sos = qn_dsp::butter::butter(band.order, band.band, seg.rate).ok()?;
+            memory = memory.max(filter_memory_s(&sos, seg.rate));
+        }
+    }
+    let kept_until = |change: Epoch| {
+        let k = geom.grid.column_of(change).min(cache.pk1);
+        // Column `k` may take the last point before a gap, which lies up to
+        // a column earlier and needs a settled filter as well.
+        let start = geom.grid.start(k - 1) - memory;
+        let shorter = cache.pk0 <= geom.pk0 && k > geom.pk0 && start > full_start;
+        shorter.then_some((k, start))
+    };
+    let mut change = cache.window.t1;
+    kept_until(change)?;
+    if cache.version != buf.version() {
+        pyramid.sync(buf);
+        match pyramid.dirty_since(cache.generation?) {
+            Dirty::Clean => {}
+            Dirty::All => return None,
+            Dirty::Ranges(ranges) => {
+                for (a, b) in ranges {
+                    // Samples no pass over this window reads, such as those
+                    // the buffer drops at its old end.
+                    if b >= full_start {
+                        change = change.min(a);
+                    }
+                }
+            }
+        }
+    }
+    let (k, start) = kept_until(change)?;
+    // A missing sample is filtered as the last one before it, which a pass
+    // that starts on the missing sample does not know.
+    let starts_on_missing = |from: Epoch| {
+        crate::pyramid::stitched_runs(buf, from, geom.grid.start(k))
+            .first()
+            .and_then(|run| run.values().next())
+            .is_some_and(|v| !v.is_finite())
+    };
+    if starts_on_missing(start) || starts_on_missing(full_start) {
+        return None;
+    }
+    Some((k, start))
+}
+
+/// Seconds after which the filter `sos` at `rate` Hz has forgotten where it
+/// started: its slowest pole has then decayed to 2⁻⁶⁴, below the rounding
+/// of its `f64` state.
+fn filter_memory_s(sos: &[qn_dsp::Sos], rate: f64) -> f64 {
+    let radius = sos
+        .iter()
+        .map(|s| {
+            let (half, a2) = (0.5 * s.a[1], s.a[2]);
+            let disc = half * half - a2;
+            if disc > 0.0 {
+                half.abs() + disc.sqrt()
+            } else {
+                a2.sqrt()
+            }
+        })
+        .fold(0.0, f64::max);
+    if radius < 1.0 {
+        64.0 * std::f64::consts::LN_2 / (-radius.ln() * rate)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Appends the min and max of `points` (in time order) in each of the
+/// `columns` to `out`. A non-empty column also takes the point just before
+/// its first one, so neighbouring columns meet, unless that is a pen-up point
+/// (a gap between runs, or a missing sample).
+fn push_filtered_columns(
+    points: &[SamplePoint],
+    dt: f64,
+    columns: std::ops::Range<i64>,
+    out: &mut Vec<(i64, f32, f32)>,
+) {
+    out.reserve((columns.end - columns.start).max(0) as usize);
+    let mut i = 0usize;
+    for k in columns {
+        let a = k as f64 * dt;
+        let b = (k + 1) as f64 * dt;
+        while i < points.len() && points[i].t < a {
+            i += 1;
+        }
+        let first = i;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        while i < points.len() && points[i].t < b {
+            if points[i].v.is_finite() {
+                let v = points[i].v as f32;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            i += 1;
+        }
+        if lo.is_finite() && first > 0 {
+            let prev = &points[first - 1];
+            if prev.v.is_finite() {
+                let v = prev.v as f32;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo.is_finite() {
+            out.push((k, lo, hi));
+        } else {
+            out.push((k, f32::NAN, f32::NAN));
+        }
+    }
+}
+
+/// The display-filtered samples over `[t0, t1]`, in time order, with the
+/// filter started at `start`, before `t0`. It runs continuously through each
+/// stitched run (clock-tear seams included) and restarts after a real gap. A
+/// `NaN` point separates runs and stands in for a non-finite input sample
+/// (held at the last value for the filter).
 fn filtered_points(
     buf: &TraceBuffer,
+    start: Epoch,
     t0: Epoch,
     t1: Epoch,
     display: DisplayBand,
 ) -> Vec<SamplePoint> {
-    let settle = filter_settle_s(display.band);
     let tail = display.tail_settle_s();
     let mut out: Vec<SamplePoint> = Vec::new();
     let mut cached_sos: Option<(f64, Vec<qn_dsp::Sos>)> = None;
-    for run in crate::pyramid::stitched_runs(buf, t0 - settle, t1 + tail) {
+    for run in crate::pyramid::stitched_runs(buf, start, t1 + tail) {
         if run.is_empty() || !run.rate.is_finite() || run.rate <= 0.0 {
             continue;
         }
@@ -1761,7 +1916,7 @@ fn empty_row(nslc: &Nslc, dt: f64, k0: i64, pad: TimeView) -> RowDraw {
         mode: DrawMode::Columns,
         dt,
         k0,
-        lo_hi: Vec::new(),
+        lo_hi: Arc::default(),
         points: Vec::new(),
         recomputed: 0,
         y_min: -1.0,
@@ -1802,7 +1957,7 @@ fn draw_spectro(
         mode: DrawMode::Spectrogram,
         dt: grid.dt,
         k0: grid.k0,
-        lo_hi: Vec::new(),
+        lo_hi: Arc::default(),
         points: Vec::new(),
         recomputed: grid.recomputed,
         y_min: f64::from(grid.db_min),
@@ -1842,7 +1997,7 @@ fn empty_spectro(nslc: &Nslc, view: TimeView, reach: f64) -> RowDraw {
         mode: DrawMode::Spectrogram,
         dt,
         k0: 0,
-        lo_hi: Vec::new(),
+        lo_hi: Arc::default(),
         points: Vec::new(),
         recomputed: 0,
         y_min: 0.0,
@@ -1868,16 +2023,9 @@ fn empty_spectro(nslc: &Nslc, view: TimeView, reach: f64) -> RowDraw {
     }
 }
 
-fn spectro_payload(
-    spec: Option<&SpectroDraw>,
-) -> (
-    &'static str,
-    usize,
-    Vec<f32>,
-    Option<crate::frame::GridMeta>,
-) {
+fn spectro_payload(spec: Option<&SpectroDraw>) -> (&[f32], Option<crate::frame::GridMeta>) {
     let Some(spec) = spec else {
-        return ("spectrogram", 0, Vec::new(), None);
+        return (&[], None);
     };
     let bins = spec.bins as usize;
     let cols = spec.cols as usize;
@@ -1885,12 +2033,7 @@ fn spectro_payload(
     let expected = sent_cols.checked_mul(bins).unwrap_or(0);
     let aligned = bins > 0 && spec.values.len() == expected && expected.is_multiple_of(2);
     let send = spec.has_payload && aligned;
-    let count = if send { spec.values.len() / 2 } else { 0 };
-    let pairs = if send {
-        spec.values.clone()
-    } else {
-        Vec::new()
-    };
+    let values: &[f32] = if send { &spec.values } else { &[] };
     let patch = spec.patch.filter(|_| send);
     let grid = crate::frame::GridMeta {
         k0: spec.k0,
@@ -1907,7 +2050,7 @@ fn spectro_payload(
         patch_cols: patch.map(|(_, cols)| cols),
         freq_ticks: spec.freq_ticks.clone(),
     };
-    ("spectrogram", count, pairs, Some(grid))
+    (values, Some(grid))
 }
 
 /// Polyline samples over `window`. A clock-tear seam stays joined (see
@@ -2082,7 +2225,7 @@ fn xy_row(nslc: &Nslc, prepared: crate::xy::XyPrepared, view: TimeView) -> RowDr
         mode: DrawMode::Xy,
         dt: 0.0,
         k0: 0,
-        lo_hi: Vec::new(),
+        lo_hi: Arc::default(),
         points: Vec::new(),
         recomputed: usize::from(prepared.recomputed),
         y_min: prepared.meta.y_min,
@@ -2379,7 +2522,11 @@ mod tests {
             let _second = ports.draw(&store, 10_000.0);
             assert_eq!(first[0].rows[0].mode, raw[0].rows[0].mode);
             assert_eq!(first[0].rows[0].lo_hi.len(), raw[0].rows[0].lo_hi.len());
-            for (a, b) in first[0].rows[0].lo_hi.iter().zip(&raw[0].rows[0].lo_hi) {
+            for (a, b) in first[0].rows[0]
+                .lo_hi
+                .iter()
+                .zip(raw[0].rows[0].lo_hi.iter())
+            {
                 assert_eq!(a.0, b.0);
                 assert!(eq_sample(a.1, b.1) && eq_sample(a.2, b.2), "{bad:?}");
             }
@@ -2540,7 +2687,8 @@ mod tests {
             .display_band(buf.rate().unwrap_or(f64::NAN), true)
             .unwrap()
             .unwrap();
-        super::filtered_points(buf, pad.t0, pad.t1, band)
+        let start = pad.t0 - super::filter_settle_s(band.band);
+        super::filtered_points(buf, start, pad.t0, pad.t1, band)
     }
 
     /// Nested scan of the same rule the forward pass implements.
@@ -2639,6 +2787,315 @@ mod tests {
         assert!(col(119).1.is_finite(), "last column of the first segment");
         assert!(col(140).1.is_nan(), "the gap stays empty");
         assert!(col(160).1.is_finite(), "first column of the second segment");
+    }
+
+    /// A row that keeps its unchanged columns draws what a viewport that has
+    /// drawn nothing yet draws, but for the rounding `unchanged_columns`
+    /// states: through packets that append, fill, leave gaps, tear the clock
+    /// or miss samples, a store that drops the oldest or replaces them all, a
+    /// constant channel, and a window that slides, live or fixed, at small
+    /// and at present-day times. Most packets cost only their own columns; a
+    /// zero-phase filter keeps none.
+    #[test]
+    fn kept_filtered_columns_match_a_full_pass_to_rounding() {
+        let mut rng = Rng(0x51de_f11e);
+        let (mut draws, mut short) = (0usize, 0usize);
+        // On the ladder of spacings no sample of these falls on a column's
+        // edge, where the rounding of its time would choose its column.
+        for round in 0..84 {
+            let rate = [20.0, 50.0, 100.0][round % 3];
+            let span = [60.0, 150.0, 400.0][round / 7 % 3];
+            let (filter, fixed) = [
+                (HP1, false),
+                (BP1_10, false),
+                (WaveFilter::highpass(0.05), false),
+                (WaveFilter::lowpass(2.0), false),
+                (WaveFilter::bandpass(0.05, 0.35), false),
+                (HP1, true),
+                (BP1_10_ZERO_PHASE, true),
+            ][round % 7];
+            let zero_phase = filter == BP1_10_ZERO_PHASE;
+            let mut end = [10_000.0, 1.7e9 + 1e5 * rng.f()][round % 2];
+            let offset = (rng.f() - 0.5) * 2e5;
+            let swing = if round % 5 == 0 { 0.0 } else { 900.0 };
+            let mut store = ChannelStore::new();
+            let insert = |store: &mut ChannelStore, at: f64, data: Vec<f32>| {
+                store.insert_live(qn_core::Trace::new(nslc("BHZ"), at, rate, data), at);
+            };
+            let mut kept = Viewports::default();
+            let mut missing: Vec<(f64, usize)> = Vec::new();
+            for step in 0..80 {
+                let n = if step == 0 {
+                    (2.2 * span * rate) as usize
+                } else {
+                    (rate * (0.5 + 4.0 * rng.f())) as usize
+                };
+                let mut start = end;
+                match (rng.f() * 14.0) as usize {
+                    // Packets lost for now, a clock tear, or a real gap.
+                    0 if step > 0 => {
+                        missing.push((end, n));
+                        end += n as f64 / rate;
+                        start = end;
+                    }
+                    1 => start += 0.45 / rate,
+                    2 => start += 5.0 * rng.f(),
+                    // A lost packet comes after all.
+                    3 if !missing.is_empty() => {
+                        let i = (rng.f() * missing.len() as f64) as usize;
+                        let (at, n) = missing.swap_remove(i);
+                        let late = (0..n).map(|_| (offset + swing * rng.f()) as f32).collect();
+                        insert(&mut store, at, late);
+                    }
+                    // Other samples at the same times, in as many pieces or not.
+                    4 if step > 0 => {
+                        let old = store.buffer(&nslc("BHZ")).unwrap().segments().to_vec();
+                        if rng.f() < 0.5 {
+                            store.clear();
+                        } else {
+                            store.remove(&nslc("BHZ"));
+                        }
+                        let pieces = 1 + (rng.f() * 2.0) as usize;
+                        for seg in old {
+                            let len = seg.len().div_ceil(pieces);
+                            for i in (0..seg.len()).step_by(len) {
+                                let n = len.min(seg.len() - i);
+                                let other = (0..n).map(|_| (offset - swing * rng.f()) as f32);
+                                insert(&mut store, seg.time_at(i), other.collect());
+                            }
+                        }
+                    }
+                    5 => {
+                        let shown = kept.visible_windows(end);
+                        store.set_visible(shown);
+                        store.evict(store.stored_bytes() * 9 / 10, end);
+                    }
+                    // Dropped, and filled with other samples before a draw.
+                    6 if step > 0 => {
+                        let old = store.buffer(&nslc("BHZ")).unwrap().segments().to_vec();
+                        store.set_visible(Vec::new());
+                        store.evict(store.stored_bytes() / 4, end);
+                        for seg in old {
+                            let other = seg.data.iter().map(|_| (offset - swing * rng.f()) as f32);
+                            insert(&mut store, seg.start, other.collect());
+                        }
+                    }
+                    _ => {}
+                }
+                // In the history, longer than any filter's memory.
+                let (chance, missing_len) = if step == 0 { (0.5, n / 2) } else { (0.1, 7) };
+                let hole = (rng.f() < chance).then(|| (rng.f() * n as f64) as usize);
+                // Each packet at a height of its own, so a line drawn from
+                // the one before shows in the column it reaches.
+                let level = offset + 9.0 * swing * rng.f();
+                let data = (0..n)
+                    .map(|i| match hole {
+                        Some(from) if (from..from + missing_len).contains(&i) => f32::NAN,
+                        _ => (level + swing * rng.f()) as f32,
+                    })
+                    .collect();
+                insert(&mut store, start, data);
+                end = start + n as f64 / rate;
+
+                let now = end + 1.0 + 2.0 * rng.f();
+                let window = if fixed {
+                    TimeWindow::Fixed {
+                        t0: now - span,
+                        t1: now,
+                    }
+                } else {
+                    TimeWindow::Live { span_s: span }
+                };
+                let mut spec = one_row(window, 460.0);
+                spec.display.filter = filter;
+                let mut fresh = Viewports::default();
+                assert!(kept.set(spec.clone()) && fresh.set(spec));
+                let got = kept.draw(&store, now).remove(0);
+                let want = fresh.draw(&store, now).remove(0);
+                assert_eq!((got.view, got.dt), (want.view, want.dt));
+                let (got, want) = (&got.rows[0], &want.rows[0]);
+                assert_eq!(got.mode, DrawMode::Columns);
+                assert_eq!((got.k0, got.lo_hi.len()), (want.k0, want.lo_hi.len()));
+                assert_eq!(want.recomputed, want.lo_hi.len());
+                if zero_phase {
+                    assert_eq!(got.recomputed, want.recomputed);
+                } else {
+                    draws += 1;
+                    short += usize::from(got.recomputed * 10 < want.recomputed);
+                }
+
+                let buf = store.buffer(&nslc("BHZ")).unwrap();
+                let samples = buf.segments().iter().flat_map(|seg| &seg.data);
+                let largest = samples
+                    .filter(|v| v.is_finite())
+                    .fold(0.0f32, |a, v| a.max(v.abs()));
+                let first_shown = ((now - span) / want.dt).floor() as i64;
+                let shown = |c: &&(i64, f32, f32)| c.0 >= first_shown;
+                let want_shown = want.lo_hi.iter().filter(shown);
+                for (g, w) in got.lo_hi.iter().filter(shown).zip(want_shown) {
+                    assert_eq!(g.0, w.0);
+                    let same = |g: f32, w: f32| {
+                        let rounding = f32::EPSILON * w.abs() + 1e-9 * largest;
+                        (g.is_nan() && w.is_nan()) || (g - w).abs() <= rounding
+                    };
+                    assert!(
+                        same(g.1, w.1) && same(g.2, w.2),
+                        "round {round} step {step}: {g:?} for {w:?}, samples to {largest}"
+                    );
+                }
+            }
+        }
+        assert!(
+            short * 10 > draws * 3,
+            "{short} of {draws} draws were short"
+        );
+    }
+
+    /// The line from the last sample before a gap to a column after it, where
+    /// the columns are longer than the filter's memory.
+    #[test]
+    fn a_column_after_a_gap_is_reached_from_the_sample_before_it() {
+        let window = TimeWindow::Fixed {
+            t0: 1_000.0,
+            t1: 1_400.0,
+        };
+        let mut spec = one_row(window, 60.0);
+        spec.display.filter = WaveFilter::lowpass(9.0);
+        let mut store = ChannelStore::new();
+        put(&mut store, 700.0, 50.0, vec![100.0; 400 * 50]);
+        let mut kept = Viewports::default();
+        assert!(kept.set(spec.clone()));
+        let dt = kept.draw(&store, 1_100.0)[0].dt;
+        let edge = (1_200.0 / dt).ceil() * dt;
+        put(
+            &mut store,
+            1_100.0,
+            50.0,
+            vec![100.0; ((edge - 2.5 - 1_100.0) * 50.0) as usize],
+        );
+        kept.draw(&store, edge);
+        put(&mut store, edge + 3.5, 50.0, vec![5.0; 100]);
+        let mut fresh = Viewports::default();
+        assert!(fresh.set(spec));
+        let got = &kept.draw(&store, edge + 6.0)[0].rows[0];
+        let want = &fresh.draw(&store, edge + 6.0)[0].rows[0];
+        assert!(got.recomputed < want.recomputed);
+        let (lo, hi) = want
+            .lo_hi
+            .iter()
+            .find(|c| c.0 as f64 * dt >= edge - 0.5 * dt)
+            .map(|c| (c.1, c.2))
+            .unwrap();
+        assert!(lo < 10.0 && hi > 99.0, "{lo} {hi}");
+        for (g, w) in got.lo_hi.iter().zip(want.lo_hi.iter()) {
+            let near = |g: f32, w: f32| (g.is_nan() && w.is_nan()) || (g - w).abs() < 1e-4;
+            assert!(near(g.1, w.1) && near(g.2, w.2), "{g:?} for {w:?}");
+        }
+    }
+
+    /// A channel that went from 20 to 100 Hz, with the filter's corner close
+    /// to the Nyquist frequency of the slower part, where the filter remembers
+    /// for longer than in the faster one. A late packet in the slower part
+    /// leaves nothing of an unsettled start.
+    #[test]
+    fn a_late_packet_before_a_change_of_rate_starts_the_filter_early_enough() {
+        let sine = |t0: f64, rate: f64, n: usize| -> Vec<f32> {
+            let sample = |i| 1_000.0 * (std::f64::consts::TAU * 9.9 * (t0 + i as f64 / rate)).sin();
+            (0..n).map(|i| sample(i) as f32).collect()
+        };
+        let window = TimeWindow::Fixed {
+            t0: 1_300.0,
+            t1: 1_500.0,
+        };
+        let mut spec = one_row(window, 460.0);
+        spec.display.filter = WaveFilter::highpass(9.6);
+        let mut store = ChannelStore::new();
+        put(&mut store, 1_000.0, 20.0, sine(1_000.0, 20.0, 420 * 20));
+        put(&mut store, 1_430.0, 100.0, sine(1_430.0, 100.0, 7_000));
+        let mut kept = Viewports::default();
+        assert!(kept.set(spec.clone()));
+        // Columns are kept from the draw after the first change on.
+        kept.draw(&store, 1_500.0);
+        put(&mut store, 1_500.0, 100.0, sine(1_500.0, 100.0, 100));
+        kept.draw(&store, 1_500.5);
+        put(&mut store, 1_420.0, 20.0, sine(1_420.0, 20.0, 200));
+        let mut fresh = Viewports::default();
+        assert!(fresh.set(spec));
+        let got = &kept.draw(&store, 1_501.0)[0].rows[0];
+        let want = &fresh.draw(&store, 1_501.0)[0].rows[0];
+        assert!(got.recomputed < want.recomputed, "{}", got.recomputed);
+        assert_eq!(got.lo_hi.len(), want.lo_hi.len());
+        for (g, w) in got.lo_hi.iter().zip(want.lo_hi.iter()) {
+            let near = |g: f32, w: f32| (g.is_nan() && w.is_nan()) || (g - w).abs() < 1e-3;
+            assert!(near(g.1, w.1) && near(g.2, w.2), "{g:?} for {w:?}");
+        }
+    }
+
+    /// Another file with the same channel over the same times: nothing of the
+    /// first one stays on the row, in however many pieces the two came.
+    #[test]
+    fn a_replaced_channel_is_drawn_like_a_new_one() {
+        let wave = |freq: f64, amp: f64| -> Vec<f32> {
+            let sample =
+                |i| (amp * (std::f64::consts::TAU * freq * f64::from(i) / 50.0).sin()) as f32;
+            (0..30_000).map(sample).collect()
+        };
+        let load = |store: &mut ChannelStore, data: &[f32], pieces: usize| {
+            let len = data.len() / pieces;
+            for (i, part) in data.chunks(len).enumerate() {
+                put(
+                    store,
+                    1_000.0 + (i * len) as f64 / 50.0,
+                    50.0,
+                    part.to_vec(),
+                );
+            }
+        };
+        let (first, second) = (wave(3.0, 100.0), wave(2.0, 5.0));
+        let window = TimeWindow::Fixed {
+            t0: 1_200.0,
+            t1: 1_400.0,
+        };
+        for kind in [
+            RowKind::Wave,
+            RowKind::Spectrogram,
+            RowKind::Spectra,
+            RowKind::ParticleMotion,
+        ] {
+            for filter in [WaveFilter::None, BP1_10, BP1_10_ZERO_PHASE] {
+                for (before, after) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+                    for clear in [true, false] {
+                        let mut spec = one_row(window, 900.0);
+                        spec.rows[0].kind = kind;
+                        spec.display.filter = filter;
+                        let what = format!("{kind:?} {filter:?} {before} then {after} pieces");
+                        let mut store = ChannelStore::new();
+                        load(&mut store, &first, before);
+                        let mut kept = Viewports::default();
+                        assert!(kept.set(spec.clone()));
+                        let old = kept.poll_frames(&store, 10_000.0, &no_overlay());
+                        assert_eq!(old.len(), 1, "{what}");
+
+                        if clear {
+                            store.clear();
+                        } else {
+                            store.remove(&nslc("BHZ"));
+                        }
+                        load(&mut store, &second, after);
+                        let got = kept.poll_frames(&store, 10_001.0, &no_overlay());
+                        let mut fresh = Viewports::default();
+                        assert!(fresh.set(spec));
+                        let want = fresh.poll_frames(&store, 10_001.0, &no_overlay());
+                        assert_eq!((got.len(), want.len()), (1, 1), "{what}");
+                        let (_, got) = crate::frame::decode_frame(&got[0]).unwrap();
+                        let (_, want) = crate::frame::decode_frame(&want[0]).unwrap();
+                        let same = got.len() == want.len()
+                            && got.iter().zip(&want).all(|(a, b)| eq_sample(*a, *b));
+                        assert!(same, "{what}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2834,7 +3291,7 @@ mod tests {
 
     fn finite_near(row: &RowDraw, value: f32) -> bool {
         let mut saw = false;
-        for (_, lo, hi) in &row.lo_hi {
+        for (_, lo, hi) in row.lo_hi.iter() {
             if !lo.is_finite() || !hi.is_finite() {
                 continue;
             }
@@ -3085,7 +3542,7 @@ mod tests {
         let row = &second[0].rows[0];
         assert_eq!(row.recomputed, 0, "scroll stayed inside the cached margin");
         assert_eq!(row.dt, first[0].rows[0].dt);
-        for (k, lo, hi) in &row.lo_hi {
+        for (k, lo, hi) in row.lo_hi.iter() {
             let old = before.iter().find(|(kk, _, _)| kk == k).unwrap();
             assert!(eq_sample(old.1, *lo) && eq_sample(old.2, *hi), "column {k}");
         }
@@ -3146,7 +3603,7 @@ mod tests {
             "refreshed {refreshed} of {}",
             row.lo_hi.len()
         );
-        for (k, lo, hi) in &row.lo_hi {
+        for (k, lo, hi) in row.lo_hi.iter() {
             if !overlaps_insert(*k, dt, 0.0, 100.0) {
                 let old = before.iter().find(|(kk, _, _)| kk == k).unwrap();
                 assert!(eq_sample(old.1, *lo) && eq_sample(old.2, *hi), "column {k}");
@@ -3180,7 +3637,7 @@ mod tests {
             let row = &drawn[0].rows[0];
             assert_eq!(row.mode, DrawMode::Columns, "rate {rate}");
             let buf = store.buffer(&nslc("BHZ")).unwrap();
-            for (k, lo, hi) in &row.lo_hi {
+            for (k, lo, hi) in row.lo_hi.iter() {
                 let (want_lo, want_hi) = brute_lo_hi(buf, row.dt, *k);
                 assert!(
                     eq_sample(*lo, want_lo) && eq_sample(*hi, want_hi),

@@ -355,7 +355,8 @@ struct Actor {
     /// per-source available station counts.
     host_available_streams: HashMap<String, Vec<Nslc>>,
     phase: LinkPhase,
-    dirty: BTreeSet<Nslc>,
+    /// Samples arrived since the last tick.
+    new_samples: bool,
     coverage_dirty: bool,
     /// Arrival times of recent live packets.
     packets: VecDeque<Epoch>,
@@ -484,7 +485,7 @@ impl Actor {
             available_streams: Vec::new(),
             host_available_streams: HashMap::new(),
             phase: LinkPhase::Disconnected,
-            dirty: BTreeSet::new(),
+            new_samples: false,
             coverage_dirty: false,
             packets: VecDeque::new(),
             requests_issued: 0,
@@ -962,8 +963,8 @@ impl Actor {
                 if traces.is_empty() {
                     self.helicorders.note_coverage();
                 }
+                self.new_samples |= !traces.is_empty();
                 for t in &traces {
-                    self.dirty.insert(t.nslc.clone());
                     self.viewports
                         .note_samples(&t.nslc, t.start, t.end_exclusive());
                     self.helicorders
@@ -1017,7 +1018,7 @@ impl Actor {
         if !self.offline_mode {
             self.poll_non_seedlink_sources(now);
         }
-        let had_data = self.emit_data_changed();
+        let had_data = std::mem::take(&mut self.new_samples);
         self.emit_frames();
         if had_data
             || self
@@ -1053,23 +1054,6 @@ impl Actor {
             self.pump_monitor();
             self.emit_monitor_view(false);
         }
-    }
-
-    /// One [`EngineEvent::DataChanged`] for the channels written since the
-    /// last one (sorted), with the newest buffer version among them. Nothing
-    /// when none were. Returns whether it was sent.
-    fn emit_data_changed(&mut self) -> bool {
-        if self.dirty.is_empty() {
-            return false;
-        }
-        let nslcs: Vec<Nslc> = std::mem::take(&mut self.dirty).into_iter().collect();
-        let version = nslcs
-            .iter()
-            .filter_map(|n| self.store.buffer(n).map(qn_core::TraceBuffer::version))
-            .max()
-            .unwrap_or(0);
-        self.emit(EngineEvent::DataChanged { nslcs, version });
-        true
     }
 
     fn inspect(&self) -> Inspect {

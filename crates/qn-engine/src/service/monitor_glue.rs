@@ -112,7 +112,17 @@ impl Actor {
             return;
         }
         let now = self.clock.now();
+        // Counting looks at every channel, so a count holds for a second
+        // while nothing else changed. A state that goes out counts anew.
+        if !force
+            && let Some((at, (live, total))) = self.monitor.counts
+            && at.elapsed() < VIEW_INTERVAL
+            && self.monitor.sent.as_ref() == Some(&self.monitor.view(now, live, total))
+        {
+            return;
+        }
         let (live, total) = self.monitor_counts(now);
+        self.monitor.counts = Some((Instant::now(), (live, total)));
         let view = self.monitor.view(now, live, total);
         if !force && self.monitor.sent.as_ref() == Some(&view) {
             return;
@@ -200,6 +210,7 @@ impl Actor {
         let window_changed = settings.window_s.to_bits() != prev_window.to_bits();
         let window_grew = settings.window_s > prev_window;
         self.monitor.settings = settings;
+        self.monitor.counts = None;
         self.monitor.reschedule_from_settings();
         self.sync_monitor_store_keep();
         if window_changed {
@@ -254,6 +265,7 @@ impl Actor {
             replay.track.stats.error = Some(text);
         }
         self.monitor.replay = Some(replay);
+        self.monitor.counts = None;
         self.emit(EngineEvent::MonitorScan(None));
         self.emit_monitor_lists(false);
         self.emit_monitor_view(false);
@@ -347,9 +359,11 @@ mod tests {
     use std::sync::Arc;
 
     use crossbeam_channel::{Receiver, unbounded};
+    use qn_core::{Nslc, Trace};
 
     use super::*;
-    use crate::service::{EngineConfig, ManualClock};
+    use crate::service::{EngineCommand, EngineConfig, ManualClock};
+    use crate::sources::{DataSourceConfig, SourceProtocol};
 
     const NOW: Epoch = 100_000.0;
 
@@ -392,6 +406,217 @@ mod tests {
         let (mut actor, rx) = actor();
         actor.monitor_startup();
         assert_eq!(kinds(&rx), ["auto_events", "picks", "circles"]);
+    }
+
+    /// Unless forced, the stations are counted again only a second after
+    /// the last count, and a new count alone sends the state.
+    #[test]
+    fn the_station_counts_keep_the_pace_of_the_state() {
+        let (mut actor, rx) = actor();
+        let totals = |rx: &Receiver<EngineEvent>| -> Vec<usize> {
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    EngineEvent::Monitor(view) => Some(view.stations_total),
+                    _ => None,
+                })
+                .collect()
+        };
+        let join = |actor: &mut Actor, sta: &str| {
+            let channels = ["HHE", "HHN", "HHZ"].map(|cha| Nslc::new("TW", sta, "", cha));
+            actor.subscribed.extend(channels);
+        };
+        join(&mut actor, "NACB");
+        actor.emit_monitor_view(true);
+        assert_eq!(totals(&rx), [1]);
+        join(&mut actor, "YULB");
+        actor.monitor.sent_at = None;
+        actor.emit_monitor_view(false);
+        assert_eq!(totals(&rx), [0; 0], "counted a moment ago");
+        let (at, _) = actor.monitor.counts.as_mut().expect("counted");
+        *at -= VIEW_INTERVAL;
+        actor.emit_monitor_view(false);
+        assert_eq!(totals(&rx), [2]);
+        join(&mut actor, "SSLB");
+        actor.emit_monitor_view(true);
+        assert_eq!(totals(&rx), [3], "forced: counted now");
+    }
+
+    const STATIONS: [&str; 4] = ["NACB", "SSLB", "TWGB", "YULB"];
+
+    fn channels(stations: &[&str]) -> Vec<Nslc> {
+        stations
+            .iter()
+            .flat_map(|sta| ["HHE", "HHN", "HHZ"].map(|cha| Nslc::new("TW", sta, "", cha)))
+            .collect()
+    }
+
+    /// The minute before `end` on every channel of `stations`.
+    fn minute(stations: &[&str], end: Epoch) -> Vec<Trace> {
+        channels(stations)
+            .into_iter()
+            .map(|nslc| Trace::new(nslc, end - 60.0, 10.0, vec![1.0; 600]))
+            .collect()
+    }
+
+    /// An actor whose monitor runs on [`STATIONS`], all of them live.
+    fn watching() -> (Actor, Receiver<EngineEvent>) {
+        let (mut actor, rx) = actor();
+        actor.subscribed = channels(&STATIONS);
+        for trace in minute(&STATIONS, NOW) {
+            actor.store.insert_live(trace, NOW);
+        }
+        actor.monitor.running = true;
+        (actor, rx)
+    }
+
+    /// The stations, live of total, that the page is told of by `act` and
+    /// the tick after it. The state shown is an old one, and the stations
+    /// were counted right before `act`, with nothing new to tell.
+    fn told(
+        actor: &mut Actor,
+        rx: &Receiver<EngineEvent>,
+        act: impl FnOnce(&mut Actor),
+    ) -> Vec<(usize, usize)> {
+        actor.emit_monitor_view(true);
+        actor.monitor.sent_at = None;
+        rx.try_iter().for_each(drop);
+        act(actor);
+        actor.emit_monitor_view(false);
+        rx.try_iter()
+            .filter_map(|event| match event {
+                EngineEvent::Monitor(view) => Some((view.stations_live, view.stations_total)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn replay_command() -> EngineCommand {
+        EngineCommand::MonitorReplay {
+            t0: NOW - 3_600.0,
+            t1: NOW - 3_000.0,
+            speed: 10.0,
+        }
+    }
+
+    #[test]
+    fn starting_a_replay_counts_its_stations_at_once() {
+        let (mut actor, rx) = watching();
+        let counts = told(&mut actor, &rx, |a| a.on_command(replay_command()));
+        assert_eq!(counts, [(0, 4)], "no replay data yet");
+    }
+
+    /// The same replay again, for other stations: its state looks the same.
+    #[test]
+    fn starting_a_replay_again_counts_its_stations_at_once() {
+        let (mut actor, rx) = watching();
+        actor.on_command(replay_command());
+        let counts = told(&mut actor, &rx, |a| {
+            a.subscribed = channels(&STATIONS[..2]);
+            a.on_command(replay_command());
+        });
+        assert_eq!(counts, [(0, 2)]);
+    }
+
+    #[test]
+    fn the_end_of_a_replay_counts_at_once() {
+        let (mut actor, rx) = watching();
+        actor.on_command(replay_command());
+        let replay = actor.monitor.replay.as_mut().expect("a replay");
+        replay.phase = ReplayPhase::Running;
+        replay.track.stats.error = None;
+        let counts = told(&mut actor, &rx, |a| {
+            let replay = a.monitor.replay.as_mut().expect("a replay");
+            replay.fill(minute(&STATIONS, replay.t1));
+            (replay.now, replay.cycles) = (replay.t1, 21);
+            a.pump_monitor();
+            let replay = a.monitor.replay.as_ref().expect("a replay");
+            assert_eq!(replay.phase, ReplayPhase::Done);
+        });
+        assert_eq!(counts, [(4, 4)]);
+    }
+
+    #[test]
+    fn going_live_after_a_replay_counts_at_once() {
+        let (mut actor, rx) = watching();
+        actor.on_command(replay_command());
+        let counts = told(&mut actor, &rx, |a| {
+            a.on_command(EngineCommand::MonitorStart);
+        });
+        assert_eq!(counts, [(4, 4)]);
+    }
+
+    #[test]
+    fn stopping_a_replay_counts_at_once() {
+        let (mut actor, rx) = watching();
+        actor.on_command(replay_command());
+        let counts = told(&mut actor, &rx, |a| {
+            a.on_command(EngineCommand::MonitorStop);
+        });
+        assert_eq!(counts, [(4, 4)]);
+    }
+
+    #[test]
+    fn excluding_a_station_and_taking_it_back_count_at_once() {
+        let (mut actor, rx) = watching();
+        let exclude = |codes: &[&str]| {
+            EngineCommand::MonitorConfigure(MonitorSettings {
+                exclude: codes.iter().map(|code| code.to_string()).collect(),
+                ..MonitorSettings::default()
+            })
+        };
+        let counts = told(&mut actor, &rx, |a| a.on_command(exclude(&["TW.YULB"])));
+        assert_eq!(counts, [(3, 3)]);
+        let counts = told(&mut actor, &rx, |a| a.on_command(exclude(&[])));
+        assert_eq!(counts, [(4, 4)]);
+    }
+
+    /// The sources' commands: each one changes the subscription.
+    #[test]
+    fn a_changed_subscription_counts_at_once() {
+        let (mut actor, rx) = watching();
+        let source = |streams: Vec<Nslc>| DataSourceConfig {
+            id: "a".into(),
+            name: "a".into(),
+            protocol: SourceProtocol::Fdsn,
+            enabled: true,
+            auto_connect: true,
+            endpoint: "http://127.0.0.1:9/archive".into(),
+            fdsn: String::new(),
+            discover_taiwan: false,
+            filter: String::new(),
+            poll_secs: 10,
+            use_seedlink: false,
+            use_fdsn: true,
+            streams,
+        };
+        let connect = EngineCommand::ConnectSources(vec![source(channels(&STATIONS[..2]))]);
+        let counts = told(&mut actor, &rx, |a| a.on_command(connect));
+        assert_eq!(counts, [(2, 2)], "connect");
+        let more = EngineCommand::Subscribe(channels(&STATIONS[2..3]));
+        let counts = told(&mut actor, &rx, |a| a.on_command(more));
+        assert_eq!(counts, [(3, 3)], "subscribe");
+        let less = EngineCommand::Unsubscribe(channels(&STATIONS[..1]));
+        let counts = told(&mut actor, &rx, |a| a.on_command(less));
+        assert_eq!(counts, [(2, 2)], "unsubscribe");
+        let none = EngineCommand::ConnectSources(Vec::new());
+        let counts = told(&mut actor, &rx, |a| a.on_command(none));
+        assert_eq!(counts, [(0, 0)], "no source left");
+    }
+
+    /// Loaded data is the subscription of an engine without sources.
+    #[test]
+    fn changed_offline_data_counts_at_once() {
+        let (mut actor, rx) = watching();
+        actor.offline_mode = true;
+        let counts = told(&mut actor, &rx, |a| {
+            a.on_command(EngineCommand::Unsubscribe(channels(&["YULB"])));
+        });
+        assert_eq!(counts, [(3, 3)]);
+        let counts = told(&mut actor, &rx, |a| {
+            let traces = minute(&["ANPB", "YULB"], NOW);
+            a.take_fetched(traces, Vec::new(), (NOW - 60.0, NOW), true);
+        });
+        assert_eq!(counts, [(5, 5)]);
     }
 
     #[test]

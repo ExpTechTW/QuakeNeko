@@ -273,19 +273,50 @@ fn hold_db(prev: Option<(f32, f32)>, new_min: f32, new_max: f32) -> (f32, f32) {
     (new_min, new_max)
 }
 
+/// The percentiles the dB range runs between.
+const DB_PERCENTILES: [f64; 2] = [0.05, 0.995];
+
+/// Where percentile `p` of `n > 0` sorted values lies: the ranks on its two
+/// sides and the weight of the upper one.
+fn percentile_ranks(n: usize, p: f64) -> (usize, usize, f32) {
+    let x = p.clamp(0.0, 1.0) * (n - 1) as f64;
+    let i = x.floor() as usize;
+    (i, (i + 1).min(n - 1), (x - i as f64) as f32)
+}
+
+/// Whether [`hold_db`] is certain to keep `held` for the percentiles of the
+/// finite values in `columns`. Counting the values near each edge answers
+/// that without finding the percentiles, in one pass with no copy. `false`
+/// decides nothing.
+fn range_holds<'a>(columns: impl Iterator<Item = &'a [f32]>, held: (f32, f32)) -> bool {
+    // Inside the 3 dB by more than `f32` can round at any level a column holds.
+    const REACH: f32 = 2.99;
+    let edges = [held.0, held.1].map(|db| (db - REACH, db + REACH));
+    let mut n = 0u32;
+    let mut below = [0u32; 2];
+    let mut up_to = [0u32; 2];
+    for &v in columns.flatten() {
+        let finite = v.is_finite();
+        n += u32::from(finite);
+        for (e, &(lo, hi)) in edges.iter().enumerate() {
+            below[e] += u32::from(finite & (v < lo));
+            up_to[e] += u32::from(finite & (v <= hi));
+        }
+    }
+    n > 0
+        && DB_PERCENTILES.iter().enumerate().all(|(e, &p)| {
+            let (i, j, _) = percentile_ranks(n as usize, p);
+            below[e] as usize <= i && up_to[e] as usize > j
+        })
+}
+
 /// Exact linear-interpolated percentile via O(N) partial selection (bit-exact
 /// with sorting and indexing, without O(N log N) full sort).
 fn percentile_select(values: &mut [f32], p: f64) -> f32 {
     if values.is_empty() {
         return f32::NAN;
     }
-    if values.len() == 1 {
-        return values[0];
-    }
-    let x = p.clamp(0.0, 1.0) * (values.len() - 1) as f64;
-    let i = x.floor() as usize;
-    let j = (i + 1).min(values.len() - 1);
-    let frac = (x - i as f64) as f32;
+    let (i, j, frac) = percentile_ranks(values.len(), p);
     let (_, &mut vi, right) = values.select_nth_unstable_by(i, f32::total_cmp);
     let vj = if j == i {
         vi
@@ -773,24 +804,20 @@ impl SpectroCache {
         } else {
             1
         };
-        let mut finite = std::mem::take(&mut self.db_scratch);
-        finite.clear();
-        if b1 > b0 {
-            let mut k = k_lo;
-            while k < k_hi {
-                let i = (k - self.k0) as usize * bins;
-                finite.extend(
-                    self.values[i + b0..i + b1]
-                        .iter()
-                        .copied()
-                        .filter(|v| v.is_finite()),
-                );
-                k += step as i64;
-            }
+        let columns = (k_lo..k_hi).step_by(step).map(|k| {
+            let i = (k - self.k0) as usize * bins;
+            &self.values[i + b0..i + b1]
+        });
+        if let Some(held) = self.db
+            && range_holds(columns.clone(), held)
+        {
+            self.db_key = Some(key);
+            return held;
         }
-        let p_lo = percentile_select(&mut finite, 0.05);
-        let p_hi = percentile_select(&mut finite, 0.995);
-        self.db_scratch = finite;
+        self.db_scratch.clear();
+        self.db_scratch
+            .extend(columns.flatten().copied().filter(|v| v.is_finite()));
+        let [p_lo, p_hi] = DB_PERCENTILES.map(|p| percentile_select(&mut self.db_scratch, p));
         let held = hold_db(self.db, p_lo, p_hi);
         self.db = Some(held);
         self.db_key = Some(key);
@@ -1262,6 +1289,76 @@ mod tests {
                 .iter()
                 .all(|v| v.is_finite())
         );
+    }
+
+    /// Counting may only say "held" where the percentiles, found by sorting,
+    /// hold the range; and it says so whenever both moved by a little less
+    /// than the 3 dB, so the percentiles are looked for only on a real move.
+    #[test]
+    fn counting_agrees_with_the_sorted_percentiles() {
+        let mut state = 7u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut kept, mut moved) = (0, 0);
+        for round in 0..4_000 {
+            let bins = 1 + (random() * 40.0) as usize;
+            let cols = (random() * 30.0) as usize;
+            let level = -200.0 + 300.0 * random();
+            let spread = 60.0 * random();
+            let columns: Vec<Vec<f32>> = (0..cols)
+                .map(|_| {
+                    let blank = random() < 0.1;
+                    (0..bins)
+                        .map(|_| match blank {
+                            true => f32::NAN,
+                            // Steps of half a dB now and then, for equal values.
+                            false if round % 3 == 0 => {
+                                ((level + spread * random()) * 2.0).round() as f32 / 2.0
+                            }
+                            false => (level + spread * random()) as f32,
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut sorted: Vec<f32> = columns.iter().flatten().copied().collect();
+            sorted.retain(|v| v.is_finite());
+            sorted.sort_by(f32::total_cmp);
+            let slices = || columns.iter().map(Vec::as_slice);
+            if sorted.is_empty() {
+                assert!(!range_holds(slices(), (0.0, 1.0)));
+                continue;
+            }
+            let [lo, hi] = DB_PERCENTILES.map(|p| {
+                let x = p * (sorted.len() - 1) as f64;
+                let i = x.floor() as usize;
+                let frac = (x - i as f64) as f32;
+                sorted[i] * (1.0 - frac) + sorted[(i + 1).min(sorted.len() - 1)] * frac
+            });
+            for p in 0..2 {
+                let selected = percentile_select(&mut sorted.clone(), DB_PERCENTILES[p]);
+                assert_eq!(selected.to_bits(), [lo, hi][p].to_bits());
+            }
+            let held = (
+                lo + (8.0 * random() - 4.0) as f32,
+                hi + (8.0 * random() - 4.0) as f32,
+            );
+            if range_holds(slices(), held) {
+                assert_eq!(hold_db(Some(held), lo, hi), held, "round {round}");
+                kept += 1;
+            } else {
+                moved += usize::from(hold_db(Some(held), lo, hi) != held);
+            }
+            // One value on both sides of each percentile: only the move counts.
+            let flat = [level as f32; 12];
+            let near = |by: f32| (flat[0] + by, flat[0] - by);
+            assert!(range_holds(std::iter::once(&flat[..]), near(2.98)));
+            assert!(!range_holds(std::iter::once(&flat[..]), near(3.01)));
+        }
+        assert!(kept > 500 && moved > 500, "{kept} kept, {moved} moved");
     }
 
     #[test]

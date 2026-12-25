@@ -251,15 +251,15 @@ impl Actor {
         if !traces.is_empty() {
             let trace_count = traces.len();
             let mut ch_set = BTreeSet::new();
+            self.new_samples = true;
             for trace in traces {
                 let nslc = trace.nslc.clone();
-                ch_set.insert(nslc.clone());
                 let t0 = trace.start;
                 let t1 = trace.end_exclusive();
                 self.viewports.note_samples(&nslc, t0, t1);
                 self.helicorders.note_samples(&nslc, t0, t1);
                 self.store.insert_live(trace, now);
-                self.dirty.insert(nslc);
+                ch_set.insert(nslc);
             }
             log::info!(
                 "monitor startup backfill loaded {trace_count} trace(s) across {} channel(s)",

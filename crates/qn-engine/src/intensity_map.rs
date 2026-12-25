@@ -4,9 +4,9 @@
 //! The engine thread plans a request from what the store holds: every
 //! buffered N/E/Z channel with data in the window, grouped by station and
 //! instrument, strong motion first ([`plan_intensity`]). The plan's key is the
-//! window and a fingerprint of every input (buffer versions, the stations'
-//! metadata, the response stores' revisions), so asking again for the same
-//! window with nothing changed answers from the cache. Otherwise the engine
+//! window and a fingerprint of every input (buffers and their versions, the
+//! stations' metadata, the response stores' revisions), so asking again for the
+//! same window with nothing changed answers from the cache. Otherwise the engine
 //! thread cuts the window from the store and an [`IntensityRunner`] worker
 //! calibrates and reads each station off that thread, reporting each station
 //! done as [`EngineEvent::IntensityProgress`]. A newer request supersedes an
@@ -304,6 +304,7 @@ pub(crate) fn plan_intensity(
         for nslc in instruments.iter().flat_map(InstrumentChannels::present) {
             nslc.hash(&mut hasher);
             if let Some(buffer) = store.buffer(nslc) {
+                store.buffer_id(nslc).hash(&mut hasher);
                 buffer.version().hash(&mut hasher);
                 buffer.total_samples().hash(&mut hasher);
             }
@@ -859,7 +860,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use crossbeam_channel::{Receiver, bounded, unbounded};
-    use qn_core::{ChannelInfo, Paz, ResponseUnits};
+    use qn_core::{ChannelInfo, Paz, ResponseUnits, Trace};
 
     use super::*;
 
@@ -1003,6 +1004,23 @@ mod tests {
         assert_eq!(json["class"], "6");
         assert_eq!(json["level"], 6);
         assert!(json["value"].is_number());
+    }
+
+    /// Another file with the same channel over the same times is read anew.
+    #[test]
+    fn a_replaced_channel_has_another_key() {
+        let mut store = ChannelStore::new();
+        let load = |store: &mut ChannelStore, value: f32| {
+            let nslc = Nslc::new("TW", "NACB", "", "HNZ");
+            store.insert_live(Trace::new(nslc, 0.0, 10.0, vec![value; 600]), 60.0);
+        };
+        let key = |store: &ChannelStore| plan_intensity(store, &[], 0.0, 60.0, 0).unwrap().key;
+        load(&mut store, 1.0);
+        let first = key(&store);
+        assert!(key(&store) == first, "nothing changed");
+        store.clear();
+        load(&mut store, 2.0);
+        assert!(key(&store) != first);
     }
 
     #[test]

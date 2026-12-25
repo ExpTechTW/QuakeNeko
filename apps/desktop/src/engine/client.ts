@@ -860,8 +860,6 @@ export interface CatalogView {
 export type EngineNotice =
   | { type: "status"; source: string; phase: string; detail: string }
   | { type: "stations"; stations: Station[] }
-  | { type: "data_changed"; nslcs: Nslc[]; version: number }
-  | { type: "coverage_changed" }
   | {
       type: "stats"
       packets_per_s: number

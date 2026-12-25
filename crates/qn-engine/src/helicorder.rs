@@ -30,7 +30,8 @@ use crate::spectro::{
 use crate::store::{ChannelStore, VisibleWindow};
 use crate::time_axis::{CivilTime, TimeView};
 use crate::viewport::{
-    DisplayBand, DisplayOptions, RowKind, ViewportId, WaveFilter, apply_band, checked_band,
+    DisplayBand, DisplayOptions, RowKind, ViewportId, WaveFilter, apply_band, buffer_ids,
+    checked_band,
 };
 use crate::xy::{self, XyCache};
 
@@ -81,6 +82,8 @@ struct FilterKey {
 
 struct HelicorderSlot {
     spec: HelicorderSpec,
+    /// The buffers behind the caches below, see [`buffer_ids`].
+    buffers: Vec<Option<u64>>,
     pyramid: MinMaxPyramid,
     env: EnvelopeCache,
     half: Option<f64>,
@@ -134,6 +137,16 @@ impl SentWave {
 }
 
 impl HelicorderSlot {
+    /// Drops everything drawn from the channel's samples.
+    fn forget_samples(&mut self) {
+        self.pyramid = MinMaxPyramid::new();
+        self.env = EnvelopeCache::new();
+        self.filtered.clear();
+        self.spectro = SpectroCache::new();
+        self.spectro_sent_lines.clear();
+        self.xy = XyCache::new();
+    }
+
     /// Drops cached filtered lines whose span or warm-up overlaps `ranges`.
     fn invalidate_lines(&mut self, layout: &Layout, ranges: &[(Epoch, Epoch)]) {
         if self.filtered.is_empty() {
@@ -187,12 +200,8 @@ impl Helicorders {
                 || column_count(slot.spec.px_width) != column_count(spec.px_width);
             let filter_changed = slot.spec.display.filter != spec.display.filter;
             if !same_channel {
-                slot.pyramid = MinMaxPyramid::new();
-                slot.env = EnvelopeCache::new();
-                slot.spectro = SpectroCache::new();
-                slot.spectro_sent_lines.clear();
+                slot.forget_samples();
                 slot.pending_ranges.clear();
-                slot.xy = XyCache::new();
                 slot.half = None;
             } else {
                 if grid_changed {
@@ -217,6 +226,7 @@ impl Helicorders {
         } else {
             self.slots.push(HelicorderSlot {
                 spec,
+                buffers: Vec::new(),
                 pyramid: MinMaxPyramid::new(),
                 env: EnvelopeCache::new(),
                 half: None,
@@ -419,6 +429,13 @@ fn render(
     let nslc = slot.spec.nslc.clone();
     let id = slot.spec.id.clone();
     let axis = axis_px(&slot.spec);
+    // A channel that was dropped and came back may hold other samples at the
+    // same times.
+    let buffers = buffer_ids(store, slot.spec.kind, &nslc);
+    if slot.buffers != buffers {
+        slot.buffers = buffers;
+        slot.forget_samples();
+    }
     let buf = store.buffer(&nslc);
     let rate = buf.and_then(TraceBuffer::rate).unwrap_or(0.0);
     let n_lines = (layout.l_last - layout.l_first + 1) as usize;
@@ -1870,6 +1887,39 @@ mod tests {
         assert!(h.slots[0].filtered[&1].iter().all(Column::is_empty));
         assert!(h.slots[0].filtered[&2].iter().all(Column::is_empty));
         assert!(h.slots[0].filtered[&3].iter().any(|c| !c.is_empty()));
+    }
+
+    /// Another file with the same channel over the same times, in as many
+    /// pieces: nothing of the first one stays on the lines.
+    #[test]
+    fn a_replaced_channel_is_drawn_like_a_new_one() {
+        let now = 1_000.0;
+        let load = |store: &mut ChannelStore, freq: f64| {
+            let sample = |i| (std::f64::consts::TAU * freq * f64::from(i) / 20.0).sin() as f32;
+            let data = (0..18_000).map(sample).collect();
+            store.insert_live(Trace::new(nslc(), 0.0, 20.0, data), now);
+        };
+        for filter in [WaveFilter::None, WaveFilter::highpass(1.0)] {
+            for kind in [RowKind::Wave, RowKind::Spectrogram, RowKind::Spectra] {
+                let mut spec = filtered(spec(300.0, 3, 0, None, 300.0), filter);
+                spec.kind = kind;
+                let mut store = ChannelStore::new();
+                load(&mut store, 2.0);
+                let mut kept = Helicorders::default();
+                assert!(kept.set(spec.clone()));
+                let _ = poll(&mut kept, &store, now);
+                store.clear();
+                load(&mut store, 0.13);
+                // Setting the view again has every line sent.
+                let mut fresh = Helicorders::default();
+                assert!(kept.set(spec.clone()) && fresh.set(spec));
+                let (_, got) = poll(&mut kept, &store, now + 1.0);
+                let (_, want) = poll(&mut fresh, &store, now + 1.0);
+                let bits =
+                    |samples: &[f32]| samples.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert!(bits(&got) == bits(&want), "{kind:?} {filter:?}");
+            }
+        }
     }
 
     #[test]

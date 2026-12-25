@@ -142,6 +142,7 @@ impl Actor {
             if self.subscribed.len() == before {
                 return;
             }
+            self.monitor.counts = None;
             for n in nslcs {
                 self.store.remove(n);
             }
@@ -411,6 +412,7 @@ impl Actor {
         }
         sort_unique(&mut all);
         self.subscribed = all;
+        self.monitor.counts = None;
         self.store.set_live(self.subscribed.clone());
     }
 }

@@ -59,12 +59,6 @@ pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "type": "stations",
             "stations": stations,
         })),
-        EngineEvent::DataChanged { nslcs, version } => Some(json!({
-            "type": "data_changed",
-            "nslcs": nslcs,
-            "version": version,
-        })),
-        EngineEvent::CoverageChanged => Some(json!({ "type": "coverage_changed" })),
         EngineEvent::EventChanged(view) => Some(json!({
             "type": "event",
             "event": view,
@@ -1608,13 +1602,12 @@ pub(crate) mod tests {
         // Published newest-first, with kinds that are not retained between.
         for (n, kind) in REPLAY_ORDER.iter().rev().enumerate() {
             publish_notice(&shell, json!({"type": kind, "n": n}));
-            publish_notice(&shell, json!({"type": "data_changed", "n": n}));
+            publish_notice(&shell, json!({"type": "monitor_scan", "n": n}));
         }
         // A second of each kind replaces the first.
         for (n, kind) in REPLAY_ORDER.iter().enumerate() {
             publish_notice(&shell, json!({"type": kind, "n": 100 + n}));
         }
-        publish_notice(&shell, json!({"type": "coverage_changed"}));
         publish_notice(&shell, json!({"type": "monitor_alert", "event": {}}));
         let stats = json!({"type": "stats", "packets_per_s": 1.0});
         publish_notice(&shell, stats.clone());

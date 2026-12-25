@@ -149,7 +149,7 @@ impl Actor {
                 triggered = true;
             }
         }
-        self.dirty.insert(nslc);
+        self.new_samples = true;
         self.helicorders.note_coverage();
         self.packets.push_back(now);
         triggered

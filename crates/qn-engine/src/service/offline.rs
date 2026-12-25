@@ -122,7 +122,6 @@ impl Actor {
         let mut hints = decoded_stations;
         hints.extend(self.response_fills.stripped(&self.stations));
         self.rebuild_offline_stations(hints, &rates, 0.5 * (min_t + max_t));
-        self.emit_data_changed();
         self.emit(EngineEvent::MseedLoaded(MseedLoadedView {
             files: self.offline_files.clone(),
             channels: self.subscribed.clone(),
@@ -314,7 +313,6 @@ impl Actor {
             hints.extend(self.response_fills.stripped(&self.stations));
         }
         self.rebuild_offline_stations(hints, &rates, 0.5 * (span.0 + span.1));
-        self.emit_data_changed();
     }
 
     /// The span of the offline data held when it overlaps or touches
@@ -328,10 +326,9 @@ impl Actor {
 
     /// Puts decoded traces in the store as offline data. Traces without
     /// samples, or with a non-finite start or rate, are skipped. Each kept
-    /// trace is noted for the viewers, marks its channel dirty and
-    /// subscribed, and counts in `offline_traces`; the subscribed list ends
-    /// sorted. Returns the first rate seen per channel and `span` widened to
-    /// the kept traces.
+    /// trace is noted for the viewers, subscribes its channel and counts in
+    /// `offline_traces`; the subscribed list ends sorted. Returns the first
+    /// rate seen per channel and `span` widened to the kept traces.
     fn ingest_traces(
         &mut self,
         traces: Vec<Trace>,
@@ -357,13 +354,13 @@ impl Actor {
             self.viewports.note_samples(&nslc, t0, t1);
             self.helicorders.note_samples(&nslc, t0, t1);
             self.store.insert_live(trace, now);
-            self.dirty.insert(nslc.clone());
             if !self.subscribed.contains(&nslc) {
                 self.subscribed.push(nslc);
             }
             self.offline_traces += 1;
         }
         sort_unique(&mut self.subscribed);
+        self.monitor.counts = None;
         (rates, (min_t, max_t))
     }
 
@@ -724,14 +721,8 @@ mod tests {
         let events: Vec<EngineEvent> = rx.try_iter().collect();
         let kinds = kinds(&events);
         let stations = position(&kinds, "stations");
-        let data = position(&kinds, "data");
         let ready = position(&kinds, "history");
-        assert!(stations < data && data < ready, "{kinds:?}");
-        let EngineEvent::DataChanged { nslcs, version } = &events[data] else {
-            unreachable!();
-        };
-        assert_eq!(nslcs, &vec![nacb_n.clone(), nacb_z()]);
-        assert_eq!(*version, max_version(&actor, nslcs));
+        assert!(stations < ready, "{kinds:?}");
         let EngineEvent::HistoryState(view) = &events[ready] else {
             unreachable!();
         };
@@ -750,7 +741,6 @@ mod tests {
             }
         );
         assert_eq!(actor.offline_span, Some((T0, T0 + 60.0)));
-        assert!(actor.dirty.is_empty());
         assert!(actor.session.workspace().picks().is_empty(), "a new window");
     }
 
@@ -824,7 +814,6 @@ mod tests {
             .iter()
             .map(|event| match event {
                 EngineEvent::StationsUpdated { .. } => "stations",
-                EngineEvent::DataChanged { .. } => "data",
                 EngineEvent::HistoryState(_) => "history",
                 EngineEvent::MseedLoaded(_) => "loaded",
                 _ => "other",
@@ -839,14 +828,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no {kind}: {kinds:?}"));
         assert!(found.next().is_none(), "two {kind}: {kinds:?}");
         index
-    }
-
-    fn max_version(actor: &Actor, nslcs: &[Nslc]) -> u64 {
-        nslcs
-            .iter()
-            .filter_map(|n| actor.store.buffer(n).map(qn_core::TraceBuffer::version))
-            .max()
-            .unwrap_or(0)
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -919,23 +900,13 @@ mod tests {
         let events: Vec<EngineEvent> = rx.try_iter().collect();
         let kinds = kinds(&events);
         let stations = position(&kinds, "stations");
-        let data = position(&kinds, "data");
         let done = position(&kinds, "loaded");
-        assert!(stations < data && data < done, "{kinds:?}");
+        assert!(stations < done, "{kinds:?}");
         let EngineEvent::StationsUpdated { stations } = &events[stations] else {
             unreachable!();
         };
         let ids: Vec<String> = stations.iter().map(|s| s.id.to_string()).collect();
         assert_eq!(ids, vec!["TW.NACB".to_string(), "TW.YULB".to_string()]);
-        let EngineEvent::DataChanged { nslcs, version } = &events[data] else {
-            unreachable!();
-        };
-        assert_eq!(
-            nslcs,
-            &vec![nacb_n.clone(), yulb.clone()],
-            "only the new data"
-        );
-        assert_eq!(*version, max_version(&actor, nslcs));
         assert_eq!(
             loaded(&events),
             MseedLoadedView {

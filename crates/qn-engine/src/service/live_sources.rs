@@ -54,7 +54,7 @@ impl Actor {
             self.generation = self.generation.wrapping_add(1);
             self.sources.clear();
             self.host_links.clear();
-            self.subscribed.clear();
+            self.rebuild_subscribed();
             self.available_streams.clear();
             self.host_available_streams.clear();
             self.stations.clear();
@@ -65,7 +65,6 @@ impl Actor {
             self.monitor.reset_schedule();
             self.monitor.sta.reset();
             self.store.reset_fetch_ledger();
-            self.store.set_live(Vec::<Nslc>::new());
             self.coverage_dirty = true;
             self.phase = LinkPhase::Disconnected;
             self.emit(EngineEvent::StationsUpdated {
@@ -376,7 +375,7 @@ impl Actor {
         self.remember_known_stations();
         self.generation = self.generation.wrapping_add(1);
         self.sources.clear();
-        self.subscribed.clear();
+        self.rebuild_subscribed();
         self.available_streams.clear();
         self.host_available_streams.clear();
         self.stations.clear();
@@ -392,7 +391,6 @@ impl Actor {
         }
         self.last_qc_scan_now = None;
         self.store.reset_fetch_ledger();
-        self.store.set_live(Vec::<Nslc>::new());
         self.coverage_dirty = true;
         self.stations_pending = false;
         self.monitor.reset_backfill();

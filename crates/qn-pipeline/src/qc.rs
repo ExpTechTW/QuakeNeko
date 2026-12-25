@@ -192,12 +192,14 @@ fn drift_window_count(duration_s: f64) -> usize {
 /// (IU.KEV for the 2021 M8.2 Chignik earthquake, its 3261 s record for the
 /// teleseismic magnitudes; its 180 s windows are teleseismic five to three).
 pub fn inspect_trace_qc(trace: &Trace) -> QcMetrics {
-    inspect(trace, true)
+    inspect(trace, true, true)
 }
 
 /// [`inspect_trace_qc`]; with `windowed` false a flagged record keeps the
-/// whole record's label whatever its length, as before 2026-12-20.
-fn inspect(trace: &Trace, windowed: bool) -> QcMetrics {
+/// whole record's label whatever its length, as before 2026-12-20. Without
+/// `measure` the block statistics are left out and only those the verdict
+/// turns on are computed.
+fn inspect(trace: &Trace, windowed: bool, measure: bool) -> QcMetrics {
     let mut out = QcMetrics {
         sample_count: trace.data.len(),
         sample_rate: if trace.rate.is_finite() && trace.rate > 0.0 {
@@ -273,8 +275,8 @@ fn inspect(trace: &Trace, windowed: bool) -> QcMetrics {
     // Block-level baseline wander & background AC statistics (computed whenever
     // >= 15 two-second blocks exist, even if an earlier dead/clipped check fired).
     let blocks = Blocks::of(&finite, fs);
-    if let Some(b) = &blocks {
-        b.fill(&mut out);
+    if measure && let Some(b) = &blocks {
+        b.fill(ten_second_spread(&finite, fs), &mut out);
     }
 
     let min_samples = (fs * 5.0).round().max(20.0) as usize;
@@ -328,7 +330,7 @@ fn window_label(finite: &[f64], fs: f64, windows: usize) -> Option<QcIssue> {
     }
 }
 
-/// The 2-second and 10-second block statistics the drift rules read.
+/// The 2-second block statistics the drift rules read.
 struct Blocks {
     /// Median 2-second block p90–p10 swing.
     local_ac: f64,
@@ -336,8 +338,6 @@ struct Blocks {
     med_iqr: f64,
     /// p95–p05 of the 2-second block medians.
     med_p95: f64,
-    /// p95–p05 of the 10-second block medians, with at least six blocks.
-    med10_p95: Option<f64>,
     /// The 2-second block medians in time order, for the teleseismic test.
     meds_in_time: Vec<f64>,
 }
@@ -368,32 +368,17 @@ impl Blocks {
         let med_iqr = quantile_sorted(&block_meds, 0.75) - quantile_sorted(&block_meds, 0.25);
         let med_p95 = quantile_sorted(&block_meds, 0.95) - quantile_sorted(&block_meds, 0.05);
         let local_ac = quantile_sorted(&block_spans, 0.5);
-
-        let block10_len = (fs * 10.0).round().max(20.0) as usize;
-        let n_blocks10 = n / block10_len;
-        let med10_p95 = (n_blocks10 >= 6).then(|| {
-            let mut meds10 = Vec::with_capacity(n_blocks10);
-            let mut scratch10 = Vec::with_capacity(block10_len);
-            for b in 0..n_blocks10 {
-                scratch10.clear();
-                scratch10.extend_from_slice(&finite[b * block10_len..(b + 1) * block10_len]);
-                let mid = quantile_index(scratch10.len(), 0.5);
-                meds10.push(*scratch10.select_nth_unstable_by(mid, f64::total_cmp).1);
-            }
-            meds10.sort_by(f64::total_cmp);
-            quantile_sorted(&meds10, 0.95) - quantile_sorted(&meds10, 0.05)
-        });
         Some(Self {
             local_ac,
             med_iqr,
             med_p95,
-            med10_p95,
             meds_in_time,
         })
     }
 
-    /// Writes them, and their ratios to the local swing, into `out`.
-    fn fill(&self, out: &mut QcMetrics) {
+    /// Writes them and the [`ten_second_spread`] `med10_p95`, with their
+    /// ratios to the local swing, into `out`.
+    fn fill(&self, med10_p95: Option<f64>, out: &mut QcMetrics) {
         out.local_ac_2s = Some(self.local_ac);
         out.baseline_iqr_2s = Some(self.med_iqr);
         out.baseline_p95_2s = Some(self.med_p95);
@@ -401,13 +386,34 @@ impl Blocks {
             out.drift_iqr_ratio = Some(self.med_iqr / self.local_ac);
             out.drift_p95_ratio = Some(self.med_p95 / self.local_ac);
         }
-        if let Some(med10) = self.med10_p95 {
+        if let Some(med10) = med10_p95 {
             out.baseline_p95_10s = Some(med10);
             if self.local_ac > 1e-9 {
                 out.drift_10s_ratio = Some(med10 / self.local_ac);
             }
         }
     }
+}
+
+/// p95–p05 of the medians of `finite`'s 10-second blocks (samples at `fs`
+/// Hz): `None` with fewer than six blocks.
+fn ten_second_spread(finite: &[f64], fs: f64) -> Option<f64> {
+    let block_len = (fs * 10.0).round().max(20.0) as usize;
+    if finite.len() / block_len < 6 {
+        return None;
+    }
+    let mid = quantile_index(block_len, 0.5);
+    let mut scratch = Vec::with_capacity(block_len);
+    let mut meds: Vec<f64> = finite
+        .chunks_exact(block_len)
+        .map(|block| {
+            scratch.clear();
+            scratch.extend_from_slice(block);
+            *scratch.select_nth_unstable_by(mid, f64::total_cmp).1
+        })
+        .collect();
+    meds.sort_by(f64::total_cmp);
+    Some(quantile_sorted(&meds, 0.95) - quantile_sorted(&meds, 0.05))
 }
 
 /// The faults judged on the whole record (`out` holding its statistics, `n`
@@ -489,10 +495,10 @@ fn drift_rules(
     // (`med10 >= 0.70 * med2`) and substantial share of peak-to-peak
     // (`med10 >= 0.25 * range`) rejects oscillating near-field / surface-wave
     // earthquake records (e.g. M5.0 on SHUL/ECB) while catching true drift.
-    if let Some(med10) = b.med10_p95
-        && med10 > 500.0
-        && b.med_iqr > 2.2 * local_ac_safe
+    if b.med_iqr > 2.2 * local_ac_safe
         && b.med_p95 > 5.5 * local_ac_safe
+        && let Some(med10) = ten_second_spread(finite, out.sample_rate)
+        && med10 > 500.0
         && med10 > 5.0 * local_ac_safe
         && med10 >= 0.70 * b.med_p95
         && med10 >= 0.25 * range
@@ -626,7 +632,7 @@ fn drift_or_teleseismic(
 /// malfunction; returns `None` for normal seismic waveforms or traces too short
 /// to judge reliably.
 pub fn check_trace_qc(trace: &Trace) -> Option<QcIssue> {
-    inspect_trace_qc(trace).issue
+    inspect(trace, true, false).issue
 }
 
 /// Evaluates basic QC on a grouped 3-component instrument.
@@ -1035,7 +1041,8 @@ mod tests {
 
     /// `inspect_trace_qc` to the bit on the gdms M5 fixture and the edge
     /// traces (the hash of every field of every trace's metrics, from the
-    /// sort-based quantiles of 2026-12-15).
+    /// sort-based quantiles of 2026-12-15), and `check_trace_qc`, which
+    /// measures less, with the same verdicts.
     #[test]
     fn qc_metrics_are_pinned_to_the_bit() {
         let path =
@@ -1045,10 +1052,69 @@ mod tests {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for tr in &traces {
             fnv(&mut h, &tr.nslc.to_string());
-            fnv(&mut h, &metrics_bits(&inspect_trace_qc(tr)));
+            let metrics = inspect_trace_qc(tr);
+            fnv(&mut h, &metrics_bits(&metrics));
+            assert_eq!(check_trace_qc(tr), metrics.issue, "{}", tr.nslc);
         }
         assert_eq!(traces.len(), 92);
         assert_eq!(h, 0xb31b_dc18_1b07_9e55, "QC metrics hash {h:#018x}");
+    }
+
+    /// The 10-second blocks decide a rule only after the 2-second ones pass
+    /// it: the verdict is that of all conditions, whichever comes first.
+    #[test]
+    fn drift_verdicts_do_not_depend_on_the_order_of_the_conditions() {
+        let mut centred = lcg(20);
+        let mut rnd = move || centred() + 0.5;
+        let mut seen = BTreeMap::<Option<QcIssue>, usize>::new();
+        for _ in 0..600 {
+            let rate = [20.0, 50.0, 99.7][(rnd() * 3.0) as usize];
+            let n = (rate * (40.0 + 200.0 * rnd())) as usize;
+            let (noise, ramp, step, wave) = (
+                10f64.powf(3.0 * rnd()),
+                10f64.powf(4.5 * rnd()),
+                10f64.powf(4.5 * rnd()),
+                10f64.powf(4.5 * rnd()),
+            );
+            let (at, period) = (rnd(), 5.0 + 60.0 * rnd());
+            let finite: Vec<f64> = (0..n)
+                .map(|i| {
+                    let x = i as f64 / n as f64;
+                    let phase = std::f64::consts::TAU * i as f64 / rate / period;
+                    let v = noise * rnd() + ramp * x + wave * phase.sin();
+                    f64::from((v + if x > at { step } else { 0.0 }) as f32)
+                })
+                .collect();
+            let b = Blocks::of(&finite, rate).expect("enough blocks");
+            let (lo, hi) = finite
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                    (lo.min(v), hi.max(v))
+                });
+            let mean = finite.iter().sum::<f64>() / n as f64;
+            let ac = b.local_ac.max(1e-9);
+            let med10 = ten_second_spread(&finite, rate).unwrap_or(f64::NAN);
+            let severe = b.med_p95 > 500.0 && b.med_iqr > 8.0 * ac && b.med_p95 > 15.0 * ac;
+            let persistent = med10 > 500.0
+                && b.med_iqr > 2.2 * ac
+                && b.med_p95 > 5.5 * ac
+                && med10 > 5.0 * ac
+                && med10 >= 0.70 * b.med_p95
+                && med10 >= 0.25 * (hi - lo);
+            let mut out = QcMetrics {
+                sample_rate: rate,
+                ..QcMetrics::default()
+            };
+            let got = drift_rules(&mut out, &finite, mean, hi - lo, &b);
+            let want = (severe || persistent)
+                .then(|| drift_or_teleseismic(&mut out, &finite, mean, &b.meds_in_time));
+            assert_eq!(got, want);
+            *seen.entry(got).or_default() += 1;
+        }
+        assert!(
+            seen.len() >= 2 && seen.values().all(|&n| n > 20),
+            "{seen:?}"
+        );
     }
 
     /// The selected 10/50/90 % quantiles are the sorted slice's, bit for
@@ -1438,7 +1504,7 @@ mod tests {
     #[test]
     fn a_long_teleseismic_record_is_labelled_by_its_windows() {
         let tr = long_teleseismic();
-        let whole = inspect(&tr, false);
+        let whole = inspect(&tr, false, true);
         assert_eq!(whole.issue, Some(QcIssue::BaselineDrift), "{whole:?}");
         let verdicts = window_verdicts(&tr);
         let count = |want| verdicts.iter().filter(|v| **v == Some(want)).count();
@@ -1466,7 +1532,10 @@ mod tests {
             })
             .collect();
         let tr = make_trace("WHY", rate, data);
-        assert_eq!(inspect(&tr, false).issue, Some(QcIssue::BaselineDrift));
+        assert_eq!(
+            inspect(&tr, false, true).issue,
+            Some(QcIssue::BaselineDrift)
+        );
         let verdicts = window_verdicts(&tr);
         assert_eq!(verdicts.len(), 10);
         assert!(
@@ -1494,7 +1563,7 @@ mod tests {
             })
             .collect();
         let tr = make_trace("STEP", rate, data);
-        let whole = inspect(&tr, false);
+        let whole = inspect(&tr, false, true);
         assert_eq!(whole.issue, Some(QcIssue::BaselineDrift));
         let verdicts = window_verdicts(&tr);
         assert_eq!(verdicts.len(), 10);
@@ -1536,7 +1605,7 @@ mod tests {
         traces.push(make_trace("STEP", 20.0, step));
         let mut flagged = 0;
         for tr in &traces {
-            let (now, before) = (inspect_trace_qc(tr), inspect(tr, false));
+            let (now, before) = (inspect_trace_qc(tr), inspect(tr, false, true));
             assert!(now.duration_s <= 360.0, "{}", tr.nslc);
             assert_eq!(all_bits(&now), all_bits(&before), "{}", tr.nslc);
             flagged += usize::from(matches!(
@@ -1594,8 +1663,8 @@ mod tests {
             )
         };
         for (nslc, tr) in &best {
-            let before = inspect(tr, false);
-            let after = inspect(tr, true);
+            let before = inspect(tr, false, true);
+            let after = inspect(tr, true, true);
             if changes && before.issue == after.issue {
                 continue;
             }
@@ -1626,8 +1695,8 @@ mod tests {
                 pattern.matches('T').count()
             );
         }
-        let stations_before = station_issues(&best, |_, tr| inspect(tr, false).issue);
-        let stations_after = station_issues(&best, |_, tr| inspect(tr, true).issue);
+        let stations_before = station_issues(&best, |_, tr| inspect(tr, false, true).issue);
+        let stations_after = station_issues(&best, |_, tr| inspect(tr, true, true).issue);
         let ids: std::collections::BTreeSet<&StationId> = stations_before
             .keys()
             .chain(stations_after.keys())

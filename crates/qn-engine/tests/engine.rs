@@ -197,16 +197,10 @@ fn connect_live_packets_stats_and_source_switch() {
     .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_data = false;
     let mut latency_s = None;
     let mut packets_per_s = 0.0;
-    while Instant::now() < deadline && !(saw_data && latency_s.is_some() && packets_per_s > 0.0) {
+    while Instant::now() < deadline && !(latency_s.is_some() && packets_per_s > 0.0) {
         match events.recv_timeout(Duration::from_millis(30)) {
-            Ok(EngineEvent::DataChanged { nslcs, version })
-                if version >= 1 && nslcs.contains(&trace.nslc) =>
-            {
-                saw_data = true;
-            }
             Ok(EngineEvent::Stats(stats)) => {
                 if let Some(ch) = stats.latency.iter().find(|c| c.nslc == trace.nslc) {
                     latency_s = Some(ch.latency_s);
@@ -220,7 +214,6 @@ fn connect_live_packets_stats_and_source_switch() {
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    assert!(saw_data, "DataChanged for {}", trace.nslc);
     let latency_s = latency_s.expect("latency stats");
     assert!(
         (latency_s - 12.0).abs() < 1e-3,

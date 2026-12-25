@@ -51,7 +51,6 @@ impl Actor {
             self.viewports.note_coverage();
             self.helicorders.note_coverage();
             self.coverage_dirty = false;
-            self.emit(EngineEvent::CoverageChanged);
         }
         let now = self.effective_now();
         self.session.set_frame_stations(&self.stations);

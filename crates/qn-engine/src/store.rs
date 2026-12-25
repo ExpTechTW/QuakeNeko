@@ -8,6 +8,7 @@
 //! and still look missing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use qn_core::{Epoch, Nslc, Trace, TraceBuffer};
 
@@ -235,9 +236,15 @@ fn empty_expired(t1: Epoch, checked_at: Epoch, now: Epoch, limits: &FetchLimits)
     }
 }
 
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 struct Channel {
+    /// Never given twice in a process, see [`ChannelStore::buffer_id`].
+    id: u64,
     buffer: TraceBuffer,
+    /// See [`ChannelStore::shortened_at`].
+    shortened_at: u64,
     ledger: Vec<LedgerEntry>,
     /// End of the latest time the archive answered with nothing. Kept apart
     /// from the ledger, which a recheck repaints as requested.
@@ -247,7 +254,9 @@ struct Channel {
 impl Channel {
     fn new() -> Self {
         Self {
+            id: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
             buffer: TraceBuffer::new(None),
+            shortened_at: 0,
             ledger: Vec::new(),
             last_empty_end: f64::NEG_INFINITY,
         }
@@ -428,6 +437,21 @@ impl ChannelStore {
 
     pub fn buffer(&self, nslc: &Nslc) -> Option<&TraceBuffer> {
         self.channels.get(nslc).map(|ch| &ch.buffer)
+    }
+
+    /// Which buffer holds `nslc`'s samples: another one after the channel was
+    /// dropped ([`Self::clear`], [`Self::remove`]) and came back. Two reads of
+    /// the same buffer at the same version saw the same samples; versions of
+    /// different buffers say nothing about each other.
+    pub fn buffer_id(&self, nslc: &Nslc) -> Option<u64> {
+        self.channels.get(nslc).map(|ch| ch.id)
+    }
+
+    /// The version of `nslc`'s buffer when [`Self::evict`] last took samples
+    /// out of it. Since then the buffer has only grown; before, other samples
+    /// may have stood at the same times.
+    pub fn shortened_at(&self, nslc: &Nslc) -> u64 {
+        self.channels.get(nslc).map_or(0, |ch| ch.shortened_at)
     }
 
     /// All channels that currently hold at least one sample in memory.
@@ -1038,18 +1062,24 @@ impl ChannelStore {
         let Some(ch) = self.channels.get_mut(nslc) else {
             return;
         };
-        let mut rebuilt = TraceBuffer::new(None);
+        let mut pieces = Vec::new();
         for seg in ch.buffer.segments() {
             let Some(seg_iv) = Iv::new(seg.start, seg.end_exclusive()) else {
                 continue;
             };
             for kept in subtract_all(vec![seg_iv], drops) {
                 if let Some(piece) = slice_half_open(seg, kept) {
-                    rebuilt.insert(piece);
+                    pieces.push(piece);
                 }
             }
         }
-        ch.buffer = rebuilt;
+        // The buffer stays, so its version goes on and never comes back to
+        // one that a view has drawn.
+        ch.buffer.clear();
+        for piece in pieces {
+            ch.buffer.insert(piece);
+        }
+        ch.shortened_at = ch.buffer.version();
     }
 }
 
@@ -2195,6 +2225,42 @@ mod tests {
         );
         store.fetch_finished(999_999, Err(FetchError), now);
         assert_eq!(store.in_flight(), 0);
+    }
+
+    /// A view tells samples apart by buffer and version: an eviction moves
+    /// the version on, and a dropped channel comes back as another buffer.
+    #[test]
+    fn a_buffer_and_its_version_stand_for_one_set_of_samples() {
+        let mut store = ChannelStore::new();
+        let (bhz, bhn) = (ch("BHZ"), ch("BHN"));
+        let now = 20_000.0;
+        assert_eq!(store.buffer_id(&bhz), None);
+        for nslc in [&bhz, &bhn] {
+            store.insert_live(ones(nslc.clone(), 0.0, 100.0), now);
+        }
+        let (z, n) = (store.buffer_id(&bhz), store.buffer_id(&bhn));
+        assert!(z.is_some() && n.is_some() && z != n);
+
+        // One insert before, one piece kept: as many inserts as a new buffer.
+        let before = store.buffer(&bhn).unwrap().version();
+        store.evict(150 * SAMPLE_BYTES, now);
+        let buf = store.buffer(&bhn).unwrap();
+        assert_eq!(buf.total_samples(), 50);
+        assert!(buf.version() > before);
+        assert_eq!(store.shortened_at(&bhn), buf.version());
+        assert_eq!(store.shortened_at(&bhz), 0);
+        assert_eq!(store.buffer_id(&bhn), n, "the same buffer, shorter");
+
+        store.remove(&bhz);
+        assert_eq!(store.buffer_id(&bhz), None);
+        store.insert_live(ones(bhz.clone(), 0.0, 100.0), now);
+        let back = store.buffer_id(&bhz);
+        assert!(back.is_some() && back != z);
+        store.clear();
+        store.insert_live(ones(bhz.clone(), 0.0, 100.0), now);
+        store.insert_live(ones(bhn.clone(), 0.0, 100.0), now);
+        assert!(![z, n, back].contains(&store.buffer_id(&bhz)));
+        assert!(![z, n, back].contains(&store.buffer_id(&bhn)));
     }
 
     #[test]

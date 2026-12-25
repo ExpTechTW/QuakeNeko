@@ -1116,25 +1116,25 @@ fn run_cycle(job: CycleJob, tx: &Sender<MonitorOutcome>) -> MonitorOutcome {
         if kind == CycleKind::Live {
             let scan = ScanRows::new(kind, now, &traces, tx);
             let on_start = |station: &StationId| {
-                scan.update(station, true, |row| {
+                scan.update(station, |row| {
                     row.state = RowState::Running;
                     row.t = None;
                 });
             };
             let on_position = |station: &StationId, t: Epoch| {
-                scan.update(station, false, |row| {
+                scan.update(station, |row| {
                     row.state = RowState::Running;
                     row.t = Some(t);
                 });
             };
             let on_finish = |station: &StationId| {
-                scan.update(station, true, |row| {
+                scan.update(station, |row| {
                     row.state = RowState::Done;
                     row.t = None;
                 });
             };
             let on_failure = |station: &StationId, err: &str| {
-                scan.update(station, true, |row| {
+                scan.update(station, |row| {
                     row.state = RowState::Failed;
                     row.error = Some(err.to_string());
                 });
@@ -1171,10 +1171,23 @@ struct ScanRows<'a> {
     kind: CycleKind,
     t0: Epoch,
     t1: Epoch,
-    rows: Mutex<Vec<ProgressRow>>,
-    last_sent: Mutex<Instant>,
+    now: Mutex<ScanNow>,
     tx: &'a Sender<MonitorOutcome>,
 }
+
+/// The rows as they are, and what the last scan sent of them.
+struct ScanNow {
+    rows: Vec<ProgressRow>,
+    sent_at: Option<Instant>,
+    /// A station's state changed since the last scan.
+    new_state: bool,
+}
+
+/// The least time between two scans when a station's state changed: a 60 Hz
+/// screen shows no more.
+const SCAN_STATE: Duration = Duration::from_millis(16);
+/// The least time between two scans when only read heads moved.
+const SCAN_POSITION: Duration = Duration::from_millis(60);
 
 impl<'a> ScanRows<'a> {
     /// Every station of `traces` waiting; the span is `now` when the
@@ -1209,34 +1222,53 @@ impl<'a> ScanRows<'a> {
             kind,
             t0: if t0.is_finite() { t0 } else { now },
             t1: if t1.is_finite() { t1 } else { now },
-            rows: Mutex::new(rows),
-            last_sent: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            now: Mutex::new(ScanNow {
+                rows,
+                sent_at: None,
+                new_state: false,
+            }),
             tx,
         }
     }
 
-    /// Applies `edit` to `station`'s row (when it has one), then sends the
-    /// rows: always with `force`, else at most every 60 ms.
-    fn update(&self, station: &StationId, force: bool, edit: impl FnOnce(&mut ProgressRow)) {
+    /// Applies `edit` to `station`'s row (when it has one), then sends all
+    /// rows, unless that is too soon after the last scan and a station is
+    /// still being picked. Nothing here waits: what is held back goes out
+    /// with the first call, for any station, once the pace allows it. A new
+    /// state is so held for [`SCAN_STATE`] and the time to the next call,
+    /// and a state that lasts less may never be sent.
+    fn update(&self, station: &StationId, edit: impl FnOnce(&mut ProgressRow)) {
         let code = station.to_string();
+        let mut guard = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        let ScanNow {
+            rows,
+            sent_at,
+            new_state,
+        } = &mut *guard;
+        let Ok(i) = rows.binary_search_by(|row| row.station.cmp(&code)) else {
+            return;
+        };
+        let state = rows[i].state;
+        edit(&mut rows[i]);
+        *new_state |= rows[i].state != state;
+        let pace = if *new_state {
+            SCAN_STATE
+        } else {
+            SCAN_POSITION
+        };
+        if sent_at.is_some_and(|at| at.elapsed() < pace)
+            && rows.iter().any(|row| row.state == RowState::Running)
         {
-            let mut list = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(row) = list.iter_mut().find(|r| r.station == code) {
-                edit(row);
-            }
-        }
-        let mut sent = self.last_sent.lock().unwrap_or_else(|e| e.into_inner());
-        if !force && sent.elapsed() < Duration::from_millis(60) {
             return;
         }
-        *sent = Instant::now();
-        let snapshot = self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *sent_at = Some(Instant::now());
+        *new_state = false;
         let _ = self.tx.send(MonitorOutcome::Scan {
             kind: self.kind,
             scan: MonitorScanView {
                 t0: self.t0,
                 t1: self.t1,
-                rows: snapshot,
+                rows: rows.clone(),
             },
         });
     }
@@ -1866,6 +1898,9 @@ pub(crate) struct MonitorRuntime {
     pub replay_seq: u64,
     pub sent: Option<MonitorView>,
     pub sent_at: Option<Instant>,
+    /// Stations live and in all, and when they were counted. Cleared when
+    /// the subscription or the exclusions change.
+    pub counts: Option<(Instant, (usize, usize))>,
     pub sent_picks: Vec<MonitorPickItem>,
     pub sent_circles: Option<MonitorCirclesView>,
 }
@@ -1894,6 +1929,7 @@ impl MonitorRuntime {
             replay_seq: 0,
             sent: None,
             sent_at: None,
+            counts: None,
             sent_picks: Vec::new(),
             sent_circles: None,
         }
@@ -2250,6 +2286,91 @@ mod tests {
             },
             revisions: Vec::new(),
         }
+    }
+
+    /// A burst of changes sends the first at once and the rest at the scan's
+    /// pace, each as the rows then are: a new state after the short time,
+    /// whichever call comes then. What is held back when the picking ends
+    /// goes out with its last change.
+    #[test]
+    fn scans_go_out_at_one_pace_and_end_with_the_final_rows() {
+        let trace = |sta: &str| Trace::new(Nslc::new("TW", sta, "", "HHZ"), T0, 1.0, vec![0.0; 60]);
+        let traces: Vec<Trace> = ["YULB", "NACB", "SSLB", "TWGB"].map(trace).into();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let scan = ScanRows::new(CycleKind::Live, T0 + 60.0, &traces, &tx);
+        let set = |sta: &str, state: RowState, t: Option<Epoch>| {
+            scan.update(&StationId::new("TW", sta), |row| {
+                row.state = state;
+                row.t = t;
+            });
+        };
+        let sent = || -> Vec<Vec<(String, RowState, Option<Epoch>)>> {
+            rx.try_iter()
+                .map(|out| match out {
+                    MonitorOutcome::Scan { scan, .. } => scan
+                        .rows
+                        .into_iter()
+                        .map(|r| (r.station, r.state, r.t))
+                        .collect(),
+                    _ => panic!("only scans"),
+                })
+                .collect()
+        };
+        let rows =
+            |states: [(RowState, Option<Epoch>); 4]| -> Vec<(String, RowState, Option<Epoch>)> {
+                ["TW.NACB", "TW.SSLB", "TW.TWGB", "TW.YULB"]
+                    .into_iter()
+                    .zip(states)
+                    .map(|(code, (state, t))| (code.to_string(), state, t))
+                    .collect()
+            };
+        use RowState::{Done, Running, Waiting};
+        let waiting = (Waiting, None);
+
+        let burst = Instant::now();
+        set("NACB", Running, None);
+        assert_eq!(
+            sent(),
+            [rows([(Running, None), waiting, waiting, waiting])],
+            "the first change goes at once"
+        );
+        for k in 0..50 {
+            set("SSLB", Running, Some(T0 + f64::from(k)));
+        }
+        set("XXXX", Running, None);
+        // On a machine that stalls here the pace is due, and sends are right.
+        if burst.elapsed() < SCAN_STATE {
+            assert_eq!(sent(), Vec::<Vec<_>>::new(), "held back inside the pace");
+        }
+        std::thread::sleep(SCAN_STATE);
+        set("NACB", Done, None);
+        let done = (Done, None);
+        let due = rows([done, (Running, Some(T0 + 49.0)), waiting, waiting]);
+        assert_eq!(sent().last(), Some(&due), "with everything held back");
+        std::thread::sleep(SCAN_POSITION);
+        let last = Instant::now();
+        set("SSLB", Running, Some(T0 + 50.0));
+        let due = rows([done, (Running, Some(T0 + 50.0)), waiting, waiting]);
+        assert_eq!(sent(), [due], "a position alone, after its longer pace");
+
+        set("TWGB", Running, None);
+        let held = last.elapsed() < SCAN_STATE;
+        std::thread::sleep(SCAN_STATE);
+        set("SSLB", Running, Some(T0 + 51.0));
+        if held && last.elapsed() < SCAN_POSITION {
+            let moved = (Running, Some(T0 + 51.0));
+            let due = rows([done, moved, (Running, None), waiting]);
+            assert_eq!(sent(), [due], "a new state goes with the next position");
+        }
+
+        // One station has no new window: it waits, and does not hold the end.
+        set("SSLB", Done, None);
+        set("TWGB", Done, None);
+        assert_eq!(
+            sent().last(),
+            Some(&rows([done, done, done, waiting])),
+            "the last change goes at once"
+        );
     }
 
     #[test]
