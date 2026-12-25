@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react"
 import { defineConfig } from "vitest/config"
 
 const host = process.env.TAURI_DEV_HOST
+const e2ePort = process.env.QN_E2E_PORT
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -22,6 +23,9 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ["maplibre-gl"],
   },
+  // Suites that run side by side, and the app's own dev server, would rewrite
+  // each other's prebundled dependencies, and pages would stop loading.
+  cacheDir: e2ePort ? `node_modules/.vite-e2e-${e2ePort}` : undefined,
   clearScreen: false,
   server: {
     port: 1420,

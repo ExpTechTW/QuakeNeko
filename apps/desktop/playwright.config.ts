@@ -22,6 +22,7 @@ export default defineConfig({
   },
   webServer: {
     command: `bun run dev --host 127.0.0.1 --port ${port} --strictPort`,
+    env: { QN_E2E_PORT: String(port) },
     url: `http://127.0.0.1:${port}/harness.html`,
     reuseExistingServer: false,
     timeout: 30_000,
