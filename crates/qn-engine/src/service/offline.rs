@@ -22,12 +22,7 @@ impl Actor {
         if paths.is_empty() {
             return;
         }
-        self.stop_all_links();
-        self.sources.clear();
-        self.station_requests.clear();
-        self.offline_mode = true;
-        self.store.set_offline(true);
-        self.store.set_live(Vec::<Nslc>::new());
+        self.go_offline();
 
         let mut expanded_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
         for path in paths {
@@ -140,6 +135,22 @@ impl Actor {
         }
     }
 
+    /// Leaves the live sources for loaded data. They are forgotten with what
+    /// was asked of them, so a late answer does not replace the streams and
+    /// stations of that data.
+    fn go_offline(&mut self) {
+        self.stop_all_links();
+        self.station_requests.clear();
+        self.stations_pending = false;
+        if !self.sources.is_empty() {
+            self.sources.clear();
+            self.emit_all_status();
+        }
+        self.offline_mode = true;
+        self.store.set_offline(true);
+        self.store.set_live(Vec::<Nslc>::new());
+    }
+
     pub(super) fn fetch_history(
         &mut self,
         t0: Epoch,
@@ -170,10 +181,7 @@ impl Actor {
             return;
         }
 
-        self.stop_all_links();
-        self.offline_mode = true;
-        self.store.set_offline(true);
-        self.store.set_live(Vec::<Nslc>::new());
+        self.go_offline();
         self.abandon_job();
         self.history_fdsn = history_fdsn_endpoint(&targets, &fallback_sources);
 
@@ -633,6 +641,39 @@ mod tests {
     /// Progress and results of the current fetch reach the page; a stale
     /// fetch's are ignored. No data and a failure are errors carrying the
     /// report; data is `ready` after the stations and the data notice.
+    /// A station answer still on its way when history is fetched is for a
+    /// source that is gone: the stations stay those of the history.
+    #[test]
+    fn a_late_station_answer_leaves_the_history_alone() {
+        use crate::service::stations_meta::tests::source;
+        let (mut actor, rx, _jobs) = actor(T0);
+        let live = Nslc::new("ZZ", "LIVE", "", "BHZ");
+        actor.sources = vec![source("live", &[live], true)];
+        actor.station_requests.entry(0).or_default().insert(1);
+        actor.stations_pending = true;
+
+        actor.fetch_history(T0, T0 + 60.0, vec![target(vec![nacb_z()])], Vec::new());
+        // Nor does auto-pick wait for that answer, and no source is shown
+        // as connected.
+        assert!(!actor.stations_pending);
+        let statuses = rx.try_iter().filter_map(|event| match event {
+            EngineEvent::SourcesStatus(views) => Some(views.len()),
+            _ => None,
+        });
+        assert_eq!(statuses.last(), Some(0));
+        let trace = Trace::new(nacb_z(), T0, 100.0, vec![1.0; 6_000]);
+        actor.on_history_fetch(1, T0, T0 + 60.0, Ok(vec![trace]), Vec::new(), None);
+        let codes = |actor: &Actor| -> Vec<String> {
+            actor.stations.iter().map(|s| s.id.sta.clone()).collect()
+        };
+        assert_eq!(codes(&actor), ["NACB"]);
+
+        let late = Station::new("ZZ", "LIVE", 1.0, 2.0, 0.0);
+        actor.on_stations(1, 0, Ok(vec![late]), true);
+        assert_eq!(codes(&actor), ["NACB"]);
+        assert_eq!(actor.subscribed, [nacb_z()]);
+    }
+
     #[test]
     fn history_results_follow_the_current_fetch() {
         let (mut actor, rx, _jobs) = actor(T0);
