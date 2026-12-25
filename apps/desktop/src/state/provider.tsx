@@ -76,11 +76,7 @@ export {
   type PageSession,
   type SavedEventsView,
 } from "./page.ts"
-export {
-  FrameStore,
-  mergeCoalescedSpectroPayloads,
-  type FrameSlot,
-} from "./frames.ts"
+export { FrameStore, type FrameSlot } from "./frames.ts"
 
 /**
  * Engine session state outside React state so 1 Hz stats updates only re-render

@@ -1,6 +1,7 @@
-import type { Row, SpectroGrid } from "@/engine/frame.ts"
+import type { SpectroCells } from "@/engine/cells.ts"
+import type { SpectroGrid } from "@/engine/frame.ts"
 import { placeVerticalRanked } from "@/lib/chartAxis.ts"
-import { grownCapacity } from "./grow.ts"
+import type { GrowFloats } from "./grow.ts"
 import { evalSpectroColormap } from "./renderer.ts"
 
 /** Available spectrogram colormaps (shared by WebGL shader, dB legend, and Settings). */
@@ -40,28 +41,23 @@ export const SPECTRO_MISSING_SENTINEL = -16384
 export const SPECTRO_MISSING_CUTOFF = -8192
 
 /**
- * Copies `samples` into a GPU-upload buffer with every non-finite value
- * replaced by `SPECTRO_MISSING_SENTINEL`, without mutating `samples` (so CPU
- * crosshair readouts still see `NaN` as missing). Reuses `scratch` when large
- * enough to avoid per-frame allocations, and otherwise grows it (`grownCapacity`).
+ * `samples` for the GPU: a copy in `scratch` (valid until its next use) with
+ * every non-finite value replaced by `SPECTRO_MISSING_SENTINEL`. `samples`
+ * keeps its `NaN`s, which the crosshair reads as missing.
  */
 export function sanitizeSpectroForGpu(
   samples: Float32Array,
-  scratch?: Float32Array<ArrayBuffer>
-): { upload: Float32Array<ArrayBuffer>; scratch: Float32Array<ArrayBuffer> } {
-  const len = samples.length
-  const buf: Float32Array<ArrayBuffer> =
-    scratch && scratch.length >= len
-      ? scratch
-      : new Float32Array(grownCapacity(scratch?.length ?? 0, len))
-  for (let i = 0; i < len; i += 1) {
-    const v = samples[i]!
+  scratch: GrowFloats
+): Float32Array {
+  const out = scratch.take(samples.length)
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i]
     // `v > SPECTRO_MISSING_CUTOFF && v < 1e10` rejects NaN, +/-Infinity, and
     // any out-of-range sentinel in one branch without calling Number.isFinite.
-    buf[i] =
+    out[i] =
       v > SPECTRO_MISSING_CUTOFF && v < 1e10 ? v : SPECTRO_MISSING_SENTINEL
   }
-  return { upload: buf.length === len ? buf : buf.subarray(0, len), scratch: buf }
+  return out
 }
 
 export const DEFAULT_SPECTRO_DB: SpectroDbRange = {
@@ -194,164 +190,34 @@ export function spectroSourceRows(
   }
 }
 
-/** Last spectrogram payload kept for the crosshair. Later frames may withhold it. */
-export interface SpectroCopy {
-  label?: string
-  k0: number
-  dt: number
-  cols: number
-  bins: number
-  fMin?: number
-  fMax: number
-  fNyq?: number
-  /** Column-major, bottom bin first. */
-  values: Float32Array
-}
-
-/** Buffers `rememberSpectro` allocated: the only ones it writes into again. */
-const SPECTRO_STORES = new WeakSet<ArrayBufferLike>()
-
 /**
- * `count` floats for a new payload: the storage of the label's previous copy
- * when `rememberSpectro` made it, it has room and this call has not written
- * it yet; else a new grow-only store.
- */
-function spectroStore(
-  old: Float32Array | undefined,
-  count: number,
-  written: ReadonlySet<ArrayBufferLike>
-): Float32Array {
-  if (old && SPECTRO_STORES.has(old.buffer) && !written.has(old.buffer)) {
-    if (old.length === count) {
-      return old
-    }
-    if (old.buffer.byteLength >= count * Float32Array.BYTES_PER_ELEMENT) {
-      return new Float32Array(old.buffer, 0, count)
-    }
-  }
-  const store = new Float32Array(grownCapacity(0, count))
-  SPECTRO_STORES.add(store.buffer)
-  return store.subarray(0, count)
-}
-
-/**
- * Keeps a CPU copy of each spectrogram row. A frame with `hasPayload` replaces
- * that row's copy. A frame that withholds the payload keeps it (matched by row
- * label across reorders). A row that is no longer a spectrogram, or that has
- * gone away, drops its copy.
- *
- * Each label keeps one copy whose storage only grows: a new payload is written
- * with `.set()` into the storage of the label's copy in `previous`, which is
- * overwritten. The caller hands back the copies it got last time and keeps no
- * other reference to their values.
- */
-export function rememberSpectro(
-  previous: readonly (SpectroCopy | null)[],
-  rows: readonly Row[]
-): (SpectroCopy | null)[] {
-  const byLabel = new Map<string, SpectroCopy>()
-  for (const copy of previous) {
-    if (copy?.label) {
-      byLabel.set(copy.label, copy)
-    }
-  }
-  // Buffers this call has written or kept; a repeated label gets its own.
-  const written = new Set<ArrayBufferLike>()
-  const next: (SpectroCopy | null)[] = []
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index]
-    const grid = row?.grid
-    if (!row || row.mode !== "spectrogram" || !grid) {
-      next.push(null)
-      continue
-    }
-    const count = grid.cols * grid.bins
-    if (
-      grid.hasPayload &&
-      grid.cols >= 1 &&
-      grid.bins >= 1 &&
-      grid.dt > 0 &&
-      row.samples.length >= count
-    ) {
-      const values = spectroStore(
-        byLabel.get(row.label)?.values,
-        count,
-        written
-      )
-      values.set(row.samples.subarray(0, count))
-      written.add(values.buffer)
-      next.push({
-        label: row.label,
-        k0: grid.k0,
-        dt: grid.dt,
-        cols: grid.cols,
-        bins: grid.bins,
-        fMin: grid.fMin,
-        fMax: grid.fMax,
-        fNyq: grid.fNyq,
-        values,
-      })
-      continue
-    }
-    const prevAtIndex = previous[index] ?? null
-    const kept =
-      byLabel.get(row.label) ??
-      (prevAtIndex && prevAtIndex.label === undefined ? prevAtIndex : null)
-    if (kept) {
-      written.add(kept.values.buffer)
-    }
-    next.push(
-      kept
-        ? {
-            ...kept,
-            label: row.label,
-            fMin: grid.fMin,
-            fMax: grid.fMax,
-            fNyq: grid.fNyq,
-          }
-        : null
-    )
-  }
-  return next
-}
-
-/**
- * Frequency and power under the pointer. `fraction` is 0 at the bottom of the
- * row and 1 at the top. `db` is null when the time is outside the grid or the
- * nearest cell is not a finite value.
+ * Frequency and power under the pointer, on a row that shows `grid`'s band of
+ * `cells`. `fraction` is 0 at the bottom of the row and 1 at the top. `db` is
+ * null when the time is outside the cells or the nearest one is not a finite
+ * value.
  */
 export function spectroCell(
-  grid: SpectroCopy,
+  grid: Pick<SpectroGrid, "fMin" | "fMax" | "fNyq">,
+  cells: SpectroCells | undefined,
   time: number,
   fraction: number
 ): { hz: number; db: number | null } {
-  const fMin = grid.fMin ?? 0
-  const fNyq = grid.fNyq ?? grid.fMax
-  const hz = fMin + fraction * (grid.fMax - fMin)
-  if (
-    !(grid.dt > 0) ||
-    grid.cols < 1 ||
-    grid.bins < 1 ||
-    !(grid.fMax > fMin) ||
-    !(fNyq > 0)
-  ) {
+  const { fMin, fMax, fNyq } = grid
+  const hz = fMin + fraction * (fMax - fMin)
+  if (!cells || cells.cols < 1 || !(fMax > fMin) || !(fNyq > 0)) {
     return { hz, db: null }
   }
-  const col = Math.floor((time - grid.k0 * grid.dt) / grid.dt)
-  if (col < 0 || col >= grid.cols) {
+  const { k0, dt, cols, bins } = cells
+  const col = Math.floor((time - k0 * dt) / dt)
+  if (!(col >= 0 && col < cols)) {
     return { hz, db: null }
   }
-  let bin = Math.round((hz * grid.bins) / fNyq) - 1
-  if (bin < 0) {
-    bin = 0
-  } else if (bin >= grid.bins) {
-    bin = grid.bins - 1
-  }
-  const value = grid.values[col * grid.bins + bin]
-  if (value === undefined || !Number.isFinite(value)) {
-    return { hz, db: null }
-  }
-  return { hz, db: value }
+  const bin = Math.min(
+    bins - 1,
+    Math.max(0, Math.round((hz * bins) / fNyq) - 1)
+  )
+  const value = cells.samples[col * bins + bin]
+  return { hz, db: Number.isFinite(value) ? value : null }
 }
 
 export interface FreqTickInput {

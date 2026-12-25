@@ -1,5 +1,6 @@
 /** Version-1 viewport frame. The layout matches `qn-engine`'s `frame` module. */
 
+import type { SpectroCells } from "./cells.ts"
 import type { WaveFilter } from "./client.ts"
 
 export interface CoverageSpan {
@@ -108,20 +109,12 @@ export interface SpectroGrid {
   hasPayload: boolean
   freqTicks: FreqTick[]
   /**
-   * Set when the payload changed only columns `[patchK0, patchK0 + patchCols)`
-   * of a grid with the same `k0`, `cols`, `bins` and `dt`. As decoded, the
-   * row's samples are just those columns. `FrameStore` writes them over the
-   * grid it holds, so every reader sees the whole grid, and keeps these
-   * fields as a hint for the renderer.
+   * Set when the payload is only columns `[patchK0, patchK0 + patchCols)` of
+   * a grid with the same `k0`, `cols`, `bins` and `dt`; the other columns are
+   * unchanged. `SpectroCells` writes them over the grid the page holds.
    */
   patchK0?: number
   patchCols?: number
-  /**
-   * Set by `FrameStore` on a patched row: the whole grid the patch was
-   * written over. A renderer that uploaded exactly this array may upload
-   * only the patch columns.
-   */
-  patchBase?: Float32Array
 }
 
 export interface Row {
@@ -137,6 +130,11 @@ export interface Row {
   arrivals: ArrivalMark[]
   /** Present on spectrogram rows. The colour scale and ticks come from here. */
   grid?: SpectroGrid
+  /**
+   * The whole grid the page holds for a spectrogram row, whatever this frame
+   * sent of it. Set by `FrameStore`.
+   */
+  cells?: SpectroCells
   /** Present on spectra and particle-motion rows. */
   xy?: XyAxes
   /**

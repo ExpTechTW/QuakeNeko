@@ -246,7 +246,7 @@ it("decodes the patch golden frame: a patch carries only its columns", () => {
     patchK0: 11,
     patchCols: 2,
   })
-  expect(spectro?.grid?.patchBase).toBeUndefined()
+  expect(spectro?.cells).toBeUndefined()
   expect(Array.from(spectro?.samples ?? [])).toEqual([30, -40, NaN, 60])
   expect(spectro?.samples.buffer).toBe(buffer)
 })

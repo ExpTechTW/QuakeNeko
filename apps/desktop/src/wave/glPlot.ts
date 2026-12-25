@@ -1,3 +1,4 @@
+import type { SpectroCells, SpectroScale } from "@/engine/cells.ts"
 import type { Frame, Row } from "@/engine/frame.ts"
 import { uiFontPx } from "@/lib/uiFont.ts"
 import {
@@ -8,6 +9,7 @@ import {
   type BufferDevice,
   type BufferHandle,
 } from "./geometry.ts"
+import { GrowFloats } from "./grow.ts"
 import {
   clampSpectroGrid,
   heliLineInk,
@@ -154,23 +156,17 @@ function uniform(
   return location
 }
 
+/** A spectrogram row's texture and what it shows. */
 interface SpectroSlot {
-  label: string
   texture: WebGLTexture
-  /** Column index and width the texture was uploaded with. */
+  /** The `SpectroCells.version` uploaded last. */
+  version: number
+  scale: SpectroScale
+  /** The texture's grid: the cells' own, or a coarser one past the size limit. */
   k0: number
   dt: number
   cols: number
   bins: number
-  yMin: number
-  yMax: number
-  dbMin: number
-  dbMax: number
-  /**
-   * The row samples last uploaded whole or patched in. A patched row whose
-   * `patchBase` is this very array needs only its patch columns.
-   */
-  uploaded: Float32Array | null
 }
 
 /**
@@ -193,8 +189,8 @@ export class GlPlot implements PlotRenderer {
   private readonly coverage: WebGLProgram
   private readonly solid: WebGLProgram
   private readonly spectro: WebGLProgram
-  private readonly spectros: (SpectroSlot | null)[] = []
-  private spectroScratch: Float32Array<ArrayBuffer> = new Float32Array(0)
+  private spectros = new Map<SpectroCells, SpectroSlot>()
+  private readonly spectroScratch = new GrowFloats()
   private readonly quad: WebGLVertexArrayObject
   private readonly columnVao: WebGLVertexArrayObject
   private readonly segmentVao: WebGLVertexArrayObject
@@ -592,11 +588,10 @@ export class GlPlot implements PlotRenderer {
     this.resources.dispose(this.device)
     const gl = this.gl
     if (gl.isContextLost()) {
-      this.spectros.length = 0
       return
     }
-    for (let index = 0; index < this.spectros.length; index += 1) {
-      this.dropSpectro(index)
+    for (const slot of this.spectros.values()) {
+      gl.deleteTexture(slot.texture)
     }
     gl.deleteProgram(this.spectro)
     gl.deleteProgram(this.columns)
@@ -632,237 +627,82 @@ export class GlPlot implements PlotRenderer {
     gl.bindVertexArray(null)
   }
 
-  private dropSpectro(index: number): void {
-    const slot = this.spectros[index]
-    if (!slot) {
-      return
-    }
-    if (!this.gl.isContextLost()) {
-      this.gl.deleteTexture(slot.texture)
-    }
-    this.spectros[index] = null
-  }
-
-  /** Uploads a payload, or keeps the previous texture when the frame withholds it. */
+  /**
+   * Brings each row's texture up to the cells the row holds, whatever the
+   * frames since the last call sent. A row without a grid has no texture.
+   */
   private syncSpectros(frame: Frame): void {
-    if (!frame.helicorder) {
-      // Match existing GPU textures by channel label so reordering rows never
-      // discards live textures when a follow-up frame withholds payloads.
-      const byLabel = new Map<string, SpectroSlot>()
-      for (const slot of this.spectros) {
-        if (!slot) {
-          continue
-        }
-        const prev = byLabel.get(slot.label)
-        if (prev && !this.gl.isContextLost()) {
-          this.gl.deleteTexture(prev.texture)
-        }
-        byLabel.set(slot.label, slot)
+    const old = this.spectros
+    this.spectros = new Map()
+    for (const { cells } of frame.rows) {
+      if (!cells || cells.cols < 1) {
+        continue
       }
-      const next: (SpectroSlot | null)[] = Array.from(
-        { length: frame.rows.length },
-        () => null
-      )
-      for (let index = 0; index < frame.rows.length; index += 1) {
-        const row = frame.rows[index]
-        if (!row || row.mode !== "spectrogram") {
-          continue
-        }
-        const existing = byLabel.get(row.label)
-        if (existing) {
-          next[index] = existing
-          byLabel.delete(row.label)
-        }
-      }
-      if (!this.gl.isContextLost()) {
-        for (const unused of byLabel.values()) {
-          this.gl.deleteTexture(unused.texture)
-        }
-      }
-      this.spectros.length = 0
-      this.spectros.push(...next)
-    } else {
-      while (this.spectros.length > frame.rows.length) {
-        const index = this.spectros.length - 1
-        this.dropSpectro(index)
-        this.spectros.pop()
+      const slot = this.uploadSpectro(cells, old.get(cells))
+      old.delete(cells)
+      if (slot) {
+        this.spectros.set(cells, slot)
       }
     }
-    for (let index = 0; index < frame.rows.length; index += 1) {
-      const row = frame.rows[index]
-      if (!row || row.mode !== "spectrogram") {
-        this.dropSpectro(index)
-        continue
-      }
-      if (this.spectros[index] && this.spectros[index]?.label !== row.label) {
-        this.dropSpectro(index)
-      }
-      const grid = row.grid
-      if (!grid) {
-        continue
-      }
-      const slot = this.spectros[index]
-      if (slot && grid.cols > 0 && grid.bins > 0 && grid.fMax > 0) {
-        const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
-        slot.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
-        slot.yMax =
-          nyq > 0 ? Math.min(1, Math.max(slot.yMin, grid.fMax / nyq)) : 1
-        if (Number.isFinite(grid.dbMin) && Number.isFinite(grid.dbMax)) {
-          slot.dbMin = grid.dbMin
-          slot.dbMax = grid.dbMax
-        }
-      }
-      if (
-        !grid.hasPayload ||
-        grid.cols < 1 ||
-        grid.bins < 1 ||
-        !(grid.dt > 0)
-      ) {
-        continue
-      }
-      const count = grid.cols * grid.bins
-      if (row.samples.length < count) {
-        continue
-      }
-      if (this.patchSpectro(index, row.label, row.samples, grid)) {
-        continue
-      }
-      this.uploadSpectro(index, row.label, row.samples.subarray(0, count), grid)
-      const uploaded = this.spectros[index]
-      if (uploaded) {
-        uploaded.uploaded = row.samples
-      }
+    for (const slot of old.values()) {
+      this.gl.deleteTexture(slot.texture)
     }
   }
 
   /**
-   * Uploads only a patched row's patch columns, when this texture holds
-   * exactly the grid the patch was written over (`grid.patchBase`) at full
-   * size. The texels are the ones a whole upload of `samples` would give.
+   * Uploads the columns of `cells` written since `slot` was, or all of them
+   * into a new texture when the size changed.
    */
-  private patchSpectro(
-    index: number,
-    label: string,
-    samples: Float32Array,
-    grid: NonNullable<Row["grid"]>
-  ): boolean {
-    const slot = this.spectros[index]
-    const { patchK0, patchCols, patchBase } = grid
-    if (
-      !slot ||
-      patchK0 === undefined ||
-      patchCols === undefined ||
-      !patchBase ||
-      slot.uploaded !== patchBase ||
-      slot.label !== label ||
-      slot.k0 !== grid.k0 ||
-      slot.dt !== grid.dt ||
-      slot.cols !== grid.cols ||
-      slot.bins !== grid.bins ||
-      grid.cols > this.maxTextureSize ||
-      grid.bins > this.maxTextureSize
-    ) {
-      return false
-    }
-    const first = patchK0 - grid.k0
-    if (
-      !Number.isInteger(first) ||
-      first < 0 ||
-      patchCols < 1 ||
-      first + patchCols > grid.cols
-    ) {
-      return false
-    }
-    const gl = this.gl
-    const sanitized = sanitizeSpectroForGpu(
-      samples.subarray(first * grid.bins, (first + patchCols) * grid.bins),
-      this.spectroScratch
-    )
-    this.spectroScratch = sanitized.scratch
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-    gl.bindTexture(gl.TEXTURE_2D, slot.texture)
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
-      0,
-      0,
-      first,
-      grid.bins,
-      patchCols,
-      gl.RED,
-      gl.FLOAT,
-      sanitized.upload
-    )
-    gl.bindTexture(gl.TEXTURE_2D, null)
-    const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
-    slot.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
-    slot.yMax = nyq > 0 ? Math.min(1, Math.max(slot.yMin, grid.fMax / nyq)) : 1
-    slot.dbMin = grid.dbMin
-    slot.dbMax = grid.dbMax
-    slot.uploaded = samples
-    return true
-  }
-
   private uploadSpectro(
-    index: number,
-    label: string,
-    samples: Float32Array,
-    grid: NonNullable<Row["grid"]>
-  ): void {
+    cells: SpectroCells,
+    slot: SpectroSlot | undefined
+  ): SpectroSlot | null {
+    const { version, scale } = cells
+    if (slot?.version === version) {
+      slot.scale = scale
+      return slot
+    }
     const gl = this.gl
-    const existing = this.spectros[index] ?? null
-    const clamped = clampSpectroGrid(
-      samples,
-      grid.cols,
-      grid.bins,
-      grid.k0,
-      grid.dt,
+    const sameSize = slot?.cols === cells.cols && slot.bins === cells.bins
+    const [first, end] = sameSize
+      ? cells.writtenSince(slot.version)
+      : [0, cells.cols]
+    const { samples, ...grid } = clampSpectroGrid(
+      cells.samples.subarray(first * cells.bins, end * cells.bins),
+      end - first,
+      cells.bins,
+      cells.k0,
+      cells.dt,
       this.maxTextureSize
     )
-    const sanitized = sanitizeSpectroForGpu(
-      clamped.samples,
-      this.spectroScratch
-    )
-    this.spectroScratch = sanitized.scratch
-    const gpuSamples = sanitized.upload
+    const texels = sanitizeSpectroForGpu(samples, this.spectroScratch)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
     if (
-      existing &&
-      existing.label === label &&
-      existing.cols === clamped.cols &&
-      existing.bins === clamped.bins
+      slot &&
+      (sameSize || (slot.cols === grid.cols && slot.bins === grid.bins))
     ) {
-      gl.bindTexture(gl.TEXTURE_2D, existing.texture)
+      gl.bindTexture(gl.TEXTURE_2D, slot.texture)
       gl.texSubImage2D(
         gl.TEXTURE_2D,
         0,
         0,
-        0,
-        clamped.bins,
-        clamped.cols,
+        first,
+        grid.bins,
+        grid.cols,
         gl.RED,
         gl.FLOAT,
-        gpuSamples
+        texels
       )
       gl.bindTexture(gl.TEXTURE_2D, null)
-      existing.k0 = clamped.k0
-      existing.dt = clamped.dt
-      const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
-      existing.yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
-      existing.yMax =
-        nyq > 0 ? Math.min(1, Math.max(existing.yMin, grid.fMax / nyq)) : 1
-      existing.dbMin = grid.dbMin
-      existing.dbMax = grid.dbMax
-      return
+      return { ...slot, version, scale, k0: grid.k0, dt: grid.dt }
     }
-    if (existing) {
-      gl.deleteTexture(existing.texture)
+    if (slot) {
+      gl.deleteTexture(slot.texture)
     }
     const texture = gl.createTexture()
     if (!texture) {
-      this.spectros[index] = null
-      return
+      return null
     }
     gl.bindTexture(gl.TEXTURE_2D, texture)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
@@ -875,46 +715,36 @@ export class GlPlot implements PlotRenderer {
       gl.TEXTURE_2D,
       0,
       gl.R32F,
-      clamped.bins,
-      clamped.cols,
+      grid.bins,
+      grid.cols,
       0,
       gl.RED,
       gl.FLOAT,
-      gpuSamples
+      texels
     )
     gl.bindTexture(gl.TEXTURE_2D, null)
-    const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
-    const yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
-    const yMax = nyq > 0 ? Math.min(1, Math.max(yMin, grid.fMax / nyq)) : 1
-    this.spectros[index] = {
-      label,
-      texture,
-      k0: clamped.k0,
-      dt: clamped.dt,
-      cols: clamped.cols,
-      bins: clamped.bins,
-      yMin,
-      yMax,
-      dbMin: grid.dbMin,
-      dbMax: grid.dbMax,
-      uploaded: null,
-    }
+    return { texture, version, scale, ...grid }
   }
 
   private drawSpectro(
-    index: number,
+    cells: SpectroCells | undefined,
     left: number,
     span: number,
     place: RowBand,
     palette: SpectroPalette,
     spectroDb?: SpectroDbRange
   ): void {
-    const slot = this.spectros[index]
+    const slot = cells && this.spectros.get(cells)
     const width = this.canvas.width
-    if (!slot || !(slot.dt > 0) || !(span > 0) || width < 1) {
+    if (!slot || !(span > 0) || width < 1) {
       return
     }
-    const { dbMin, dbMax } = resolveSpectroDb(slot.dbMin, slot.dbMax, spectroDb)
+    const { yMin, yMax } = slot.scale
+    const { dbMin, dbMax } = resolveSpectroDb(
+      slot.scale.dbMin,
+      slot.scale.dbMax,
+      spectroDb
+    )
     const gl = this.gl
     const top = place.top
     const bottom = place.bottom
@@ -930,8 +760,8 @@ export class GlPlot implements PlotRenderer {
     gl.uniform1f(this.uSpectro.uColPerPx, span / slot.dt / width)
     gl.uniform1f(this.uSpectro.uCols, slot.cols)
     gl.uniform1f(this.uSpectro.uBins, slot.bins)
-    gl.uniform1f(this.uSpectro.uYMin, slot.yMin)
-    gl.uniform1f(this.uSpectro.uYMax, slot.yMax)
+    gl.uniform1f(this.uSpectro.uYMin, yMin)
+    gl.uniform1f(this.uSpectro.uYMax, yMax)
     gl.uniform1f(this.uSpectro.uDbMin, dbMin)
     gl.uniform1f(this.uSpectro.uDbMax, dbMax)
     gl.uniform1i(this.uSpectro.uPalette, spectroPaletteIndex(palette))
@@ -1073,7 +903,7 @@ export class GlPlot implements PlotRenderer {
       rowCss: cssH / rows,
     }
     if (row.mode === "spectrogram") {
-      this.drawSpectro(index, left, span, slot, palette, spectroDb)
+      this.drawSpectro(row.cells, left, span, slot, palette, spectroDb)
       return
     }
     if (row.mode === "xy") {

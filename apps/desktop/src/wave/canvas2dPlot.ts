@@ -1,3 +1,4 @@
+import type { SpectroCells } from "@/engine/cells.ts"
 import type { Frame, Row } from "@/engine/frame.ts"
 import { uiFontPx } from "@/lib/uiFont.ts"
 import { coverageFloats, snapLeft } from "./geometry.ts"
@@ -18,26 +19,13 @@ import {
 } from "./spectro.ts"
 import { xFraction, xyLayout, yFraction } from "./xy.ts"
 
-interface Spectro2dSlot {
-  label: string
-  k0: number
-  dt: number
-  cols: number
-  bins: number
-  yMin: number
-  yMax: number
-  dbMin: number
-  dbMax: number
-  /** The payload, `cols * bins` floats of `store`. */
-  values: Float32Array
-  /** This slot's own copy of the payload; rewritten with each new payload. */
-  store: GrowFloats
-  /** Cached offscreen raster regenerated only when payload, palette, or dB range changes. */
+/** A spectrogram grid as an image. */
+interface SpectroRaster {
   canvas: HTMLCanvasElement
   /** Pixels for `canvas`, reused while the grid keeps its size. */
   image: ImageData | null
-  cacheKey: string
-  version: number
+  /** The grid version, palette and dB range drawn into it. */
+  key: string
 }
 
 /**
@@ -50,7 +38,7 @@ export class Canvas2dPlot implements PlotRenderer {
   readonly backend = "canvas2d" as const
   private readonly canvas: HTMLCanvasElement
   private readonly ctx: CanvasRenderingContext2D
-  private readonly spectros: (Spectro2dSlot | null)[] = []
+  private readonly rasters = new WeakMap<SpectroCells, SpectroRaster>()
   /** Coverage quads of the last frame drawn: built once per frame, not per draw. */
   private coverage: { frame: Frame; floats: Float32Array } | null = null
   /** Where those quads are built; only `coverage` holds a view of it. */
@@ -86,111 +74,8 @@ export class Canvas2dPlot implements PlotRenderer {
     return { deviceWidth: width, cssWidth: cssW }
   }
 
-  sync(frame: Frame): void {
-    if (!frame.helicorder) {
-      // Match existing spectrogram caches by channel label so reordering rows
-      // preserves cached grids when a follow-up frame withholds payloads.
-      const byLabel = new Map<string, Spectro2dSlot>()
-      for (const slot of this.spectros) {
-        if (slot) {
-          byLabel.set(slot.label, slot)
-        }
-      }
-      const next: (Spectro2dSlot | null)[] = Array.from(
-        { length: frame.rows.length },
-        () => null
-      )
-      for (let index = 0; index < frame.rows.length; index += 1) {
-        const row = frame.rows[index]
-        if (!row || row.mode !== "spectrogram") {
-          continue
-        }
-        const existing = byLabel.get(row.label)
-        if (existing) {
-          next[index] = existing
-          byLabel.delete(row.label)
-        }
-      }
-      this.spectros.length = 0
-      this.spectros.push(...next)
-    } else {
-      while (this.spectros.length > frame.rows.length) {
-        this.spectros.pop()
-      }
-    }
-    for (let index = 0; index < frame.rows.length; index += 1) {
-      const row = frame.rows[index]
-      if (!row || row.mode !== "spectrogram") {
-        this.spectros[index] = null
-        continue
-      }
-      if (this.spectros[index] && this.spectros[index]?.label !== row.label) {
-        this.spectros[index] = null
-      }
-      const grid = row.grid
-      if (!grid) {
-        continue
-      }
-      const existing = this.spectros[index] ?? null
-      const nyq = grid.fNyq > 0 ? grid.fNyq : grid.fMax
-      const yMin = nyq > 0 ? Math.min(1, Math.max(0, grid.fMin / nyq)) : 0
-      const yMax = nyq > 0 ? Math.min(1, Math.max(yMin, grid.fMax / nyq)) : 1
-      if (existing && grid.cols > 0 && grid.bins > 0 && grid.fMax > 0) {
-        existing.yMin = yMin
-        existing.yMax = yMax
-        if (Number.isFinite(grid.dbMin) && Number.isFinite(grid.dbMax)) {
-          existing.dbMin = grid.dbMin
-          existing.dbMax = grid.dbMax
-        }
-      }
-      if (
-        !grid.hasPayload ||
-        grid.cols < 1 ||
-        grid.bins < 1 ||
-        !(grid.dt > 0)
-      ) {
-        continue
-      }
-      const count = grid.cols * grid.bins
-      if (row.samples.length < count) {
-        continue
-      }
-      const store = existing?.store ?? new GrowFloats()
-      const values = store.take(count)
-      values.set(row.samples.subarray(0, count))
-      if (existing) {
-        existing.k0 = grid.k0
-        existing.dt = grid.dt
-        existing.cols = grid.cols
-        existing.bins = grid.bins
-        existing.yMin = yMin
-        existing.yMax = yMax
-        existing.dbMin = grid.dbMin
-        existing.dbMax = grid.dbMax
-        existing.values = values
-        existing.version += 1
-        existing.cacheKey = ""
-      } else {
-        this.spectros[index] = {
-          label: row.label,
-          k0: grid.k0,
-          dt: grid.dt,
-          cols: grid.cols,
-          bins: grid.bins,
-          yMin,
-          yMax,
-          dbMin: grid.dbMin,
-          dbMax: grid.dbMax,
-          values,
-          store,
-          canvas: document.createElement("canvas"),
-          image: null,
-          cacheKey: "",
-          version: 1,
-        }
-      }
-    }
-  }
+  /** Nothing to upload: a draw reads the frame and the cells its rows hold. */
+  sync(): void {}
 
   draw(
     frame: Frame,
@@ -246,7 +131,6 @@ export class Canvas2dPlot implements PlotRenderer {
       this.drawRow(
         frame,
         row,
-        index,
         left,
         span,
         cssW,
@@ -321,7 +205,6 @@ export class Canvas2dPlot implements PlotRenderer {
       this.drawRow(
         frame,
         row,
-        index,
         rowLeft,
         span > 0 ? span : heli.lineS,
         cssW,
@@ -348,7 +231,6 @@ export class Canvas2dPlot implements PlotRenderer {
   }
 
   dispose(): void {
-    this.spectros.length = 0
     this.coverage = null
   }
 
@@ -416,7 +298,6 @@ export class Canvas2dPlot implements PlotRenderer {
   private drawRow(
     frame: Frame,
     row: Row,
-    index: number,
     left: number,
     span: number,
     cssW: number,
@@ -429,7 +310,7 @@ export class Canvas2dPlot implements PlotRenderer {
   ): void {
     if (row.mode === "spectrogram") {
       this.drawSpectro(
-        index,
+        row.cells,
         left,
         span,
         cssW,
@@ -511,7 +392,7 @@ export class Canvas2dPlot implements PlotRenderer {
   }
 
   private drawSpectro(
-    index: number,
+    cells: SpectroCells | undefined,
     left: number,
     span: number,
     cssW: number,
@@ -520,42 +401,49 @@ export class Canvas2dPlot implements PlotRenderer {
     palette: SpectroPalette,
     spectroDb?: SpectroDbRange
   ): void {
-    const slot = this.spectros[index]
-    if (
-      !slot ||
-      !(slot.dt > 0) ||
-      !(span > 0) ||
-      slot.cols < 1 ||
-      slot.bins < 1
-    ) {
+    if (!cells || cells.cols < 1 || !(span > 0)) {
       return
     }
-    const { dbMin, dbMax } = resolveSpectroDb(slot.dbMin, slot.dbMax, spectroDb)
-    const key = `${slot.version}|${palette}|${dbMin}|${dbMax}`
-    if (slot.cacheKey !== key) {
-      this.rasterizeSpectro(slot, palette, dbMin, dbMax)
-      slot.cacheKey = key
+    const { k0, dt, cols, bins, scale } = cells
+    const { dbMin, dbMax } = resolveSpectroDb(
+      scale.dbMin,
+      scale.dbMax,
+      spectroDb
+    )
+    let raster = this.rasters.get(cells)
+    if (!raster) {
+      raster = {
+        canvas: document.createElement("canvas"),
+        image: null,
+        key: "",
+      }
+      this.rasters.set(cells, raster)
     }
-    const origin = slot.k0 * slot.dt
-    const gridW = ((slot.cols * slot.dt) / span) * cssW
+    const key = `${cells.version}|${palette}|${dbMin}|${dbMax}`
+    if (raster.key !== key) {
+      this.rasterizeSpectro(cells, raster, palette, dbMin, dbMax)
+      raster.key = key
+    }
+    const gridW = ((cols * dt) / span) * cssW
     const dx =
-      ((origin - snapLeft(left, span, this.canvas.width)) / span) * cssW
+      ((k0 * dt - snapLeft(left, span, this.canvas.width)) / span) * cssW
     // Source crop for the displayed band; bins sit half a bin above k·df.
-    const { sy, sh } = spectroSourceRows(slot.bins, slot.yMin, slot.yMax)
+    const { sy, sh } = spectroSourceRows(bins, scale.yMin, scale.yMax)
     const ctx = this.ctx
     // Nearest cells, like the WebGL path and ObsPy's imshow: smoothing would
     // blur bins together and fade the edges of missing cells.
     ctx.imageSmoothingEnabled = false
-    ctx.drawImage(slot.canvas, 0, sy, slot.cols, sh, dx, topCss, gridW, rowCss)
+    ctx.drawImage(raster.canvas, 0, sy, cols, sh, dx, topCss, gridW, rowCss)
   }
 
   private rasterizeSpectro(
-    slot: Spectro2dSlot,
+    { cols, bins, samples }: SpectroCells,
+    raster: SpectroRaster,
     palette: SpectroPalette,
     dbMin: number,
     dbMax: number
   ): void {
-    const { cols, bins, values, canvas } = slot
+    const { canvas } = raster
     if (canvas.width !== cols || canvas.height !== bins) {
       canvas.width = cols
       canvas.height = bins
@@ -565,17 +453,17 @@ export class Canvas2dPlot implements PlotRenderer {
       return
     }
     const img =
-      slot.image && slot.image.width === cols && slot.image.height === bins
-        ? slot.image
+      raster.image?.width === cols && raster.image.height === bins
+        ? raster.image
         : sctx.createImageData(cols, bins)
-    slot.image = img
+    raster.image = img
     const out = img.data
     const lut = spectroPaletteLut(palette)
     const invSpan = 1 / Math.max(dbMax - dbMin, 1e-6)
     for (let c = 0; c < cols; c += 1) {
       const colOffset = c * bins
       for (let b = 0; b < bins; b += 1) {
-        const v = values[colOffset + b]!
+        const v = samples[colOffset + b]!
         // Bin 0 sits at the bottom of the spectrogram (`y = bins - 1`).
         const px = ((bins - 1 - b) * cols + c) * 4
         if (!Number.isFinite(v)) {
