@@ -23,6 +23,7 @@ impl Actor {
         }
         self.stop_all_links();
         self.sources.clear();
+        self.station_requests.clear();
         self.offline_mode = true;
         self.store.set_offline(true);
         self.store.set_live(Vec::<Nslc>::new());

@@ -21,6 +21,7 @@ use super::global_stations::{GlobalListing, SpanRequest, fetch_spans, list_globa
 use super::history_fetch::fetch_history_targets;
 use super::history_probe::HistoryFetchTarget;
 use super::history_progress::HistoryProgressTracker;
+use super::streams::ask_stations;
 
 #[derive(Clone)]
 pub(super) enum ArchiveClient {
@@ -36,11 +37,13 @@ pub(super) enum Job {
         t0: Epoch,
         t1: Epoch,
     },
+    /// The station queries of one request, asked in turn: a large
+    /// subscription must not keep every worker from the waveforms.
     Stations {
         request: u64,
         source_idx: usize,
         client: Box<FdsnClient>,
-        query: StationQuery,
+        queries: Vec<StationQuery>,
     },
     Discover {
         generation: u64,
@@ -118,10 +121,12 @@ pub(super) enum JobOut {
         id: u64,
         result: Result<Vec<Trace>, String>,
     },
+    /// One answer of a [`Job::Stations`]; `last` ends the request.
     Stations {
         request: u64,
         source_idx: usize,
         result: Result<Vec<Station>, String>,
+        last: bool,
     },
     Discover {
         generation: u64,
@@ -280,16 +285,23 @@ pub(super) fn fetch_worker(rx: Receiver<Job>, tx: Sender<JobOut>) {
                 request,
                 source_idx,
                 client,
-                query,
-            } => JobOut::Stations {
-                request,
-                source_idx,
-                result: client.stations(&query).map_err(|err| {
-                    let net = query.network.as_deref().unwrap_or("*");
-                    let sta = query.station.as_deref().unwrap_or("*");
-                    format!("{net}.{sta}: {err}")
-                }),
-            },
+                queries,
+            } => {
+                ask_stations(&client, &queries, |query, answer, last| {
+                    let result = answer.map_err(|err| {
+                        let net = query.network.as_deref().unwrap_or("*");
+                        let sta = query.station.as_deref().unwrap_or("*");
+                        format!("{net}.{sta}: {err}")
+                    });
+                    let _ = tx.send(JobOut::Stations {
+                        request,
+                        source_idx,
+                        result,
+                        last,
+                    });
+                });
+                continue;
+            }
             Job::Discover {
                 generation,
                 source_idx,

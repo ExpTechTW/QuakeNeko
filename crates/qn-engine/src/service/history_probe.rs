@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sources::{HistorySourceQuery, SourceProtocol};
 
-use super::discovery::{STATION_QUERY_CHANNELS, is_broadband_or_short};
+use super::discovery::{STATION_QUERY_CHANNELS, is_broadband_or_short, is_velocity};
 use super::source_test::validate_http_base_url;
 
 /// Discovered stations for one configured history source.
@@ -341,13 +341,15 @@ fn probe_one_history_source(
                 };
             }
 
-            // Keep candidates closest to the map centre so wide views stay fast.
+            // Keep the candidates closest to the map centre so wide views stay
+            // fast, those with a seismometer first.
             let cos_lat = mid_lat.to_radians().cos().abs().max(0.1);
             candidates.sort_by(|a, b| {
                 let da = (a.lat - mid_lat).hypot((a.lon - mid_lon) * cos_lat);
                 let db = (b.lat - mid_lat).hypot((b.lon - mid_lon) * cos_lat);
                 da.total_cmp(&db)
             });
+            candidates.sort_by_key(|st| !st.channels.iter().any(|c| is_velocity(&c.cha)));
             candidates.truncate(MAX_PROBE_CANDIDATES);
 
             // Ground-truth 2-second dataselect POST probe: only stations that

@@ -4,10 +4,11 @@
 //! (docs/STATE.md 3.3, PS9, P17), one row per normalised `host:port`. This
 //! module is the table's only writer.
 
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use qn_core::{Nslc, Station};
+use qn_core::{Nslc, Station, StationId};
 use qn_net::{FdsnClient, SeedLinkConn, StreamFilter, StreamInfo, WaveMenuEntry, WaveServerClient};
 use qn_store::{Store, StoreError};
 use rusqlite::{OptionalExtension, params};
@@ -17,8 +18,8 @@ use crate::sources::{DataSourceConfig, SourceProtocol, normalize_host_key};
 use super::MAX_AUTO_DISCOVER_CHANNELS;
 use super::jobs::DiscoverHostItem;
 use super::streams::{
-    is_regional_default_stream, is_taiwan_stream, sort_unique, taiwan_fallback_streams,
-    tw_broadband_query,
+    ask_stations, is_regional_default_stream, is_taiwan_stream, sort_unique,
+    taiwan_fallback_streams, tw_broadband_query,
 };
 
 /// The store table the `INFO STREAMS` listings are cached in. Regenerable,
@@ -326,6 +327,15 @@ pub(super) fn discover_seedlink_host(
 /// ES-Net series. Keeping it in one place stops the queries from drifting apart.
 pub(super) const STATION_QUERY_CHANNELS: &str = "BH?,BL?,BN?,HH?,HL?,HN?,EH?,EL?,EN?,SH?,SL?,SN?";
 
+/// A seismometer channel (`BHZ`, `EHZ`), not an accelerometer or a low-gain
+/// one (`HNZ`, `HLZ`). Limited lists take these first: accelerometers often
+/// have no continuous data.
+pub(super) fn is_velocity(cha: &str) -> bool {
+    cha.as_bytes()
+        .get(1)
+        .is_some_and(|b| b.eq_ignore_ascii_case(&b'H'))
+}
+
 pub(super) fn is_broadband_or_short(cha: &str) -> bool {
     let bytes = cha.as_bytes();
     bytes.len() == 3
@@ -387,14 +397,10 @@ pub(super) fn discover_source_streams(
             };
             let mut stations = Vec::new();
             let mut failures: Vec<String> = Vec::new();
-            for q in &queries {
-                match client.stations(q) {
-                    Ok(mut found) => stations.append(&mut found),
-                    Err(err) => {
-                        failures.push(format!("{url}: {err}"));
-                    }
-                }
-            }
+            ask_stations(&client, &queries, |_, answer, _| match answer {
+                Ok(found) => stations.extend(found),
+                Err(err) => failures.push(format!("{url}: {err}")),
+            });
             if stations.is_empty() && !failures.is_empty() {
                 return (Vec::new(), Vec::new(), None, Some(failures.join("; ")));
             }
@@ -407,6 +413,17 @@ pub(super) fn discover_source_streams(
                         streams.push(nslc);
                     }
                 }
+            }
+            if !failures.is_empty() {
+                // Channels named in full need no listing: those of a query
+                // that failed stay in the source.
+                let answered: HashSet<&StationId> = stations.iter().map(|st| &st.id).collect();
+                streams.extend(
+                    filter
+                        .exact_nslcs()
+                        .into_iter()
+                        .filter(|n| !answered.contains(&n.station_id())),
+                );
             }
             sort_unique(&mut streams);
             if streams.len() > MAX_AUTO_DISCOVER_CHANNELS {
@@ -467,6 +484,7 @@ pub(super) fn discover_source_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::streams::tests::mock_stations;
 
     fn stream(net: &str, sta: &str, cha: &str) -> StreamInfo {
         StreamInfo {
@@ -769,6 +787,35 @@ mod tests {
         assert!(picked.iter().any(|n| n.net == "IU" && n.sta == "MAJO"));
         assert!(!picked.iter().any(|n| n.net == "1E"));
         assert!(!picked.iter().any(|n| n.sta == "ANMO"));
+    }
+
+    /// A channel named in full stays in the source when the query that would
+    /// have listed it failed; one the service left out of its answer does not.
+    #[test]
+    fn exact_channels_survive_a_failed_station_query() {
+        const X2: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime\n\
+            X2|BBB||BHZ|24.17|121.59|700|0|0|-90|||||20|2010-01-01T00:00:00|\n";
+        let (url, _) = mock_stations(|target| {
+            if target.contains("network=X1") {
+                (500, "down")
+            } else {
+                (200, X2)
+            }
+        });
+        let mut config = seedlink_source("a");
+        config.protocol = SourceProtocol::Fdsn;
+        config.endpoint = url;
+        config.filter = "X1.AAA..HHZ, X2.BBB..BHZ, X2.BBB..HHZ".into();
+        let (streams, _, warning, error) = discover_source_streams(&config, Duration::from_secs(5));
+        assert_eq!(
+            streams,
+            [
+                Nslc::new("X1", "AAA", "", "HHZ"),
+                Nslc::new("X2", "BBB", "", "BHZ")
+            ]
+        );
+        assert!(warning.unwrap().contains("500"));
+        assert_eq!(error, None);
     }
 
     #[test]
