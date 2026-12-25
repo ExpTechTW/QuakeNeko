@@ -1016,21 +1016,23 @@ function run(seed: number, any: boolean, heli: boolean, steps: number) {
   }
 }
 
-it("wave frames draw what they drew with a copy per frame", () => {
-  for (let seed = 1; seed <= 30; seed += 1) {
-    run(seed, false, false, 200)
-  }
-})
+/** 1 to `n`. A seed is a test of its own, with its own time limit. */
+const seeds = (n: number) => Array.from({ length: n }, (_, i) => i + 1)
 
-it("helicorder frames draw what they drew with a copy per frame", () => {
-  for (let seed = 1; seed <= 20; seed += 1) {
-    run(seed, false, true, 100)
-  }
-})
+it.each(seeds(30))(
+  "wave frames draw what they drew with a copy per frame (seed %i)",
+  (seed) => run(seed, false, false, 200)
+)
 
-it("any sequence of frames draws the last grid sent for each row", () => {
-  for (let seed = 1; seed <= 30; seed += 1) {
+it.each(seeds(20))(
+  "helicorder frames draw what they drew with a copy per frame (seed %i)",
+  (seed) => run(seed, false, true, 100)
+)
+
+it.each(seeds(30))(
+  "any sequence of frames draws the last grid sent for each row (seed %i)",
+  (seed) => {
     run(seed, true, false, 200)
     run(seed, true, true, 50)
   }
-})
+)
