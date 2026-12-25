@@ -1,7 +1,7 @@
 //! The "test connection" check for one data source.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qn_core::{Nslc, StationId};
 use qn_net::{FdsnClient, StreamFilter, WaveServerClient};
@@ -34,23 +34,41 @@ fn probe_paired_fdsn(
     validate_http_base_url(url)?;
     let client = FdsnClient::new_with_timeout(url, timeout);
     // The sample streams say what to ask for; without them the source's own
-    // filter does, and only a filterless source falls back to the Taiwan
-    // broadband default. Asking for `TW.*.*.BH?` of a source that serves one
-    // device (or another network) can only 404.
-    let queries = match station_queries_for(&sample_streams[..sample_streams.len().min(12)]) {
-        q if !q.is_empty() => q,
-        _ if !filter.is_empty() => filter.to_station_queries(),
-        _ => vec![tw_broadband_query()],
-    };
-    // One station can answer more than one query; count it once.
-    let mut stations = BTreeSet::new();
-    for query in &queries {
-        let found = client
-            .stations(query)
-            .map_err(|err| format!("FDSN ({url}): {err}"))?;
-        stations.extend(found.into_iter().map(|station| station.id));
+    // filter does. Asking for `TW.*.*.BH?` of a source that serves one device
+    // (or another network) can only 404. The Taiwan broadband default stands
+    // in for no filter, and for a pattern that names neither a network nor a
+    // station: that lists a whole archive, and EarthScope's takes longer than
+    // the test may.
+    let mut queries = station_queries_for(&sample_streams[..sample_streams.len().min(12)]);
+    if queries.is_empty() {
+        queries = filter.to_station_queries();
+        queries.retain(|q| q.network.is_some() || q.station.is_some());
     }
-    Ok(stations.len())
+    if queries.is_empty() {
+        queries.push(tw_broadband_query());
+    }
+    // One station can answer more than one query; count it once. The source
+    // works when any of them is answered.
+    let started = Instant::now();
+    let mut stations = BTreeSet::new();
+    let mut failure = None;
+    let mut answered = false;
+    for query in &queries {
+        match client.stations(query) {
+            Ok(found) => {
+                answered = true;
+                stations.extend(found.into_iter().map(|station| station.id));
+            }
+            Err(err) => failure = Some(err),
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+    }
+    match failure {
+        Some(err) if !answered => Err(format!("FDSN ({url}): {err}")),
+        _ => Ok(stations.len()),
+    }
 }
 
 /// The result of a stream listing that matched `matched`, described by
@@ -223,6 +241,7 @@ mod tests {
     use qn_net::{Level, StationQuery};
 
     use super::*;
+    use crate::service::streams::tests::mock_stations;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -230,67 +249,6 @@ mod tests {
         TW|NACB||BHZ|24.17|121.59|700|0|0|-90|||||20|2010-01-01T00:00:00|\n\
         TW|NACB||BHE|24.17|121.59|700|0|90|0|||||20|2010-01-01T00:00:00|\n\
         TW|SSLB||BHZ|23.79|120.95|2300|0|0|-90|||||20|2010-01-01T00:00:00|\n";
-
-    /// Parse the station text and filter by query parameters (net, sta, cha).
-    fn filter_station_text(text: &str, target: &str) -> String {
-        let mut out = String::new();
-        // Extract header
-        for line in text.lines() {
-            if line.starts_with('#') {
-                out.push_str(line);
-                out.push('\n');
-                break;
-            }
-        }
-        // Parse query params from target URL
-        let (net_filter, sta_filter, cha_filter) = if let Some(q) = target.split('?').nth(1) {
-            let mut nf = None;
-            let mut sf = None;
-            let mut cf = None;
-            for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    // Simple percent-decode for test queries
-                    let v = v.replace('%', "");
-                    match k {
-                        "net" => nf = Some(v),
-                        "sta" => sf = Some(v),
-                        "cha" => cf = Some(v),
-                        _ => {}
-                    }
-                }
-            }
-            (nf, sf, cf)
-        } else {
-            (None, None, None)
-        };
-        // Filter data lines
-        for line in text.lines().skip(1) {
-            if line.is_empty() {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() < 4 {
-                continue;
-            }
-            let net = parts[0];
-            let sta = parts[1];
-            let cha = parts[3];
-            let net_ok = net_filter.as_ref().is_none_or(|f| f == net || f == "*");
-            let sta_ok = sta_filter.as_ref().is_none_or(|f| f == sta || f == "*");
-            let cha_ok = cha_filter.as_ref().is_none_or(|f| {
-                if f.ends_with('?') {
-                    cha.starts_with(&f[..f.len() - 1])
-                } else {
-                    f == cha
-                }
-            });
-            if net_ok && sta_ok && cha_ok {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        out
-    }
 
     /// A loopback HTTP server answering every request with `status` and
     /// `body`; returns its base URL and the request targets it saw.
@@ -317,19 +275,14 @@ mod tests {
                     }
                 }
                 let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
-                seen.lock().unwrap().push(target.clone());
-                let filtered = if status == 200 {
-                    filter_station_text(body, &target)
-                } else {
-                    body.to_string()
-                };
+                seen.lock().unwrap().push(target);
                 let head = format!(
                     "HTTP/1.1 {status} Reply\r\nContent-Type: text/plain\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    filtered.len()
+                    body.len()
                 );
                 let _ = writer.write_all(head.as_bytes());
-                let _ = writer.write_all(filtered.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
             }
         });
         (format!("http://{addr}"), log)
@@ -543,6 +496,41 @@ mod tests {
                 &format!("FDSN ({url}): HTTP 500: down")
             )
         );
+    }
+
+    /// SeedLink off: a pattern for every network lists a whole archive, which
+    /// takes longer than the test may, so the TW broadband query stands in.
+    #[test]
+    fn fdsn_only_seedlink_source_does_not_list_a_whole_archive() {
+        for filter in ["*", "*.*.*.?H?"] {
+            let (url, log) = mock_http(200, STATION_TEXT);
+            let mut src = source(SourceProtocol::Seedlink, "seedlink.invalid:18000", &url);
+            src.use_seedlink = false;
+            src.filter = filter.into();
+            assert!(test_source_connection(&src, TIMEOUT).ok);
+            assert_eq!(*log.lock().unwrap(), [target(&url, &tw_bh())]);
+        }
+    }
+
+    /// One pattern the service cannot answer does not fail the source.
+    #[test]
+    fn fdsn_only_seedlink_source_works_when_one_pattern_is_answered() {
+        let (url, log) = mock_stations(|target| {
+            if target.contains("network=XX") {
+                (500, "down")
+            } else {
+                (200, STATION_TEXT)
+            }
+        });
+        let mut src = source(SourceProtocol::Seedlink, "seedlink.invalid:18000", &url);
+        src.use_seedlink = false;
+        src.filter = "XX.*.*.BH?, TW.*.*.BH?".into();
+        let got = test_source_connection(&src, TIMEOUT);
+        assert_eq!(
+            (got.ok, got.detail.as_str()),
+            (true, "FDSN OK (2 stations)")
+        );
+        assert_eq!(log.lock().unwrap().len(), 2);
     }
 
     /// `INFO STREAMS` counts data streams (not the log stream), and the
