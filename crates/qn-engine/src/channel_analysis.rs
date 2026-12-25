@@ -396,14 +396,12 @@ pub(crate) fn calibrate_motion(
         if (r - fs).abs() > 0.05 * fs {
             return None;
         }
-        let off = ((common_start - s) * fs).round().max(0.0) as usize;
-        if off + common_n > v.len() {
-            let take = v.len().saturating_sub(off);
-            let mut buf = vec![0.0; common_n];
-            buf[..take].copy_from_slice(&v[off..off + take]);
-            return Some((ch.clone(), buf));
-        }
-        Some((ch.clone(), v[off..off + common_n].to_vec()))
+        // Counted at the component's own rate: over a long record even a
+        // slightly different one puts `common_start` at another sample.
+        let off = ((common_start - s) * r).round().max(0.0) as usize;
+        let mut buf: Vec<f64> = v.iter().skip(off).take(common_n).copied().collect();
+        buf.resize(common_n, 0.0);
+        Some((ch.clone(), buf))
     };
     let aligned = raws.map(slice_aligned);
     let triaxial = aligned.iter().all(Option::is_some);
@@ -598,6 +596,45 @@ mod tests {
         INSTALL_TEST_LOCK, ResponseOrigin, ResponseStore, install_responses,
         install_temporary_responses, parse_stationxml_responses,
     };
+
+    /// The components of one instrument may state slightly different rates.
+    /// Each is cut at the common start by its own, so the last second of a
+    /// long record is found where it is, and is not past its end.
+    #[test]
+    fn components_of_nearly_equal_rates_are_cut_by_their_own() {
+        let component = |cha: &str, start: f64, rate: f64, n: usize| -> ExtractedComponent {
+            // Each sample holds its own time.
+            let time = |i| start + i as f64 / rate;
+            let values = (0..n).map(|i| time(i) * GDMS_COUNTS_PER_GAL).collect();
+            (Nslc::new("XX", "RATE", "", cha), (start, rate, values))
+        };
+        for (rate, seconds, late) in [(96.0, 100.0, 99.0), (99.99, 600.0, 599.9)] {
+            let north = component("HNN", 0.0, 100.0, 10);
+            let east = component("HNE", 0.0, rate, (rate * seconds) as usize);
+            let up = component("HNZ", late, 100.0, 200);
+            let raws = [None, Some(&east), Some(&up)];
+            let motion = calibrate_motion(raws, &[], CalibrationMode::Gdms, "XX.RATE").unwrap();
+            assert_eq!(motion.start, late);
+            assert!(motion.gal[0].iter().all(|v| *v == 0.0));
+            for axis in [1, 2] {
+                let first = motion.gal[axis][0];
+                assert!((first - late).abs() < 0.6 / rate, "{rate} Hz: {first}");
+            }
+            // The other way round: the late one gives the rate.
+            let raws = [Some(&up), Some(&east), None];
+            let motion = calibrate_motion(raws, &[], CalibrationMode::Gdms, "XX.RATE").unwrap();
+            assert!((motion.gal[1][0] - late).abs() < 0.6 / rate);
+            assert!(
+                calibrate_motion(
+                    [Some(&north), None, Some(&up)],
+                    &[],
+                    CalibrationMode::Gdms,
+                    "x"
+                )
+                .is_err()
+            );
+        }
+    }
 
     /// One `QZ.TEMP..HHZ` epoch from 2020 on with sensitivity `value`.
     fn epoch_xml(value: f64) -> String {
