@@ -27,17 +27,19 @@
 //!   a timer. Switching events drops it; a run due then never schedules
 //!   another for the same time or an earlier one.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use qn_core::{Epoch, MagType, Nslc};
+use qn_core::{Epoch, Hypocenter, MagType, StationId};
 use qn_magnitude::wphase::{GfKey, GreensCache, GreensProvider, WGreens, WphaseConfig};
 use qn_net::{EARTHSCOPE_FDSN, FdsnError, GreensRequest, SyngineClient};
 
 use super::Actor;
 use super::analysis::teleseismic_vertical;
+use super::stations_meta::{located_stations, station_codes};
 
 /// The cache directory under the app data directory.
 pub(super) const GF_DIR: &str = "wphase-gf";
@@ -145,7 +147,7 @@ impl Actor {
     /// phase's record with.
     pub(super) fn wphase_delta(
         &self,
-        hypo: &qn_core::Hypocenter,
+        hypo: &Hypocenter,
         lat: f64,
         lon: f64,
         tp: Option<Epoch>,
@@ -153,9 +155,7 @@ impl Actor {
         if !self.cfg.offline || tp.is_none() {
             return None;
         }
-        let cfg = &self.cfg.wphase;
-        let (_, delta, _, _) = cfg.greens_key(hypo, lat, lon);
-        (delta >= cfg.distance_deg.0 && delta <= cfg.distance_deg.1).then_some(delta)
+        w_distance(&self.cfg.wphase, hypo, lat, lon)
     }
 
     /// Whether the current event lacks the Mww a magnitude job would
@@ -182,25 +182,16 @@ impl Actor {
         }
         let hypo = origin.hypo;
         let cfg = &self.cfg.wphase;
-        let mut in_range: Vec<&qn_core::StationId> = self
+        let located = located_stations(&self.stations);
+        let in_range: BTreeSet<&StationId> = self
             .session
             .channels()
             .iter()
             .filter(|nslc| teleseismic_vertical(nslc))
-            .filter_map(|nslc: &Nslc| {
-                let id = nslc.station_id();
-                self.stations
-                    .iter()
-                    .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())
-            })
-            .filter(|s| {
-                let (_, delta, _, _) = cfg.greens_key(&hypo, s.lat, s.lon);
-                delta >= cfg.distance_deg.0 && delta <= cfg.distance_deg.1
-            })
+            .filter_map(|nslc| located.get(&station_codes(nslc)))
+            .filter(|s| w_distance(cfg, &hypo, s.lat, s.lon).is_some())
             .map(|s| &s.id)
             .collect();
-        in_range.sort();
-        in_range.dedup();
         in_range.len() >= cfg.min_stations.max(1)
     }
 
@@ -257,6 +248,13 @@ impl Actor {
     }
 }
 
+/// The W-phase distance of a station at `lat`, `lon`, when in the range
+/// `cfg` inverts.
+fn w_distance(cfg: &WphaseConfig, hypo: &Hypocenter, lat: f64, lon: f64) -> Option<f64> {
+    let (_, delta, _, _) = cfg.greens_key(hypo, lat, lon);
+    (delta >= cfg.distance_deg.0 && delta <= cfg.distance_deg.1).then_some(delta)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -264,7 +262,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crossbeam_channel::{Receiver, unbounded};
-    use qn_core::{ChannelInfo, Hypocenter, Origin, ResponseUnits, Station, Trace};
+    use qn_core::{ChannelInfo, Nslc, Origin, ResponseUnits, Station, Trace};
     use qn_magnitude::wphase::testkit::{broadband_paz, ring_point, vertical_counts};
     use qn_magnitude::wphase::{GF_COMPONENTS, geocentric_geometry};
 

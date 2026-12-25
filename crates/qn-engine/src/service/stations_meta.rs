@@ -2,9 +2,9 @@
 //! What an engine learns goes into the shared [`crate::stations::StationRegistry`]
 //! (docs/STATE.md R3), and what the others learned comes back from it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use qn_core::{Epoch, Nslc, Station, StationId};
+use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
 use qn_net::{StationQuery, StreamFilter};
 
 use crate::sources::SourceProtocol;
@@ -12,6 +12,7 @@ use crate::stations::{
     build_offline_stations, enrich_stations_from_response_db, fill_from_global_catalog, is_located,
     merge_subscribed_stations,
 };
+use crate::store::VisibleWindow;
 
 use super::Actor;
 use super::api::EngineEvent;
@@ -47,37 +48,19 @@ impl Actor {
         match result {
             Ok(stations) => {
                 self.station_registry.record(&stations);
-                let sub = self.sources[source_idx].subscribed.clone();
-                let known = self.station_registry.stations_for(&sub);
                 // Merge new FDSN results with any previously fetched metadata on
                 // this source so an enrichment query and the source's own query
                 // accumulate rather than overwriting one another.
-                let mut combined = stations;
                 let prev = std::mem::take(&mut self.sources[source_idx].stations);
-                for old in prev {
-                    if let Some(new) = combined.iter_mut().find(|s| s.id == old.id) {
-                        if !is_located(new) && is_located(&old) {
-                            new.lat = old.lat;
-                            new.lon = old.lon;
-                            new.elev_m = old.elev_m;
-                        }
-                    } else {
-                        combined.push(old);
-                    }
-                }
-                self.sources[source_idx].stations =
-                    merge_subscribed_stations(combined, &sub, &known);
+                self.merge_source_stations(source_idx, keep_previous(stations, prev));
                 self.rebuild_stations();
             }
             Err(err) => {
                 let name = self.sources[source_idx].config.name.clone();
                 self.problem(format!("{name} station metadata: {err}"));
-                let sub = self.sources[source_idx].subscribed.clone();
                 let cur = std::mem::take(&mut self.sources[source_idx].stations);
-                let known = self.station_registry.stations_for(&sub);
-                let merged = merge_subscribed_stations(cur, &sub, &known);
-                if !merged.is_empty() {
-                    self.sources[source_idx].stations = merged;
+                self.merge_source_stations(source_idx, cur);
+                if !self.sources[source_idx].stations.is_empty() {
                     self.rebuild_stations();
                 }
             }
@@ -88,11 +71,19 @@ impl Actor {
         self.enrich_missing_station_coords();
         self.refill_catalog_scope();
         self.emit_monitor_circles(false);
-        if self.session.event().origin.is_some() {
+        if self.session.workspace().current().origin.is_some() {
             self.emit_event();
         }
         self.pump_waiting();
         self.pump_monitor();
+    }
+
+    /// Gives source `idx` its `stations`, each stream of it among them, with
+    /// what the shared registry knows of those.
+    pub(super) fn merge_source_stations(&mut self, idx: usize, stations: Vec<Station>) {
+        let source = &mut self.sources[idx];
+        let known = self.station_registry.stations_for(&source.subscribed);
+        source.stations = merge_subscribed_stations(stations, &source.subscribed, &known);
     }
 
     pub(super) fn refresh_responses(&mut self, clear_missing: bool) {
@@ -102,7 +93,7 @@ impl Actor {
             && t1.is_finite()
         {
             0.5 * (t0 + t1)
-        } else if let Some(origin) = self.session.event().origin.as_ref()
+        } else if let Some(origin) = &self.session.workspace().current().origin
             && origin.hypo.time.is_finite()
         {
             origin.hypo.time
@@ -143,17 +134,19 @@ impl Actor {
         if self.offline_mode || self.sources.is_empty() || self.viewport_windows.is_empty() {
             return;
         }
-        let resolvable_missing = self.viewport_windows.iter().any(|w| {
-            let sid = w.nslc.station_id();
-            let already_located = self
-                .stations
+        let located = |n: &Nslc| {
+            self.stations
                 .iter()
-                .any(|st| st.id == sid && is_located(st));
-            if already_located {
-                return false;
-            }
-            self.station_registry.knows(&sid) || qn_net::lookup_global_station(&sid).is_some()
-        });
+                .any(|st| n.is_station(&st.id) && is_located(st))
+        };
+        let resolvable_missing = self
+            .viewport_windows
+            .iter()
+            .filter(|w| !located(&w.nslc))
+            .map(|w| w.nslc.station_id())
+            .any(|sid| {
+                self.station_registry.knows(&sid) || qn_net::lookup_global_station(&sid).is_some()
+            });
         if resolvable_missing {
             self.rebuild_stations();
         }
@@ -223,7 +216,7 @@ impl Actor {
         self.emit(EngineEvent::StationsUpdated {
             stations: self.stations.clone(),
         });
-        if self.session.event().origin.is_some() {
+        if self.session.workspace().current().origin.is_some() {
             self.emit_event();
         }
     }
@@ -279,26 +272,29 @@ impl Actor {
                     .or_insert_with(|| st.clone());
             }
         }
-        let mut watchable_streams = self.subscribed.clone();
-        if !self.sources.is_empty() && !self.viewport_windows.is_empty() {
-            let mut missing_vp: Vec<Nslc> = Vec::new();
-            for win in &self.viewport_windows {
-                watchable_streams.push(win.nslc.clone());
-                if !by_id.contains_key(&win.nslc.station_id()) {
-                    missing_vp.push(win.nslc.clone());
-                }
-            }
-            sort_unique(&mut watchable_streams);
+        let windows: &[VisibleWindow] = if self.sources.is_empty() {
+            &[]
+        } else {
+            &self.viewport_windows
+        };
+        let mut missing_vp: Vec<Nslc> = windows
+            .iter()
+            .filter(|win| !by_id.contains_key(&win.nslc.station_id()))
+            .map(|win| win.nslc.clone())
+            .collect();
+        if !missing_vp.is_empty() {
             sort_unique(&mut missing_vp);
-            if !missing_vp.is_empty() {
-                let known = self.station_registry.stations_for(&missing_vp);
-                for st in build_offline_stations(&missing_vp, &HashMap::new(), &known) {
-                    if is_located(&st) {
-                        by_id.entry(st.id.clone()).or_insert(st);
-                    }
+            let known = self.station_registry.stations_for(&missing_vp);
+            for st in build_offline_stations(&missing_vp, &HashMap::new(), &known) {
+                if is_located(&st) {
+                    by_id.entry(st.id.clone()).or_insert(st);
                 }
             }
         }
+        let watched = self
+            .subscribed
+            .iter()
+            .chain(windows.iter().map(|win| &win.nslc));
         let mut merged: Vec<Station> = by_id.into_values().collect();
         // What this engine's sources say goes to the shared registry; what
         // other engines learned fills the gaps; the global catalogue is the
@@ -307,9 +303,9 @@ impl Actor {
         self.station_registry.fill_missing(&mut merged, now);
         fill_from_global_catalog(&mut merged);
         self.response_fills = enrich_stations_from_response_db(&mut merged, now);
-        self.stations = merged.clone();
+        let watchable = watchable_stations(&merged, watched, now);
+        self.stations = merged;
         self.auto_queue_tables();
-        let watchable = watchable_stations(merged, &watchable_streams, now);
         self.emit(EngineEvent::StationsUpdated {
             stations: watchable,
         });
@@ -321,16 +317,11 @@ impl Actor {
     /// without coordinates, enriched immediately from EarthScope FDSN without
     /// waiting for EarthScope's SeedLink discovery).
     pub(super) fn enrich_missing_station_coords(&mut self) {
+        let located = located_stations(&self.stations);
         let missing: Vec<Nslc> = self
             .subscribed
             .iter()
-            .filter(|n| {
-                let sid = n.station_id();
-                !self
-                    .stations
-                    .iter()
-                    .any(|st| st.id == sid && st.lat.is_finite() && st.lon.is_finite())
-            })
+            .filter(|n| !located.contains_key(&station_codes(n)))
             .cloned()
             .collect();
         if missing.is_empty() {
@@ -412,8 +403,7 @@ impl Actor {
         }
         if !sub.is_empty() {
             let cur = std::mem::take(&mut self.sources[idx].stations);
-            let known = self.station_registry.stations_for(&sub);
-            self.sources[idx].stations = merge_subscribed_stations(cur, &sub, &known);
+            self.merge_source_stations(idx, cur);
             self.rebuild_stations();
         }
         self.enrich_missing_station_coords();
@@ -449,27 +439,84 @@ impl Actor {
     }
 }
 
-/// Keeps the channels a person can watch: being streamed, in their current epoch.
-/// A station query returns every epoch since installation, including retired
-/// location codes that have no data.
-fn watchable_stations(mut stations: Vec<Station>, streams: &[Nslc], now: Epoch) -> Vec<Station> {
-    stations.retain_mut(|station| {
-        let listed = !station.channels.is_empty();
-        let id = station.id.clone();
-        station.channels.retain(|ch| {
-            ch.active_at(now)
-                && streams.iter().any(|n| {
-                    n.net == id.net && n.sta == id.sta && n.loc == ch.loc && n.cha == ch.cha
-                })
-        });
-        // A station query made with coordinates only lists no channels at all.
-        !listed || !station.channels.is_empty()
-    });
+/// `NET` and `STA` of a channel's station.
+pub(super) fn station_codes(nslc: &Nslc) -> (&str, &str) {
+    (&nslc.net, &nslc.sta)
+}
+
+/// The stations with coordinates by their [`station_codes`], the first of
+/// each.
+pub(super) fn located_stations(stations: &[Station]) -> HashMap<(&str, &str), &Station> {
+    let mut by_codes = HashMap::new();
+    for station in stations.iter().filter(|s| is_located(s)) {
+        by_codes
+            .entry((&*station.id.net, &*station.id.sta))
+            .or_insert(station);
+    }
+    by_codes
+}
+
+/// `stations` followed by those of `previous` it does not list. One it lists
+/// without coordinates keeps the previous ones.
+fn keep_previous(mut stations: Vec<Station>, previous: Vec<Station>) -> Vec<Station> {
+    let mut index: HashMap<StationId, usize> = HashMap::new();
+    for (i, station) in stations.iter().enumerate() {
+        index.entry(station.id.clone()).or_insert(i);
+    }
+    for old in previous {
+        if let Some(&i) = index.get(&old.id) {
+            let new = &mut stations[i];
+            if !is_located(new) && is_located(&old) {
+                new.lat = old.lat;
+                new.lon = old.lon;
+                new.elev_m = old.elev_m;
+            }
+        } else {
+            index.insert(old.id.clone(), stations.len());
+            stations.push(old);
+        }
+    }
     stations
 }
 
+/// `stations` with the channels a person can watch: being streamed, in their
+/// current epoch. A station query returns every epoch since installation,
+/// including retired location codes that have no data.
+fn watchable_stations<'a>(
+    stations: &[Station],
+    streams: impl Iterator<Item = &'a Nslc>,
+    now: Epoch,
+) -> Vec<Station> {
+    let streams: HashSet<(&str, &str, &str, &str)> = streams
+        .map(|n| (&*n.net, &*n.sta, &*n.loc, &*n.cha))
+        .collect();
+    let watched = |id: &StationId, ch: &ChannelInfo| {
+        ch.active_at(now) && streams.contains(&(&*id.net, &*id.sta, &*ch.loc, &*ch.cha))
+    };
+    stations
+        .iter()
+        .filter_map(|station| {
+            let channels: Vec<ChannelInfo> = station
+                .channels
+                .iter()
+                .filter(|ch| watched(&station.id, ch))
+                .cloned()
+                .collect();
+            // A station query made with coordinates only lists no channels at all.
+            (station.channels.is_empty() || !channels.is_empty()).then(|| Station {
+                id: station.id.clone(),
+                lat: station.lat,
+                lon: station.lon,
+                elev_m: station.elev_m,
+                name: station.name.clone(),
+                channels,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn channel(loc: &str, cha: &str, start: f64, end: Option<f64>) -> qn_core::ChannelInfo {
@@ -491,8 +538,8 @@ mod tests {
             channel("00", "BHZ", 900.0, None),
             channel("10", "BHZ", 900.0, None),
         ];
-        let streams = vec![Nslc::new("IU", "TATO", "00", "BHZ")];
-        let kept = watchable_stations(vec![tato], &streams, 1_000.0);
+        let streams = [Nslc::new("IU", "TATO", "00", "BHZ")];
+        let kept = watchable_stations(&[tato], streams.iter(), 1_000.0);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].channels.len(), 1);
         assert_eq!(kept[0].channels[0].loc, "00");
@@ -501,7 +548,7 @@ mod tests {
         let mut retired = Station::new("TW", "TATO", 24.97, 121.5, 160.0);
         retired.channels = vec![channel("", "BHZ", 100.0, Some(200.0))];
         let bare = Station::new("TW", "NACB", 24.17, 121.59, 130.0);
-        let kept = watchable_stations(vec![retired, bare], &streams, 1_000.0);
+        let kept = watchable_stations(&[retired, bare], streams.iter(), 1_000.0);
         assert_eq!(
             kept.len(),
             1,
@@ -510,15 +557,128 @@ mod tests {
         assert_eq!(kept[0].id.sta, "NACB", "coordinates-only stations stay");
     }
 
+    /// Up to `n` stations of few codes, some without coordinates (one of
+    /// them, or both), some without channels, with channels of three epochs.
+    fn random_stations(rand: &mut impl FnMut(usize) -> usize, n: usize) -> Vec<Station> {
+        (0..n)
+            .map(|i| {
+                let codes = &random_streams(rand, 1)[0];
+                let coordinate = |k: usize| if k == 0 { f64::NAN } else { k as f64 };
+                let mut st = Station::new(
+                    &codes.net,
+                    &codes.sta,
+                    coordinate(rand(3)),
+                    coordinate(rand(3)),
+                    i as f64,
+                );
+                let channels = random_streams(rand, i % 5);
+                st.channels = channels
+                    .iter()
+                    .map(|n| match rand(3) {
+                        0 => channel(&n.loc, &n.cha, 1.0e9, Some(1.7e9)),
+                        1 => channel(&n.loc, &n.cha, 1.7e9, None),
+                        _ => channel(&n.loc, &n.cha, 1.8e9, None),
+                    })
+                    .collect();
+                st
+            })
+            .collect()
+    }
+
+    /// As text: a station without coordinates is not equal to itself.
+    fn text(stations: &[Station]) -> String {
+        format!("{stations:#?}")
+    }
+
+    /// The channels are those a search of every stream finds.
+    #[test]
+    fn random_stations_are_watched_as_by_a_search() {
+        let searched = |mut stations: Vec<Station>, streams: &[Nslc], now: Epoch| {
+            stations.retain_mut(|station| {
+                let listed = !station.channels.is_empty();
+                let id = station.id.clone();
+                station.channels.retain(|ch| {
+                    ch.active_at(now)
+                        && streams.iter().any(|n| {
+                            n.net == id.net && n.sta == id.sta && n.loc == ch.loc && n.cha == ch.cha
+                        })
+                });
+                !listed || !station.channels.is_empty()
+            });
+            stations
+        };
+        let mut rand = random(2);
+        for round in 0..300 {
+            let stations = random_stations(&mut rand, round % 20);
+            let streams = random_streams(&mut rand, round % 23);
+            for now in [1.7e9 - 1.0, 1.7e9, 1.75e9, f64::NAN] {
+                assert_eq!(
+                    text(&watchable_stations(&stations, streams.iter(), now)),
+                    text(&searched(stations.clone(), &streams, now))
+                );
+            }
+        }
+    }
+
+    /// The merge is that of a search for every previous station.
+    #[test]
+    fn random_stations_keep_the_previous_ones_as_by_a_search() {
+        let searched = |mut combined: Vec<Station>, previous: Vec<Station>| {
+            for old in previous {
+                if let Some(new) = combined.iter_mut().find(|s| s.id == old.id) {
+                    if !is_located(new) && is_located(&old) {
+                        new.lat = old.lat;
+                        new.lon = old.lon;
+                        new.elev_m = old.elev_m;
+                    }
+                } else {
+                    combined.push(old);
+                }
+            }
+            combined
+        };
+        let mut rand = random(3);
+        for round in 0..300 {
+            let stations = random_stations(&mut rand, round % 9);
+            let previous = random_stations(&mut rand, round % 14);
+            assert_eq!(
+                text(&keep_previous(stations.clone(), previous.clone())),
+                text(&searched(stations, previous))
+            );
+        }
+    }
+
+    /// The station of a stream is the first with coordinates a search finds.
+    #[test]
+    fn random_stations_are_found_by_codes_as_by_a_search() {
+        let mut rand = random(4);
+        for round in 0..300 {
+            let stations = random_stations(&mut rand, round % 14);
+            let located = located_stations(&stations);
+            for nslc in random_streams(&mut rand, 12) {
+                let id = nslc.station_id();
+                let wanted = stations
+                    .iter()
+                    .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite());
+                let found = located.get(&station_codes(&nslc)).copied();
+                assert_eq!(
+                    found.map(std::ptr::from_ref),
+                    wanted.map(std::ptr::from_ref)
+                );
+            }
+        }
+    }
+
     use crossbeam_channel::{Receiver, unbounded};
     use qn_net::FdsnClient;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use crate::service::streams::tests::{random, random_streams};
     use crate::service::{ActiveSource, EngineConfig, LinkPhase, ManualClock};
     use crate::sources::DataSourceConfig;
 
-    fn actor() -> (Actor, Receiver<Job>) {
+    pub(in crate::service) fn actor() -> (Actor, Receiver<Job>) {
         let (events, _) = unbounded();
         let (jobs, sent) = unbounded();
         let (analysis_tx, _) = unbounded();
@@ -539,7 +699,7 @@ mod tests {
 
     /// A SeedLink source streaming `subscribed`, SeedLink off when that is
     /// empty; `fdsn` gives it a station service.
-    fn source(id: &str, subscribed: &[Nslc], fdsn: bool) -> ActiveSource {
+    pub(in crate::service) fn source(id: &str, subscribed: &[Nslc], fdsn: bool) -> ActiveSource {
         ActiveSource {
             config: DataSourceConfig {
                 id: id.into(),

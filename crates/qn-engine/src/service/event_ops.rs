@@ -64,8 +64,7 @@ impl Actor {
                     continue;
                 };
                 let elev_km = Nslc::parse(&arrival.nslc)
-                    .map(|n| n.station_id())
-                    .and_then(|id| self.stations.iter().find(|s| s.id == id))
+                    .and_then(|n| self.stations.iter().find(|s| n.is_station(&s.id)))
                     .map_or(0.0, qn_core::Station::elev_km);
                 let r = qn_pipeline::locate::circle_radius(
                     &layered,

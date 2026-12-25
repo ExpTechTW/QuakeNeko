@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crossbeam_channel::Sender;
-use qn_core::{DepthSource, Epoch, Nslc, Origin, Phase, StationId, geo};
+use qn_core::{DepthSource, Epoch, Nslc, Origin, geo};
 use qn_pipeline::depth_phase::{
     self, DepthPhaseConfig, DepthPhaseInput, DepthPhaseOutcome, MAX_DELAY_S, Unresolved,
 };
@@ -64,6 +64,7 @@ use super::analysis::{
     AnalysisJob, AnalysisResult, HeldDepth, JobHeader, Spans, finish, report, stopped,
     stopped_in_delay, teleseismic_vertical,
 };
+use super::stations_meta::{located_stations, station_codes};
 use super::{Actor, Msg};
 
 /// The progress stage while the analysis worker stacks; it has no count.
@@ -346,20 +347,16 @@ impl DepthPhaseJob {
 impl Actor {
     /// The current event's origin when its depth is held because the
     /// stations cannot resolve it, its hypocentre finite.
-    fn held_origin(&self) -> Option<Origin> {
-        self.session
-            .workspace()
-            .current()
-            .origin
-            .clone()
-            .filter(|o| {
-                matches!(
-                    o.depth_source,
-                    DepthSource::SeismicityPrior | DepthSource::Conventional
-                ) && [o.hypo.time, o.hypo.lat, o.hypo.lon, o.hypo.depth_km]
-                    .iter()
-                    .all(|v| v.is_finite())
-            })
+    fn held_origin(&self) -> Option<&Origin> {
+        let origin = self.session.workspace().current().origin.as_ref();
+        origin.filter(|o| {
+            matches!(
+                o.depth_source,
+                DepthSource::SeismicityPrior | DepthSource::Conventional
+            ) && [o.hypo.time, o.hypo.lat, o.hypo.lon, o.hypo.depth_km]
+                .iter()
+                .all(|v| v.is_finite())
+        })
     }
 
     /// The stations the step reads for `origin`: each station with a P
@@ -369,44 +366,20 @@ impl Actor {
     /// epicentre; in station order.
     fn depth_stations(&self, origin: &Origin) -> Vec<DepthStation> {
         let hypo = origin.hypo;
-        let mut first: BTreeMap<StationId, (Epoch, Nslc)> = BTreeMap::new();
-        for pick in self.session.event().picks {
-            if pick.phase != Phase::P || !pick.time.is_finite() {
-                continue;
-            }
-            let entry = first
-                .entry(pick.nslc.station_id())
-                .or_insert((pick.time, pick.nslc.clone()));
-            if pick.time < entry.0 {
-                *entry = (pick.time, pick.nslc.clone());
-            }
-        }
-        let channels: Vec<&Nslc> = self
-            .session
-            .channels()
-            .iter()
-            .chain(&self.subscribed)
-            .filter(|nslc| teleseismic_vertical(nslc))
-            .collect();
-        first
+        let located = located_stations(&self.stations);
+        self.earliest_p()
             .into_iter()
-            .filter_map(|(id, (p_time, picked))| {
-                let station = self
-                    .stations
-                    .iter()
-                    .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())?;
+            .filter_map(|(id, pick)| {
+                let p_time = pick.time;
+                let station = located.get(&station_codes(&pick.nslc))?;
                 let delta = geo::distance_deg(hypo.lat, hypo.lon, station.lat, station.lon);
                 let span = depth_phase_span(delta, p_time)?;
-                let nslc = if teleseismic_vertical(&picked) {
-                    picked
-                } else {
-                    channels
-                        .iter()
-                        .find(|nslc| nslc.station_id() == id)
-                        .map(|nslc| (*nslc).clone())?
-                };
+                let nslc = std::iter::once(&pick.nslc)
+                    .chain(self.session.channels())
+                    .chain(&self.subscribed)
+                    .find(|nslc| nslc.is_station(&id) && teleseismic_vertical(nslc))?;
                 Some(DepthStation {
-                    nslc,
+                    nslc: nslc.clone(),
                     code: id.to_string(),
                     lat: station.lat,
                     lon: station.lon,
@@ -420,9 +393,9 @@ impl Actor {
     /// A run of the step on the current event, when it is due: its origin
     /// held ([`Self::held_origin`]) and some station to read
     /// ([`Self::depth_stations`]).
-    fn depth_run(&self, then: Then) -> Option<Run> {
+    pub(super) fn depth_run(&self, then: Then) -> Option<Run> {
         let origin = self.held_origin()?;
-        let stations = self.depth_stations(&origin);
+        let stations = self.depth_stations(origin);
         if stations.is_empty() {
             return None;
         }
@@ -435,11 +408,6 @@ impl Actor {
             key: None,
             superseded: false,
         })
-    }
-
-    /// Whether the step would run on the current event now.
-    pub(super) fn depth_step_due(&self) -> bool {
-        self.depth_run(Then::Nothing).is_some()
     }
 
     /// `run`'s inputs as they are now ([`DepthKey`]).
@@ -473,14 +441,21 @@ impl Actor {
 
     /// Runs the step on the current event when it is due (module docs),
     /// `then` following it: `false` when it is not, and the caller goes on
-    /// as before. Too few stations end it at once, saying nothing
-    /// ([`Self::depth_unstacked`]); records the session
-    /// can still fetch load first; then the outcome remembered for the
-    /// inputs, else the analysis worker's.
+    /// as before.
     pub(super) fn start_depth_phases(&mut self, then: Then) -> bool {
-        let Some(run) = self.depth_run(then) else {
-            return false;
-        };
+        let run = self.depth_run(then);
+        let due = run.is_some();
+        if let Some(run) = run {
+            self.run_depth_phases(run);
+        }
+        due
+    }
+
+    /// Runs the step as `run` read it. Too few stations end it at once,
+    /// saying nothing ([`Self::depth_unstacked`]); records the session can
+    /// still fetch load first; then the outcome remembered for the inputs,
+    /// else the analysis worker's.
+    pub(super) fn run_depth_phases(&mut self, run: Run) {
         let cfg = DepthPhaseConfig::default();
         let n = run.stations.len();
         if n < cfg.min_stations {
@@ -491,7 +466,7 @@ impl Actor {
                 min: cfg.min_stations,
             });
             self.depth_unstacked(run, key, measured);
-            return true;
+            return;
         }
         let spans: Spans = run
             .stations
@@ -504,10 +479,9 @@ impl Actor {
             self.supersede_magnitudes();
             self.depth.state = Some(DepthState::Waiting(run));
             self.compute_magnitudes_with(spans);
-            return true;
+            return;
         }
         self.depth_ready(run);
-        true
     }
 
     /// `run`'s records are in: the outcome remembered for its inputs, else
@@ -615,7 +589,7 @@ impl Actor {
                 };
                 self.depth.state = Some(DepthState::Locating { run, measured });
                 let (model, terms) = self.chain_model();
-                self.locate_held(model, terms, Some(start), held);
+                self.locate_from(model, terms, Some(start), Some(held));
                 if self.active.is_none() {
                     // The location was refused; its reason is the message.
                     self.depth.drop_run();
@@ -627,7 +601,10 @@ impl Actor {
                 self.session
                     .set_depth_phases_for(&run.event, Some(measured.view()));
                 self.session.note(message.clone());
-                self.depth_then(run.then, message);
+                self.depth_then(match run.then {
+                    Then::Magnitudes(_) => Then::Magnitudes(message),
+                    then => then,
+                });
             }
         }
     }
@@ -639,14 +616,7 @@ impl Actor {
         self.depth.tried.insert(run.event.clone(), key);
         self.session
             .set_depth_phases_for(&run.event, Some(measured.view()));
-        match run.then {
-            Then::Magnitudes(note) => self.compute_magnitudes_noting(note),
-            Then::AfterLocate => {
-                self.emit_event();
-                self.magnitudes_after_locate();
-            }
-            Then::Nothing => self.emit_event(),
-        }
+        self.depth_then(run.then);
     }
 
     /// After a location: when it held the depth the step measured, the
@@ -660,18 +630,17 @@ impl Actor {
         self.session
             .set_depth_phases_for(&run.event, Some(measured.view()));
         self.session.note(message.clone());
-        let then = match run.then {
-            Then::Nothing => Then::AfterLocate,
-            then => then,
-        };
-        self.depth_then(then, message);
+        self.depth_then(match run.then {
+            Then::Magnitudes(_) => Then::Magnitudes(message),
+            Then::AfterLocate | Then::Nothing => Then::AfterLocate,
+        });
         true
     }
 
     /// What follows the step.
-    fn depth_then(&mut self, then: Then, message: MessageView) {
+    fn depth_then(&mut self, then: Then) {
         match then {
-            Then::Magnitudes(_) => self.compute_magnitudes_noting(message),
+            Then::Magnitudes(note) => self.compute_magnitudes_noting(note),
             Then::AfterLocate => {
                 self.emit_event();
                 self.magnitudes_after_locate();
@@ -693,14 +662,7 @@ impl Actor {
         if self.depth.seen == Some(seen) {
             return;
         }
-        if self.active.is_some()
-            || self.session.is_busy()
-            || self.session.measuring()
-            || self.session.autopick
-            || self.session.magnitudes_waiting
-            || self.far.is_some()
-            || self.depth.state.is_some()
-        {
+        if self.magnitude_job_blocked() || self.session.measuring() {
             return;
         }
         self.depth.seen = Some(seen);
@@ -713,7 +675,7 @@ impl Actor {
         if self.depth.tried.get(&run.event) == Some(&self.depth_key(&run)) {
             return;
         }
-        self.start_depth_phases(Then::Nothing);
+        self.run_depth_phases(run);
     }
 }
 
@@ -761,7 +723,7 @@ mod tests {
 
     use crossbeam_channel::{Receiver, unbounded};
     use qn_core::geo::KM_PER_DEG;
-    use qn_core::{Hypocenter, Station, Trace};
+    use qn_core::{Hypocenter, Phase, Station, Trace};
     use qn_dsp::{Band, butter, sosfiltfilt};
 
     use super::*;
@@ -1158,7 +1120,7 @@ mod tests {
         actor.follow_depth_phases();
         assert!(!kinds(&analysis).contains(&"depth_phases"));
         assert_eq!(summary(&actor), None);
-        assert!(!actor.depth_step_due());
+        assert!(actor.depth_run(Then::Nothing).is_none());
         assert!(key(&actor).is_none_or(|k| !k.starts_with("event.depth_phases")));
     }
 

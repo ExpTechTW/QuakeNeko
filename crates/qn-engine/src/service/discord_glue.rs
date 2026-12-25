@@ -93,12 +93,7 @@ impl Actor {
             {
                 continue;
             }
-            let at = auto.revisions[index]
-                .origin
-                .as_ref()
-                .map_or(auto.updated_at, |o| o.hypo.time);
-            let tz = self.display_offset_s(at);
-            let Some(snapshot) = discord_snapshot(auto, index, tz, &version) else {
+            let Some((snapshot, tz)) = self.discord_report(auto, index, &version) else {
                 continue;
             };
             let headline = snapshot.headline.as_ref().map(|m| m.value);
@@ -185,12 +180,7 @@ impl Actor {
             .max_by(|a, b| a.updated_at.total_cmp(&b.updated_at));
         let from_event = latest.and_then(|auto| {
             let index = auto.revisions.len().checked_sub(1)?;
-            let at = auto.revisions[index]
-                .origin
-                .as_ref()
-                .map_or(auto.updated_at, |o| o.hypo.time);
-            let tz = self.display_offset_s(at);
-            let snapshot = discord_snapshot(auto, index, tz, &version)?;
+            let (snapshot, tz) = self.discord_report(auto, index, &version)?;
             Some((
                 snapshot.into_test(now),
                 self.discord_report_input(auto, index, tz, &version),
@@ -219,6 +209,19 @@ impl Actor {
                 let _ = reply.send(stopped());
             }
         }
+    }
+
+    /// Report `index` of `auto` ([`discord_snapshot`]) in the display time
+    /// zone at its origin time, and that zone's offset, s east of UTC.
+    fn discord_report(
+        &self,
+        auto: &AutoEvent,
+        index: usize,
+        version: &str,
+    ) -> Option<(ReportSnapshot, i32)> {
+        let origin = auto.revisions[index].origin.as_ref();
+        let tz = self.display_offset_s(origin.map_or(auto.updated_at, |o| o.hypo.time));
+        Some((discord_snapshot(auto, index, tz, version)?, tz))
     }
 
     /// The report image's input for report `report_index` of `auto`

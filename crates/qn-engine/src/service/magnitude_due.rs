@@ -54,6 +54,7 @@
 //! A streaming engine does not follow: its events come from the monitor,
 //! whose real-time pipeline measures their magnitudes.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use qn_core::{Epoch, Nslc, Phase, Station};
@@ -61,6 +62,7 @@ use qn_core::{Epoch, Nslc, Phase, Station};
 use crate::event::MessageView;
 
 use super::Actor;
+use super::stations_meta::station_codes;
 
 /// What a run reads of the current event, and whether one is due.
 #[derive(Default)]
@@ -259,15 +261,11 @@ impl Actor {
     /// equal to itself). Compared before and after the stations are
     /// refilled.
     pub(super) fn scope_station_text(&self) -> Vec<String> {
-        let ids: Vec<_> = self
-            .session
-            .channels()
-            .iter()
-            .map(Nslc::station_id)
-            .collect();
+        let scope: HashSet<(&str, &str)> =
+            self.session.channels().iter().map(station_codes).collect();
         self.stations
             .iter()
-            .filter(|s| ids.contains(&s.id))
+            .filter(|s| scope.contains(&(&*s.id.net, &*s.id.sta)))
             .map(|s: &Station| format!("{s:?}"))
             .collect()
     }
@@ -323,7 +321,7 @@ impl Actor {
     }
 
     /// Whether a job waits or runs (or a chain of them is between steps).
-    fn magnitude_job_blocked(&self) -> bool {
+    pub(super) fn magnitude_job_blocked(&self) -> bool {
         self.active.is_some()
             || self.session.is_busy()
             || self.session.autopick
@@ -658,7 +656,7 @@ mod tests {
             relocatable(&mut actor);
             actor.follow_magnitude_inputs();
             assert!(actor.magnitude_due.since.is_some());
-            actor.locate_from(String::new(), false, None);
+            actor.locate_from(String::new(), false, None, None);
             assert!(matches!(analysis.try_recv(), Ok(AnalysisJob::Locate(_))));
             assert!(actor.magnitude_due.since.is_none(), "taken");
             let id = actor.active.as_ref().expect("locating").id();

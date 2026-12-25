@@ -41,11 +41,6 @@ pub struct EngineConfig {
     /// Debounce window for coalescing rapid `Subscribe`/`Unsubscribe` changes
     /// before reconnecting a SeedLink host socket.
     pub subscribe_debounce: Duration,
-    /// TTL of the SeedLink `INFO STREAMS` listings cached in the shared
-    /// store's `cache_seedlink_streams` table (docs/STATE.md P17). Zero
-    /// disables reading the cache; loopback hosts are never cached, and an
-    /// engine without [`Self::shared`] caches nothing.
-    pub info_cache_ttl: Duration,
     /// Minimum data-clock gap between [`EngineEvent::Problem`] emissions.
     pub problem_interval: Duration,
     /// Directory embedded velocity files are extracted under. `None` uses the temp directory.
@@ -135,7 +130,6 @@ impl Default for EngineConfig {
             fdsn_timeout: Duration::from_secs(60),
             discover_timeout: Duration::from_secs(25),
             subscribe_debounce: Duration::from_millis(500),
-            info_cache_ttl: Duration::from_secs(6 * 3600),
             problem_interval: Duration::from_secs(1),
             data_dir: None,
             catalog_url: None,

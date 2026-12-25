@@ -1,5 +1,6 @@
 //! The event report image.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crossbeam_channel::{Sender, bounded};
@@ -66,11 +67,7 @@ impl Actor {
             magnitudes: &view.magnitudes,
             cmt: view.cmt.as_ref(),
             predicted: &self.session.frame_overlay().arrivals,
-            place: self
-                .session
-                .reference()
-                .map(|r| r.place.clone())
-                .filter(|s| !s.trim().is_empty()),
+            place: self.reference_place(),
         };
         let badges = ReportBadges {
             source_label,
@@ -78,6 +75,14 @@ impl Actor {
             stamp: None,
         };
         self.build_report_input(&event, badges, tz_offset_secs, version)
+    }
+
+    /// The place the current event's catalogue entry names.
+    pub(super) fn reference_place(&self) -> Option<String> {
+        self.session
+            .reference()
+            .map(|r| r.place.clone())
+            .filter(|s| !s.trim().is_empty())
     }
 
     /// The report's input for the automatic event `auto` at its issued
@@ -148,16 +153,7 @@ impl Actor {
         let magnitudes: Vec<qn_report::MagnitudeInput> =
             chip_magnitudes(finite_mags.len(), preferred_idx)
                 .into_iter()
-                .map(|idx| (idx, finite_mags[idx]))
-                .map(|(idx, m)| qn_report::MagnitudeInput {
-                    label: m.mag_type.clone(),
-                    value: m.value.unwrap_or(0.0),
-                    uncertainty: m.uncertainty.filter(|v| v.is_finite()),
-                    stations: (m.n_used > 0).then_some(m.n_used),
-                    preferred: preferred_idx == Some(idx),
-                    lower_bound: m.lower_bound,
-                    inaccurate: !m.warnings.is_empty(),
-                })
+                .map(|idx| magnitude_input(finite_mags[idx], preferred_idx == Some(idx)))
                 .collect();
 
         let cmt = event.cmt.and_then(|c| {
@@ -184,14 +180,12 @@ impl Actor {
 
         // Station code -> its used residual of largest magnitude (signed),
         // and whether any of its arrivals was used.
-        let mut sta_res: std::collections::HashMap<String, Option<f64>> =
-            std::collections::HashMap::new();
+        let mut sta_res: HashMap<&str, Option<f64>> = HashMap::new();
         for arr in &origin.arrivals {
             if !arr.used {
                 continue;
             }
-            let sta_code = arr.nslc.split('.').nth(1).unwrap_or(&arr.nslc).to_string();
-            let entry = sta_res.entry(sta_code).or_insert(None);
+            let entry = sta_res.entry(station_code(&arr.nslc)).or_insert(None);
             if let Some(r) = arr.residual.filter(|v| v.is_finite())
                 && entry.is_none_or(|worst| r.abs() > worst.abs())
             {
@@ -199,13 +193,13 @@ impl Actor {
             }
         }
 
-        let mut seen_sta = std::collections::HashSet::new();
+        let mut seen_sta: HashSet<&str> = HashSet::new();
         let mut stations: Vec<qn_report::StationPinInput> = Vec::new();
         for st in &self.stations {
-            if !(st.lat.is_finite() && st.lon.is_finite() && seen_sta.insert(st.id.sta.clone())) {
+            if !(st.lat.is_finite() && st.lon.is_finite() && seen_sta.insert(&st.id.sta)) {
                 continue;
             }
-            let (used, residual_s) = match sta_res.get(&st.id.sta) {
+            let (used, residual_s) = match sta_res.get(&*st.id.sta) {
                 Some(&worst) => (true, worst),
                 None => (false, None),
             };
@@ -224,22 +218,22 @@ impl Actor {
             .arrivals
             .iter()
             .map(|a| {
-                let sta_code = a.nslc.split('.').nth(1).unwrap_or(&a.nslc).to_string();
+                let sta_code = station_code(&a.nslc);
                 let phase = a.phase.clone().unwrap_or_else(|| "P".into());
                 let pick_time = picks
                     .iter()
                     .find(|p| p.nslc == a.nslc && p.phase == phase)
                     .or_else(|| {
-                        picks.iter().find(|p| {
-                            p.nslc.split('.').nth(1) == Some(sta_code.as_str()) && p.phase == phase
-                        })
+                        picks
+                            .iter()
+                            .find(|p| station_code(&p.nslc) == sta_code && p.phase == phase)
                     })
                     .map(|p| p.time);
                 let time_str = pick_time
                     .map(|t| format_hms_tz(t, tz_offset_secs))
                     .unwrap_or_else(|| "—".into());
                 qn_report::ArrivalRowInput {
-                    station: sta_code,
+                    station: sta_code.to_string(),
                     phase,
                     time_str,
                     distance_km: a.distance_km.unwrap_or(0.0),
@@ -334,7 +328,7 @@ impl Actor {
         let mut latest_rel = 22.0_f64;
         for (sta, _) in &chosen_stations {
             for p in picks {
-                if p.nslc.split('.').nth(1) == Some(sta.as_str()) {
+                if station_code(&p.nslc) == sta {
                     let rel = p.time - origin_t;
                     if rel.is_finite() && (0.0..=180.0).contains(&rel) {
                         latest_rel = latest_rel.max(rel + 18.0);
@@ -384,14 +378,13 @@ impl Actor {
                 continue;
             };
 
-            let p_rel_s = picks
-                .iter()
-                .find(|p| p.nslc.split('.').nth(1) == Some(sta.as_str()) && p.phase == "P")
-                .map(|p| p.time - origin_t);
-            let s_rel_s = picks
-                .iter()
-                .find(|p| p.nslc.split('.').nth(1) == Some(sta.as_str()) && p.phase == "S")
-                .map(|p| p.time - origin_t);
+            let picked_rel = |phase: &str| {
+                picks
+                    .iter()
+                    .find(|p| station_code(&p.nslc) == sta && p.phase == phase)
+                    .map(|p| p.time - origin_t)
+            };
+            let (p_rel_s, s_rel_s) = (picked_rel("P"), picked_rel("S"));
             let station_id = format!("{}.{}", nslc.net, nslc.sta);
             let predicted_rel = |phase: &str| {
                 predicted
@@ -418,6 +411,27 @@ impl Actor {
             });
         }
         out
+    }
+}
+
+/// The station code of a `NET.STA.LOC.CHA` text.
+fn station_code(nslc: &str) -> &str {
+    nslc.split('.').nth(1).unwrap_or(nslc)
+}
+
+/// A finite magnitude as a report image draws it.
+pub(super) fn magnitude_input(
+    m: &crate::event::MagnitudeView,
+    preferred: bool,
+) -> qn_report::MagnitudeInput {
+    qn_report::MagnitudeInput {
+        label: m.mag_type.clone(),
+        value: m.value.unwrap_or(0.0),
+        uncertainty: m.uncertainty.filter(|v| v.is_finite()),
+        stations: (m.n_used > 0).then_some(m.n_used),
+        preferred,
+        lower_bound: m.lower_bound,
+        inaccurate: !m.warnings.is_empty(),
     }
 }
 

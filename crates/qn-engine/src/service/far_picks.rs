@@ -49,13 +49,12 @@
 //! ([`Actor::on_global_fetch`]), and 自動挑選 on an event with an origin,
 //! after its own result ([`Actor::far_after_autopick`]).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
 use qn_core::pick::DEFAULT_WEIGHT_BOUNDS;
 use qn_core::traveltime::{Receiver as TtReceiver, Source as TtSource};
-use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, Station, StationId, Trace, geo};
+use qn_core::{Epoch, Hypocenter, Nslc, Phase, Pick, PickSource, Station, Trace, geo};
 use qn_picker::guided::MIN_DISTANCE_KM;
 use qn_picker::{
     GuidedConfig, GuidedPick, PhaseNet, ThreeComponent, common_shift, median_shift, pick_guided,
@@ -68,11 +67,12 @@ use crate::event::MessageView;
 use crate::global_stations::Candidate;
 
 use super::analysis::{
-    AnalysisJob, AnalysisResult, JobHeader, ModelNames, Spans, finish, load_picker, report,
+    AnalysisJob, AnalysisResult, JobHeader, ModelNames, Spans, as_u32, finish, load_picker, report,
     stopped, stopped_in_delay, teleseismic_vertical,
 };
 use super::depth_phases::Then;
 use super::global_stations::{added_note, relocated_note};
+use super::stations_meta::{located_stations, station_codes};
 use super::{Actor, Msg};
 
 /// The progress stage while the distant stations are picked; its count is
@@ -223,12 +223,16 @@ impl Actor {
         let Some(ak135) = self.ak135_p() else {
             return Vec::new();
         };
+        let located = located_stations(&self.stations);
         let mut out: Vec<FarTarget> = Vec::new();
         for nslc in channels {
             if !teleseismic_vertical(nslc) || out.iter().any(|t| &t.nslc == nslc) {
                 continue;
             }
-            let Some((km, tp)) = self.located_station(&nslc.station_id(), &ak135) else {
+            let Some((km, tp)) = located
+                .get(&station_codes(nslc))
+                .and_then(|station| predicted_p(station, &ak135))
+            else {
                 continue;
             };
             let guided = km >= MIN_DISTANCE_KM;
@@ -247,8 +251,8 @@ impl Actor {
     /// The current event's finite origin and the desk's AK135, which
     /// predict each station's P. None without either.
     fn ak135_p(&self) -> Option<(Hypocenter, ResolvedModel)> {
-        let event = self.session.event();
-        let hypo = event.origin.as_ref().map(|o| o.hypo).filter(|h| {
+        let origin = self.session.workspace().current().origin.as_ref()?;
+        let hypo = Some(origin.hypo).filter(|h| {
             h.time.is_finite() && h.lat.is_finite() && h.lon.is_finite() && h.depth_km.is_finite()
         })?;
         let ak135 = self
@@ -261,63 +265,19 @@ impl Actor {
         Some((hypo, ak135))
     }
 
-    /// Station `id`'s distance from the epicentre, km, and its AK135 P,
-    /// epoch s, from [`Self::ak135_p`]. None for a station without
-    /// coordinates or a P.
-    fn located_station(
-        &self,
-        id: &StationId,
-        (hypo, ak135): &(Hypocenter, ResolvedModel),
-    ) -> Option<(f64, Epoch)> {
-        let station: &Station = self
-            .stations
-            .iter()
-            .find(|s| &s.id == id && s.lat.is_finite() && s.lon.is_finite())?;
-        let src = TtSource {
-            lat: hypo.lat,
-            lon: hypo.lon,
-            depth_km: hypo.depth_km,
-        };
-        let rcv = TtReceiver {
-            id: id.to_string(),
-            lat: station.lat,
-            lon: station.lon,
-            elev_km: station.elev_km(),
-        };
-        let tp = ak135
-            .travel_time(Phase::P, &src, &rcv)
-            .map(|t| hypo.time + t.time)
-            .filter(|t| t.is_finite())?;
-        Some((
-            geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon),
-            tp,
-        ))
-    }
-
-    /// The stations with a P pick on the current event, each with its
-    /// earliest P.
-    fn p_picked(&self) -> BTreeMap<StationId, Epoch> {
-        let mut first: BTreeMap<StationId, Epoch> = BTreeMap::new();
-        for pick in self.session.event().picks {
-            if pick.phase == Phase::P && pick.time.is_finite() {
-                let t = first.entry(pick.nslc.station_id()).or_insert(pick.time);
-                *t = t.min(pick.time);
-            }
-        }
-        first
-    }
-
     /// The second pass's shift: the median offset of the P picks in hand
     /// at stations at least [`MIN_DISTANCE_KM`] away from their AK135 P
     /// ([`median_shift`]), each station's earliest P. None with too few.
     fn known_shift(&self) -> Option<f64> {
         let ak135 = self.ak135_p()?;
+        let located = located_stations(&self.stations);
         let offsets: Vec<f64> = self
-            .p_picked()
-            .into_iter()
-            .filter_map(|(id, t)| {
-                let (km, tp) = self.located_station(&id, &ak135)?;
-                (km >= MIN_DISTANCE_KM).then_some(t - tp)
+            .earliest_p()
+            .into_values()
+            .filter_map(|pick| {
+                let station = located.get(&station_codes(&pick.nslc))?;
+                let (km, tp) = predicted_p(station, &ak135)?;
+                (km >= MIN_DISTANCE_KM).then_some(pick.time - tp)
             })
             .collect();
         median_shift(&offsets, &GuidedConfig::default())
@@ -327,12 +287,12 @@ impl Actor {
     /// [`MIN_DISTANCE_KM`] from the new origin whose station has no P pick
     /// and whose record round the new AK135 P holds samples.
     fn second_targets(&self, cause: &FarCause) -> Vec<FarTarget> {
-        let picked: BTreeSet<StationId> = self.p_picked().into_keys().collect();
+        let picked = self.earliest_p();
         let now = self.effective_now();
         let channels = cause.channels(self.session.channels());
         self.far_targets(&channels, false)
             .into_iter()
-            .filter(|t| !picked.contains(&t.nslc.station_id()))
+            .filter(|t| !picked.contains_key(&t.nslc.station_id()))
             .filter(|t| {
                 let (t0, t1) = t.span();
                 self.holds(&t.nslc, t0, t1, now)
@@ -367,7 +327,7 @@ impl Actor {
             .iter()
             .flat_map(|t| self.read_spans(&t.nslc, t.span(), &Spans::new()))
             .collect();
-        let total = u32::try_from(targets.len()).unwrap_or(u32::MAX);
+        let total = as_u32(targets.len());
         let stage = pass.stage();
         let shift = match pass {
             Pass::First => None,
@@ -424,12 +384,10 @@ impl Actor {
             pass,
         });
         // From the event's start, else the origin that predicted the P.
-        let start = self
-            .session
-            .start()
-            .or_else(|| self.session.event().origin.map(|o| o.hypo));
+        let origin = self.session.workspace().current().origin.as_ref();
+        let start = self.session.start().or_else(|| origin.map(|o| o.hypo));
         let (model, terms) = self.chain_model();
-        self.locate_from(model, terms, start);
+        self.locate_from(model, terms, start, None);
         if self.active.is_none() {
             // The locate was refused; its reason is the message.
             self.far = None;
@@ -500,10 +458,10 @@ impl Actor {
     /// or with `note` when it stacked nothing), else the magnitudes noting
     /// `note`.
     fn far_finish(&mut self, note: MessageView) {
-        if self.depth_step_due() {
-            self.session.note(note.clone());
+        if let Some(run) = self.depth_run(Then::Magnitudes(note.clone())) {
+            self.session.note(note);
             self.emit_event();
-            self.start_depth_phases(Then::Magnitudes(note));
+            self.run_depth_phases(run);
         } else {
             self.compute_magnitudes_noting(note);
         }
@@ -529,18 +487,44 @@ impl Actor {
         if let Some(last) = &self.last_locate {
             return last.clone();
         }
-        let event = self.session.event();
-        match event.origin.as_ref().and_then(located_regionally) {
-            Some(model) => (
+        let origin = self.session.workspace().current().origin.as_ref();
+        match origin.and_then(|o| Some((o, located_regionally(o)?))) {
+            Some((origin, model)) => (
                 model.id().to_string(),
-                event
-                    .origin
-                    .as_ref()
-                    .is_some_and(|o| o.velocity_model.ends_with(qn_velocity::terms::NAME_SUFFIX)),
+                origin
+                    .velocity_model
+                    .ends_with(qn_velocity::terms::NAME_SUFFIX),
             ),
             None => (String::new(), false),
         }
     }
+}
+
+/// `station`'s distance from the epicentre, km, and its AK135 P, epoch s,
+/// from [`Actor::ak135_p`]. None without a P.
+fn predicted_p(
+    station: &Station,
+    (hypo, ak135): &(Hypocenter, ResolvedModel),
+) -> Option<(f64, Epoch)> {
+    let src = TtSource {
+        lat: hypo.lat,
+        lon: hypo.lon,
+        depth_km: hypo.depth_km,
+    };
+    let rcv = TtReceiver {
+        id: station.id.to_string(),
+        lat: station.lat,
+        lon: station.lon,
+        elev_km: station.elev_km(),
+    };
+    let tp = ak135
+        .travel_time(Phase::P, &src, &rcv)
+        .map(|t| hypo.time + t.time)
+        .filter(|t| t.is_finite())?;
+    Some((
+        geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon),
+        tp,
+    ))
 }
 
 /// Picks the job's targets: the guided onset picker, or PhaseNet's
@@ -929,11 +913,11 @@ mod tests {
             };
             assert_eq!(far.stage, STAGE_AGAIN);
             assert_eq!(far.targets.len(), targets, "{:?}", far.targets);
-            let picked: BTreeSet<StationId> = actor.p_picked().into_keys().collect();
+            let picked = actor.earliest_p();
             for target in &far.targets {
                 assert!(target.guided);
                 assert!(
-                    !picked.contains(&target.nslc.station_id()),
+                    !picked.contains_key(&target.nslc.station_id()),
                     "{}",
                     target.nslc
                 );

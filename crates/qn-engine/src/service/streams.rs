@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::Actor;
 use super::discovery::is_broadband_or_short;
+use super::stations_meta::station_codes;
 
 /// One station advertised by connected SeedLink servers (`INFO STREAMS`),
 /// enriched with coordinates and site name from FDSN or the global catalog.
@@ -209,18 +210,15 @@ impl Actor {
     }
 
     pub(super) fn list_available_stations(&self) -> Vec<AvailableServerStation> {
-        let mut grouped: BTreeMap<(String, String), Vec<&Nslc>> = BTreeMap::new();
+        let mut grouped: BTreeMap<(&str, &str), Vec<&Nslc>> = BTreeMap::new();
         for nslc in &self.available_streams {
-            grouped
-                .entry((nslc.net.clone(), nslc.sta.clone()))
-                .or_default()
-                .push(nslc);
+            grouped.entry(station_codes(nslc)).or_default().push(nslc);
         }
         let local_meta = self.station_meta_lookup();
         let global = qn_net::global_catalog();
         let mut out = Vec::with_capacity(grouped.len());
         for ((net, sta), nslcs) in grouped {
-            let sid = StationId::new(&net, &sta);
+            let sid = StationId::new(net, sta);
             let local = local_meta.get(&sid);
             let glob = global.as_ref().and_then(|g| g.get(&sid));
             let (lat, lon) = match local {
@@ -243,8 +241,8 @@ impl Actor {
                 .any(|n| self.subscribed.binary_search(n).is_ok());
             let channels = nslcs.into_iter().map(ToString::to_string).collect();
             out.push(AvailableServerStation {
-                net,
-                sta,
+                net: net.to_string(),
+                sta: sta.to_string(),
                 name,
                 lat,
                 lon,
@@ -344,17 +342,21 @@ impl<'a> SiteNameMatch<'a> {
 }
 
 pub(super) fn group_streams(nslcs: &[Nslc]) -> Vec<StreamRequest> {
-    let mut ordered = nslcs.to_vec();
+    let mut ordered: Vec<&Nslc> = nslcs.iter().collect();
     ordered.sort();
     let mut out: Vec<StreamRequest> = Vec::new();
     for n in ordered {
-        let sel = n.seedlink_selector();
-        if let Some(req) = out.iter_mut().find(|r| r.net == n.net && r.sta == n.sta) {
+        // Sorted, so the streams of one station follow each other.
+        if let Some(req) = out.last_mut()
+            && req.net == n.net
+            && req.sta == n.sta
+        {
+            let sel = n.seedlink_selector();
             if !req.selectors.contains(&sel) {
                 req.selectors.push(sel);
             }
         } else {
-            out.push(StreamRequest::from_nslc(&n));
+            out.push(StreamRequest::from_nslc(n));
         }
     }
     out
@@ -617,6 +619,60 @@ pub(super) mod tests {
         let bhz = taiwan_bhz();
         assert_eq!(bhz.len(), 8);
         assert!(bhz.iter().all(|n| n.cha == "BHZ"));
+    }
+
+    /// Numbers below the one it is called with, the same for the same `seed`.
+    pub(in crate::service) fn random(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % below
+        }
+    }
+
+    /// `n` streams of few codes, so that many are equal or share a station.
+    pub(in crate::service) fn random_streams(
+        rand: &mut impl FnMut(usize) -> usize,
+        n: usize,
+    ) -> Vec<Nslc> {
+        (0..n)
+            .map(|_| {
+                Nslc::new(
+                    ["TW", "IU", "XX"][rand(3)],
+                    ["NACB", "TATO", "YULB", "A"][rand(4)],
+                    ["", "00", "10"][rand(3)],
+                    ["BHZ", "BHN", "HHZ"][rand(3)],
+                )
+            })
+            .collect()
+    }
+
+    /// The requests are those of a search for the station of every stream.
+    #[test]
+    fn random_streams_are_grouped_as_by_a_search() {
+        let searched = |nslcs: &[Nslc]| {
+            let mut ordered = nslcs.to_vec();
+            ordered.sort();
+            let mut out: Vec<StreamRequest> = Vec::new();
+            for n in ordered {
+                let sel = n.seedlink_selector();
+                if let Some(req) = out.iter_mut().find(|r| r.net == n.net && r.sta == n.sta) {
+                    if !req.selectors.contains(&sel) {
+                        req.selectors.push(sel);
+                    }
+                } else {
+                    out.push(StreamRequest::from_nslc(&n));
+                }
+            }
+            out
+        };
+        let mut rand = random(1);
+        for round in 0..300 {
+            let nslcs = random_streams(&mut rand, round % 40);
+            assert_eq!(
+                format!("{:?}", group_streams(&nslcs)),
+                format!("{:?}", searched(&nslcs))
+            );
+        }
     }
 
     #[test]

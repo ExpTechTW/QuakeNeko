@@ -26,6 +26,9 @@ use super::streams::{
 /// never exported, emptied by `clear_caches`.
 pub const SEEDLINK_STREAMS_TABLE: &str = "cache_seedlink_streams";
 
+/// How long a cached listing is good for. Loopback hosts are never cached.
+pub(super) const INFO_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+
 /// The TTL that accepts any cached listing, however old: the fallback when
 /// `INFO STREAMS` fails.
 const STALE_TTL: Duration = Duration::from_secs(u64::MAX / 2);

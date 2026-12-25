@@ -8,7 +8,7 @@
 //! loads those spans like a viewer's windows while the job waits
 //! ([`MAGNITUDE_VIEWER`]), and the job reads them with the scope window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,7 @@ use super::depth_phases::{
     run_depth_phase_job,
 };
 use super::far_picks::{FarPickJob, FarState, run_far_pick_job};
+use super::stations_meta::{located_stations, station_codes};
 use super::wphase_job::{SyngineGreens, WphaseSetup};
 use super::{Actor, Msg, PROGRESS_INTERVAL, error_text, table_view};
 
@@ -312,12 +313,7 @@ impl Actor {
             .message()
             .filter(|message| super::magnitude_due::carries_over(message))
             .cloned();
-        let spans = if self.session.magnitude_block().is_none() {
-            self.teleseismic_spans()
-        } else {
-            Spans::new()
-        };
-        self.measure_with(spans);
+        self.measure_with(self.teleseismic_spans());
     }
 
     /// [`Self::compute_magnitudes`] after 加入全球測站
@@ -327,13 +323,8 @@ impl Actor {
     /// or the channels without data, replace it.
     pub(super) fn compute_magnitudes_noting(&mut self, note: MessageView) {
         self.session.note(note.clone());
-        let spans = if self.session.magnitude_block().is_none() {
-            self.teleseismic_spans()
-        } else {
-            Spans::new()
-        };
         self.magnitude_note = Some(note);
-        self.measure_with(spans);
+        self.measure_with(self.teleseismic_spans());
     }
 
     /// The magnitude run over `spans`: it reads a snapshot of its inputs
@@ -421,19 +412,19 @@ impl Actor {
         let desk_fetching = self.desk_spans_pending();
         let now = self.settle_now();
         if desk_fetching || (self.stations.is_empty() && self.stations_pending) {
-            self.announce_loading(now);
+            self.announce_loading();
             return;
         }
         let missing = match self.window_data(now) {
             WindowData::Loading => {
-                self.announce_loading(now);
+                self.announce_loading();
                 return;
             }
             WindowData::Missing(channels) => channels,
             WindowData::Ready { missing } => missing,
         };
         let missing = self.with_unfilled_spans(missing, now);
-        self.finish_loading(now);
+        self.finish_loading();
         self.session.magnitudes_waiting = false;
         self.reset_progress_gate();
         let spans = std::mem::take(&mut self.magnitude_spans);
@@ -478,20 +469,36 @@ impl Actor {
     /// teleseismic scales read vertical seismometers) and stations without
     /// coordinates have none.
     fn teleseismic_spans(&self) -> Spans {
-        let receivers: Vec<(&Nslc, &Station)> = self
-            .session
-            .channels()
-            .iter()
-            .filter(|nslc| teleseismic_vertical(nslc))
-            .filter_map(|nslc| {
-                let id = nslc.station_id();
-                self.stations
-                    .iter()
-                    .find(|s| s.id == id && s.lat.is_finite() && s.lon.is_finite())
-                    .map(|station| (nslc, station))
-            })
-            .collect();
-        self.spans_for(receivers)
+        if self.session.workspace().current().origin.is_none() {
+            return Spans::new();
+        }
+        let located = located_stations(&self.stations);
+        self.spans_for(
+            self.session
+                .channels()
+                .iter()
+                .filter(|nslc| teleseismic_vertical(nslc))
+                .filter_map(|nslc| Some((nslc, *located.get(&station_codes(nslc))?))),
+        )
+    }
+
+    /// Each station with a P pick on the current event, with its earliest,
+    /// the first listed of several at that time. A pick whose time is not
+    /// finite does not count.
+    pub(super) fn earliest_p(&self) -> BTreeMap<StationId, &Pick> {
+        let workspace = self.session.workspace();
+        let mut first: BTreeMap<StationId, &Pick> = BTreeMap::new();
+        for entry in workspace.event_picks(workspace.current_id()) {
+            let pick = &entry.pick;
+            if pick.phase != Phase::P || !pick.time.is_finite() {
+                continue;
+            }
+            let earliest = first.entry(pick.nslc.station_id()).or_insert(pick);
+            if pick.time < earliest.time {
+                *earliest = pick;
+            }
+        }
+        first
     }
 
     /// The record each of `receivers` (a channel and its station) is
@@ -514,8 +521,7 @@ impl Actor {
         receivers: impl IntoIterator<Item = (&'a Nslc, &'a Station)>,
     ) -> Spans {
         let mut spans = Spans::new();
-        let event = self.session.event();
-        let Some(origin) = event.origin.as_ref() else {
+        let Some(origin) = &self.session.workspace().current().origin else {
             return spans;
         };
         let hypo = origin.hypo;
@@ -543,15 +549,7 @@ impl Actor {
             global.as_ref().map(|m| m as &dyn TravelTimeModel),
             located_globally(origin),
         );
-        let mut picked: BTreeMap<StationId, Epoch> = BTreeMap::new();
-        for pick in event
-            .picks
-            .iter()
-            .filter(|pick| pick.phase == Phase::P && pick.time.is_finite())
-        {
-            let first = picked.entry(pick.nslc.station_id()).or_insert(pick.time);
-            *first = first.min(pick.time);
-        }
+        let picked = self.earliest_p();
         let src = TtSource {
             lat: hypo.lat,
             lon: hypo.lon,
@@ -563,7 +561,7 @@ impl Actor {
             let id = nslc.station_id();
             let deg = geo::distance_deg(hypo.lat, hypo.lon, station.lat, station.lon);
             let km = geo::distance_km(hypo.lat, hypo.lon, station.lat, station.lon);
-            let tp = picked.get(&id).copied().or_else(|| {
+            let tp = picked.get(&id).map(|pick| pick.time).or_else(|| {
                 let rcv = TtReceiver {
                     id: id.to_string(),
                     lat: station.lat,
@@ -670,18 +668,18 @@ impl Actor {
         }
         let now = self.settle_now();
         if self.stations.is_empty() && self.stations_pending {
-            self.announce_loading(now);
+            self.announce_loading();
             return;
         }
         match self.window_data(now) {
-            WindowData::Loading => self.announce_loading(now),
+            WindowData::Loading => self.announce_loading(),
             WindowData::Missing(channels) => {
                 let message = if channels.is_empty() {
                     MessageView::new("event.no_channels")
                 } else {
                     missing_message(&channels)
                 };
-                self.finish_loading(now);
+                self.finish_loading();
                 self.reset_progress_gate();
                 self.fail(message);
             }
@@ -692,40 +690,43 @@ impl Actor {
                     return;
                 }
                 self.session.autopick = false;
-                self.finish_loading(now);
+                self.finish_loading();
                 self.start_pick(missing);
             }
         }
     }
 
-    fn announce_loading(&mut self, now: Epoch) {
+    fn announce_loading(&mut self) {
         self.session.mark_loading();
-        let (done, total) = self.loading_counts(now);
+        let (done, total) = self.loading_counts();
         self.update_progress("loading", done, total);
     }
 
     /// Scope channels settled out of all of them. The unit is channels, the
     /// same ones [`Self::window_data`] waits on, so the count reaches its total
     /// exactly when the job can start.
-    fn loading_counts(&self, now: Epoch) -> (u32, u32) {
+    fn loading_counts(&self) -> (u32, u32) {
         let channels = self.session.channels();
-        let total = as_u32(channels.len());
-        if self.session.window().is_none() {
-            return (0, total);
-        }
-        let done = settled_count(channels, |nslc| self.channel_fill(nslc, now));
-        (as_u32(done), total)
+        let done = if self.session.window().is_none() {
+            0
+        } else {
+            settled_count(channels, |nslc| ChannelFill {
+                held: false,
+                pending: !self.scope_settled.contains(nslc),
+            })
+        };
+        (as_u32(done), as_u32(channels.len()))
     }
 
     /// Sends the loading count at its total once the scope has settled, so
     /// the bar never jumps from a partial count to the next stage.
-    fn finish_loading(&mut self, now: Epoch) {
+    fn finish_loading(&mut self) {
         if self
             .session
             .progress()
             .is_some_and(|progress| progress.stage == "loading")
         {
-            let (_, total) = self.loading_counts(now);
+            let total = as_u32(self.session.channels().len());
             self.update_progress("loading", total, total);
         }
     }
@@ -757,17 +758,6 @@ impl Actor {
             .cloned()
             .collect();
         self.scope_settled.extend(newly);
-    }
-
-    /// What `nslc` has of the spans a waiting job needs ([`Self::wait_spans`]).
-    fn channel_fill(&self, nslc: &Nslc, now: Epoch) -> ChannelFill {
-        ChannelFill {
-            held: self
-                .wait_spans(nslc)
-                .into_iter()
-                .any(|(t0, t1)| self.holds(nslc, t0, t1, now)),
-            pending: !self.scope_settled.contains(nslc) && self.owed(nslc, now),
-        }
     }
 
     /// The spans a waiting job needs of `nslc`: the scope window, and while
@@ -937,7 +927,11 @@ impl Actor {
         let Some(job) = self.active.take_if(|job| job.id == id) else {
             return;
         };
-        let cancelled = job.cancelled();
+        let result = if job.cancelled() {
+            AnalysisResult::Cancelled
+        } else {
+            result
+        };
         let ActiveJob {
             missing,
             target,
@@ -947,13 +941,6 @@ impl Actor {
         } = job;
         let target = target.unwrap_or_else(|| self.session.current_id().to_string());
         self.reset_progress_gate();
-        if cancelled {
-            self.far = None;
-            self.depth.drop_run();
-            self.session.finish_cancelled();
-            self.emit_event();
-            return;
-        }
         match result {
             AnalysisResult::Cancelled => {
                 self.far = None;
@@ -1083,11 +1070,20 @@ impl Actor {
         }
     }
 
+    /// What the scope has of the spans a waiting job needs
+    /// ([`Self::wait_spans`]), once [`Self::settle_now`] has settled it.
     fn window_data(&self, now: Epoch) -> WindowData {
         if self.session.window().is_none() {
             return WindowData::Missing(Vec::new());
         }
-        classify_window(self.session.channels(), |nslc| self.channel_fill(nslc, now))
+        classify_window(self.session.channels(), |nslc| {
+            let pending = !self.scope_settled.contains(nslc);
+            let spans = self.wait_spans(nslc);
+            ChannelFill {
+                held: !pending && spans.iter().any(|&(t0, t1)| self.holds(nslc, t0, t1, now)),
+                pending,
+            }
+        })
     }
 
     /// The scope channels' samples over the scope window, each joined with
@@ -1163,33 +1159,12 @@ impl Actor {
 
     pub(super) fn start_locate(&mut self, model: String, station_terms: bool) {
         let start = self.session.start();
-        self.locate_from(model, station_terms, start);
+        self.locate_from(model, station_terms, start, None);
     }
 
-    /// [`Self::start_locate`] from `start`.
+    /// [`Self::start_locate`] from `start`, the depth held at `held` (the
+    /// one the depth-phase step measured) when given.
     pub(super) fn locate_from(
-        &mut self,
-        model: String,
-        station_terms: bool,
-        start: Option<Hypocenter>,
-    ) {
-        self.locate_holding(model, station_terms, start, None);
-    }
-
-    /// [`Self::locate_from`] with the depth held at the one the depth-phase
-    /// step measured ([`HeldDepth`]).
-    pub(super) fn locate_held(
-        &mut self,
-        model: String,
-        station_terms: bool,
-        start: Option<Hypocenter>,
-        held: HeldDepth,
-    ) {
-        self.locate_holding(model, station_terms, start, Some(held));
-    }
-
-    /// [`Self::locate_from`], the depth held at `held` when given.
-    fn locate_holding(
         &mut self,
         model: String,
         station_terms: bool,
@@ -1245,8 +1220,8 @@ impl Actor {
         // (and the start), tried beside the chosen one. Stations beyond
         // FAR_PICK_KM (teleseismic P) say nothing about the region.
         let others = if global.is_some() {
-            let picked =
-                regional_positions(&event, &StationIndex::new(stations.clone()), start.as_ref());
+            let picked = StationIndex::new(self.pick_stations());
+            let picked = regional_positions(&event, &picked, start.as_ref());
             self.registry
                 .resolve_other_regions(&choice, &picked, start.map(|h| (h.lat, h.lon)))
         } else {
@@ -1286,31 +1261,19 @@ impl Actor {
     /// active event scope or falls back to picked stations. Each channel's
     /// span in `extra` (the teleseismic spans) is read with it.
     fn locate_traces(&self, event: &Event, extra: &Spans) -> Vec<Trace> {
-        let mut first = event
-            .origin
-            .as_ref()
-            .map(|o| o.hypo.time)
+        let (first, last) = event
+            .picks
+            .iter()
+            .map(|pick| pick.time)
+            .chain(event.origin.as_ref().map(|origin| origin.hypo.time))
             .filter(|t| t.is_finite())
-            .unwrap_or(f64::INFINITY);
-        let mut last = event
-            .origin
-            .as_ref()
-            .map(|o| o.hypo.time)
-            .filter(|t| t.is_finite())
-            .unwrap_or(f64::NEG_INFINITY);
-        let mut sta_ids: Vec<StationId> = Vec::new();
-        for pick in &event.picks {
-            if pick.time.is_finite() {
-                first = first.min(pick.time);
-                last = last.max(pick.time);
-            }
-            let sid = pick.nslc.station_id();
-            if !sta_ids.contains(&sid) {
-                sta_ids.push(sid);
-            }
-        }
-        if self.offline_mode && first.is_finite() && last.is_finite() {
-            let window = (first - 120.0, last + 180.0);
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(first, last), t| {
+                (first.min(t), last.max(t))
+            });
+        let window = first.is_finite().then_some((first - 120.0, last + 180.0));
+        if self.offline_mode
+            && let Some(window) = window
+        {
             let out: Vec<Trace> = self
                 .subscribed
                 .iter()
@@ -1324,13 +1287,17 @@ impl Actor {
         if !traces.is_empty() {
             return traces;
         }
-        if !first.is_finite() || !last.is_finite() || sta_ids.is_empty() {
+        let Some(window) = window else {
             return Vec::new();
-        }
-        let window = (first - 120.0, last + 180.0);
+        };
+        let picked: HashSet<(&str, &str)> = event
+            .picks
+            .iter()
+            .map(|pick| station_codes(&pick.nslc))
+            .collect();
         self.subscribed
             .iter()
-            .filter(|nslc| sta_ids.contains(&nslc.station_id()))
+            .filter(|nslc| picked.contains(&station_codes(nslc)))
             .flat_map(|nslc| self.read_spans(nslc, window, extra))
             .collect()
     }
@@ -1874,7 +1841,8 @@ fn run_magnitude_job(job: MagnitudeJob, tx: &Sender<Msg>) {
     finish(tx, head.id, AnalysisResult::Magnitudes(Box::new(outcome)));
 }
 
-fn as_u32(n: usize) -> u32 {
+/// `n` as a progress count.
+pub(super) fn as_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
@@ -1930,6 +1898,7 @@ mod tests {
     use qn_velocity::LayeredModel;
 
     use super::*;
+    use crate::service::streams::tests::{random, random_streams};
     use crate::service::{EngineConfig, EngineEvent, ManualClock};
 
     /// An actor whose analysis worker has stopped, with no sources.
@@ -2586,6 +2555,93 @@ mod tests {
         .unwrap()
     }
 
+    /// The first P of each station is the earliest of a search, the one
+    /// listed first of several at the same time; the records
+    /// a location reads are those of the span and stations a search of every
+    /// pick gives, with the scope's first.
+    #[test]
+    fn random_picks_name_the_stations_and_span_as_by_a_search() {
+        let searched = |actor: &Actor, event: &Event| -> Vec<Trace> {
+            let origin = event.origin.as_ref().map(|o| o.hypo.time);
+            let origin = origin.filter(|t| t.is_finite());
+            let mut first = origin.unwrap_or(f64::INFINITY);
+            let mut last = origin.unwrap_or(f64::NEG_INFINITY);
+            let mut stations: Vec<StationId> = Vec::new();
+            for pick in &event.picks {
+                if pick.time.is_finite() {
+                    first = first.min(pick.time);
+                    last = last.max(pick.time);
+                }
+                let id = pick.nslc.station_id();
+                if !stations.contains(&id) {
+                    stations.push(id);
+                }
+            }
+            if !first.is_finite() || !last.is_finite() {
+                return Vec::new();
+            }
+            let window = (first - 120.0, last + 180.0);
+            actor
+                .subscribed
+                .iter()
+                .filter(|nslc| actor.offline_mode || stations.contains(&nslc.station_id()))
+                .flat_map(|nslc| actor.read_spans(nslc, window, &Spans::new()))
+                .collect()
+        };
+        let mut rand = random(7);
+        for round in 0..200 {
+            let (mut actor, _events) = actor();
+            let mut streams = random_streams(&mut rand, 12);
+            crate::service::streams::sort_unique(&mut streams);
+            for nslc in &streams {
+                let start = O - 600.0 + rand(900) as f64;
+                actor
+                    .store
+                    .insert_live(samples(nslc, start, start + 300.0), O);
+            }
+            actor.subscribed = streams;
+            actor.offline_mode = rand(2) == 0;
+            let mut event = Event::default();
+            for nslc in random_streams(&mut rand, round % 9) {
+                let phase = if rand(3) == 0 { Phase::S } else { Phase::P };
+                let time = O + rand(5) as f64;
+                actor.session.place(nslc.clone(), phase, time);
+                let time = if rand(5) == 0 { f64::NAN } else { time };
+                event.picks.push(Pick::manual(nslc, phase, time));
+            }
+            if rand(2) == 0 {
+                let time = [O - 300.0, O + 300.0, f64::NAN][rand(3)];
+                event.origin = Some(Origin {
+                    hypo: Hypocenter { time, ..hypo() },
+                    ..Origin::default()
+                });
+            }
+            assert_eq!(
+                actor.locate_traces(&event, &Spans::new()),
+                searched(&actor, &event)
+            );
+
+            let mut first: BTreeMap<StationId, (Nslc, Epoch)> = BTreeMap::new();
+            for pick in &actor.session.event().picks {
+                if pick.phase == Phase::P {
+                    let found = (pick.nslc.clone(), pick.time);
+                    let earliest = first
+                        .entry(pick.nslc.station_id())
+                        .or_insert_with(|| found.clone());
+                    if found.1 < earliest.1 {
+                        *earliest = found;
+                    }
+                }
+            }
+            let found: BTreeMap<StationId, (Nslc, Epoch)> = actor
+                .earliest_p()
+                .into_iter()
+                .map(|(id, pick)| (id, (pick.nslc.clone(), pick.time)))
+                .collect();
+            assert_eq!(found, first);
+        }
+    }
+
     /// The scope window: origin − 30 s to + 150 s.
     const WINDOW: (Epoch, Epoch) = (O - 30.0, O + 150.0);
 
@@ -2855,10 +2911,7 @@ mod tests {
         actor.compute_magnitudes();
         assert!(actor.active.is_none(), "the near station's window loads");
         assert_eq!(magnitude_windows_of(&actor), [(nacb(), span.0, span.1)]);
-        assert!(
-            actor.channel_fill(&nacb(), now).settled(),
-            "NACB owes nothing"
-        );
+        assert!(!actor.owed(&nacb(), now), "NACB owes nothing");
         let asked = serve(&mut actor);
         assert!(
             asked

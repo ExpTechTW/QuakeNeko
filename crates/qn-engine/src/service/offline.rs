@@ -1,6 +1,7 @@
 //! Offline data: loading miniSEED files and fetching history windows.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -350,13 +351,13 @@ impl Actor {
             if t1 > max_t {
                 max_t = t1;
             }
-            rates.entry(nslc.clone()).or_insert(trace.rate);
             self.viewports.note_samples(&nslc, t0, t1);
             self.helicorders.note_samples(&nslc, t0, t1);
-            self.store.insert_live(trace, now);
-            if !self.subscribed.contains(&nslc) {
-                self.subscribed.push(nslc);
+            if let Entry::Vacant(first) = rates.entry(nslc) {
+                self.subscribed.push(first.key().clone());
+                first.insert(trace.rate);
             }
+            self.store.insert_live(trace, now);
             self.offline_traces += 1;
         }
         sort_unique(&mut self.subscribed);
@@ -472,6 +473,7 @@ mod tests {
     use crossbeam_channel::{Receiver, unbounded};
     use qn_core::Phase;
 
+    use crate::service::streams::tests::{random, random_streams};
     use crate::service::{EngineConfig, ManualClock};
 
     const T0: Epoch = 1_700_000_000.0;
@@ -856,6 +858,37 @@ mod tests {
                 _ => None,
             })
             .expect("a loaded notice")
+    }
+
+    /// Each channel is listed once, in order, whatever was listed before,
+    /// with the rate of its first trace that is kept.
+    #[test]
+    fn random_traces_list_their_channels_once() {
+        let mut rand = random(6);
+        for round in 0..100 {
+            let (mut actor, _events, _jobs) = actor(T0);
+            let mut listed: Vec<Nslc> = Vec::new();
+            for _ in 0..2 {
+                let traces: Vec<Trace> = random_streams(&mut rand, round % 25)
+                    .into_iter()
+                    .map(|nslc| {
+                        let start = if rand(6) == 0 { f64::NAN } else { T0 - 60.0 };
+                        Trace::new(nslc, start, (1 + rand(3)) as f64, vec![1.0; rand(4)])
+                    })
+                    .collect();
+                let mut first: HashMap<Nslc, f64> = HashMap::new();
+                for trace in &traces {
+                    if !trace.data.is_empty() && trace.start.is_finite() {
+                        first.entry(trace.nslc.clone()).or_insert(trace.rate);
+                    }
+                }
+                let (rates, _) = actor.ingest_traces(traces, (T0, T0));
+                listed.extend(first.keys().cloned());
+                sort_unique(&mut listed);
+                assert_eq!(rates, first);
+                assert_eq!(actor.subscribed, listed);
+            }
+        }
     }
 
     /// `append` adds the files to those loaded: the channels, the span and

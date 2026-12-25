@@ -14,6 +14,7 @@ use crate::sources::{
 };
 
 use super::api::{EngineEvent, LinkPhase};
+use super::discovery::INFO_CACHE_TTL;
 use super::jobs::{ArchiveClient, Job};
 use super::source_test::validate_http_base_url;
 use super::streams::sort_unique;
@@ -292,7 +293,7 @@ impl Actor {
         let cache_ttl = if force_refresh {
             Duration::ZERO
         } else {
-            self.cfg.info_cache_ttl
+            INFO_CACHE_TTL
         };
         for (host_key, (host, group)) in sl_discover_groups {
             let _ = self.jobs.send(Job::DiscoverSeedlinkHost {
@@ -451,11 +452,8 @@ impl Actor {
         if !self.sources.iter().any(may_poll) {
             return;
         }
-        let visible_nslcs: BTreeSet<Nslc> = self
-            .viewport_windows
-            .iter()
-            .map(|w| w.nslc.clone())
-            .collect();
+        let visible_nslcs: BTreeSet<&Nslc> =
+            self.viewport_windows.iter().map(|w| &w.nslc).collect();
         for idx in 0..self.sources.len() {
             let src = &self.sources[idx];
             if !may_poll(src) {
@@ -472,7 +470,7 @@ impl Actor {
             let mut nslcs: Vec<Nslc> = src
                 .subscribed
                 .iter()
-                .filter(|n| visible_nslcs.contains(*n))
+                .filter(|n| visible_nslcs.contains(n))
                 .cloned()
                 .collect();
             for n in &src.subscribed {

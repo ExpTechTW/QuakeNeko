@@ -11,6 +11,7 @@ use crate::stations::merge_subscribed_stations;
 use super::Actor;
 use super::api::{EngineEvent, LinkPhase};
 use super::jobs::DiscoverHostItem;
+use super::stations_meta::{located_stations, station_codes};
 use super::streams::sort_unique;
 use super::subscription_config::drop_unpinned;
 
@@ -31,7 +32,7 @@ impl Actor {
     /// way an unmatched pin waits for it (`on_discover_seedlink_host`);
     /// otherwise it goes to the first SeedLink source. A channel a running
     /// source already carries is left where it is.
-    pub(super) fn route_subscriptions(&mut self, nslcs: Vec<Nslc>) {
+    pub(super) fn route_subscriptions(&mut self, mut nslcs: Vec<Nslc>) {
         if nslcs.is_empty() {
             return;
         }
@@ -49,27 +50,32 @@ impl Actor {
             .sources
             .iter()
             .any(|s| s.config.seedlink_enabled() && s.discover_pending);
+        // What each SeedLink source's host advertises.
+        let advertised: Vec<(usize, &Vec<Nslc>)> = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, src)| src.config.seedlink_enabled())
+            .filter_map(|(idx, src)| {
+                let key = normalize_host_key(&src.config.effective_host());
+                Some((idx, self.host_available_streams.get(&key)?))
+            })
+            .collect();
         let mut added_by_source: BTreeMap<usize, Vec<Nslc>> = BTreeMap::new();
+        sort_unique(&mut nslcs);
         for n in nslcs {
-            if self.sources.iter().any(|s| s.subscribed.contains(&n)) {
-                continue;
-            }
-            let matched_idx = self
+            if self
                 .sources
                 .iter()
-                .enumerate()
-                .find(|(_, src)| {
-                    if !src.config.seedlink_enabled() {
-                        return false;
-                    }
-                    let key = normalize_host_key(&src.config.effective_host());
-                    self.host_available_streams
-                        .get(&key)
-                        .is_some_and(|list| list.binary_search(&n).is_ok())
-                })
-                .map(|(idx, _)| idx);
-            let target_idx = match matched_idx {
-                Some(idx) => idx,
+                .any(|s| s.subscribed.binary_search(&n).is_ok())
+            {
+                continue;
+            }
+            let matched = advertised
+                .iter()
+                .find(|(_, list)| list.binary_search(&n).is_ok());
+            let target_idx = match matched {
+                Some((idx, _)) => *idx,
                 // While initial SeedLink discovery is still in flight, keep the
                 // subscription queued in `extra_subscribed` so
                 // `on_discover_seedlink_host` routes it to the right host once
@@ -77,10 +83,7 @@ impl Actor {
                 None if any_seedlink_discovering => continue,
                 None => fallback_idx,
             };
-            if !self.sources[target_idx].subscribed.contains(&n) {
-                self.sources[target_idx].subscribed.push(n.clone());
-                added_by_source.entry(target_idx).or_default().push(n);
-            }
+            added_by_source.entry(target_idx).or_default().push(n);
         }
         if added_by_source.is_empty() {
             self.ensure_viewport_stations();
@@ -88,7 +91,8 @@ impl Actor {
         }
         let mut hosts_to_restart: BTreeSet<String> = BTreeSet::new();
         let mut fetch_targets: Vec<usize> = Vec::new();
-        for (target_idx, _added) in added_by_source {
+        for (target_idx, added) in added_by_source {
+            self.sources[target_idx].subscribed.extend(added);
             sort_unique(&mut self.sources[target_idx].subscribed);
             if self.sources[target_idx].config.seedlink_enabled() {
                 let key = normalize_host_key(&self.sources[target_idx].config.effective_host());
@@ -99,9 +103,7 @@ impl Actor {
             // Ensure newly subscribed stations/channels appear immediately in
             // the channel tree and map while FDSN metadata loads asynchronously.
             let cur = std::mem::take(&mut self.sources[target_idx].stations);
-            let sub = self.sources[target_idx].subscribed.clone();
-            let known = self.station_registry.stations_for(&sub);
-            self.sources[target_idx].stations = merge_subscribed_stations(cur, &sub, &known);
+            self.merge_source_stations(target_idx, cur);
             fetch_targets.push(target_idx);
         }
         self.rebuild_subscribed();
@@ -131,14 +133,17 @@ impl Actor {
         if nslcs.is_empty() {
             return;
         }
-        self.extra_subscribed.retain(|n| !nslcs.contains(n));
+        let mut dropped: Vec<&Nslc> = nslcs.iter().collect();
+        dropped.sort_unstable();
+        let kept = |n: &Nslc| dropped.binary_search(&n).is_err();
+        self.extra_subscribed.retain(kept);
         self.persist_subscriptions(nslcs, false);
         if self.sources.is_empty() {
             if !self.offline_mode {
                 return;
             }
             let before = self.subscribed.len();
-            self.subscribed.retain(|n| !nslcs.contains(n));
+            self.subscribed.retain(kept);
             if self.subscribed.len() == before {
                 return;
             }
@@ -146,13 +151,7 @@ impl Actor {
             for n in nslcs {
                 self.store.remove(n);
             }
-            for st in &mut self.stations {
-                st.channels.retain(|ch| {
-                    let n = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-                    !nslcs.contains(&n)
-                });
-            }
-            self.stations.retain(|st| !st.channels.is_empty());
+            retain_channels(&mut self.stations, kept);
             if self.subscribed.is_empty() {
                 self.offline_files.clear();
                 self.offline_span = None;
@@ -168,15 +167,9 @@ impl Actor {
         let mut changed_indices = Vec::new();
         for (idx, src) in self.sources.iter_mut().enumerate() {
             let before = src.subscribed.len();
-            src.subscribed.retain(|n| !nslcs.contains(n));
+            src.subscribed.retain(kept);
             if src.subscribed.len() != before {
-                for st in &mut src.stations {
-                    st.channels.retain(|ch| {
-                        let n = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-                        !nslcs.contains(&n)
-                    });
-                }
-                src.stations.retain(|st| !st.channels.is_empty());
+                retain_channels(&mut src.stations, kept);
                 changed_indices.push(idx);
             }
         }
@@ -231,9 +224,9 @@ impl Actor {
         if let Some(err) = error {
             if !stations.is_empty() {
                 self.station_registry.record(&stations);
-                let sub = self.sources[source_idx].subscribed.clone();
-                let cur = std::mem::take(&mut self.sources[source_idx].stations);
-                self.sources[source_idx].stations = merge_subscribed_stations(stations, &sub, &cur);
+                let source = &mut self.sources[source_idx];
+                let cur = std::mem::take(&mut source.stations);
+                source.stations = merge_subscribed_stations(stations, &source.subscribed, &cur);
                 self.rebuild_stations();
                 self.enrich_missing_station_coords();
             }
@@ -302,11 +295,12 @@ impl Actor {
             drop(reused_conn);
             return;
         }
-        if !all_streams.is_empty() {
-            self.host_available_streams
-                .insert(host_key.clone(), all_streams.clone());
+        let advertised = !all_streams.is_empty();
+        if advertised {
             self.available_streams.extend(all_streams.iter().cloned());
             sort_unique(&mut self.available_streams);
+            self.host_available_streams
+                .insert(host_key.clone(), all_streams);
         }
         let mut fetch_stations = Vec::new();
         let mut first_ok_idx: Option<usize> = None;
@@ -344,26 +338,20 @@ impl Actor {
 
         // Re-apply user-pinned subscriptions that this SeedLink host advertises
         // so startup/persisted subscriptions survive async `INFO STREAMS`.
-        if !self.extra_subscribed.is_empty()
-            && !all_streams.is_empty()
+        if advertised
+            && !self.extra_subscribed.is_empty()
             && let Some(target_idx) = fetch_stations.first().copied().or(first_ok_idx)
         {
-            let mut extra_added = false;
-            for n in &self.extra_subscribed {
-                if all_streams.binary_search(n).is_err() {
-                    continue;
-                }
-                let already = self.sources.iter().any(|src| {
-                    src.config.seedlink_enabled()
-                        && normalize_host_key(&src.config.effective_host()) == host_key
-                        && src.subscribed.binary_search(n).is_ok()
-                });
-                if !already {
-                    self.sources[target_idx].subscribed.push(n.clone());
-                    extra_added = true;
-                }
-            }
-            if extra_added {
+            let listed = &self.host_available_streams[&host_key];
+            let carried = self.host_union_streams(&host_key);
+            let added: Vec<Nslc> = self
+                .extra_subscribed
+                .iter()
+                .filter(|n| listed.binary_search(n).is_ok() && carried.binary_search(n).is_err())
+                .cloned()
+                .collect();
+            if !added.is_empty() {
+                self.sources[target_idx].subscribed.extend(added);
                 sort_unique(&mut self.sources[target_idx].subscribed);
                 if !fetch_stations.contains(&target_idx) {
                     self.sources[target_idx].phase = LinkPhase::Connecting;
@@ -382,14 +370,13 @@ impl Actor {
         self.sync_host_link(&host_key, false);
 
         for idx in fetch_stations {
-            let missing_meta = self.sources[idx].stations.is_empty()
-                || self.sources[idx].subscribed.iter().any(|n| {
-                    let sid = n.station_id();
-                    !self.sources[idx]
-                        .stations
-                        .iter()
-                        .any(|st| st.id == sid && st.lat.is_finite() && st.lon.is_finite())
-                });
+            let source = &self.sources[idx];
+            let located = located_stations(&source.stations);
+            let missing_meta = source.stations.is_empty()
+                || source
+                    .subscribed
+                    .iter()
+                    .any(|n| !located.contains_key(&station_codes(n)));
             if missing_meta {
                 self.fetch_source_stations(idx);
             } else {
@@ -417,6 +404,17 @@ impl Actor {
     }
 }
 
+/// Drops the channels of `stations` that are not `kept`, then the stations
+/// left without any.
+fn retain_channels(stations: &mut Vec<Station>, kept: impl Fn(&Nslc) -> bool) {
+    for st in stations.iter_mut() {
+        let id = &st.id;
+        st.channels
+            .retain(|ch| kept(&Nslc::new(&id.net, &id.sta, &ch.loc, &ch.cha)));
+    }
+    stations.retain(|st| !st.channels.is_empty());
+}
+
 /// The phase of a source left with no streams after discovery: an error
 /// when nothing was found, `disconnected` when the user turned every found
 /// stream off (as `unsubscribe` leaves one).
@@ -427,5 +425,115 @@ fn mark_empty(source: &mut super::ActiveSource, all_unpinned: bool) {
     } else {
         source.phase = LinkPhase::Error;
         source.detail = "discovery returned no streams".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use qn_core::ChannelInfo;
+
+    use super::*;
+    use crate::service::stations_meta::tests::{actor, source};
+    use crate::service::streams::tests::{random, random_streams};
+
+    fn sorted(mut nslcs: Vec<Nslc>) -> Vec<Nslc> {
+        sort_unique(&mut nslcs);
+        nslcs
+    }
+
+    /// Each channel goes where a search of every source and listing sends
+    /// it, and dropping some leaves what a search of the dropped ones leaves.
+    #[test]
+    fn random_channels_are_routed_and_dropped_as_by_a_search() {
+        let mut rand = random(5);
+        for round in 0..200 {
+            let (mut actor, _jobs) = actor();
+            let hosts = ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:1"];
+            for (i, host) in hosts.iter().enumerate().take(1 + round % 3) {
+                let own = sorted(random_streams(&mut rand, 1 + round % 4));
+                let mut src = source(&format!("s{i}"), &own, false);
+                src.config.endpoint = (*host).into();
+                src.config.use_seedlink = rand(4) > 0;
+                src.discover_pending = rand(4) == 0;
+                actor.sources.push(src);
+                if rand(3) > 0 {
+                    let listed = sorted(random_streams(&mut rand, 12));
+                    actor
+                        .host_available_streams
+                        .insert(normalize_host_key(host), listed);
+                }
+            }
+            actor.rebuild_subscribed();
+            let asked = random_streams(&mut rand, 1 + round % 17);
+
+            let mut carried: Vec<Vec<Nslc>> =
+                actor.sources.iter().map(|s| s.subscribed.clone()).collect();
+            let seedlink = |src: &crate::service::ActiveSource| src.config.seedlink_enabled();
+            let discovering = actor
+                .sources
+                .iter()
+                .any(|s| seedlink(s) && s.discover_pending);
+            for n in &asked {
+                if carried.iter().any(|list| list.contains(n)) {
+                    continue;
+                }
+                let listed = actor.sources.iter().position(|src| {
+                    let key = normalize_host_key(&src.config.effective_host());
+                    seedlink(src)
+                        && actor
+                            .host_available_streams
+                            .get(&key)
+                            .is_some_and(|list| list.contains(n))
+                });
+                match listed {
+                    Some(idx) => carried[idx].push(n.clone()),
+                    None if discovering => {}
+                    None => {
+                        let idx = actor.sources.iter().position(seedlink).unwrap_or(0);
+                        carried[idx].push(n.clone());
+                    }
+                }
+            }
+            actor.route_subscriptions(asked.clone());
+            let lists = |actor: &Actor| -> Vec<Vec<Nslc>> {
+                actor.sources.iter().map(|s| s.subscribed.clone()).collect()
+            };
+            let carried: Vec<Vec<Nslc>> = carried.into_iter().map(sorted).collect();
+            assert_eq!(lists(&actor), carried);
+            assert_eq!(actor.extra_subscribed, sorted(asked.clone()));
+
+            let dropped = random_streams(&mut rand, 1 + round % 9);
+            let left = |list: &[Nslc]| -> Vec<Nslc> {
+                let kept = list.iter().filter(|n| !dropped.contains(n));
+                kept.cloned().collect()
+            };
+            actor.unsubscribe(&dropped);
+            let carried: Vec<Vec<Nslc>> = carried.iter().map(|list| left(list)).collect();
+            assert_eq!(lists(&actor), carried);
+            assert_eq!(actor.extra_subscribed, left(&sorted(asked)));
+            assert_eq!(actor.subscribed, sorted(carried.concat()));
+        }
+    }
+
+    #[test]
+    fn a_station_goes_with_its_last_kept_channel() {
+        let station = |sta: &str, codes: &[&str]| {
+            let mut st = Station::new("TW", sta, 24.0, 121.0, 0.0);
+            st.channels = codes
+                .iter()
+                .map(|cha| ChannelInfo {
+                    cha: (*cha).into(),
+                    ..ChannelInfo::default()
+                })
+                .collect();
+            st
+        };
+        let mut stations = vec![
+            station("NACB", &["BHZ", "BHN"]),
+            station("YULB", &["BHN"]),
+            station("TATO", &[]),
+        ];
+        retain_channels(&mut stations, |n| n.cha == "BHZ");
+        assert_eq!(stations, [station("NACB", &["BHZ"])]);
     }
 }

@@ -1,12 +1,14 @@
 //! 3-D travel-time tables: registry, builds and progress.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use qn_core::{Station, StationId};
+use qn_core::Station;
 use qn_pipeline::models::ModelRegistry;
 
 use crate::event::MessageView;
 
+use super::stations_meta::station_codes;
 use super::{Actor, error_text, table_view, velocity_dir};
 
 impl Actor {
@@ -92,19 +94,16 @@ impl Actor {
         }
     }
 
+    /// The stations of the current event's picks.
     pub(super) fn pick_stations(&self) -> Vec<Station> {
-        let mut ids: Vec<StationId> = self
-            .session
-            .event()
-            .picks
-            .iter()
-            .map(|pick| pick.nslc.station_id())
+        let workspace = self.session.workspace();
+        let picked: HashSet<(&str, &str)> = workspace
+            .event_picks(workspace.current_id())
+            .map(|entry| station_codes(&entry.pick.nslc))
             .collect();
-        ids.sort();
-        ids.dedup();
         self.stations
             .iter()
-            .filter(|station| ids.contains(&station.id))
+            .filter(|s| picked.contains(&(&*s.id.net, &*s.id.sta)))
             .cloned()
             .collect()
     }

@@ -33,7 +33,7 @@ use crate::history::{Answers, fetch_chunk, redact_url};
 use crate::sources::fdsn_endpoints_in_priority;
 
 use super::Actor;
-use super::analysis::ModelNames;
+use super::analysis::{ModelNames, as_u32};
 use super::far_picks::{FarCause, Pass};
 use super::history_fetch::{fetch_and_cache_fdsn_responses, merge_station_responses};
 use super::jobs::Job;
@@ -202,7 +202,7 @@ pub(super) fn fetch_spans(
     }
     let channels: Vec<(&Nslc, Vec<&SpanRequest>)> = by_channel.into_iter().collect();
     let chunks: Vec<&[(&Nslc, Vec<&SpanRequest>)]> = channels.chunks(FETCH_CHUNK).collect();
-    let total = u32::try_from(channels.len()).unwrap_or(u32::MAX);
+    let total = as_u32(channels.len());
     let next = AtomicUsize::new(0);
     let done = AtomicU32::new(0);
     let gathered = Mutex::new(Gathered {
@@ -260,7 +260,7 @@ pub(super) fn fetch_spans(
                             None => out.answered = true,
                         }
                     }
-                    let count = u32::try_from(nslcs.len()).unwrap_or(u32::MAX);
+                    let count = as_u32(nslcs.len());
                     report(
                         &nslcs,
                         done.fetch_add(count, Ordering::SeqCst) + count,
@@ -490,15 +490,17 @@ impl Actor {
             return;
         }
         let spans = self.spans_for(chosen.iter().map(|c| (&c.nslc, &c.station)));
-        let (with_span, without): (Vec<Candidate>, Vec<Candidate>) = chosen
-            .into_iter()
-            .partition(|c| spans.contains_key(&c.nslc));
+        let mut without: Vec<Candidate> = Vec::new();
+        let mut with_span: Vec<(Candidate, (Epoch, Epoch))> = Vec::new();
+        for candidate in chosen {
+            match spans.get(&candidate.nslc) {
+                Some(&span) => with_span.push((candidate, span)),
+                None => without.push(candidate),
+            }
+        }
         self.note_tried(without.iter());
         let skipped = without.len();
-        let chosen: Vec<(Candidate, (Epoch, Epoch))> = with_span
-            .into_iter()
-            .filter_map(|c| spans.get(&c.nslc).map(|&span| (c, span)))
-            .collect();
+        let chosen = with_span;
         if chosen.is_empty() {
             self.global_failed(MessageView::new("event.global_stations_no_data"));
             return;
@@ -511,7 +513,7 @@ impl Actor {
                 t1: *t1,
             })
             .collect();
-        let total = u32::try_from(requests.len()).unwrap_or(u32::MAX);
+        let total = as_u32(requests.len());
         if let Some(run) = self.global_stations.run.as_mut() {
             run.stage = Stage::Fetch { chosen, skipped };
         }
@@ -553,17 +555,13 @@ impl Actor {
         traces: Result<Vec<Trace>, String>,
         responses: Vec<Station>,
     ) {
-        if !self
-            .global_stations
-            .run_for(seq)
-            .is_some_and(|run| matches!(run.stage, Stage::Fetch { .. }))
-        {
-            return;
-        }
         let Some(Run {
             stage: Stage::Fetch { chosen, skipped },
             ..
-        }) = self.global_stations.run.take()
+        }) = self
+            .global_stations
+            .run
+            .take_if(|run| run.seq == seq && matches!(run.stage, Stage::Fetch { .. }))
         else {
             return;
         };

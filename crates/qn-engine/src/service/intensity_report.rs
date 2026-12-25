@@ -7,11 +7,11 @@ use crossbeam_channel::Sender;
 use qn_core::{Epoch, Station};
 use qn_report::{
     IntensityEventInput, IntensityReportInput, IntensityScale, IntensityStationInput,
-    MagnitudeInput, ScaleReadingInput,
+    ScaleReadingInput,
 };
 
 use super::Actor;
-use super::report::{format_epoch_tz, format_tz_label, run_off_engine};
+use super::report::{format_epoch_tz, format_tz_label, magnitude_input, run_off_engine};
 use crate::intensity_map::{
     DetachedRead, IntensityKey, IntensityMapView, IntensityStatus, ScaleReading, StationInput,
     StationScales, plan_intensity,
@@ -117,15 +117,7 @@ impl Actor {
             .magnitudes
             .iter()
             .find(|m| m.preferred && m.value.is_some_and(f64::is_finite))
-            .map(|m| MagnitudeInput {
-                label: m.mag_type.clone(),
-                value: m.value.unwrap_or(f64::NAN),
-                uncertainty: m.uncertainty.filter(|v| v.is_finite()),
-                stations: (m.n_used > 0).then_some(m.n_used),
-                preferred: true,
-                lower_bound: m.lower_bound,
-                inaccurate: !m.warnings.is_empty(),
-            });
+            .map(|m| magnitude_input(m, true));
         Some(IntensityEventInput {
             origin_time_str: format_epoch_tz(time, tz_offset_secs),
             lat,
@@ -133,11 +125,7 @@ impl Actor {
             depth_km,
             depth_fixed: origin.depth_fixed,
             depth_source: origin.depth_source,
-            place_override: self
-                .session
-                .reference()
-                .map(|r| r.place.clone())
-                .filter(|s| !s.trim().is_empty()),
+            place_override: self.reference_place(),
             magnitude,
         })
     }

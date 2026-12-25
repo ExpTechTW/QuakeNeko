@@ -71,7 +71,7 @@ impl Actor {
         let mut sibling_channels: Vec<String> = self
             .subscribed
             .iter()
-            .filter(|n| n.station_id() == sid)
+            .filter(|n| n.is_station(&sid))
             .map(ToString::to_string)
             .collect();
         if let Some(st) = station {
@@ -227,7 +227,8 @@ impl Actor {
         };
         let ref_epoch = self
             .session
-            .event()
+            .workspace()
+            .current()
             .origin
             .as_ref()
             .map(|o| o.hypo.time)
@@ -281,66 +282,51 @@ impl Actor {
 
         // Current event participation
         let view = self.session.view();
-        let (has_origin, dist_km, azimuth_deg, used_in_locate, used_in_magnitudes, picks) =
-            if let Some(origin) = view.origin.as_ref() {
-                let (d_km, az_deg) = match (
-                    origin.lat,
-                    origin.lon,
-                    station.map(|s| s.lat).filter(|v| v.is_finite()),
-                    station.map(|s| s.lon).filter(|v| v.is_finite()),
-                ) {
-                    (Some(olat), Some(olon), Some(slat), Some(slon)) => {
-                        let (d, az, _) = qn_core::geo::distance_azimuth(olat, olon, slat, slon);
-                        (d.is_finite().then_some(d), az.is_finite().then_some(az))
-                    }
-                    _ => (None, None),
-                };
-                let used_loc = origin
-                    .arrivals
+        let origin = view.origin.as_ref();
+        let here = |nslc: &str| Nslc::parse(nslc).is_some_and(|n| n.is_station(&sid));
+        let arrivals: Vec<_> = origin
+            .iter()
+            .flat_map(|o| &o.arrivals)
+            .filter(|a| here(&a.nslc))
+            .collect();
+        let (dist_km, azimuth_deg) = match (
+            origin.and_then(|o| o.lat.zip(o.lon)),
+            station.filter(|s| s.lat.is_finite() && s.lon.is_finite()),
+        ) {
+            (Some((lat, lon)), Some(s)) => {
+                let (d, az, _) = qn_core::geo::distance_azimuth(lat, lon, s.lat, s.lon);
+                (d.is_finite().then_some(d), az.is_finite().then_some(az))
+            }
+            _ => (None, None),
+        };
+        let used_in_magnitudes = if origin.is_some() {
+            view.magnitudes
+                .iter()
+                .filter(|m| m.value.is_some() && m.stations.contains(&sid_str))
+                .map(|m| m.mag_type.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let picks = view
+            .picks
+            .iter()
+            .filter(|p| here(&p.nslc))
+            .map(|p| {
+                let arrival = arrivals
                     .iter()
-                    .any(|a| a.used && Nslc::parse(&a.nslc).is_some_and(|n| n.station_id() == sid));
-                let used_mags: Vec<String> = view
-                    .magnitudes
-                    .iter()
-                    .filter(|m| m.value.is_some() && m.stations.contains(&sid_str))
-                    .map(|m| m.mag_type.clone())
-                    .collect();
-                let mut sta_picks = Vec::new();
-                for p in &view.picks {
-                    if Nslc::parse(&p.nslc).is_some_and(|n| n.station_id() == sid) {
-                        let arr = origin.arrivals.iter().find(|a| {
-                            a.phase.as_deref() == Some(p.phase.as_str())
-                                && Nslc::parse(&a.nslc).is_some_and(|n| n.station_id() == sid)
-                        });
-                        sta_picks.push(ChannelEventPickInfo {
-                            phase: p.phase.clone(),
-                            time: p.time,
-                            nslc: p.nslc.clone(),
-                            method: p.method.clone(),
-                            weight: p.weight,
-                            residual: arr.and_then(|a| a.residual),
-                            used: arr.is_some_and(|a| a.used),
-                        });
-                    }
+                    .find(|a| a.phase.as_deref() == Some(p.phase.as_str()));
+                ChannelEventPickInfo {
+                    phase: p.phase.clone(),
+                    time: p.time,
+                    nslc: p.nslc.clone(),
+                    method: p.method.clone(),
+                    weight: p.weight,
+                    residual: arrival.and_then(|a| a.residual),
+                    used: arrival.is_some_and(|a| a.used),
                 }
-                (true, d_km, az_deg, used_loc, used_mags, sta_picks)
-            } else {
-                let sta_picks: Vec<ChannelEventPickInfo> = view
-                    .picks
-                    .iter()
-                    .filter(|p| Nslc::parse(&p.nslc).is_some_and(|n| n.station_id() == sid))
-                    .map(|p| ChannelEventPickInfo {
-                        phase: p.phase.clone(),
-                        time: p.time,
-                        nslc: p.nslc.clone(),
-                        method: p.method.clone(),
-                        weight: p.weight,
-                        residual: None,
-                        used: false,
-                    })
-                    .collect();
-                (false, None, None, false, Vec::new(), sta_picks)
-            };
+            })
+            .collect();
 
         let sample_rate = buf_rate.or_else(|| {
             ch_info
@@ -378,10 +364,10 @@ impl Actor {
             qc,
             response,
             event: ChannelEventInfo {
-                has_origin,
+                has_origin: origin.is_some(),
                 dist_km,
                 azimuth_deg,
-                used_in_locate,
+                used_in_locate: arrivals.iter().any(|a| a.used),
                 used_in_magnitudes,
                 picks,
             },
@@ -1023,5 +1009,102 @@ mod tests {
                 vec!["QZ.EDGE..HHZ dead_channel".to_string()]
             ))
         );
+    }
+
+    /// The report's part of a located event: the distance, and of its
+    /// station only, whatever the channel, the arrivals, picks and network
+    /// magnitudes.
+    #[test]
+    fn channel_details_tell_the_stations_part_in_the_event() {
+        use qn_core::{Arrival, Hypocenter, MagType, Magnitude, Origin, StationMagnitude};
+
+        let (mut actor, _rx) = actor();
+        actor.stations = vec![snap_station()];
+        let other = Nslc::new("QZ", "OTHER", "", "HHZ");
+        for (nslc, phase) in [
+            (snap("HHZ"), Phase::P),
+            (snap("HHN"), Phase::S),
+            (other.clone(), Phase::P),
+        ] {
+            let _ = actor.session.place(nslc, phase, NOW - 600.0);
+        }
+        let arrival = |nslc: &Nslc, phase: Phase, residual: f64, used: bool| Arrival {
+            pick_index: 0,
+            nslc: nslc.clone(),
+            phase: Some(phase),
+            distance_km: 10.0,
+            azimuth: 0.0,
+            takeoff: 90.0,
+            travel_time: 2.0,
+            residual,
+            weight: 1.0,
+            used,
+        };
+        let origin = Origin {
+            hypo: Hypocenter {
+                time: NOW - 610.0,
+                lat: 24.5,
+                lon: 121.0,
+                depth_km: 10.0,
+            },
+            // The S of another channel of the station answers for its S.
+            arrivals: vec![
+                arrival(&other, Phase::P, 0.9, true),
+                arrival(&snap("HHZ"), Phase::P, 0.1, false),
+                arrival(&snap("HHE"), Phase::S, 0.2, true),
+            ],
+            ..Origin::default()
+        };
+        let magnitude = |mag_type: MagType, value: f64, station: StationId| Magnitude {
+            mag_type,
+            value,
+            uncertainty: 0.1,
+            station_magnitudes: vec![StationMagnitude {
+                station,
+                channel: "HHZ".into(),
+                mag_type,
+                value,
+                amplitude: 1.0,
+                period: None,
+                distance_km: 10.0,
+                used: true,
+            }],
+        };
+        let magnitudes = vec![
+            magnitude(MagType::ML, 3.0, StationId::new("QZ", "SNAP")),
+            magnitude(MagType::Mw, 3.1, StationId::new("QZ", "OTHER")),
+        ];
+        actor.session.set_origin(origin, Vec::new(), false);
+        actor.session.set_magnitudes(magnitudes);
+
+        let event = |nslc: &Nslc| actor.inspect_channel_details(nslc, None, None).event;
+        let at = event(&snap("HHZ"));
+        assert!(at.has_origin && at.used_in_locate, "{at:?}");
+        let (km, azimuth, _) = qn_core::geo::distance_azimuth(24.5, 121.0, 24.5, 121.25);
+        assert_eq!((at.dist_km, at.azimuth_deg), (Some(km), Some(azimuth)));
+        assert_eq!(at.used_in_magnitudes, ["ML"]);
+        let picks: Vec<_> = at
+            .picks
+            .iter()
+            .map(|p| (p.phase.as_str(), p.nslc.as_str(), p.residual, p.used))
+            .collect();
+        assert_eq!(
+            picks,
+            [
+                ("P", "QZ.SNAP..HHZ", Some(0.1), false),
+                ("S", "QZ.SNAP..HHN", Some(0.2), true)
+            ]
+        );
+
+        // A station without coordinates has no distance.
+        let at = event(&other);
+        assert!(at.has_origin && at.used_in_locate, "{at:?}");
+        assert_eq!((at.dist_km, at.azimuth_deg), (None, None));
+        assert_eq!(at.used_in_magnitudes, ["Mw"]);
+        assert_eq!(at.picks.len(), 1);
+        // One the event does not know has no part in it.
+        let at = event(&Nslc::new("QZ", "THIRD", "", "HHZ"));
+        assert!(at.has_origin && !at.used_in_locate, "{at:?}");
+        assert!(at.used_in_magnitudes.is_empty() && at.picks.is_empty());
     }
 }

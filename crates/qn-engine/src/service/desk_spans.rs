@@ -74,11 +74,6 @@ impl DeskSpans {
     pub(super) fn owes(&self, nslc: &Nslc) -> bool {
         self.run.as_ref().is_some_and(|run| run.owed.contains(nslc))
     }
-
-    /// The fetch answering `seq`, when it is still the one under way.
-    fn run_for(&mut self, seq: u64) -> Option<&mut DeskRun> {
-        self.run.as_mut().filter(|run| run.seq == seq)
-    }
 }
 
 /// The parts of `span` outside every one of `taken`, each at least
@@ -196,7 +191,7 @@ impl Actor {
 
     /// `channels` of the fetch answered: they settle in the loading counts.
     pub(super) fn on_desk_progress(&mut self, seq: u64, channels: &[Nslc]) {
-        let Some(run) = self.desk_spans.run_for(seq) else {
+        let Some(run) = self.desk_spans.run.as_mut().filter(|run| run.seq == seq) else {
             return;
         };
         for nslc in channels {
@@ -214,10 +209,7 @@ impl Actor {
         traces: Result<Vec<Trace>, String>,
         responses: Vec<Station>,
     ) {
-        if self.desk_spans.run_for(seq).is_none() {
-            return;
-        }
-        let Some(run) = self.desk_spans.run.take() else {
+        let Some(run) = self.desk_spans.run.take_if(|run| run.seq == seq) else {
             return;
         };
         for r in &run.requests {
