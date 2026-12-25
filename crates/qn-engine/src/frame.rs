@@ -53,8 +53,8 @@
 //! column is unchanged since the payload before, which had the same `k0`,
 //! `cols`, `bins` and `dt`: the page writes the patch over the grid it holds.
 //! A viewport spec change, a new layout, and the first payload of a grid are
-//! always whole. [`fill_spectro_patches`] rebuilds the whole grid for a frame
-//! that has to stand alone. Both fields are omitted on a whole grid.
+//! always whole. [`HeldFrame`] keeps the whole grid for a frame that has to
+//! stand alone. Both fields are omitted on a whole grid.
 //!
 //! An `xy` row is a spectra or particle-motion polyline. It sets `xy` to
 //! `{kind, x_min, x_max, y_min, y_max, x_log, x_label, y_label, units,
@@ -70,13 +70,13 @@
 //! row has `kept: true` and `count` 0, adds no samples, and the page keeps
 //! drawing that row's previous payload. Every other field of the row is sent
 //! as usual. A frame keeps a row only when the frame sent just before it for
-//! the same viewport had the same line in the same row. [`fill_kept_rows`]
-//! puts the payload back, for a frame that has to stand alone (a replay to a
-//! page that subscribes later, a recording). `kept` is omitted when false.
+//! the same viewport had the same line in the same row. [`HeldFrame`] puts the
+//! payload back, for a frame that has to stand alone (a replay to a page that
+//! subscribes later, a recording). `kept` is omitted when false.
 //!
 //! The TypeScript decoder will use the same `tests/fixtures/frame_v1.bin`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -475,181 +475,224 @@ fn read_meta(bytes: &[u8]) -> Result<(FrameMeta, usize), FrameError> {
     Ok((meta, payload_at))
 }
 
-/// True when the frame's metadata has a kept row: its JSON holds
-/// `"kept":true`, which serde writes only for a kept row (inside a string the
-/// quotes would be escaped). Cheaper than parsing every frame.
-fn keeps_rows(bytes: &[u8]) -> bool {
-    const KEPT: &[u8] = br#""kept":true"#;
-    meta_json(bytes).is_some_and(|json| contains(json, KEPT))
+/// The metadata of a frame, and the payload bytes of each row.
+type Parts = (FrameMeta, Vec<Vec<u8>>);
+
+/// The latest frame of one viewport, completed so that it stands alone: what
+/// a page that subscribes later, or a recording, gets.
+///
+/// A sent frame may leave out what its page already holds: a kept helicorder
+/// line, a withheld spectrogram grid, or every column but a patch.
+/// [`Self::apply`] takes only what a frame brings and leaves the rest in
+/// place, and [`Self::to_bytes`] builds the whole frame when one is asked for.
+#[derive(Debug, Default)]
+pub struct HeldFrame {
+    /// The latest frame as it was sent, when it was not completed: it stands
+    /// alone, is malformed, or keeps lines that were not held.
+    sent: Vec<u8>,
+    /// The latest frame completed. `sent` is then empty.
+    completed: Option<Parts>,
 }
 
-/// `next` with each kept row's payload taken from the same row of
-/// `previous`, the whole frame last sent for the same viewport, so the result
-/// stands alone: no row is kept and every decoder reads it as a full frame.
-///
-/// `None` when `next` keeps no rows (it already stands alone), and when
-/// `previous` cannot fill them: it is missing or not a frame, belongs to
-/// another viewport, has other helicorder lines or another row count, or has
-/// a kept row of its own or a row of another mode where `next` keeps one.
-pub fn fill_kept_rows(previous: Option<&[u8]>, next: &[u8]) -> Option<Vec<u8>> {
-    if !keeps_rows(next) {
+impl HeldFrame {
+    /// Holds `bytes`, the viewport's next frame, in place of the one before.
+    ///
+    /// A kept line takes its payload from the same row of the frame before
+    /// when that one has the same helicorder lines. If any line cannot, the
+    /// frame is held as it was sent.
+    ///
+    /// In a frame of any other kind, a patch is written over the grid held
+    /// for its row and a withheld grid stays as it is held, when its layout
+    /// is the same. Rows are matched by label (and, for a label shown twice,
+    /// by its place among the spectrogram rows with that label). A patch
+    /// without such a grid becomes a row without a payload, never a grid
+    /// with columns missing.
+    pub fn apply(&mut self, bytes: &[u8]) {
+        self.completed = if leaves_out(bytes) {
+            self.complete(bytes)
+        } else {
+            None
+        };
+        self.sent = if self.completed.is_some() {
+            Vec::new()
+        } else {
+            bytes.to_vec()
+        };
+    }
+
+    /// The held frame, whole. Empty before the first [`Self::apply`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let Some((meta, rows)) = &self.completed else {
+            return self.sent.clone();
+        };
+        let mut out = frame_header(meta, rows.iter().map(Vec::len).sum())
+            .expect("metadata read from a frame can be written to one");
+        for row in rows {
+            out.extend_from_slice(row);
+        }
+        out
+    }
+
+    /// `bytes` with what it leaves out taken from the held frame, which is
+    /// used up. `None` when `bytes` has to be held as it was sent.
+    fn complete(&mut self, bytes: &[u8]) -> Option<Parts> {
+        let (mut meta, at) = read_meta(bytes).ok()?;
+        let (own, rest) = row_payloads(&meta, &bytes[at..])?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let fills = |old: &FrameMeta| {
+            old.viewport == meta.viewport && old.helicorder.is_some() == meta.helicorder.is_some()
+        };
+        let held = match self.completed.take() {
+            Some(held) => Some(held).filter(|(old, _)| fills(old)),
+            None => match read_meta(&self.sent) {
+                Ok((old, at)) if fills(&old) => {
+                    let (rows, rest) = row_payloads(&old, &self.sent[at..])?;
+                    if old.helicorder.is_some() && !rest.is_empty() {
+                        return None;
+                    }
+                    let rows = rows.into_iter().map(<[u8]>::to_vec).collect();
+                    Some((old, rows))
+                }
+                _ => None,
+            },
+        };
+        let rows = if meta.helicorder.is_some() {
+            fill_lines(&mut meta, own, held?)?
+        } else {
+            fill_grids(&mut meta, own, held)
+        };
+        Some((meta, rows))
+    }
+}
+
+/// The payloads of a helicorder frame, its kept lines filled from the frame
+/// before. `None` when that one has other lines, or nothing for a kept line.
+fn fill_lines(
+    meta: &mut FrameMeta,
+    own: Vec<&[u8]>,
+    (old, mut rows): Parts,
+) -> Option<Vec<Vec<u8>>> {
+    let same_lines = old.helicorder.as_ref()?.lines == meta.helicorder.as_ref()?.lines;
+    if !same_lines || old.rows.len() != meta.rows.len() {
         return None;
     }
-    let previous = previous?;
-    let (mut meta, next_at) = read_meta(next).ok()?;
-    let (old, old_at) = read_meta(previous).ok()?;
-    let same_lines = match (&meta.helicorder, &old.helicorder) {
-        (Some(new), Some(old)) => new.lines == old.lines,
-        _ => false,
-    };
-    if old.viewport != meta.viewport || old.rows.len() != meta.rows.len() || !same_lines {
-        return None;
-    }
-    let mut payload = Vec::new();
-    let (mut at_new, mut at_old) = (next_at, old_at);
-    for (row, before) in meta.rows.iter_mut().zip(&old.rows) {
-        let new_len = row.count.checked_mul(8)?;
-        let old_len = before.count.checked_mul(8)?;
-        if row.kept {
-            if before.kept || before.mode != row.mode {
-                return None;
-            }
-            payload.extend_from_slice(previous.get(at_old..at_old.checked_add(old_len)?)?);
+    for (((row, own), before), data) in meta.rows.iter_mut().zip(own).zip(&old.rows).zip(&mut rows)
+    {
+        if !row.kept {
+            replace(data, own);
+        } else if before.kept || before.mode != row.mode {
+            return None;
+        } else {
             row.count = before.count;
             row.kept = false;
-        } else {
-            payload.extend_from_slice(next.get(at_new..at_new.checked_add(new_len)?)?);
         }
-        at_new += new_len;
-        at_old += old_len;
     }
-    if at_new != next.len() || at_old != previous.len() {
-        return None;
-    }
-    let mut out = frame_header(&meta, payload.len()).ok()?;
-    out.extend_from_slice(&payload);
-    Some(out)
+    Some(rows)
 }
 
-/// `next` with each spectrogram grid whole, so the result stands alone: a
-/// patch is written over the grid `previous` (the whole frame last sent for
-/// the same viewport) holds for that row, and a grid `next` withholds is
-/// carried over from `previous` when its layout is the same. A patch that
-/// `previous` cannot fill becomes a row without a payload, never a grid with
-/// columns missing.
-///
-/// Rows are matched by label (and, for a label shown twice, by its place
-/// among the spectrogram rows with that label). Helicorder frames are left
-/// alone.
-///
-/// `None` when nothing changes: `next` has no patch and no withheld grid
-/// that `previous` can fill.
-pub fn fill_spectro_patches(previous: Option<&[u8]>, next: &[u8]) -> Option<Vec<u8>> {
-    const PATCH: &[u8] = br#""patch_k0":"#;
-    const WITHHELD: &[u8] = br#""has_payload":false"#;
-    let json = meta_json(next)?;
-    let patched = contains(json, PATCH);
-    if !patched && !contains(json, WITHHELD) {
-        return None;
-    }
-    let (mut meta, next_at) = read_meta(next).ok()?;
-    if meta.helicorder.is_some() {
-        return None;
-    }
-    let old = previous.and_then(|bytes| {
-        let (meta, at) = read_meta(bytes).ok()?;
-        (meta.helicorder.is_none()).then_some((meta, at, bytes))
-    });
-    let mut grids: HashMap<(String, usize), (&GridMeta, &[u8])> = HashMap::new();
-    if let Some((old, old_at, bytes)) = &old
-        && old.viewport == meta.viewport
+/// The payloads of a frame, its patches and withheld grids filled from the
+/// grids held for the same rows.
+fn fill_grids(meta: &mut FrameMeta, own: Vec<&[u8]>, held: Option<Parts>) -> Vec<Vec<u8>> {
+    // The grids under each label, in row order.
+    let mut grids: HashMap<String, VecDeque<(GridMeta, Vec<u8>)>> = HashMap::new();
+    for (row, data) in held
+        .into_iter()
+        .flat_map(|(old, rows)| old.rows.into_iter().zip(rows))
     {
-        let mut at = *old_at;
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        for row in &old.rows {
-            let len = row.count.checked_mul(8)?;
-            let payload = bytes.get(at..at.checked_add(len)?)?;
-            at += len;
-            let Some(grid) = row.grid.as_ref().filter(|_| row.mode == "spectrogram") else {
-                continue;
-            };
-            let nth = seen.entry(row.label.as_str()).or_default();
-            let key = (row.label.clone(), *nth);
-            *nth += 1;
-            let whole = (grid.cols as usize).checked_mul(grid.bins as usize)?;
-            if grid.has_payload && grid.patch().is_none() && row.count * 2 == whole && whole > 0 {
-                grids.insert(key, (grid, payload));
-            }
+        if let Some(grid) = row.grid.filter(|_| row.mode == "spectrogram") {
+            grids.entry(row.label).or_default().push_back((grid, data));
         }
-    } else if !patched {
-        return None;
     }
-    let same_layout = |a: &GridMeta, b: &GridMeta| {
-        a.k0 == b.k0 && a.cols == b.cols && a.bins == b.bins && a.dt.to_bits() == b.dt.to_bits()
-    };
-    let mut payload = Vec::with_capacity(next.len() - next_at);
-    let mut at = next_at;
-    let mut changed = false;
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for row in &mut meta.rows {
-        let len = row.count.checked_mul(8)?;
-        let own = next.get(at..at.checked_add(len)?)?;
-        at += len;
-        let spectro = row.mode == "spectrogram";
-        let Some(grid) = row.grid.as_mut().filter(|_| spectro) else {
-            payload.extend_from_slice(own);
+    let mut rows = Vec::with_capacity(own.len());
+    for (row, own) in meta.rows.iter_mut().zip(own) {
+        let Some(grid) = row.grid.as_mut().filter(|_| row.mode == "spectrogram") else {
+            rows.push(own.to_vec());
             continue;
         };
-        let nth = seen.entry(row.label.clone()).or_default();
-        let key = (row.label.clone(), *nth);
-        *nth += 1;
-        let base = grids
-            .get(&key)
-            .filter(|(old, _)| same_layout(old, grid))
-            .map(|(_, bytes)| *bytes);
-        let bins = grid.bins as usize;
+        let (old, data) = grids
+            .get_mut(&row.label)
+            .and_then(VecDeque::pop_front)
+            .unzip();
+        let mut data = data.unwrap_or_default();
+        let held = old.is_some_and(|old| holds_grid(&old, &data, grid));
         match (grid.has_payload, grid.patch()) {
-            (true, None) => payload.extend_from_slice(own),
-            (true, Some((k0, cols))) => {
-                changed = true;
-                let start = usize::try_from(k0 - grid.k0).ok();
-                let fits = start.is_some_and(|start| {
-                    cols > 0
-                        && start + cols as usize <= grid.cols as usize
-                        && own.len() == cols as usize * bins * 4
-                });
-                grid.patch_k0 = None;
-                grid.patch_cols = None;
-                match (base, start) {
-                    (Some(base), Some(start)) if fits => {
-                        let from = payload.len();
-                        payload.extend_from_slice(base);
-                        let offset = from + start * bins * 4;
-                        payload[offset..offset + own.len()].copy_from_slice(own);
-                        row.count = base.len() / 8;
-                    }
-                    _ => {
-                        grid.has_payload = false;
-                        row.count = 0;
-                    }
+            (true, Some(patch)) => {
+                (grid.patch_k0, grid.patch_cols) = (None, None);
+                let columns = patch_bytes(&mut data, grid, patch)
+                    .filter(|columns| held && !own.is_empty() && columns.len() == own.len());
+                if let Some(columns) = columns {
+                    columns.copy_from_slice(own);
+                } else {
+                    grid.has_payload = false;
+                    data.clear();
                 }
+                row.count = data.len() / 8;
             }
-            (false, _) => {
-                if let Some(base) = base {
-                    changed = true;
-                    payload.extend_from_slice(base);
-                    grid.has_payload = true;
-                    row.count = base.len() / 8;
-                }
+            (false, _) if held => {
+                grid.has_payload = true;
+                row.count = data.len() / 8;
             }
+            _ => replace(&mut data, own),
         }
+        rows.push(data);
     }
-    if !changed || at != next.len() {
-        return None;
+    rows
+}
+
+/// True when `data`, the payload of a row with the grid `old`, is a whole
+/// grid with the layout of `new`.
+fn holds_grid(old: &GridMeta, data: &[u8], new: &GridMeta) -> bool {
+    old.has_payload
+        && old.patch().is_none()
+        && !data.is_empty()
+        && data.len() / 4 == old.cols as usize * old.bins as usize
+        && (old.k0, old.cols, old.bins, old.dt.to_bits())
+            == (new.k0, new.cols, new.bins, new.dt.to_bits())
+}
+
+/// Columns `[k0, k0 + cols)` of `data`, a whole payload of `grid`.
+fn patch_bytes<'a>(
+    data: &'a mut [u8],
+    grid: &GridMeta,
+    (k0, cols): (i64, u32),
+) -> Option<&'a mut [u8]> {
+    let column = grid.bins as usize * 4;
+    let from = usize::try_from(k0.checked_sub(grid.k0)?).ok()?;
+    let to = from.checked_add(cols as usize)?;
+    data.get_mut(from.checked_mul(column)?..to.checked_mul(column)?)
+}
+
+/// `data` becomes a copy of `own`, in the memory it already has.
+fn replace(data: &mut Vec<u8>, own: &[u8]) {
+    data.clear();
+    data.extend_from_slice(own);
+}
+
+/// Each row's payload, and what follows the last one. `None` when `payload`
+/// ends before a row does.
+fn row_payloads<'a>(meta: &FrameMeta, mut payload: &'a [u8]) -> Option<(Vec<&'a [u8]>, &'a [u8])> {
+    let mut rows = Vec::with_capacity(meta.rows.len());
+    for row in &meta.rows {
+        let own;
+        (own, payload) = payload.split_at_checked(row.count.checked_mul(8)?)?;
+        rows.push(own);
     }
-    let mut out = frame_header(&meta, payload.len()).ok()?;
-    out.extend_from_slice(&payload);
-    Some(out)
+    Some((rows, payload))
+}
+
+/// True when a row of the frame leaves out payload its page already holds:
+/// the JSON has `"kept":true`, a patch, or a withheld grid. Serde writes these
+/// only for such a row (inside a string the quotes would be escaped). Cheaper
+/// than parsing every frame.
+fn leaves_out(bytes: &[u8]) -> bool {
+    const MARKS: [&[u8]; 3] = [
+        br#""has_payload":false"#,
+        br#""patch_k0":"#,
+        br#""kept":true"#,
+    ];
+    meta_json(bytes).is_some_and(|json| MARKS.iter().any(|mark| contains(json, mark)))
 }
 
 /// The JSON metadata of a frame, unparsed.
@@ -782,6 +825,15 @@ mod tests {
         encode_frame(&meta, &payload).unwrap()
     }
 
+    /// What is held after `frames`, in order.
+    fn held(frames: &[&[u8]]) -> Vec<u8> {
+        let mut held = HeldFrame::default();
+        for frame in frames {
+            held.apply(frame);
+        }
+        held.to_bytes()
+    }
+
     const LINES: [f64; 2] = [600.0, 900.0];
     const BEFORE: [[f32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, f32::NAN, f32::NAN]];
     const AFTER: [[f32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, -7.0, 8.0]];
@@ -794,11 +846,14 @@ mod tests {
         assert!(meta.rows[0].kept && meta.rows[0].count == 0);
         assert!(!meta.rows[1].kept && meta.rows[1].count == 2);
         assert_eq!(samples, AFTER[1]);
-        let filled = fill_kept_rows(Some(&previous), &next).expect("filled");
-        assert_eq!(filled, heli("helicorder", LINES, [false, false], AFTER));
+        assert_eq!(
+            held(&[&previous, &next]),
+            heli("helicorder", LINES, [false, false], AFTER)
+        );
         // A frame that keeps no row already stands alone.
-        assert_eq!(fill_kept_rows(Some(&previous), &previous), None);
-        assert_eq!(fill_kept_rows(None, &previous), None);
+        assert_eq!(held(&[&next, &previous]), previous);
+        assert_eq!(held(&[&previous]), previous);
+        assert!(held(&[]).is_empty());
     }
 
     #[test]
@@ -806,34 +861,34 @@ mod tests {
         let next = heli("helicorder", LINES, [true, false], AFTER);
         let whole =
             |viewport: &str, lines: [f64; 2], kept: [bool; 2]| heli(viewport, lines, kept, BEFORE);
-        assert_eq!(fill_kept_rows(None, &next), None);
-        assert_eq!(fill_kept_rows(Some(b"nope"), &next), None);
-        let other = whole("helicorder-2", LINES, [false, false]);
-        assert_eq!(fill_kept_rows(Some(&other), &next), None);
-        let rolled = whole("helicorder", [900.0, 1_200.0], [false, false]);
-        assert_eq!(fill_kept_rows(Some(&rolled), &next), None);
-        let partial = whole("helicorder", LINES, [true, false]);
-        assert_eq!(fill_kept_rows(Some(&partial), &next), None);
+        assert_eq!(held(&[&next]), next);
         let (mut meta, samples) = canonical();
         meta.viewport = "helicorder".into();
-        let wave = encode_frame(&meta, &samples).unwrap();
-        assert_eq!(fill_kept_rows(Some(&wave), &next), None);
+        for previous in [
+            b"nope".to_vec(),
+            whole("helicorder-2", LINES, [false, false]),
+            whole("helicorder", [900.0, 1_200.0], [false, false]),
+            whole("helicorder", LINES, [true, false]),
+            encode_frame(&meta, &samples).unwrap(),
+        ] {
+            assert_eq!(held(&[&previous, &next]), next);
+        }
     }
 
     #[test]
     fn a_wave_frame_has_no_kept_field_and_a_label_cannot_fake_one() {
         let (mut meta, samples) = canonical();
         let bytes = encode_frame(&meta, &samples).unwrap();
-        assert!(!keeps_rows(&bytes));
+        assert!(!leaves_out(&bytes));
         assert!(!String::from_utf8_lossy(&bytes).contains("kept"));
         meta.rows[0].label = r#""kept":true"#.into();
         let bytes = encode_frame(&meta, &samples).unwrap();
-        assert!(!keeps_rows(&bytes));
+        assert!(!leaves_out(&bytes));
         assert_eq!(decode_frame(&bytes).unwrap().0, meta);
         meta.rows[0].kept = true;
         meta.rows[0].count = 0;
         let bytes = encode_frame(&meta, &[]).unwrap();
-        assert!(keeps_rows(&bytes));
+        assert!(leaves_out(&bytes));
         assert_eq!(decode_frame(&bytes).unwrap().0, meta);
     }
 
@@ -919,52 +974,60 @@ mod tests {
         assert_eq!((grid.has_payload, grid.patch()), (true, Some((11, 2))));
         assert_eq!(meta.rows[1].count, 2);
         assert!(same_bits(&samples[4..], &PATCHED[2..6]));
-        let filled = fill_spectro_patches(Some(&whole), &patch).expect("filled");
         let patched = spectro("main", 10, Sent::Whole(&PATCHED));
-        assert_eq!(filled, patched);
-        // A frame that withholds the grid takes the one before, so the frame
-        // after it can still be patched.
+        assert_eq!(held(&[&whole, &patch]), patched);
+        // A frame that withholds the grid leaves it held, so the frame after
+        // it can still be patched.
         let withheld = spectro("main", 10, Sent::Withheld);
-        assert_eq!(
-            fill_spectro_patches(Some(&filled), &withheld).as_ref(),
-            Some(&patched)
-        );
+        assert_eq!(held(&[&whole, &patch, &withheld]), patched);
+        assert_eq!(held(&[&whole, &withheld, &patch]), patched);
         // A whole grid already stands alone, as does a withheld one with nothing before.
-        assert_eq!(fill_spectro_patches(Some(&whole), &patched), None);
-        assert_eq!(fill_spectro_patches(None, &withheld), None);
-        assert_eq!(fill_spectro_patches(Some(b"nope"), &withheld), None);
+        assert_eq!(held(&[&whole, &patched]), patched);
+        assert_eq!(held(&[&withheld]), withheld);
+        assert_eq!(held(&[b"nope", &withheld]), withheld);
     }
 
     #[test]
-    fn a_patch_the_grid_before_cannot_fill_goes_out_without_a_payload() {
+    fn a_patch_the_grid_before_cannot_fill_is_held_without_a_payload() {
         let patch = patch_frame("main");
         let withheld = spectro("main", 10, Sent::Withheld);
         let whole = |viewport: &str, k0: i64| spectro(viewport, k0, Sent::Whole(&GRID));
-        assert_eq!(fill_spectro_patches(None, &patch).as_ref(), Some(&withheld));
-        assert_eq!(
-            fill_spectro_patches(Some(b"nope"), &patch).as_ref(),
-            Some(&withheld)
-        );
+        assert_eq!(held(&[&patch]), withheld);
         for previous in [
+            b"nope".to_vec(),
             whole("analyze", 10),
             whole("main", 11),
             withheld.clone(),
             heli("main", LINES, [false, false], BEFORE),
         ] {
-            assert_eq!(
-                fill_spectro_patches(Some(&previous), &patch).as_ref(),
-                Some(&withheld)
-            );
+            assert_eq!(held(&[&previous, &patch]), withheld);
         }
         // A patch that runs past the grid is not written over it.
         let past = spectro("main", 10, Sent::Patch(12, 3, &PATCHED[..6]));
-        assert_eq!(
-            fill_spectro_patches(Some(&whole("main", 10)), &past).as_ref(),
-            Some(&withheld)
-        );
-        // Helicorder frames are left alone.
-        let line = heli("helicorder", LINES, [false, false], BEFORE);
-        assert_eq!(fill_spectro_patches(Some(&line), &line), None);
+        assert_eq!(held(&[&whole("main", 10), &past]), withheld);
+    }
+
+    #[test]
+    fn a_patch_and_a_whole_grid_reuse_the_memory_of_the_grid_held() {
+        let mut held = HeldFrame::default();
+        held.apply(&spectro("main", 10, Sent::Whole(&GRID)));
+        held.apply(&patch_frame("main"));
+        let grid = |held: &HeldFrame| held.completed.as_ref().unwrap().1[1].as_ptr();
+        let at = grid(&held);
+        held.apply(&patch_frame("main"));
+        assert_eq!(grid(&held), at);
+        // The wave row's label is on a second spectrogram row, withheld, so
+        // the frame is completed and the whole grid replaces the one held.
+        let (mut meta, samples) =
+            decode_frame(&spectro("main", 20, Sent::Whole(&PATCHED))).unwrap();
+        let mut other = meta.rows[1].clone();
+        other.count = 0;
+        other.grid.as_mut().unwrap().has_payload = false;
+        meta.rows.push(other);
+        let next = encode_frame(&meta, &samples).unwrap();
+        held.apply(&next);
+        assert_eq!(grid(&held), at);
+        assert_eq!(held.to_bytes(), next);
     }
 
     #[test]
@@ -1022,5 +1085,355 @@ mod tests {
         short.pop();
         assert_eq!(decode_frame(&short), Err(FrameError::Payload));
         assert_eq!(encode_frame(&meta, &[1.0]), Err(FrameError::Payload));
+    }
+
+    /// [`HeldFrame`] as a function of two whole frames: the frame held after
+    /// `next`, with every payload copied. The reference for the comparison
+    /// below.
+    fn whole_frame(previous: &[u8], next: &[u8]) -> Vec<u8> {
+        fill_kept_rows(Some(previous), next)
+            .or_else(|| fill_spectro_patches(Some(previous), next))
+            .unwrap_or_else(|| next.to_vec())
+    }
+
+    fn keeps_rows(bytes: &[u8]) -> bool {
+        const KEPT: &[u8] = br#""kept":true"#;
+        meta_json(bytes).is_some_and(|json| contains(json, KEPT))
+    }
+
+    fn fill_kept_rows(previous: Option<&[u8]>, next: &[u8]) -> Option<Vec<u8>> {
+        if !keeps_rows(next) {
+            return None;
+        }
+        let previous = previous?;
+        let (mut meta, next_at) = read_meta(next).ok()?;
+        let (old, old_at) = read_meta(previous).ok()?;
+        let same_lines = match (&meta.helicorder, &old.helicorder) {
+            (Some(new), Some(old)) => new.lines == old.lines,
+            _ => false,
+        };
+        if old.viewport != meta.viewport || old.rows.len() != meta.rows.len() || !same_lines {
+            return None;
+        }
+        let mut payload = Vec::new();
+        let (mut at_new, mut at_old) = (next_at, old_at);
+        for (row, before) in meta.rows.iter_mut().zip(&old.rows) {
+            let new_len = row.count.checked_mul(8)?;
+            let old_len = before.count.checked_mul(8)?;
+            if row.kept {
+                if before.kept || before.mode != row.mode {
+                    return None;
+                }
+                payload.extend_from_slice(previous.get(at_old..at_old.checked_add(old_len)?)?);
+                row.count = before.count;
+                row.kept = false;
+            } else {
+                payload.extend_from_slice(next.get(at_new..at_new.checked_add(new_len)?)?);
+            }
+            at_new += new_len;
+            at_old += old_len;
+        }
+        if at_new != next.len() || at_old != previous.len() {
+            return None;
+        }
+        let mut out = frame_header(&meta, payload.len()).ok()?;
+        out.extend_from_slice(&payload);
+        Some(out)
+    }
+
+    fn fill_spectro_patches(previous: Option<&[u8]>, next: &[u8]) -> Option<Vec<u8>> {
+        const PATCH: &[u8] = br#""patch_k0":"#;
+        const WITHHELD: &[u8] = br#""has_payload":false"#;
+        let json = meta_json(next)?;
+        let patched = contains(json, PATCH);
+        if !patched && !contains(json, WITHHELD) {
+            return None;
+        }
+        let (mut meta, next_at) = read_meta(next).ok()?;
+        if meta.helicorder.is_some() {
+            return None;
+        }
+        let old = previous.and_then(|bytes| {
+            let (meta, at) = read_meta(bytes).ok()?;
+            (meta.helicorder.is_none()).then_some((meta, at, bytes))
+        });
+        let mut grids: HashMap<(String, usize), (&GridMeta, &[u8])> = HashMap::new();
+        if let Some((old, old_at, bytes)) = &old
+            && old.viewport == meta.viewport
+        {
+            let mut at = *old_at;
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for row in &old.rows {
+                let len = row.count.checked_mul(8)?;
+                let payload = bytes.get(at..at.checked_add(len)?)?;
+                at += len;
+                let Some(grid) = row.grid.as_ref().filter(|_| row.mode == "spectrogram") else {
+                    continue;
+                };
+                let nth = seen.entry(row.label.as_str()).or_default();
+                let key = (row.label.clone(), *nth);
+                *nth += 1;
+                let whole = (grid.cols as usize).checked_mul(grid.bins as usize)?;
+                if grid.has_payload && grid.patch().is_none() && row.count * 2 == whole && whole > 0
+                {
+                    grids.insert(key, (grid, payload));
+                }
+            }
+        } else if !patched {
+            return None;
+        }
+        let same_layout = |a: &GridMeta, b: &GridMeta| {
+            a.k0 == b.k0 && a.cols == b.cols && a.bins == b.bins && a.dt.to_bits() == b.dt.to_bits()
+        };
+        let mut payload = Vec::with_capacity(next.len() - next_at);
+        let mut at = next_at;
+        let mut changed = false;
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for row in &mut meta.rows {
+            let len = row.count.checked_mul(8)?;
+            let own = next.get(at..at.checked_add(len)?)?;
+            at += len;
+            let spectro = row.mode == "spectrogram";
+            let Some(grid) = row.grid.as_mut().filter(|_| spectro) else {
+                payload.extend_from_slice(own);
+                continue;
+            };
+            let nth = seen.entry(row.label.clone()).or_default();
+            let key = (row.label.clone(), *nth);
+            *nth += 1;
+            let base = grids
+                .get(&key)
+                .filter(|(old, _)| same_layout(old, grid))
+                .map(|(_, bytes)| *bytes);
+            let bins = grid.bins as usize;
+            match (grid.has_payload, grid.patch()) {
+                (true, None) => payload.extend_from_slice(own),
+                (true, Some((k0, cols))) => {
+                    changed = true;
+                    let start = usize::try_from(k0 - grid.k0).ok();
+                    let fits = start.is_some_and(|start| {
+                        cols > 0
+                            && start + cols as usize <= grid.cols as usize
+                            && own.len() == cols as usize * bins * 4
+                    });
+                    grid.patch_k0 = None;
+                    grid.patch_cols = None;
+                    match (base, start) {
+                        (Some(base), Some(start)) if fits => {
+                            let from = payload.len();
+                            payload.extend_from_slice(base);
+                            let offset = from + start * bins * 4;
+                            payload[offset..offset + own.len()].copy_from_slice(own);
+                            row.count = base.len() / 8;
+                        }
+                        _ => {
+                            grid.has_payload = false;
+                            row.count = 0;
+                        }
+                    }
+                }
+                (false, _) => {
+                    if let Some(base) = base {
+                        changed = true;
+                        payload.extend_from_slice(base);
+                        grid.has_payload = true;
+                        row.count = base.len() / 8;
+                    }
+                }
+            }
+        }
+        if !changed || at != next.len() {
+            return None;
+        }
+        let mut out = frame_header(&meta, payload.len()).ok()?;
+        out.extend_from_slice(&payload);
+        Some(out)
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            self.0 >> 16
+        }
+
+        fn pick(&mut self, n: u64) -> u64 {
+            (self.next() >> 8) % n
+        }
+
+        /// True once in `n` draws on average.
+        fn rarely(&mut self, n: u64) -> bool {
+            self.pick(n) == 0
+        }
+
+        fn epoch(&mut self) -> f64 {
+            self.next() as f64 / 7.0e4
+        }
+    }
+
+    /// One row of a random frame, its samples appended to `samples`. Its
+    /// layout is mostly the same, so most patches and kept lines can be filled.
+    fn random_row(rng: &mut Lcg, i: usize, heli: bool, samples: &mut Vec<f32>) -> RowMeta {
+        let modes = if heli {
+            ["columns", "columns", "polyline", "spectrogram"]
+        } else {
+            ["spectrogram", "columns", "spectrogram", "spectrogram"]
+        };
+        let mode = modes[if rng.rarely(12) {
+            rng.pick(4) as usize
+        } else {
+            i
+        }];
+        let kept = rng.pick(3) > 0 && (heli || rng.rarely(20));
+        let mut len = if kept { 0 } else { 2 * rng.pick(4) as usize };
+        let mut grid = None;
+        if mode == "spectrogram" && !rng.rarely(30) || rng.rarely(30) {
+            let cols = if rng.rarely(12) { rng.pick(6) } else { 4 } as u32;
+            let bins = if rng.rarely(12) { rng.pick(4) } else { 2 } as u32;
+            let k0 = if rng.rarely(12) { 11 } else { 10 };
+            let has_payload = rng.pick(5) > 1;
+            let patch = (if has_payload {
+                rng.pick(4) > 0
+            } else {
+                rng.rarely(20)
+            })
+            .then(|| {
+                (
+                    k0 + rng.pick(5) as i64 - i64::from(rng.rarely(8)),
+                    rng.pick(4) as u32,
+                )
+            });
+            if !kept {
+                let columns = patch.map_or(cols, |(_, cols)| cols);
+                // A row without a payload always has a count of 0.
+                len = match has_payload {
+                    true if rng.rarely(20) => len,
+                    true => (columns * bins) as usize / 2 * 2,
+                    false => 0,
+                };
+            }
+            grid = Some(GridMeta {
+                k0,
+                dt: if rng.rarely(15) { 2.1 } else { 2.0 },
+                cols,
+                bins,
+                f_min: rng.pick(2) as f64 * 0.1,
+                f_max: rng.epoch(),
+                f_nyq: rng.rarely(2).then_some(50.0),
+                db_min: rng.epoch() as f32,
+                db_max: 80.1,
+                has_payload,
+                patch_k0: patch.filter(|_| !rng.rarely(30)).map(|(k0, _)| k0),
+                patch_cols: patch.map(|(_, cols)| cols),
+                freq_ticks: Vec::new(),
+            });
+        }
+        samples.extend((0..len).map(|_| f32::from_bits(rng.next() as u32)));
+        RowMeta {
+            // The first and the third row share a label.
+            label: ["a", "b", "a", "c"][if rng.rarely(25) {
+                rng.pick(4) as usize
+            } else {
+                i
+            }]
+            .into(),
+            rate: rng.epoch(),
+            y_min: -rng.epoch(),
+            y_max: rng.epoch(),
+            latency_s: rng.rarely(2).then(|| rng.epoch()),
+            mode: mode.into(),
+            count: len / 2,
+            coverage: vec![SpanMeta {
+                state: "held".into(),
+                t0: rng.epoch(),
+                t1: rng.epoch(),
+            }],
+            picks: Vec::new(),
+            arrivals: Vec::new(),
+            grid,
+            xy: None,
+            kept,
+        }
+    }
+
+    /// A frame of up to four rows, now and then of another viewport or kind,
+    /// or malformed.
+    fn random_frame(rng: &mut Lcg, heli: bool) -> Vec<u8> {
+        let heli = heli != rng.rarely(25);
+        let mut samples = Vec::new();
+        let count = if rng.rarely(12) { rng.pick(5) } else { 4 } as usize;
+        let rows = (0..count)
+            .map(|i| random_row(rng, i, heli, &mut samples))
+            .collect();
+        let meta = FrameMeta {
+            viewport: if rng.rarely(25) { "other" } else { "main" }.into(),
+            // Not a number is written as null, which no reader takes.
+            now: if rng.rarely(40) {
+                f64::NAN
+            } else {
+                rng.epoch()
+            },
+            t0: rng.epoch(),
+            t1: rng.epoch(),
+            dt: rng.epoch(),
+            k0: rng.next() as i64,
+            rows,
+            ticks: Vec::new(),
+            helicorder: heli.then(|| HelicorderMeta {
+                line_s: 300.0,
+                lines: vec![if rng.rarely(12) { 600.0 } else { 300.1 }, 900.7],
+                now_line: Some(1),
+                now_offset_s: Some(rng.epoch()),
+                half: rng.epoch(),
+            }),
+        };
+        let mut bytes = encode_frame(&meta, &samples).unwrap();
+        match rng.pick(100) {
+            0 => bytes.truncate(rng.pick(bytes.len() as u64) as usize),
+            1 | 2 => bytes.truncate(bytes.len() - bytes.len().min(4)),
+            3 | 4 => bytes.extend_from_slice(&[0; 8]),
+            5 => bytes[4] = 9,
+            _ => {}
+        }
+        bytes
+    }
+
+    #[test]
+    fn random_frames_are_held_as_the_reference_completes_them() {
+        let mut rng = Lcg(20_260_101);
+        let (mut lines, mut grids, mut without_grid, mut malformed) = (0, 0, 0, 0);
+        for sequence in 0..600 {
+            let mut held = HeldFrame::default();
+            let mut whole = Vec::new();
+            for step in 0..40 {
+                let frame = random_frame(&mut rng, sequence % 3 == 0);
+                whole = whole_frame(&whole, &frame);
+                held.apply(&frame);
+                assert_eq!(held.to_bytes(), whole, "sequence {sequence} step {step}");
+                match (decode_frame(&frame), decode_frame(&whole)) {
+                    (Ok((sent, _)), Ok((full, _))) => {
+                        let completed = usize::from(full != sent);
+                        if full.helicorder.is_some() {
+                            lines += completed;
+                        } else {
+                            grids += completed;
+                        }
+                        without_grid +=
+                            usize::from(sent.rows.iter().zip(&full.rows).any(|(sent, full)| {
+                                let has = |row: &RowMeta| {
+                                    row.grid.as_ref().is_some_and(|grid| grid.has_payload)
+                                };
+                                has(sent) && !has(full)
+                            }));
+                    }
+                    _ => malformed += 1,
+                }
+            }
+        }
+        // Every rule had its share of the frames.
+        for count in [lines, grids, without_grid, malformed] {
+            assert!(count > 500, "{lines} {grids} {without_grid} {malformed}");
+        }
     }
 }

@@ -4184,7 +4184,8 @@ mod tests {
             assert_eq!(first.len(), 1);
             let mut page = PageGrid::default();
             assert_eq!(page.take(&first[0], 0), Got::Whole);
-            let mut stored = first[0].clone();
+            let mut stored = crate::frame::HeldFrame::default();
+            stored.apply(&first[0]);
             let (mut frames, mut payloads, mut patches, mut columns) = (0, 0, 0, 0);
             let (mut sent_bytes, mut whole_bytes, mut other_bytes) = (0, 0, 0);
             for tick in 1..=600 {
@@ -4196,8 +4197,7 @@ mod tests {
                 }
                 for frame in ports.poll_frames(&store, now, &overlay) {
                     frames += 1;
-                    stored = crate::frame::fill_spectro_patches(Some(&stored), &frame)
-                        .unwrap_or_else(|| frame.clone());
+                    stored.apply(&frame);
                     let got = page.take(&frame, 0);
                     if got == Got::Nothing {
                         other_bytes += frame.len();
@@ -4209,11 +4209,12 @@ mod tests {
                         columns += cols as usize;
                     }
                     sent_bytes += frame.len();
-                    whole_bytes += stored.len();
+                    let whole = stored.to_bytes();
+                    whole_bytes += whole.len();
                     let engine = engine_grid(&ports);
                     assert!(same_bits(&page.values, engine), "{rate} Hz tick {tick}");
                     let mut later = PageGrid::default();
-                    assert_eq!(later.take(&stored, 0), Got::Whole);
+                    assert_eq!(later.take(&whole, 0), Got::Whole);
                     assert!(same_bits(&later.values, engine), "{rate} Hz tick {tick}");
                 }
             }

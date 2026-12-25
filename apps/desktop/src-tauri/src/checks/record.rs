@@ -14,8 +14,8 @@ use qn_engine::{
 use tauri::Manager;
 
 use super::{coverage_seconds, park_offscreen};
+use crate::EXIT_CODE;
 use crate::hub::ShellHub;
-use crate::{EXIT_CODE, lock};
 
 /// How long the recorder waits for the views to fill.
 const RECORD_TIMEOUT: Duration = Duration::from_secs(360);
@@ -410,12 +410,11 @@ pub(crate) fn arm_record(app: &tauri::App) {
             }
             thread::sleep(Duration::from_millis(500));
             if last_log.elapsed() >= Duration::from_secs(15) {
-                let frames = lock(&shell.frames_by_id);
                 let wave = |id: &str| -> String {
-                    frames.get(id).map_or_else(
+                    shell.held_frame(id).map_or_else(
                         || "missing".into(),
                         |bytes| {
-                            frame_held(bytes).map_or_else(
+                            frame_held(&bytes).map_or_else(
                                 || format!("{} bytes, not ready", bytes.len()),
                                 |(held, span, size)| {
                                     format!("held={held:.0}/{span:.0}s bytes={size}")
@@ -424,10 +423,10 @@ pub(crate) fn arm_record(app: &tauri::App) {
                         },
                     )
                 };
-                let heli_log = frames.get("heli").map_or_else(
+                let heli_log = shell.held_frame("heli").map_or_else(
                     || "missing".into(),
                     |bytes| {
-                        heli_status(bytes).map_or_else(
+                        heli_status(&bytes).map_or_else(
                             || format!("{} bytes, not a helicorder", bytes.len()),
                             |status| {
                                 format!(
@@ -438,10 +437,10 @@ pub(crate) fn arm_record(app: &tauri::App) {
                         )
                     },
                 );
-                let spectro_log = frames.get("spectro").map_or_else(
+                let spectro_log = shell.held_frame("spectro").map_or_else(
                     || "missing".into(),
                     |bytes| {
-                        spectro_status(bytes).map_or_else(
+                        spectro_status(&bytes).map_or_else(
                             || format!("{} bytes, not a spectrogram", bytes.len()),
                             |status| {
                                 format!(
@@ -452,10 +451,10 @@ pub(crate) fn arm_record(app: &tauri::App) {
                         )
                     },
                 );
-                let xy_log = frames.get("xy").map_or_else(
+                let xy_log = shell.held_frame("xy").map_or_else(
                     || "missing".into(),
                     |bytes| {
-                        xy_status(bytes).map_or_else(
+                        xy_status(&bytes).map_or_else(
                             || format!("{} bytes, not spectra and particle", bytes.len()),
                             |status| {
                                 format!(
@@ -477,29 +476,28 @@ pub(crate) fn arm_record(app: &tauri::App) {
                 );
                 last_log = Instant::now();
             }
-            let frames = lock(&shell.frames_by_id).clone();
             if want_live
                 && live_bytes.is_none()
-                && let Some(bytes) = frames.get("live")
-                && let Some((held, span, size)) = frame_held(bytes)
+                && let Some(bytes) = shell.held_frame("live")
+                && let Some((held, span, size)) = frame_held(&bytes)
                 && held >= span * 0.6
             {
                 eprintln!("record: live held={held:.1}s span={span:.1}s bytes={size}");
-                live_bytes = Some(bytes.clone());
+                live_bytes = Some(bytes);
             }
             if want_span
                 && span_bytes.is_none()
-                && let Some(bytes) = frames.get("span3h")
-                && let Some((held, span, size)) = frame_held(bytes)
+                && let Some(bytes) = shell.held_frame("span3h")
+                && let Some((held, span, size)) = frame_held(&bytes)
                 && held >= span * 0.95
             {
                 eprintln!("record: 3h held={held:.1}s span={span:.1}s bytes={size}");
-                span_bytes = Some(bytes.clone());
+                span_bytes = Some(bytes);
             }
             if want_heli
                 && !heli_met_flag
-                && let Some(bytes) = frames.get("heli")
-                && let Some(status) = heli_status(bytes)
+                && let Some(bytes) = shell.held_frame("heli")
+                && let Some(status) = heli_status(&bytes)
                 && status.bytes <= RECORD_BYTES
                 && (heli_met(&status) || status.with_data > heli_rank)
             {
@@ -511,12 +509,12 @@ pub(crate) fn arm_record(app: &tauri::App) {
                         status.with_data, status.half, status.now_line, status.bytes
                     );
                 }
-                heli_bytes = Some(bytes.clone());
+                heli_bytes = Some(bytes);
             }
             if want_spectro
                 && !spectro_met_flag
-                && let Some(bytes) = frames.get("spectro")
-                && let Some(status) = spectro_status(bytes)
+                && let Some(bytes) = shell.held_frame("spectro")
+                && let Some(status) = spectro_status(&bytes)
                 && status.bytes <= RECORD_BYTES
                 && (spectro_met(&status) || status.held > spectro_rank)
             {
@@ -528,18 +526,18 @@ pub(crate) fn arm_record(app: &tauri::App) {
                         status.held, status.span, status.has_payload, status.bytes
                     );
                 }
-                spectro_bytes = Some(bytes.clone());
+                spectro_bytes = Some(bytes);
             }
             if want_xy
                 && !xy_met_flag
-                && let Some(bytes) = frames.get("xy")
-                && let Some(status) = xy_status(bytes)
+                && let Some(bytes) = shell.held_frame("xy")
+                && let Some(status) = xy_status(&bytes)
             {
                 xy_spectra = status.spectra;
                 xy_particle = status.particle;
                 if xy_met(&status) {
                     xy_met_flag = true;
-                    xy_bytes = Some(bytes.clone());
+                    xy_bytes = Some(bytes);
                     eprintln!(
                         "record: xy spectra={} particle={} x={:.4}..{:.4} bytes={}",
                         status.spectra, status.particle, status.x_min, status.x_max, status.bytes

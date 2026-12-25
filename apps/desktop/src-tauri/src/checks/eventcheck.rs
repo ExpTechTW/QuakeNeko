@@ -13,10 +13,10 @@ use serde_json::Value;
 use tauri::Manager;
 
 use super::{coverage_seconds, park_offscreen};
+use crate::EXIT_CODE;
 use crate::hub::ShellHub;
 use crate::notice::ANALYZE_VIEWPORT;
 use crate::shell::Shell;
-use crate::{EXIT_CODE, lock};
 
 /// Overall limit for the real event check.
 const EVENTCHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -114,11 +114,8 @@ fn current_event(shell: &Shell) -> Option<Value> {
 /// The event notice does not carry coverage. The analyze frame's spans are
 /// what shows the archive window has settled.
 fn analyze_data_loaded(shell: &Shell) -> bool {
-    let frames = lock(&shell.frames_by_id);
-    let Some(bytes) = frames.get(ANALYZE_VIEWPORT) else {
-        return false;
-    };
-    let Ok((meta, _)) = decode_frame(bytes) else {
+    let frame = shell.held_frame(ANALYZE_VIEWPORT);
+    let Some((meta, _)) = frame.and_then(|bytes| decode_frame(&bytes).ok()) else {
         return false;
     };
     if meta.rows.is_empty() {

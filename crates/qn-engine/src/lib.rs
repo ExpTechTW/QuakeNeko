@@ -54,9 +54,9 @@ pub use event::{
     settled_count, with_all_components,
 };
 pub use frame::{
-    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta, HelicorderMeta,
-    PickMark, RowMeta, SpanMeta, TickMeta, WelchMeta, XyCurve, XyEvent, XyMeta, decode_frame,
-    encode_frame, fill_kept_rows, fill_spectro_patches, frame_viewport_id,
+    FRAME_MAGIC, FRAME_VERSION, FrameError, FrameMeta, FreqTick, GridMeta, HeldFrame,
+    HelicorderMeta, PickMark, RowMeta, SpanMeta, TickMeta, WelchMeta, XyCurve, XyEvent, XyMeta,
+    decode_frame, encode_frame, frame_viewport_id,
 };
 pub use helicorder::HelicorderSpec;
 pub use history::{

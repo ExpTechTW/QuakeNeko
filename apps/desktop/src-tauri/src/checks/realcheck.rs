@@ -10,24 +10,20 @@ use qn_engine::decode_frame;
 use tauri::Manager;
 
 use super::coverage_seconds;
+use crate::EXIT_CODE;
 use crate::hub::ShellHub;
+use crate::notice::MAIN_VIEWPORT;
 use crate::shell::Shell;
-use crate::{EXIT_CODE, lock};
 
 fn print_realcheck(shell: &Shell) -> i32 {
     let received = shell.received.load(Ordering::Relaxed);
     let drawn = shell.drawn.load(Ordering::Relaxed);
-    let bytes = lock(&shell.last_frame).clone();
+    let frame = shell.held_frame(MAIN_VIEWPORT);
     let mut out = io::stdout().lock();
     if writeln!(out, "realcheck: frames received {received} drawn {drawn}").is_err() {
         return 1;
     }
-    if bytes.is_empty() {
-        let _ = writeln!(out, "rows 0");
-        let _ = out.flush();
-        return 1;
-    }
-    let Ok((meta, _)) = decode_frame(&bytes) else {
+    let Some((meta, _)) = frame.and_then(|bytes| decode_frame(&bytes).ok()) else {
         let _ = writeln!(out, "rows 0");
         let _ = out.flush();
         return 1;

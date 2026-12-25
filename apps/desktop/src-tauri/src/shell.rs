@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
-use qn_engine::{Engine, EngineCommand, EngineConfig, EngineHandle, SharedState, decode_frame};
+use qn_engine::{
+    Engine, EngineCommand, EngineConfig, EngineHandle, HeldFrame, SharedState, decode_frame,
+};
 use serde_json::Value;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
@@ -14,7 +16,8 @@ use crate::hub::ShellHub;
 use crate::lock;
 use crate::modes::{Mode, SMOKE_DONE, SMOKE_FRAME, bridge_override, smoke_ok};
 use crate::notice::{
-    Pages, Retained, is_helicorder_window, publish_frame, retained_notices, send_notice,
+    MAIN_VIEWPORT, Pages, Retained, is_helicorder_window, publish_frame, retained_notices,
+    send_notice,
 };
 
 pub(crate) struct Shell {
@@ -29,9 +32,9 @@ pub(crate) struct Shell {
     pub(crate) notices: Mutex<Pages>,
     /// Frames and notices for one bridge client. `None` in the windowed app.
     pub(crate) output: Mutex<Option<OutputSink>>,
-    pub(crate) last_frame: Mutex<Vec<u8>>,
-    pub(crate) last_heli_frames: Mutex<HashMap<String, Vec<u8>>>,
-    pub(crate) frames_by_id: Mutex<HashMap<String, Vec<u8>>>,
+    /// The latest frame of each viewport, by viewport id, for a page that
+    /// subscribes later and for the checks ([`Self::held_frame`]).
+    pub(crate) held: Mutex<HashMap<String, HeldFrame>>,
     /// The latest notice of any kind but an alert. A page that subscribes
     /// gets it after the retained ones.
     pub(crate) last_notice: Mutex<Option<Arc<Value>>>,
@@ -156,9 +159,7 @@ impl Shell {
             frames: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
             output: Mutex::new(None),
-            last_frame: Mutex::new(Vec::new()),
-            last_heli_frames: Mutex::new(HashMap::new()),
-            frames_by_id: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             retained: Mutex::new(Retained::default()),
             handoffs: Mutex::new(HashMap::new()),
@@ -177,6 +178,11 @@ impl Shell {
     /// The latest notice of `kind`, if it is a retained kind and one came.
     pub(crate) fn retained_notice(&self, kind: &str) -> Option<Arc<Value>> {
         lock(&self.retained).get(kind).cloned()
+    }
+
+    /// The latest frame of `viewport`, whole, if one came.
+    pub(crate) fn held_frame(&self, viewport: &str) -> Option<Vec<u8>> {
+        lock(&self.held).get(viewport).map(HeldFrame::to_bytes)
     }
 
     pub(crate) fn frame_drawn(&self, app: Option<&tauri::AppHandle>) {
@@ -200,16 +206,13 @@ impl Shell {
             publish_frame(self, SMOKE_FRAME.to_vec(), true);
             return Ok(());
         }
-        let pending = if is_helicorder_window(label) {
-            lock(&self.last_heli_frames)
-                .get(label)
-                .cloned()
-                .unwrap_or_default()
+        let viewport = if is_helicorder_window(label) {
+            label
         } else {
-            lock(&self.last_frame).clone()
+            MAIN_VIEWPORT
         };
-        if !pending.is_empty() {
-            let _sent = channel.send(InvokeResponseBody::Raw(pending));
+        if let Some(frame) = self.held_frame(viewport) {
+            let _sent = channel.send(InvokeResponseBody::Raw(frame));
         }
         Ok(())
     }
@@ -222,14 +225,16 @@ impl Shell {
             publish_frame(self, SMOKE_FRAME.to_vec(), true);
             return;
         }
-        let pending = lock(&self.last_frame).clone();
-        if !pending.is_empty() {
-            publish_frame(self, pending, false);
-        }
-        let pending_helis: Vec<Vec<u8>> = lock(&self.last_heli_frames).values().cloned().collect();
-        for bytes in pending_helis {
-            if !bytes.is_empty() {
-                publish_frame(self, bytes, false);
+        let mut viewports = vec![MAIN_VIEWPORT.to_string()];
+        viewports.extend(
+            lock(&self.held)
+                .keys()
+                .filter(|id| is_helicorder_window(id))
+                .cloned(),
+        );
+        for viewport in viewports {
+            if let Some(frame) = self.held_frame(&viewport) {
+                publish_frame(self, frame, false);
             }
         }
     }
@@ -283,7 +288,9 @@ impl Shell {
     pub(crate) fn unsubscribe_window(&self, label: &str) {
         lock(&self.frames).remove(label);
         lock(&self.notices).remove(label);
-        lock(&self.last_heli_frames).remove(label);
+        if is_helicorder_window(label) {
+            lock(&self.held).remove(label);
+        }
         lock(&self.handoffs).remove(label);
     }
 

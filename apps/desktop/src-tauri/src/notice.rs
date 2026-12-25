@@ -145,49 +145,30 @@ pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
 /// The engine's own viewport for fetching the event's scope. Nothing draws it,
 /// so its frames stay out of the page and of the frame counts.
 pub(crate) const ANALYZE_VIEWPORT: &str = qn_engine::SCOPE_VIEWPORT;
+/// The page's wave viewport (`WavePane.tsx`).
+pub(crate) const MAIN_VIEWPORT: &str = "main";
 pub(crate) const HELICORDER_VIEWPORT: &str = "helicorder";
 
 pub(crate) fn is_helicorder_window(label: &str) -> bool {
     label == HELICORDER_VIEWPORT || label.starts_with("helicorder-")
 }
 
-/// `bytes` as a frame that stands alone. A helicorder frame leaves out the
-/// lines its page already holds (`kept` rows), and a spectrogram row may send
-/// only the columns that changed (a patch) or no grid at all; what is kept
-/// for a page that subscribes later, or for a recording, gets them back from
-/// `previous`, the frame kept before it for the same viewport.
-fn whole_frame(previous: Option<&Vec<u8>>, bytes: &[u8]) -> Vec<u8> {
-    let previous = previous.map(Vec::as_slice);
-    qn_engine::fill_kept_rows(previous, bytes)
-        .or_else(|| qn_engine::fill_spectro_patches(previous, bytes))
-        .unwrap_or_else(|| bytes.to_vec())
-}
-
+/// Sends a frame to the pages that draw its viewport and to the output. A new
+/// one (`count`) is also held for a page that subscribes later. A frame of the
+/// analyze viewport goes no further; only the event check holds and reads it.
 pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
-    let viewport = qn_engine::frame_viewport_id(&bytes);
-    let is_heli = viewport.as_deref().is_some_and(is_helicorder_window);
+    let viewport = qn_engine::frame_viewport_id(&bytes).unwrap_or_default();
+    let is_heli = is_helicorder_window(&viewport);
     if count {
-        if let Some(vp) = viewport.as_deref() {
-            let internal = vp == ANALYZE_VIEWPORT;
-            if shell.mode != Mode::Normal || cfg!(test) {
-                let mut by_id = lock(&shell.frames_by_id);
-                let whole = whole_frame(by_id.get(vp), &bytes);
-                by_id.insert(vp.to_string(), whole);
-            }
-            if internal {
-                return;
-            }
+        let internal = viewport == ANALYZE_VIEWPORT;
+        if !internal || shell.mode == Mode::Eventcheck {
+            lock(&shell.held)
+                .entry(viewport.clone())
+                .or_default()
+                .apply(&bytes);
         }
-        if is_heli {
-            if let Some(vp) = viewport.as_deref() {
-                let mut helis = lock(&shell.last_heli_frames);
-                let whole = whole_frame(helis.get(vp), &bytes);
-                helis.insert(vp.to_string(), whole);
-            }
-        } else {
-            let mut last = lock(&shell.last_frame);
-            let whole = whole_frame(Some(&*last), &bytes);
-            *last = whole;
+        if internal {
+            return;
         }
         shell.received.fetch_add(1, Ordering::Relaxed);
     }
@@ -195,7 +176,7 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
         .iter()
         .filter(|(label, _)| {
             if is_heli {
-                viewport.as_deref() == Some(label.as_str())
+                label.as_str() == viewport
             } else {
                 !is_helicorder_window(label)
             }
@@ -1324,12 +1305,31 @@ pub(crate) mod tests {
             rx.try_recv().is_err(),
             "the analyze frame was not forwarded"
         );
-        assert_eq!(*lock(&shell.last_frame), shown);
-        assert_eq!(
-            lock(&shell.frames_by_id).get(ANALYZE_VIEWPORT),
-            Some(&hidden)
-        );
+        assert_eq!(shell.held_frame("main").as_ref(), Some(&shown));
+        assert_eq!(shell.held_frame(ANALYZE_VIEWPORT), None);
         shell.shutdown();
+        // The event check reads it, and it is not replayed there either.
+        let check = shell_with(Mode::Eventcheck, None);
+        publish_frame(&check, hidden.clone(), true);
+        assert_eq!(check.held_frame(ANALYZE_VIEWPORT), Some(hidden));
+        assert!(frames_on_subscribe(&check, "main").is_empty());
+        check.unsubscribe_window("main");
+        publish_frame(&check, shown.clone(), true);
+        assert_eq!(frames_on_subscribe(&check, "main"), vec![shown]);
+        check.shutdown();
+    }
+
+    /// The frames window `label` is sent when it subscribes.
+    fn frames_on_subscribe(shell: &Shell, label: &str) -> Vec<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Raw(bytes) = body {
+                tx.send(bytes).expect("the test holds the receiver");
+            }
+            Ok(())
+        });
+        shell.subscribe_frames(label, channel).expect("subscribed");
+        rx.try_iter().collect()
     }
 
     /// A two-line helicorder frame for `helicorder-1`; row `i` is left out
@@ -1389,11 +1389,7 @@ pub(crate) mod tests {
         assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == first));
         assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == next));
         let whole = heli_frame([false, false], [[1.0, 2.0], [3.0, 4.0]]);
-        assert_eq!(
-            lock(&shell.last_heli_frames).get("helicorder-1"),
-            Some(&whole)
-        );
-        assert_eq!(lock(&shell.frames_by_id).get("helicorder-1"), Some(&whole));
+        assert_eq!(shell.held_frame("helicorder-1").as_ref(), Some(&whole));
         // The replay to a page that subscribes now is the whole frame.
         shell.replay_frames();
         let mut replayed = Vec::new();
@@ -1402,7 +1398,13 @@ pub(crate) mod tests {
                 replayed.push(bytes);
             }
         }
-        assert_eq!(replayed, vec![whole]);
+        assert_eq!(replayed, vec![whole.clone()]);
+        assert_eq!(frames_on_subscribe(&shell, "helicorder-1"), vec![whole]);
+        assert!(frames_on_subscribe(&shell, "helicorder-2").is_empty());
+        assert!(frames_on_subscribe(&shell, "main").is_empty());
+        // Nothing is left of a closed window's frame.
+        shell.unsubscribe_window("helicorder-1");
+        assert_eq!(shell.held_frame("helicorder-1"), None);
         shell.shutdown();
     }
 
@@ -1468,8 +1470,7 @@ pub(crate) mod tests {
             assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if &bytes == frame));
         }
         let whole = spectro_frame(None, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        assert_eq!(*lock(&shell.last_frame), whole);
-        assert_eq!(lock(&shell.frames_by_id).get("main"), Some(&whole));
+        assert_eq!(shell.held_frame("main").as_ref(), Some(&whole));
         shell.replay_frames();
         let mut replayed = Vec::new();
         while let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
@@ -1477,7 +1478,13 @@ pub(crate) mod tests {
                 replayed.push(bytes);
             }
         }
-        assert_eq!(replayed, vec![whole]);
+        assert_eq!(replayed, vec![whole.clone()]);
+        // A page that reloads or opens again gets it too.
+        shell.unsubscribe_window("main");
+        assert_eq!(frames_on_subscribe(&shell, "main"), vec![whole.clone()]);
+        // So does the page of a review or analysis window, whose label is not
+        // the viewport it draws.
+        assert_eq!(frames_on_subscribe(&shell, "manual-1"), vec![whole]);
         shell.shutdown();
     }
 

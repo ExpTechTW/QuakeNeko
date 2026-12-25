@@ -1123,7 +1123,7 @@ fn widest_label(step_s: i64, line_s: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{decode_frame, fill_kept_rows};
+    use crate::frame::{HeldFrame, decode_frame};
     use qn_core::Trace;
 
     fn nslc() -> Nslc {
@@ -1288,7 +1288,8 @@ mod tests {
         assert_same_frame(&first, &reference, "the first frame");
 
         // What a page holds after applying every frame in order.
-        let mut page = first;
+        let mut page = HeldFrame::default();
+        page.apply(&first);
         for step in 1..=8 {
             // Five seconds is more than one 4.7 s column: the newest line changes.
             let next = now + 5.0;
@@ -1307,8 +1308,8 @@ mod tests {
                 }
             }
             assert_eq!(samples.len(), cols * 2, "step {step}: one line of samples");
-            page = fill_kept_rows(Some(&page), &frame).expect("the previous frame fills it");
-            assert_same_frame(&page, &reference, &format!("step {step}"));
+            page.apply(&frame);
+            assert_same_frame(&page.to_bytes(), &reference, &format!("step {step}"));
         }
 
         // Coverage changed and no line did: every line is kept.
@@ -1317,8 +1318,8 @@ mod tests {
         let (frame, reference) = poll_both(&mut delta, &mut whole, &store, now + 1.0);
         assert_eq!(kept_rows(&frame), vec![true; 6]);
         assert!(decode_frame(&frame).unwrap().1.is_empty());
-        page = fill_kept_rows(Some(&page), &frame).expect("the previous frame fills it");
-        assert_same_frame(&page, &reference, "coverage only");
+        page.apply(&frame);
+        assert_same_frame(&page.to_bytes(), &reference, "coverage only");
     }
 
     #[test]
@@ -1391,7 +1392,8 @@ mod tests {
         assert!(sends_every_line(&first, cols));
         let mut now = now0;
         let (mut before, mut after) = (Vec::new(), Vec::new());
-        let mut page = first;
+        let mut page = HeldFrame::default();
+        page.apply(&first);
         for _ in 0..10 {
             square(&mut store, now, now + 1.0, 3.0);
             delta.note_samples(&nslc(), now, now + 1.0);
@@ -1400,8 +1402,8 @@ mod tests {
             let (frame, reference) = poll_both(&mut delta, &mut whole, &store, now);
             before.push(reference.len());
             after.push(frame.len());
-            page = fill_kept_rows(Some(&page), &frame).expect("the previous frame fills it");
-            assert_same_frame(&page, &reference, "steady state");
+            page.apply(&frame);
+            assert_same_frame(&page.to_bytes(), &reference, "steady state");
         }
         let mean = |sizes: &[usize]| sizes.iter().sum::<usize>() / sizes.len();
         let (before, after) = (mean(&before), mean(&after));
