@@ -32,14 +32,15 @@
 //! the same model, preprocessing and gates on an absolute window grid, so that
 //! its picks do not depend on how often it is called.
 
-use crate::dsp::{Sos, butter_highpass, detrend, resample, sosfilt};
+use crate::dsp::butter_highpass;
 use crate::error::{PickerError, Result};
 pub(crate) use crate::input::Horizontals;
-use crate::input::{Segment3, ThreeComponent, align, same_rate};
+use crate::input::{Segment3, ThreeComponent, align};
 use crate::polarity::first_motion;
 use crate::snr::arrival_snr;
 use crate::trigger::{half_width, peaks};
-use qn_core::{Epoch, Onset, Phase, Pick, PickSource, Polarity};
+use qn_core::{Epoch, Onset, Phase, Pick, PickSource, Polarity, same_rate};
+use qn_dsp::{Sos, detrend_linear, resample, sosfilt_steady};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -519,7 +520,9 @@ impl PhaseNet {
         let horiz = tc.horizontals();
         let mut furthest = f64::NEG_INFINITY;
         for seg in &aligned.segments {
-            let Some(prep) = self.prepare(seg, aligned.rate, resampled, horiz) else {
+            let raw = [seg.z, seg.n, seg.e];
+            let Some(prep) = self.prepare_span(raw, aligned.rate, resampled, horiz, self.window)
+            else {
                 stats.short += 1;
                 continue;
             };
@@ -575,38 +578,21 @@ impl PhaseNet {
         self.run_impl(tc, false, on_progress).map(|o| o.picks)
     }
 
-    /// gdms-eq `Prepare`: detrend, resample to 100 Hz, high-pass, f32.
-    /// `None` when the segment is shorter than one window at 100 Hz.
-    fn prepare(
-        &self,
-        seg: &Segment3,
-        rate: f64,
-        resampled: bool,
-        horiz: Horizontals,
-    ) -> Option<[Vec<f32>; 3]> {
-        self.prepare_span(
-            [&seg.z, &seg.n, &seg.e],
-            rate,
-            resampled,
-            horiz,
-            self.window,
-        )
-    }
-
-    /// [`prepare`](Self::prepare) on raw slices `[z, n, e]` (one gap-free
-    /// span): `None` when the span is shorter than `min_len` model samples.
+    /// gdms-eq `Prepare` on the raw counts `[z, n, e]` of one gap-free span:
+    /// detrend, resample to 100 Hz, high-pass, f32. `None` when the span is
+    /// shorter than `min_len` model samples.
     pub(crate) fn prepare_span(
         &self,
-        raw: [&[f64]; 3],
+        raw: [&[f32]; 3],
         rate: f64,
         resampled: bool,
         horiz: Horizontals,
         min_len: usize,
     ) -> Option<[Vec<f32>; 3]> {
         let hp = self.high_pass.as_deref();
-        let one = |src: &[f64]| -> Option<Vec<f32>> {
-            let mut x = src.to_vec();
-            detrend(&mut x);
+        let one = |src: &[f32]| -> Option<Vec<f32>> {
+            let mut x: Vec<f64> = src.iter().map(|&v| f64::from(v)).collect();
+            detrend_linear(&mut x);
             if resampled {
                 x = resample(&x, rate, Self::RATE);
             }
@@ -614,7 +600,7 @@ impl PhaseNet {
                 return None;
             }
             if let Some(sos) = hp {
-                sosfilt(sos, &mut x, true);
+                sosfilt_steady(sos, &mut x);
             }
             Some(x.into_iter().map(|v| v as f32).collect())
         };
@@ -748,7 +734,7 @@ impl PhaseNet {
         for (c, snr) in kept {
             let (polarity, onset) = if c.phase == Phase::P && self.config.polarity {
                 let k = ((c.time - seg.start) * rate).round().max(0.0) as usize;
-                let fm = first_motion(&seg.z, rate, k);
+                let fm = first_motion(seg.z, rate, k);
                 (fm.polarity, fm.onset)
             } else {
                 (Polarity::Unknown, Onset::Emergent)
@@ -805,12 +791,12 @@ pub(crate) fn gate(
 /// The SNR of a `phase` arrival at `time` on a raw segment: P on Z; S on
 /// both horizontals (the one there is, or Z on a vertical-only station).
 fn snr_on(seg: &Segment3, rate: f64, horiz: Horizontals, phase: Phase, time: Epoch) -> Option<f64> {
-    let chans: Vec<&[f64]> = match (phase, horiz) {
-        (Phase::P, _) | (Phase::S, Horizontals::None) => vec![&seg.z],
-        (Phase::S, Horizontals::One) => vec![&seg.n],
-        (Phase::S, Horizontals::Both) => vec![&seg.n, &seg.e],
+    let chans: &[&[f32]] = match (phase, horiz) {
+        (Phase::P, _) | (Phase::S, Horizontals::None) => &[seg.z],
+        (Phase::S, Horizontals::One) => &[seg.n],
+        (Phase::S, Horizontals::Both) => &[seg.n, seg.e],
     };
-    arrival_snr(&chans, seg.start, rate, time)
+    arrival_snr(chans, seg.start, rate, time)
 }
 
 /// Of each S and P within `within_s` of each other, drops the less probable
@@ -988,16 +974,20 @@ mod tests {
         // Two P arrivals of the SNR test record, one per segment, read at
         // SNR 1.5 and 3: only the second passes the default gate of 2, and it
         // carries its SNR. With the gate off both stay.
-        let seg = |snr: f64| {
+        let record = |snr: f64| -> Vec<f32> {
             let z = crate::snr::tests::arrival(snr);
-            Segment3 {
-                offset: 0,
-                start: 0.0,
-                n: z.clone(),
-                e: z.clone(),
-                z,
-            }
+            z.into_iter().map(|v| v as f32).collect()
         };
+        let (weak, strong) = (record(1.5), record(3.0));
+        fn seg(z: &[f32]) -> Segment3<'_> {
+            Segment3 {
+                start: 0.0,
+                z,
+                n: z,
+                e: z,
+            }
+        }
+        let (weak_seg, strong_seg) = (seg(&weak), seg(&strong));
         let p = |time| Candidate {
             phase: Phase::P,
             time,
@@ -1007,7 +997,7 @@ mod tests {
         let c = PhaseNetConfig::default();
         let weak = gate(
             vec![p(30.0)],
-            &seg(1.5),
+            &weak_seg,
             100.0,
             Horizontals::Both,
             c.min_snr,
@@ -1016,7 +1006,7 @@ mod tests {
         assert!(weak.is_empty(), "{weak:?}");
         let strong = gate(
             vec![p(30.0)],
-            &seg(3.0),
+            &strong_seg,
             100.0,
             Horizontals::Both,
             c.min_snr,
@@ -1025,11 +1015,18 @@ mod tests {
         assert_eq!(strong.len(), 1);
         let snr = strong[0].1.expect("snr");
         assert!((snr - 3.0).abs() < 0.06, "{snr}");
-        let off = gate(vec![p(30.0)], &seg(1.5), 100.0, Horizontals::Both, 0.0, 1.0);
+        let off = gate(vec![p(30.0)], &weak_seg, 100.0, Horizontals::Both, 0.0, 1.0);
         assert_eq!(off.len(), 1);
         assert!((off[0].1.expect("snr") - 1.5).abs() < 0.03);
         // An SNR that cannot be measured (1 s from the start) fails the gate.
-        let edge = gate(vec![p(1.0)], &seg(3.0), 100.0, Horizontals::Both, 2.0, 1.0);
+        let edge = gate(
+            vec![p(1.0)],
+            &strong_seg,
+            100.0,
+            Horizontals::Both,
+            2.0,
+            1.0,
+        );
         assert!(edge.is_empty());
     }
 

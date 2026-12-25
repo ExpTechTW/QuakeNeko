@@ -65,15 +65,12 @@ pub const WWSSN_LP_FN: f64 = 0.04;
 pub const WWSSN_ZEROS: usize = 3;
 
 impl Wwssn {
-    /// The poles, rad/s.
-    pub fn poles(self) -> Vec<Complex64> {
-        let list: &[(f64, f64)] = match self {
+    /// The poles `(re, im)`, rad/s.
+    fn poles(self) -> &'static [(f64, f64)] {
+        match self {
             Self::ShortPeriod => &WWSSN_SP_POLES,
             Self::LongPeriod => &WWSSN_LP_POLES,
-        };
-        list.iter()
-            .map(|&(re, im)| Complex64::new(re, im))
-            .collect()
+        }
     }
 
     /// The normalisation factor `A₀`.
@@ -97,7 +94,11 @@ impl Wwssn {
     /// once or twice). 0 at 0 Hz.
     pub fn response(self, f: f64, input: GroundMotion) -> Complex64 {
         let s = Complex64::new(0.0, 2.0 * PI * f);
-        let den: Complex64 = self.poles().iter().map(|p| s - p).product();
+        let den: Complex64 = self
+            .poles()
+            .iter()
+            .map(|&(re, im)| s - Complex64::new(re, im))
+            .product();
         let power = WWSSN_ZEROS as i32 - input.power_of_s();
         let mut num = Complex64::new(self.a0(), 0.0);
         for _ in 0..power {

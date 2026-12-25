@@ -36,11 +36,6 @@ impl Sos {
             self.b[0], self.b[1], self.b[2], self.a[0], self.a[1], self.a[2],
         ]
     }
-
-    /// The section's gain at DC, `Σb / Σa` (`H(z = 1)`).
-    pub fn dc_gain(&self) -> f64 {
-        (self.b[0] + self.b[1] + self.b[2]) / (self.a[0] + self.a[1] + self.a[2])
-    }
 }
 
 /// A filter's pass band, corners in Hz.
@@ -475,6 +470,5 @@ mod tests {
             k: 2.5,
         });
         assert_eq!(s, vec![Sos::from_row([2.5, 0.0, 0.0, 1.0, 0.0, 0.0])]);
-        assert!((Sos::from_row(r).dc_gain() - 6.0 / 1.75).abs() < 1e-15);
     }
 }

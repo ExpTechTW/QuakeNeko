@@ -1,8 +1,9 @@
 //! P first-motion polarity and AIC onset re-picking, ported from gdms-eq's
 //! `internal/focal/read.go` (`Onset`, `firstLobe`, `Repick`).
 
-use crate::dsp::{butter_highpass, demean, positive_finite, sosfilt};
+use crate::dsp::{butter_highpass, positive_finite};
 use qn_core::{Onset, Polarity};
+use qn_dsp::{demean, sosfilt};
 
 /// Why a [`FirstMotion`] has, or has no, polarity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +69,7 @@ fn samples(seconds: f64, rate: f64) -> usize {
 /// lobe stands highest (at least 4 σ) is kept; when another band at least 4 σ
 /// clear reads the other sign there is no reading. Needs 3 s before and 1.5 s
 /// after the pick; non-finite samples there give no reading.
-pub fn first_motion(z: &[f64], rate: f64, pick: usize) -> FirstMotion {
+pub fn first_motion<T: Copy + Into<f64>>(z: &[T], rate: f64, pick: usize) -> FirstMotion {
     if !positive_finite(rate) {
         return FirstMotion::none(FirstMotionStatus::TooShort);
     }
@@ -77,7 +78,8 @@ pub fn first_motion(z: &[f64], rate: f64, pick: usize) -> FirstMotion {
     if pick < pre || pick + post > z.len() {
         return FirstMotion::none(FirstMotionStatus::TooShort);
     }
-    let mut raw = z[pick - pre..pick + post].to_vec();
+    let span = &z[pick - pre..pick + post];
+    let mut raw: Vec<f64> = span.iter().map(|&v| v.into()).collect();
     if raw.iter().any(|v| !v.is_finite()) {
         return FirstMotion::none(FirstMotionStatus::NoOnset);
     }
@@ -92,7 +94,7 @@ pub fn first_motion(z: &[f64], rate: f64, pick: usize) -> FirstMotion {
     let mut status = FirstMotionStatus::NoOnset;
     for fc in [1.0, 2.0, 4.0] {
         let mut x = raw.clone();
-        sosfilt(&butter_highpass(2, fc, rate), &mut x, false);
+        sosfilt(&butter_highpass(2, fc, rate), &mut x);
         let (sign, r) = first_lobe(&x, rate, pre);
         if r < 4.0 {
             if r > 0.0 {
@@ -179,7 +181,7 @@ pub fn repick_aic(z: &[f64], rate: f64, predicted: usize, win: usize) -> Option<
         return None;
     }
     demean(&mut x);
-    sosfilt(&butter_highpass(2, 4.0, rate), &mut x, false);
+    sosfilt(&butter_highpass(2, 4.0, rate), &mut x);
     let skip = samples(0.5, rate);
     let x = x.get(skip..)?;
     let off = from + skip;

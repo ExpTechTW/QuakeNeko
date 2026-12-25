@@ -89,7 +89,9 @@ fn streaming_display_filter_over_packets_with_gap() {
         .collect();
     x[1500] = f64::NAN;
     let mut batch = x.clone();
-    for_each_finite_run(&mut batch, |r| sosfilt_steady(&sos, r));
+    for run in batch.split_mut(|v| v.is_nan()) {
+        sosfilt_steady(&sos, run);
+    }
     let mut f = SosFilter::new(sos).with_steady_start(true);
     let mut streamed = Vec::new();
     for packet in x.chunks(412) {

@@ -166,11 +166,6 @@ impl Record {
         }
     }
 
-    /// Whether this record carries waveform samples (not text).
-    pub fn is_data(&self) -> bool {
-        !matches!(self.payload, Payload::Text(_))
-    }
-
     /// The miniSEED format version, 2 or 3.
     pub fn version(&self) -> u8 {
         match self.header {
@@ -225,7 +220,6 @@ mod tests {
         assert_eq!(t.rate, 2.0);
         assert_eq!(t.data, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
         assert_eq!(r.end(), 102.0);
-        assert!(r.is_data());
         assert_eq!(r.version(), 2);
 
         assert!(rec(Payload::Int(vec![1]), 0.0).to_trace().is_none());
@@ -238,7 +232,6 @@ mod tests {
         assert!(rec(Payload::Int(vec![]), 1.0).to_trace().is_none());
         let txt = rec(Payload::Text("log".into()), 0.0);
         assert!(txt.to_trace().is_none());
-        assert!(!txt.is_data());
         assert_eq!(txt.end(), 100.0);
         assert_eq!(rec(Payload::Int(vec![]), 1.0).end(), 100.0);
         let mut v3 = rec(Payload::Int(vec![1]), 1.0);

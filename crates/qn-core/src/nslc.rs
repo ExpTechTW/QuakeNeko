@@ -98,11 +98,6 @@ impl Nslc {
         matches!(self.component(), 'Z' | '3')
     }
 
-    /// Whether this is a horizontal component (`N`, `E`, `1`, `2`, `R`, `T`).
-    pub fn is_horizontal(&self) -> bool {
-        matches!(self.component(), 'N' | 'E' | '1' | '2' | 'R' | 'T')
-    }
-
     /// The SeedLink selector for this stream: `LLCCC`, with `--` standing for
     /// an empty location (`00BHZ`, `--HHZ`).
     pub fn seedlink_selector(&self) -> String {
@@ -183,10 +178,10 @@ mod tests {
         let a = Nslc::new("IU", "ANMO", "00", "BHZ");
         assert_eq!(a.component(), 'Z');
         assert_eq!(a.band_instrument(), "BH");
-        assert!(a.is_vertical() && !a.is_horizontal());
+        assert!(a.is_vertical());
         let n = a.with_component('N');
         assert_eq!(n.cha, "BHN");
-        assert!(n.is_horizontal());
+        assert!(!n.is_vertical());
         assert_eq!(a.with_component('1').cha, "BH1");
         assert_eq!(a.station_id(), StationId::new("IU", "ANMO"));
     }

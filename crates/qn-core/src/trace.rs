@@ -14,11 +14,9 @@ pub struct Trace {
     pub data: Vec<f32>,
 }
 
-/// Two sample rates are the same when they differ by less than this fraction.
-const RATE_TOL: f64 = 1e-6;
-
-fn same_rate(a: f64, b: f64) -> bool {
-    (a - b).abs() <= RATE_TOL * a.abs().max(b.abs())
+/// Whether two sample rates are the same but for rounding (one part in 10⁶).
+pub fn same_rate(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
 }
 
 /// Adjacent segments whose seam is under this many sample intervals form one
@@ -159,16 +157,6 @@ impl Trace {
         let mut it = self.data.iter().copied().filter(|v| v.is_finite());
         let first = it.next()?;
         Some(it.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))))
-    }
-
-    /// Mean of the finite samples (0 if there are none).
-    pub fn mean(&self) -> f64 {
-        let (s, n) = self
-            .data
-            .iter()
-            .filter(|v| v.is_finite())
-            .fold((0.0f64, 0usize), |(s, n), &v| (s + v as f64, n + 1));
-        if n == 0 { 0.0 } else { s / n as f64 }
     }
 
     /// The samples as `f64`.
@@ -470,13 +458,11 @@ impl TraceBuffer {
         let end = placed.last().map_or(0, |&(o, p)| o + p.len() as i64);
         let n = (grid_len + shift).max(end).max(1) as usize;
         let mut data = vec![f32::NAN; n];
+        // Each part starts at or after the end of the one before it, the
+        // first at `back`, and `n` reaches the last one's end.
         for (off, p) in placed {
-            for (k, &v) in p.data.iter().enumerate() {
-                let i = off + k as i64;
-                if i >= 0 && (i as usize) < n {
-                    data[i as usize] = v;
-                }
-            }
+            let off = off as usize;
+            data[off..off + p.len()].copy_from_slice(&p.data);
         }
         Some(Trace {
             nslc: first.nslc.clone(),
@@ -546,12 +532,10 @@ mod tests {
     }
 
     #[test]
-    fn min_max_and_mean_skip_nan() {
+    fn min_max_skips_nan() {
         let t = tr(0.0, 1.0, &[3.0, f32::NAN, -2.0, 5.0]);
         assert_eq!(t.min_max(), Some((-2.0, 5.0)));
-        assert_abs_diff_eq!(t.mean(), 2.0);
         assert_eq!(tr(0.0, 1.0, &[f32::NAN]).min_max(), None);
-        assert_eq!(tr(0.0, 1.0, &[f32::NAN]).mean(), 0.0);
     }
 
     #[test]
@@ -1234,5 +1218,90 @@ mod tests {
             }
         });
         println!("gappy backfill (4 500 segments): old {o:.1} µs/insert, new {n:.1} µs/insert");
+    }
+
+    /// Where every sample of [`TraceBuffer::contiguous`] goes, sample by
+    /// sample.
+    fn contiguous_by_sample(b: &TraceBuffer, t0: Epoch, t1: Epoch) -> Option<Trace> {
+        let parts = b.extract(t0, t1);
+        let first = parts.first()?;
+        let rate = first.rate;
+        let back = ((first.start - t0) * rate).floor().max(0.0);
+        let start = first.start - back / rate;
+        let grid_len = ((t1 - start) * rate + 1e-6).floor() as i64 + 1;
+        let (mut shift, mut end) = (0, 0);
+        let mut prev: Option<&Trace> = None;
+        let mut at: Vec<(i64, f32)> = Vec::new();
+        for p in parts.iter().filter(|p| same_rate(p.rate, rate)) {
+            let own = ((p.start - start) * rate).round() as i64;
+            let off = match prev {
+                Some(q) if q.joins_across_tear(p) => end,
+                Some(_) => own.max(end + 1),
+                None => own,
+            };
+            shift = off - own;
+            end = off + p.len() as i64;
+            at.extend((off..).zip(p.data.iter().copied()));
+            prev = Some(p);
+        }
+        let n = (grid_len + shift).max(end).max(1) as usize;
+        let mut data = vec![f32::NAN; n];
+        for (i, v) in at {
+            if i >= 0 && (i as usize) < n {
+                data[i as usize] = v;
+            }
+        }
+        Some(Trace {
+            nslc: first.nslc.clone(),
+            start,
+            rate,
+            data,
+        })
+    }
+
+    #[test]
+    fn contiguous_places_every_sample_of_random_buffers() {
+        let mut rng = Rng(0x5a5a_1234_9876_0f0f);
+        let (mut cut, mut empty, mut torn) = (0, 0, 0);
+        for case in 0..30 {
+            let t0 = 1_712_102_289.123_456 + case as f64 * 0.37;
+            let mut b = TraceBuffer::new(None);
+            // A clock that is late by a fraction of a sample from time to
+            // time leaves tears between packets.
+            let mut late = 0.0;
+            for mut p in backfill_packets(&mut rng, t0) {
+                if case % 2 == 0 && p.rate > 0.0 {
+                    late += [0.0, 0.0, 0.6, 0.9][rng.below(4)] / p.rate;
+                    p.start += late % 3.0;
+                }
+                b.insert(p);
+            }
+            let segs = b.segments();
+            torn += segs
+                .windows(2)
+                .filter(|w| w[0].joins_across_tear(&w[1]))
+                .count();
+            let (from, to) = (segs[0].start, segs[segs.len() - 1].end());
+            for _ in 0..60 {
+                let span = (to - from) * [0.01, 0.1, 1.2][rng.below(3)];
+                let a = from - 0.1 * (to - from) + rng.unit() * 1.2 * (to - from);
+                let e = a + rng.unit() * span;
+                let got = b.contiguous(a, e);
+                let want = contiguous_by_sample(&b, a, e);
+                match &got {
+                    Some(_) => cut += 1,
+                    None => empty += 1,
+                }
+                assert_eq!(
+                    trace_bits(got.as_slice()),
+                    trace_bits(want.as_slice()),
+                    "case {case}, {a}..{e}"
+                );
+            }
+        }
+        assert!(
+            cut > 1000 && empty > 50 && torn > 20,
+            "{cut} {empty} {torn}"
+        );
     }
 }

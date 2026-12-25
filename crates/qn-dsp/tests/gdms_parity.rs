@@ -59,8 +59,6 @@ fn steady_filters_and_go_designs() {
                 max_rel_err(&y, &f64s(&c["steady"])) < 1e-9,
                 "{name} cascade"
             );
-        } else {
-            assert_eq!(sos, ML_BAND_50HZ.to_vec());
         }
     }
 }

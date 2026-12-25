@@ -1,6 +1,6 @@
 //! Signal processing for QuakeNeko: baseline removal and tapers, Butterworth
 //! filters as second-order sections (causal, zero-phase, streaming, gap
-//! aware), integration and differentiation, resampling and decimation,
+//! aware), integration, resampling and decimation,
 //! spectra (amplitude, Welch PSD), the analytic signal and envelope
 //! (Hilbert transform), instrument-response removal, the
 //! Wood-Anderson simulation behind ML, the 5 s displacement seismograph
@@ -8,8 +8,7 @@
 //! IASPEI teleseismic magnitudes mb and Ms_20.
 //!
 //! Conventions: samples are `f64` slices; rates in Hz; frequencies in Hz.
-//! Gaps are `NaN` samples: [`SosFilter`] and [`for_each_finite_run`] handle
-//! them, routines that need a continuous record return an error instead.
+//! Gaps are `NaN` samples: [`SosFilter`] handles them, routines that need a continuous record return an error instead.
 //! Nothing here panics on empty or `NaN` input.
 //!
 //! Parity: Butterworth design, `sosfilt`/`sosfiltfilt`, windows and Welch
@@ -25,7 +24,6 @@ pub mod detrend;
 pub mod error;
 pub mod evalresp;
 pub mod filter;
-pub mod gdms;
 pub mod hilbert;
 pub mod intensity;
 pub mod resample;
@@ -37,7 +35,7 @@ pub mod wood_anderson;
 pub mod wwssn;
 
 pub use butter::{Band, Sos, Zpk, butter, butter_zpk, sos_response, zpk2sos};
-pub use calculus::{cumulative_trapezoid, differentiate};
+pub use calculus::cumulative_trapezoid;
 pub use detrend::{Detrend, demean, detrend, detrend_linear};
 pub use error::{DspError, Result};
 pub use evalresp::{
@@ -46,10 +44,9 @@ pub use evalresp::{
     RespStage, clamp_pre_filt, eval_response, remove_response_epoch,
 };
 pub use filter::{
-    SosFilter, default_padlen, for_each_finite_run, sosfilt, sosfilt_steady, sosfilt_with_state,
-    sosfilt_zi, sosfiltfilt, sosfiltfilt_padlen, sosfiltfilt_steady,
+    SosFilter, default_padlen, sosfilt, sosfilt_steady, sosfilt_with_state, sosfilt_zi,
+    sosfiltfilt, sosfiltfilt_padlen, sosfiltfilt_steady,
 };
-pub use gdms::ML_BAND_50HZ;
 pub use hilbert::{analytic_signal, envelope};
 pub use intensity::{
     AxisPeaks, CWA_OLD_PGA_BOUNDS, CWA_PGA_BOUNDS, CWA_PGV_BOUNDS, CsisAnalysis, CwaAnalysis,
@@ -62,7 +59,7 @@ pub use intensity::{
 pub use resample::resample;
 pub use response::{
     GroundMotion, RemoveResponseOptions, cos_band, invert_spectrum_water_level, npts2nfft,
-    remove_response, remove_response_band, remove_sensitivity,
+    remove_response, remove_response_band,
 };
 pub use seismograph::{Seismograph, seismograph};
 pub use spectrum::{

@@ -48,17 +48,6 @@ pub(crate) fn f64_at(buf: &[u8], off: usize, big: bool) -> Option<f64> {
     u64_at(buf, off, big).map(f64::from_bits)
 }
 
-/// Signed 24-bit integer.
-pub(crate) fn i24_at(buf: &[u8], off: usize, big: bool) -> Option<i32> {
-    let a = arr::<3>(buf, off)?;
-    let v = if big {
-        (a[0] as u32) << 16 | (a[1] as u32) << 8 | a[2] as u32
-    } else {
-        (a[2] as u32) << 16 | (a[1] as u32) << 8 | a[0] as u32
-    };
-    Some(((v << 8) as i32) >> 8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,9 +66,5 @@ mod tests {
         assert_eq!(i32_at(&[0xff, 0xff, 0xff, 0xfe], 0, true), Some(-2));
         assert_eq!(f32_at(&1.5f32.to_le_bytes(), 0, false), Some(1.5));
         assert_eq!(f64_at(&(-2.25f64).to_be_bytes(), 0, true), Some(-2.25));
-        assert_eq!(i24_at(&[0xff, 0xff, 0xfe], 0, true), Some(-2));
-        assert_eq!(i24_at(&[0xfe, 0xff, 0xff], 0, false), Some(-2));
-        assert_eq!(i24_at(&[0x7f, 0xff, 0xff], 0, true), Some(8_388_607));
-        assert_eq!(i24_at(&[0x7f, 0xff], 0, true), None);
     }
 }

@@ -385,44 +385,36 @@ fn roman_numeral(level: u8) -> &'static str {
     }
 }
 
-fn track_peaks(e: &[f64], n: &[f64], z: &[f64]) -> (AxisPeaks, f64, usize) {
-    let len = e.len().min(n.len()).min(z.len());
-    let mut max_e = 0.0_f64;
-    let mut max_n = 0.0_f64;
-    let mut max_z = 0.0_f64;
+/// The axes of a record, `[N, E, Z]`, all of one length.
+type Axes = [Vec<f64>; 3];
+
+/// Each axis's peak, and the largest vector sum with its first index.
+fn track_peaks([n, e, z]: &Axes) -> (AxisPeaks, f64, usize) {
+    let mut axes = AxisPeaks::default();
     let mut max_vec = 0.0_f64;
     let mut peak_idx = 0usize;
-    for i in 0..len {
-        max_e = max_e.max(e[i].abs());
-        max_n = max_n.max(n[i].abs());
-        max_z = max_z.max(z[i].abs());
-        let v = (e[i] * e[i] + n[i] * n[i] + z[i] * z[i]).sqrt();
+    for (i, ((n, e), z)) in n.iter().zip(e).zip(z).enumerate() {
+        axes.ew = axes.ew.max(e.abs());
+        axes.ns = axes.ns.max(n.abs());
+        axes.ud = axes.ud.max(z.abs());
+        let v = (e * e + n * n + z * z).sqrt();
         if v > max_vec {
             max_vec = v;
             peak_idx = i;
         }
     }
-    (
-        AxisPeaks {
-            ew: max_e,
-            ns: max_n,
-            ud: max_z,
-        },
-        max_vec,
-        peak_idx,
-    )
+    (axes, max_vec, peak_idx)
 }
 
-fn vector_mag(n: &[f64], e: &[f64], z: &[f64]) -> Vec<f64> {
-    let len = n.len().min(e.len()).min(z.len());
-    (0..len)
-        .map(|i| (n[i] * n[i] + e[i] * e[i] + z[i] * z[i]).sqrt())
+fn vector_mag([n, e, z]: &Axes) -> Vec<f64> {
+    let axes = n.iter().zip(e).zip(z);
+    axes.map(|((n, e), z)| (n * n + e * e + z * z).sqrt())
         .collect()
 }
 
 /// JMA FFT frequency-domain filter (`FL · FH · FF`) returning 3D vector magnitude.
-fn jma_filter_fft(n: &[f64], e: &[f64], z: &[f64], fs: f64) -> Vec<f64> {
-    let len = n.len().min(e.len()).min(z.len());
+fn jma_filter_fft(raw: &Axes, fs: f64) -> Vec<f64> {
+    let len = raw[0].len();
     if len == 0 {
         return Vec::new();
     }
@@ -452,17 +444,13 @@ fn jma_filter_fft(n: &[f64], e: &[f64], z: &[f64], fs: f64) -> Vec<f64> {
         *slot = fl * fh * ff;
     }
 
-    let apply = |x: &[f64]| -> Vec<f64> {
-        let mut spec = rfft(&x[..len], len);
+    vector_mag(&raw.each_ref().map(|x| {
+        let mut spec = rfft(x, len);
         for (c, &w) in spec.iter_mut().zip(filt.iter()) {
             *c *= w;
         }
         irfft(&spec, len)
-    };
-    let fn_ = apply(n);
-    let fe = apply(e);
-    let fz = apply(z);
-    vector_mag(&fn_, &fe, &fz)
+    }))
 }
 
 fn kth_largest(data: &mut [f64], k: usize) -> f64 {
@@ -595,27 +583,79 @@ impl Sdof {
             bd: [b01, b00 - a11 * b01 + a01 * b11, a01 * b10 - a11 * b00],
         }
     }
-
-    /// Relative velocity for the next acceleration sample `x` (filter state `z`, from rest at zero).
-    #[inline(always)]
-    fn step_velocity(&self, z: &mut [f64; 2], x: f64) -> f64 {
-        biquad_step(&self.bv, self.a1, self.a2, z, x)
-    }
-
-    /// Relative displacement for the next acceleration sample `x` (filter state `z`, from rest at zero).
-    #[inline(always)]
-    fn step_displacement(&self, z: &mut [f64; 2], x: f64) -> f64 {
-        biquad_step(&self.bd, self.a1, self.a2, z, x)
-    }
 }
 
-/// One sample through the biquad `b / [1, a1, a2]` in transposed direct form II.
-#[inline(always)]
-fn biquad_step(b: &[f64; 3], a1: f64, a2: f64, z: &mut [f64; 2], x: f64) -> f64 {
-    let y = b[0] * x + z[0];
-    z[0] = b[1] * x - a1 * y + z[1];
-    z[1] = b[2] * x - a2 * y;
-    y
+/// How many oscillator periods are filtered together.
+const LANES: usize = 4;
+
+/// The biquads `b / [1, a1, a2]` of [`LANES`] periods, all fed the same
+/// input. They do not depend on each other, so side by side they share
+/// vector registers and one pass over the record.
+struct Lanes {
+    b: [[f64; LANES]; 3],
+    a1: [f64; LANES],
+    a2: [f64; LANES],
+}
+
+impl Lanes {
+    fn new(sdofs: &[Sdof; LANES], b: impl Fn(&Sdof) -> [f64; 3]) -> Self {
+        Self {
+            b: std::array::from_fn(|i| sdofs.each_ref().map(|s| b(s)[i])),
+            a1: sdofs.each_ref().map(|s| s.a1),
+            a2: sdofs.each_ref().map(|s| s.a2),
+        }
+    }
+
+    /// One sample in transposed direct form II (state `z`, zero at rest).
+    #[inline(always)]
+    fn step(&self, z: &mut [[f64; LANES]; 2], x: f64) -> [f64; LANES] {
+        let y = std::array::from_fn(|k| self.b[0][k] * x + z[0][k]);
+        for k in 0..LANES {
+            z[0][k] = self.b[1][k] * x - self.a1[k] * y[k] + z[1][k];
+            z[1][k] = self.b[2][k] * x - self.a2[k] * y[k];
+        }
+        y
+    }
+
+    /// The peaks of `|n|`, `|e|`, `|z|` and `hypot(n, e)` of the filtered
+    /// axes, per period.
+    fn peaks(&self, n: &[f64], e: &[f64], z: &[f64]) -> [[f64; LANES]; 4] {
+        let mut state = [[[0.0; LANES]; 2]; 3];
+        let mut axis = [[0.0_f64; LANES]; 3];
+        let mut h = [0.0_f64; LANES];
+        // Below this `n² + e²` the vector is certainly below its peak `h`,
+        // rounding included, and `hypot` need not be called. Peaks too small
+        // for their square to be exact enough do not take the short cut. A
+        // single-component record has zeros for both axes: nothing to call.
+        let missing = n.iter().chain(e).all(|&v| v == 0.0);
+        let mut below = [if missing { f64::INFINITY } else { 0.0 }; LANES];
+        for ((&xn, &xe), &xz) in n.iter().zip(e).zip(z) {
+            let y = [
+                self.step(&mut state[0], xn),
+                self.step(&mut state[1], xe),
+                self.step(&mut state[2], xz),
+            ];
+            for (peak, y) in axis.iter_mut().zip(&y) {
+                for k in 0..LANES {
+                    peak[k] = peak[k].max(y[k].abs());
+                }
+            }
+            let sq: [f64; LANES] = std::array::from_fn(|k| y[0][k] * y[0][k] + y[1][k] * y[1][k]);
+            let skip = (0..LANES).fold(true, |all, k| all & (sq[k] < below[k]));
+            if !skip {
+                for k in 0..LANES {
+                    h[k] = h[k].max(y[0][k].hypot(y[1][k]));
+                    below[k] = if h[k] > 1e-140 {
+                        h[k] * h[k] * (1.0 - 1e-12)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        let [n, e, z] = axis;
+        [n, e, z, h]
+    }
 }
 
 /// Parzen spectral smoothing (Ohsaki SWIN, bandwidth in Hz) of the first
@@ -681,51 +721,37 @@ fn logspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 }
 
 /// Min-max envelope downsampling so plots stay sharp (< ~1600 pts) without losing peaks.
-fn downsample_triaxial(ns: &[f64], ew: &[f64], ud: &[f64], fs: f64, max_pts: usize) -> PlotSeries {
-    let n = ns.len().min(ew.len()).min(ud.len());
+fn downsample_triaxial(axes: &Axes, fs: f64, max_pts: usize) -> PlotSeries {
+    let n = axes[0].len();
     if n <= max_pts || max_pts < 4 {
+        let [ns, ew, ud] = axes.clone();
         return PlotSeries {
             t_s: (0..n).map(|i| i as f64 / fs).collect(),
-            ns: ns[..n].to_vec(),
-            ew: ew[..n].to_vec(),
-            ud: ud[..n].to_vec(),
+            ns,
+            ew,
+            ud,
         };
     }
     let buckets = max_pts / 2;
-    let mut t_s = Vec::with_capacity(buckets * 2);
-    let mut o_ns = Vec::with_capacity(buckets * 2);
-    let mut o_ew = Vec::with_capacity(buckets * 2);
-    let mut o_ud = Vec::with_capacity(buckets * 2);
-    for b in 0..buckets {
+    let ranges = (0..buckets).map(|b| {
         let i0 = b * n / buckets;
-        let i1 = ((b + 1) * n / buckets).max(i0 + 1).min(n);
-        let (mut min_ns, mut max_ns) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_ew, mut max_ew) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_ud, mut max_ud) = (f64::INFINITY, f64::NEG_INFINITY);
-        for i in i0..i1 {
-            min_ns = min_ns.min(ns[i]);
-            max_ns = max_ns.max(ns[i]);
-            min_ew = min_ew.min(ew[i]);
-            max_ew = max_ew.max(ew[i]);
-            min_ud = min_ud.min(ud[i]);
-            max_ud = max_ud.max(ud[i]);
-        }
-        let t0 = i0 as f64 / fs;
-        let t1 = (i1 - 1) as f64 / fs;
-        t_s.push(t0);
-        o_ns.push(min_ns);
-        o_ew.push(min_ew);
-        o_ud.push(min_ud);
-        t_s.push(t1);
-        o_ns.push(max_ns);
-        o_ew.push(max_ew);
-        o_ud.push(max_ud);
-    }
+        i0..((b + 1) * n / buckets).max(i0 + 1).min(n)
+    });
+    let [ns, ew, ud] = axes.each_ref().map(|x| {
+        let ends = ranges.clone().flat_map(|r| {
+            let x = &x[r];
+            let lo = x.iter().fold(f64::INFINITY, |a, &v| a.min(v));
+            [lo, x.iter().fold(f64::NEG_INFINITY, |a, &v| a.max(v))]
+        });
+        ends.collect()
+    });
     PlotSeries {
-        t_s,
-        ns: o_ns,
-        ew: o_ew,
-        ud: o_ud,
+        t_s: ranges
+            .flat_map(|r| [r.start as f64 / fs, (r.end - 1) as f64 / fs])
+            .collect(),
+        ns,
+        ew,
+        ud,
     }
 }
 
@@ -799,28 +825,26 @@ fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
 
 /// The three axes cut to their common length and demeaned: what every scale
 /// starts from.
-fn demeaned_axes(ns_gal: &[f64], ew_gal: &[f64], ud_gal: &[f64]) -> [Vec<f64>; 3] {
+fn demeaned_axes(ns_gal: &[f64], ew_gal: &[f64], ud_gal: &[f64]) -> Axes {
     let n = ns_gal.len().min(ew_gal.len()).min(ud_gal.len());
-    let mut raw_n = ns_gal[..n].to_vec();
-    let mut raw_e = ew_gal[..n].to_vec();
-    let mut raw_z = ud_gal[..n].to_vec();
-    demean(&mut raw_n);
-    demean(&mut raw_e);
-    demean(&mut raw_z);
-    [raw_n, raw_e, raw_z]
+    [ns_gal, ew_gal, ud_gal].map(|x| {
+        let mut x = x[..n].to_vec();
+        demean(&mut x);
+        x
+    })
 }
 
 /// The CWA 2020 causal path: acceleration through a 10 Hz low-pass (when
 /// `fs > 20 Hz`), velocity and displacement integrated with a 0.075 Hz drift
-/// high-pass, and the scale read from their peaks. Axes are `[N, E, Z]`.
+/// high-pass, and the scale read from their peaks.
 struct CwaPath {
-    acc: [Vec<f64>; 3],
-    vel: [Vec<f64>; 3],
-    disp: [Vec<f64>; 3],
+    acc: Axes,
+    vel: Axes,
+    disp: Axes,
     analysis: CwaAnalysis,
 }
 
-fn cwa_path(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], sample_rate: f64) -> CwaPath {
+fn cwa_path(raw: &Axes, sample_rate: f64) -> CwaPath {
     let dt = 1.0 / sample_rate;
     let lpf = if sample_rate > 20.5 {
         butter(4, Band::Lowpass(10.0), sample_rate).ok()
@@ -828,37 +852,20 @@ fn cwa_path(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], sample_rate: f64) -> Cw
         None
     };
     let drift = butter(4, Band::Highpass(0.075), sample_rate).ok();
+    let filtered = |sos: &Option<Vec<Sos>>, mut x: Vec<f64>| {
+        if let Some(sos) = sos {
+            sosfilt(sos, &mut x);
+        }
+        x
+    };
+    let acc = raw.each_ref().map(|x| filtered(&lpf, x.clone()));
+    let integrated = |x: &Vec<f64>| filtered(&drift, cumulative_trapezoid(x, dt));
+    let vel = raw.each_ref().map(integrated);
+    let disp = vel.each_ref().map(integrated);
 
-    let mut acc_n = raw_n.to_vec();
-    let mut acc_e = raw_e.to_vec();
-    let mut acc_z = raw_z.to_vec();
-    if let Some(sos) = &lpf {
-        sosfilt(sos, &mut acc_n);
-        sosfilt(sos, &mut acc_e);
-        sosfilt(sos, &mut acc_z);
-    }
-
-    let mut vel_n = cumulative_trapezoid(raw_n, dt);
-    let mut vel_e = cumulative_trapezoid(raw_e, dt);
-    let mut vel_z = cumulative_trapezoid(raw_z, dt);
-    if let Some(sos) = &drift {
-        sosfilt(sos, &mut vel_n);
-        sosfilt(sos, &mut vel_e);
-        sosfilt(sos, &mut vel_z);
-    }
-
-    let mut disp_n = cumulative_trapezoid(&vel_n, dt);
-    let mut disp_e = cumulative_trapezoid(&vel_e, dt);
-    let mut disp_z = cumulative_trapezoid(&vel_z, dt);
-    if let Some(sos) = &drift {
-        sosfilt(sos, &mut disp_n);
-        sosfilt(sos, &mut disp_e);
-        sosfilt(sos, &mut disp_z);
-    }
-
-    let (cwa_max_acc, cwa_pga, pga_idx) = track_peaks(&acc_e, &acc_n, &acc_z);
-    let (cwa_max_vel, cwa_pgv, pgv_idx) = track_peaks(&vel_e, &vel_n, &vel_z);
-    let (cwa_max_disp, cwa_pgd, pgd_idx) = track_peaks(&disp_e, &disp_n, &disp_z);
+    let (cwa_max_acc, cwa_pga, pga_idx) = track_peaks(&acc);
+    let (cwa_max_vel, cwa_pgv, pgv_idx) = track_peaks(&vel);
+    let (cwa_max_disp, cwa_pgd, pgd_idx) = track_peaks(&disp);
 
     let analysis = CwaAnalysis {
         intensity: cwa_intensity(cwa_pga, cwa_pgv),
@@ -875,30 +882,27 @@ fn cwa_path(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], sample_rate: f64) -> Cw
         uses_pgv: cwa_pga >= 80.0,
     };
     CwaPath {
-        acc: [acc_n, acc_e, acc_z],
-        vel: [vel_n, vel_e, vel_z],
-        disp: [disp_n, disp_e, disp_z],
+        acc,
+        vel,
+        disp,
         analysis,
     }
 }
 
 /// NIED (K-NET / KiK-net): the unfiltered PGA and the PGV of a zero-phase
 /// high-passed, integrated velocity.
-fn nied_analysis(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], sample_rate: f64) -> NiedAnalysis {
+fn nied_analysis(raw: &Axes, sample_rate: f64) -> NiedAnalysis {
     let dt = 1.0 / sample_rate;
-    let (raw_max_acc, raw_pga, _) = track_peaks(raw_e, raw_n, raw_z);
+    let (raw_max_acc, raw_pga, _) = track_peaks(raw);
     let hp_sos = nied_highpass_sos(sample_rate);
-    let hp_integrate = |src: &[f64]| -> Vec<f64> {
-        let mut tmp = src.to_vec();
+    let vel = raw.each_ref().map(|x| {
+        let mut x = x.clone();
         if !hp_sos.is_empty() {
-            let _ = sosfiltfilt(&hp_sos, &mut tmp);
+            let _ = sosfiltfilt(&hp_sos, &mut x);
         }
-        cumulative_trapezoid(&tmp, dt)
-    };
-    let nied_vn = hp_integrate(raw_n);
-    let nied_ve = hp_integrate(raw_e);
-    let nied_vz = hp_integrate(raw_z);
-    let (nied_max_vel, nied_pgv, _) = track_peaks(&nied_ve, &nied_vn, &nied_vz);
+        cumulative_trapezoid(&x, dt)
+    });
+    let (nied_max_vel, nied_pgv, _) = track_peaks(&vel);
 
     NiedAnalysis {
         pga_gal: raw_pga,
@@ -918,15 +922,9 @@ struct JmaPath {
     analysis: JmaAnalysis,
 }
 
-fn jma_path(
-    raw_n: &[f64],
-    raw_e: &[f64],
-    raw_z: &[f64],
-    sample_rate: f64,
-    nied: &NiedAnalysis,
-) -> JmaPath {
+fn jma_path(raw: &Axes, sample_rate: f64, nied: &NiedAnalysis) -> JmaPath {
     let dt = 1.0 / sample_rate;
-    let jma_vec = jma_filter_fft(raw_n, raw_e, raw_z, sample_rate);
+    let jma_vec = jma_filter_fft(raw, sample_rate);
     let hold_samples = (0.3 * sample_rate - 1e-9).ceil().max(1.0) as usize;
     let feature_acc = if jma_vec.len() >= hold_samples {
         let mut copy = jma_vec.clone();
@@ -941,10 +939,8 @@ fn jma_path(
     }
     .max(0.0);
 
-    let jma_dn = jma_displacement_filter(raw_n, dt);
-    let jma_de = jma_displacement_filter(raw_e, dt);
-    let jma_dz = jma_displacement_filter(raw_z, dt);
-    let (jma_max_disp, jma_pgd, _) = track_peaks(&jma_de, &jma_dn, &jma_dz);
+    let disp = raw.each_ref().map(|x| jma_displacement_filter(x, dt));
+    let (jma_max_disp, jma_pgd, _) = track_peaks(&disp);
 
     let analysis = JmaAnalysis {
         intensity: jma_inten,
@@ -966,6 +962,46 @@ fn jma_path(
         hold_samples,
         analysis,
     }
+}
+
+/// The JMA realtime intensity over a trailing 60 s window, every 0.2 s, or
+/// every 1/400 of a record longer than 80 s.
+fn jma_realtime_curve(jma_vec: &[f64], hold_samples: usize, sample_rate: f64) -> ScalarSeries {
+    let n = jma_vec.len();
+    let dt = 1.0 / sample_rate;
+    let win_samples = (60.0 * sample_rate).round().max(1.0) as usize;
+    let step_samples = ((0.2 * sample_rate).round().max(1.0) as usize).max(n / 400);
+    let mut curve = ScalarSeries {
+        t_s: Vec::new(),
+        values: Vec::new(),
+    };
+    let mut scratch = Vec::with_capacity(win_samples.min(n));
+    let mut held = f64::INFINITY;
+    for idx in (0..n).step_by(step_samples) {
+        let window = &jma_vec[idx.saturating_sub(win_samples - 1)..=idx];
+        let a = if window.len() >= hold_samples {
+            // While at least `hold_samples` values reach the last reading,
+            // the next one is among them; most windows hold few of those.
+            scratch.clear();
+            scratch.extend(window.iter().filter(|v| v.total_cmp(&held).is_ge()));
+            if scratch.len() < hold_samples {
+                scratch.clear();
+                scratch.extend_from_slice(window);
+            }
+            held = kth_largest(&mut scratch, hold_samples);
+            held
+        } else {
+            window.iter().copied().fold(0.0_f64, f64::max)
+        };
+        let iv = if a > 0.0 {
+            (2.0 * a.log10() + 0.94).max(0.0)
+        } else {
+            0.0
+        };
+        curve.t_s.push(idx as f64 * dt);
+        curve.values.push(iv);
+    }
+    curve
 }
 
 /// The intensity scales alone: what a map of many stations needs, without
@@ -995,14 +1031,14 @@ pub fn analyze_intensity(
     ud_gal: &[f64],
     sample_rate: f64,
 ) -> IntensitySummary {
-    let [raw_n, raw_e, raw_z] = demeaned_axes(ns_gal, ew_gal, ud_gal);
-    let n = raw_n.len();
-    let cwa = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate).analysis;
-    let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let raw = demeaned_axes(ns_gal, ew_gal, ud_gal);
+    let n = raw[0].len();
+    let cwa = cwa_path(&raw, sample_rate).analysis;
+    let nied = nied_analysis(&raw, sample_rate);
     let cwa_old = cwa_old_analysis(&nied.max_acc);
-    let jma = jma_path(&raw_n, &raw_e, &raw_z, sample_rate, &nied).analysis;
-    let lpgm = compute_lpgm(&raw_n, &raw_e, sample_rate);
-    let csis = compute_csis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let jma = jma_path(&raw, sample_rate, &nied).analysis;
+    let lpgm = compute_lpgm(&raw[0], &raw[1], sample_rate);
+    let csis = compute_csis(&raw, sample_rate);
     let mmi = analyze_mmi(nied.pga_gal, nied.pgv_cm_s);
     IntensitySummary {
         sample_rate,
@@ -1030,23 +1066,23 @@ pub fn analyze_ground_motion(
     sample_rate: f64,
     triaxial: bool,
 ) -> GroundMotionAnalysis {
-    let [raw_n, raw_e, raw_z] = demeaned_axes(ns_gal, ew_gal, ud_gal);
-    let n = raw_n.len();
+    let raw = demeaned_axes(ns_gal, ew_gal, ud_gal);
+    let n = raw[0].len();
     let dt = 1.0 / sample_rate;
     let duration_s = n as f64 * dt;
 
     // 1. CWA causal path (10 Hz LPF when fs > 20 Hz + 0.075 Hz HPF drift removal).
     let CwaPath {
-        acc: [acc_n, acc_e, acc_z],
-        vel: [vel_n, vel_e, vel_z],
-        disp: [disp_n, disp_e, disp_z],
+        acc,
+        vel,
+        disp,
         analysis: cwa,
-    } = cwa_path(&raw_n, &raw_e, &raw_z, sample_rate);
-    let acc_vec = vector_mag(&acc_n, &acc_e, &acc_z);
-    let vel_vec = vector_mag(&vel_n, &vel_e, &vel_z);
+    } = cwa_path(&raw, sample_rate);
+    let acc_vec = vector_mag(&acc);
+    let vel_vec = vector_mag(&vel);
 
     // 2. NIED / JMA raw PGA + zero-phase HPF PGV.
-    let nied = nied_analysis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let nied = nied_analysis(&raw, sample_rate);
     // Taiwan CWA pre-2020: the largest raw axis peak through the old table.
     let cwa_old = cwa_old_analysis(&nied.max_acc);
 
@@ -1055,38 +1091,8 @@ pub fn analyze_ground_motion(
         vector: jma_vec,
         hold_samples,
         analysis: jma,
-    } = jma_path(&raw_n, &raw_e, &raw_z, sample_rate, &nied);
-    // JMA realtime intensity curve (60 s sliding window, step adapted so <= 400 pts).
-    let win_samples = (60.0 * sample_rate).round().max(1.0) as usize;
-    let step_samples = ((0.2 * sample_rate).round().max(1.0) as usize)
-        .max(n / 400)
-        .max(1);
-    let mut rt_t = Vec::new();
-    let mut rt_v = Vec::new();
-    let mut scratch = Vec::with_capacity(win_samples.min(n));
-    let mut idx = 0usize;
-    while idx < n {
-        let lo = idx.saturating_sub(win_samples - 1);
-        scratch.clear();
-        scratch.extend_from_slice(&jma_vec[lo..=idx]);
-        let a = if scratch.len() >= hold_samples {
-            kth_largest(&mut scratch, hold_samples)
-        } else {
-            scratch.iter().copied().fold(0.0_f64, f64::max)
-        };
-        let iv = if a > 0.0 {
-            (2.0 * a.log10() + 0.94).max(0.0)
-        } else {
-            0.0
-        };
-        rt_t.push(idx as f64 * dt);
-        rt_v.push(iv);
-        idx += step_samples;
-    }
-    let jma_rt_plot = ScalarSeries {
-        t_s: rt_t,
-        values: rt_v,
-    };
+    } = jma_path(&raw, sample_rate, &nied);
+    let jma_rt_plot = jma_realtime_curve(&jma_vec, hold_samples, sample_rate);
 
     // 4. Per-tier durations (CWA & JMA).
     let durations: Vec<TierDuration> = INTENSITY_LEVELS
@@ -1118,27 +1124,24 @@ pub fn analyze_ground_motion(
         .collect();
 
     // 5. JMA Long-Period Ground Motion (LPGM, 1.6–7.8 s, 32 periods).
-    let lpgm = compute_lpgm(&raw_n, &raw_e, sample_rate);
+    let lpgm = compute_lpgm(&raw[0], &raw[1], sample_rate);
 
     // 6. China CSIS (GB/T 17742-2020).
-    let csis = compute_csis(&raw_n, &raw_e, &raw_z, sample_rate);
+    let csis = compute_csis(&raw, sample_rate);
 
     // 7. USGS MMI (Worden et al. 2012).
     let mmi = analyze_mmi(nied.pga_gal, nied.pgv_cm_s);
 
     // 8. Wideband acceleration (0.05 Hz 2nd-order HPF) for FAS, HVSR, and Response Spectra.
     let wb_sos = butter(2, Band::Highpass(0.05), sample_rate).ok();
-    let wideband = |src: &[f64]| -> Vec<f64> {
-        let mut x = src.to_vec();
+    let [wide_n, wide_e, wide_z] = raw.each_ref().map(|x| {
+        let mut x = x.clone();
         demean(&mut x);
         if let Some(sos) = &wb_sos {
             sosfilt(sos, &mut x);
         }
         x
-    };
-    let wide_n = wideband(&raw_n);
-    let wide_e = wideband(&raw_e);
-    let wide_z = wideband(&raw_z);
+    });
 
     // Fourier Amplitude Spectrum (0.4 Hz Parzen smoothing) + HVSR.
     let (fourier, dominant_freq_hz, hvsr_f0_hz, hvsr_a0) =
@@ -1148,15 +1151,8 @@ pub fn analyze_ground_motion(
     let response_spectra = compute_response_spectra(&wide_n, &wide_e, &wide_z, sample_rate);
 
     // 9. Engineering metrics (Arias Intensity, Husid, D_5-95, D_5-75, CAV, Bracketed).
-    let (engineering, husid_plot) = compute_engineering(
-        &raw_n,
-        &raw_e,
-        &raw_z,
-        sample_rate,
-        dominant_freq_hz,
-        hvsr_f0_hz,
-        hvsr_a0,
-    );
+    let (engineering, husid_plot) =
+        compute_engineering(&raw, sample_rate, dominant_freq_hz, hvsr_f0_hz, hvsr_a0);
 
     GroundMotionAnalysis {
         sample_rate,
@@ -1172,9 +1168,9 @@ pub fn analyze_ground_motion(
         mmi,
         durations,
         engineering,
-        acc_plot: downsample_triaxial(&acc_n, &acc_e, &acc_z, sample_rate, 1600),
-        vel_plot: downsample_triaxial(&vel_n, &vel_e, &vel_z, sample_rate, 1600),
-        disp_plot: downsample_triaxial(&disp_n, &disp_e, &disp_z, sample_rate, 1600),
+        acc_plot: downsample_triaxial(&acc, sample_rate, 1600),
+        vel_plot: downsample_triaxial(&vel, sample_rate, 1600),
+        disp_plot: downsample_triaxial(&disp, sample_rate, 1600),
         pga_plot: downsample_scalar_max(&acc_vec, sample_rate, 1200),
         pgv_plot: downsample_scalar_max(&vel_vec, sample_rate, 1200),
         jma_rt_plot,
@@ -1207,20 +1203,21 @@ fn compute_lpgm(raw_n: &[f64], raw_e: &[f64], fs: f64) -> LpgmAnalysis {
         *v += off_e;
     }
 
-    let mut periods_s = Vec::with_capacity(32);
-    let mut sva_cm_s = Vec::with_capacity(32);
-    for k in 0..32 {
-        let period = 1.6 + (k as f64 * (7.8 - 1.6)) / 31.0;
-        periods_s.push(period);
-        let sdof = Sdof::new(period, dt, 0.05);
-        let (mut zn, mut ze) = ([0.0; 2], [0.0; 2]);
-        let mut peak = 0.0_f64;
+    let periods: [f64; 32] = std::array::from_fn(|k| 1.6 + (k as f64 * (7.8 - 1.6)) / 31.0);
+    let mut sva_cm_s = Vec::with_capacity(periods.len());
+    for &periods in periods.as_chunks::<LANES>().0 {
+        let velocity = Lanes::new(&periods.map(|p| Sdof::new(p, dt, 0.05)), |s| s.bv);
+        let (mut zn, mut ze) = ([[0.0; LANES]; 2], [[0.0; LANES]; 2]);
+        let mut peak = [0.0_f64; LANES];
         for (((&h_n, &h_e), &v_n), &v_e) in hn.iter().zip(&he).zip(&vn).zip(&ve) {
-            let a = sdof.step_velocity(&mut zn, h_n) + v_n;
-            let b = sdof.step_velocity(&mut ze, h_e) + v_e;
-            peak = peak.max(a * a + b * b);
+            let a = velocity.step(&mut zn, h_n);
+            let b = velocity.step(&mut ze, h_e);
+            for k in 0..LANES {
+                let (a, b) = (a[k] + v_n, b[k] + v_e);
+                peak[k] = peak[k].max(a * a + b * b);
+            }
         }
-        sva_cm_s.push(peak.sqrt());
+        sva_cm_s.extend(peak.map(f64::sqrt));
     }
     let max_sva_cm_s = sva_cm_s.iter().copied().fold(0.0_f64, f64::max);
     let mut sva_by_band = [0.0; 7];
@@ -1235,14 +1232,14 @@ fn compute_lpgm(raw_n: &[f64], raw_e: &[f64], fs: f64) -> LpgmAnalysis {
     LpgmAnalysis {
         max_sva_cm_s,
         class_level,
-        periods_s,
+        periods_s: periods.to_vec(),
         sva_cm_s,
         sva_by_band,
         class_by_band,
     }
 }
 
-fn compute_csis(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], fs: f64) -> CsisAnalysis {
+fn compute_csis(raw: &Axes, fs: f64) -> CsisAnalysis {
     let Some(bp) = design_csis_bandpass(fs) else {
         return CsisAnalysis {
             available: false,
@@ -1256,22 +1253,17 @@ fn compute_csis(raw_n: &[f64], raw_e: &[f64], raw_z: &[f64], fs: f64) -> CsisAna
         };
     };
     let dt = 1.0 / fs;
-    let mut an = raw_n.to_vec();
-    let mut ae = raw_e.to_vec();
-    let mut az = raw_z.to_vec();
-    sosfilt(&bp, &mut an);
-    sosfilt(&bp, &mut ae);
-    sosfilt(&bp, &mut az);
+    let filtered = |mut x: Vec<f64>| {
+        sosfilt(&bp, &mut x);
+        x
+    };
+    let acc = raw.each_ref().map(|x| filtered(x.clone()));
+    let vel = raw
+        .each_ref()
+        .map(|x| filtered(cumulative_trapezoid(x, dt)));
 
-    let mut vn = cumulative_trapezoid(raw_n, dt);
-    let mut ve = cumulative_trapezoid(raw_e, dt);
-    let mut vz = cumulative_trapezoid(raw_z, dt);
-    sosfilt(&bp, &mut vn);
-    sosfilt(&bp, &mut ve);
-    sosfilt(&bp, &mut vz);
-
-    let (max_a, pga_gal, _) = track_peaks(&ae, &an, &az);
-    let (max_v, pgv_cm_s, _) = track_peaks(&ve, &vn, &vz);
+    let (max_a, pga_gal, _) = track_peaks(&acc);
+    let (max_v, pgv_cm_s, _) = track_peaks(&vel);
     let pga = pga_gal / 100.0;
     let pgv = pgv_cm_s / 100.0;
     let i_a = if pga > 0.0 {
@@ -1436,60 +1428,28 @@ fn compute_response_spectra(
     fs: f64,
 ) -> ResponseSpectraData {
     let dt = 1.0 / fs;
-    let periods_s = logspace(0.05, 20.0, 96);
-    let mut sv_ns = Vec::with_capacity(periods_s.len());
-    let mut sv_ew = Vec::with_capacity(periods_s.len());
-    let mut sv_ud = Vec::with_capacity(periods_s.len());
-    let mut sv_h = Vec::with_capacity(periods_s.len());
-    let mut sa_ns_gal = Vec::with_capacity(periods_s.len());
-    let mut sa_ew_gal = Vec::with_capacity(periods_s.len());
-    let mut sa_ud_gal = Vec::with_capacity(periods_s.len());
-    let mut sa_h_gal = Vec::with_capacity(periods_s.len());
-
     let n = wide_n.len().min(wide_e.len()).min(wide_z.len());
     let (wide_n, wide_e, wide_z) = (&wide_n[..n], &wide_e[..n], &wide_z[..n]);
-    for &period in &periods_s {
-        let sdof = Sdof::new(period, dt, 0.05);
-        // Velocity and displacement filters of the three components, one
-        // sample at a time, with the peaks tracked as they come.
-        let mut z = [[0.0_f64; 2]; 6];
-        let mut pn = 0.0_f64;
-        let mut pe = 0.0_f64;
-        let mut pz = 0.0_f64;
-        let mut ph = 0.0_f64;
-        let mut sdn = 0.0_f64;
-        let mut sde = 0.0_f64;
-        let mut sdz = 0.0_f64;
-        let mut sdh = 0.0_f64;
-        for ((&xn, &xe), &xz) in wide_n.iter().zip(wide_e).zip(wide_z) {
-            let vn = sdof.step_velocity(&mut z[0], xn);
-            let ve = sdof.step_velocity(&mut z[1], xe);
-            let vz = sdof.step_velocity(&mut z[2], xz);
-            let dn = sdof.step_displacement(&mut z[3], xn);
-            let de = sdof.step_displacement(&mut z[4], xe);
-            let dz = sdof.step_displacement(&mut z[5], xz);
-            pn = pn.max(vn.abs());
-            pe = pe.max(ve.abs());
-            pz = pz.max(vz.abs());
-            ph = ph.max(vn.hypot(ve));
-            sdn = sdn.max(dn.abs());
-            sde = sde.max(de.abs());
-            sdz = sdz.max(dz.abs());
-            sdh = sdh.max(dn.hypot(de));
+    let periods_s = logspace(0.05, 20.0, 96);
+    let mut sv: [Vec<f64>; 4] = Default::default();
+    let mut sa: [Vec<f64>; 4] = Default::default();
+    for &periods in periods_s.as_chunks::<LANES>().0 {
+        let sdofs = periods.map(|p| Sdof::new(p, dt, 0.05));
+        let vel = Lanes::new(&sdofs, |s| s.bv).peaks(wide_n, wide_e, wide_z);
+        let disp = Lanes::new(&sdofs, |s| s.bd).peaks(wide_n, wide_e, wide_z);
+        for (out, peak) in sv.iter_mut().zip(vel) {
+            out.extend(peak);
         }
-        let w = 2.0 * PI / period;
-        let w2 = w * w;
-        sv_ns.push(pn);
-        sv_ew.push(pe);
-        sv_ud.push(pz);
-        sv_h.push(ph);
         // Pseudo-acceleration PSa = ω² · Sd (in gal).
-        sa_ns_gal.push(w2 * sdn);
-        sa_ew_gal.push(w2 * sde);
-        sa_ud_gal.push(w2 * sdz);
-        sa_h_gal.push(w2 * sdh);
+        for (out, peak) in sa.iter_mut().zip(disp) {
+            out.extend(periods.iter().zip(peak).map(|(period, sd)| {
+                let w = 2.0 * PI / period;
+                w * w * sd
+            }));
+        }
     }
-
+    let [sv_ns, sv_ew, sv_ud, sv_h] = sv;
+    let [sa_ns_gal, sa_ew_gal, sa_ud_gal, sa_h_gal] = sa;
     ResponseSpectraData {
         periods_s,
         sv_ns,
@@ -1504,15 +1464,13 @@ fn compute_response_spectra(
 }
 
 fn compute_engineering(
-    raw_n: &[f64],
-    raw_e: &[f64],
-    raw_z: &[f64],
+    [raw_n, raw_e, raw_z]: &Axes,
     fs: f64,
     dominant_freq_hz: AxisPeaks,
     hvsr_f0_hz: Option<f64>,
     hvsr_a0: Option<f64>,
 ) -> (EngineeringMetrics, ScalarSeries) {
-    let n = raw_n.len().min(raw_e.len()).min(raw_z.len());
+    let n = raw_n.len();
     let dt = 1.0 / fs;
     // Arias Intensity I_a = (π / (2 g)) ∫ a(t)² dt  (with a in m/s², g = 9.80665 m/s² -> m/s).
     let factor = PI / (2.0 * 9.80665) * dt / 10_000.0; // (gal / 100)² = gal² / 1e4
@@ -2245,6 +2203,19 @@ mod tests {
         b[10] = f64::INFINITY;
         c[2999] = f64::NAN;
         out.push(("non-finite samples".into(), a, b, c, 100.0));
+        let [_, _, c] = quake(2000, 100.0, 51);
+        out.push((
+            "vertical only".into(),
+            vec![0.0; 2000],
+            vec![-0.0; 2000],
+            c,
+            100.0,
+        ));
+        for scale in [1e-158, 1e-140, 1e150, 1e160] {
+            let c = quake(2000, 100.0, 41).map(|x| x.iter().map(|v| v * scale).collect());
+            let [a, b, c]: [Vec<f64>; 3] = c;
+            out.push((format!("amplitudes around {scale}"), a, b, c, 100.0));
+        }
         out
     }
 
@@ -2354,6 +2325,69 @@ mod tests {
                 assert_bits(&a[..upto], &b[..upto], &format!("n {n} upto {upto}"));
                 assert_bits(&a[upto..], &spec[upto..], &format!("n {n} rest {upto}"));
             }
+        }
+    }
+
+    #[test]
+    fn realtime_curve_selects_the_held_level_of_every_window() {
+        for (label, ns, ew, ud, fs) in cases() {
+            for vector in [
+                jma_filter_fft(&demeaned_axes(&ns, &ew, &ud), fs),
+                // Ties, a long decay and plateaus.
+                ns.iter().map(|v| (v.abs() * 0.1).round()).collect(),
+                (0..ns.len()).map(|i| (-(i as f64) / 900.0).exp()).collect(),
+                (0..ns.len()).map(|i| (i / 700 % 3) as f64).collect(),
+            ] {
+                let n = vector.len();
+                let hold = (0.3 * fs - 1e-9).ceil().max(1.0) as usize;
+                let win = (60.0 * fs).round() as usize;
+                let step = ((0.2 * fs).round() as usize).max(n / 400).max(1);
+                let (mut t, mut want) = (Vec::new(), Vec::new());
+                for i in (0..n).step_by(step) {
+                    let mut w = vector[(i + 1).saturating_sub(win)..=i].to_vec();
+                    w.sort_unstable_by(f64::total_cmp);
+                    let a = if w.len() >= hold {
+                        w[w.len() - hold]
+                    } else {
+                        w.iter().copied().fold(0.0, f64::max)
+                    };
+                    t.push(i as f64 * (1.0 / fs));
+                    want.push(if a > 0.0 {
+                        (2.0 * a.log10() + 0.94).max(0.0)
+                    } else {
+                        0.0
+                    });
+                }
+                let got = jma_realtime_curve(&vector, hold, fs);
+                assert_bits(&got.t_s, &t, &format!("{label}: times"));
+                assert_bits(&got.values, &want, &format!("{label}: realtime"));
+            }
+        }
+    }
+
+    #[test]
+    fn plots_keep_the_extremes_of_every_bucket() {
+        for (n, max_pts) in [(0, 8), (8, 8), (9, 8), (1601, 1600), (5000, 64), (50, 2)] {
+            let axes = quake(n, 100.0, 5);
+            let plot = downsample_triaxial(&axes, 100.0, max_pts);
+            let (mut t, mut want) = (Vec::new(), [vec![], vec![], vec![]]);
+            if n <= max_pts || max_pts < 4 {
+                t.extend((0..n).map(|i| i as f64 / 100.0));
+                want = axes;
+            } else {
+                let buckets = max_pts / 2;
+                for b in 0..buckets {
+                    let (i0, i1) = (b * n / buckets, (b + 1) * n / buckets);
+                    t.extend([i0 as f64 / 100.0, (i1 - 1) as f64 / 100.0]);
+                    for (out, x) in want.iter_mut().zip(&axes) {
+                        let mut x = x[i0..i1].to_vec();
+                        x.sort_unstable_by(f64::total_cmp);
+                        out.extend([x[0], x[x.len() - 1]]);
+                    }
+                }
+            }
+            assert_eq!(plot.t_s, t, "{n} to {max_pts}");
+            assert_eq!([plot.ns, plot.ew, plot.ud], want, "{n} to {max_pts}");
         }
     }
 }

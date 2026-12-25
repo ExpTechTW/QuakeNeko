@@ -475,32 +475,6 @@ fn fir_trans_block(
     }
 }
 
-fn filter_trans(stage: &PreparedStage, freq: f64) -> Complex64 {
-    match &stage.filter {
-        None => Complex64::new(1.0, 0.0),
-        Some(PreparedFilter::Paz {
-            laplace_hz,
-            a0,
-            zeros,
-            poles,
-            ..
-        }) => analog_trans(*laplace_hz, *a0, zeros, poles, freq),
-        Some(PreparedFilter::Fir {
-            symmetry,
-            coeffs,
-            h0,
-            boxcar,
-        }) => fir_trans(
-            *symmetry,
-            coeffs,
-            *h0,
-            *boxcar,
-            2.0 * PI * freq,
-            stage.sample_interval,
-        ),
-    }
-}
-
 fn prepare_epoch(epoch: &RespEpoch) -> Result<(Vec<PreparedStage>, f64, String)> {
     let id = format!("{}.{}.{}.{}", epoch.net, epoch.sta, epoch.loc, epoch.cha);
     if epoch.stages.is_empty() {
@@ -679,6 +653,17 @@ pub fn eval_response(
     for s in &stages {
         match &s.filter {
             None => continue,
+            Some(PreparedFilter::Paz {
+                laplace_hz,
+                a0,
+                zeros,
+                poles,
+                ..
+            }) => {
+                for (o, &f) in out.iter_mut().zip(freqs) {
+                    *o *= analog_trans(*laplace_hz, *a0, zeros, poles, f);
+                }
+            }
             Some(PreparedFilter::Fir { coeffs, .. }) if coeffs.is_empty() => continue,
             Some(PreparedFilter::Fir {
                 symmetry,
@@ -698,11 +683,6 @@ pub fn eval_response(
                         }
                         *o *= *h;
                     }
-                }
-            }
-            _ => {
-                for (i, &f) in freqs.iter().enumerate() {
-                    out[i] *= filter_trans(s, f);
                 }
             }
         }
@@ -949,6 +929,32 @@ mod tests {
     /// bitwise tests below pin the rewrite to it.
     mod reference {
         use super::super::*;
+
+        fn filter_trans(stage: &PreparedStage, freq: f64) -> Complex64 {
+            match &stage.filter {
+                None => Complex64::new(1.0, 0.0),
+                Some(PreparedFilter::Paz {
+                    laplace_hz,
+                    a0,
+                    zeros,
+                    poles,
+                    ..
+                }) => analog_trans(*laplace_hz, *a0, zeros, poles, freq),
+                Some(PreparedFilter::Fir {
+                    symmetry,
+                    coeffs,
+                    h0,
+                    boxcar,
+                }) => fir_trans(
+                    *symmetry,
+                    coeffs,
+                    *h0,
+                    *boxcar,
+                    2.0 * PI * freq,
+                    stage.sample_interval,
+                ),
+            }
+        }
 
         pub fn eval_response(
             epoch: &RespEpoch,

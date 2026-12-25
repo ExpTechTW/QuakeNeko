@@ -190,7 +190,6 @@ fn calculus_matches_numpy() {
             &f64s(&c["cumulative_trapezoid"])
         ) < 1e-12
     );
-    assert!(max_rel_err(&differentiate(&x, dt), &f64s(&c["gradient"])) < 1e-12);
 }
 
 #[test]

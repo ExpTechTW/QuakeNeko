@@ -29,4 +29,4 @@ pub use nslc::{Nslc, StationId};
 pub use pick::{Onset, Phase, Pick, PickSource, Polarity};
 pub use station::{ChannelInfo, Paz, ResponseUnits, Station};
 pub use time::Epoch;
-pub use trace::{Gap, STITCH_TOLERANCE_SAMPLES, Trace, TraceBuffer, seam_is_clock_tear};
+pub use trace::{Gap, STITCH_TOLERANCE_SAMPLES, Trace, TraceBuffer, same_rate, seam_is_clock_tear};

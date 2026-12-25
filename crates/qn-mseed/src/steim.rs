@@ -8,7 +8,6 @@
 //! first differences; the first difference relates the first sample to the
 //! previous record and is not needed to decode this one.
 
-use crate::bytes::u32_at;
 use crate::{DecodeWarning, MseedError};
 
 /// Bytes per Steim frame.
@@ -46,6 +45,32 @@ pub fn decode_steim2(
     decode(data, count, big_endian, Level::Two)
 }
 
+/// The `N` signed fields of `bits` bits each that end at `v`'s lowest bit,
+/// highest first.
+fn fields<const N: usize>(v: u32, bits: u32) -> [i32; N] {
+    std::array::from_fn(|i| ext(v >> (bits * (N - 1 - i) as u32), bits))
+}
+
+/// The samples decoded so far, integrated from their differences.
+struct Series {
+    out: Vec<i32>,
+    x0: i32,
+    last: i32,
+}
+
+impl Series {
+    fn push<const N: usize>(&mut self, diffs: [i32; N]) {
+        // The first difference leads to X0 from the previous record.
+        if self.out.is_empty() {
+            self.last = self.x0.wrapping_sub(diffs[0]);
+        }
+        self.out.extend_from_slice(&diffs.map(|d| {
+            self.last = self.last.wrapping_add(d);
+            self.last
+        }));
+    }
+}
+
 fn decode(
     data: &[u8],
     count: usize,
@@ -55,60 +80,58 @@ fn decode(
     if count == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let frames = data.len() / FRAME_LEN;
-    if frames == 0 {
+    let frames = data.as_chunks::<FRAME_LEN>().0;
+    let Some(first) = frames.first() else {
         return Err(MseedError::Steim(format!(
             "{} data bytes hold no 64-byte frame",
             data.len()
         )));
-    }
-    let word = |f: usize, w: usize| u32_at(data, f * FRAME_LEN + w * 4, big).unwrap_or(0);
+    };
+    let word = |b: [u8; 4]| {
+        if big {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
+    };
     // Like libmseed: 8-bit differences are taken in memory order and 16-bit
     // ones as two halfwords in memory order, whatever the data byte order;
     // only larger units are swapped as whole words.
-    let byte =
-        |f: usize, w: usize, i: usize| data.get(f * FRAME_LEN + w * 4 + i).copied().unwrap_or(0);
-    let half = |f: usize, w: usize, i: usize| {
-        crate::bytes::i16_at(data, f * FRAME_LEN + w * 4 + 2 * i, big).unwrap_or(0) as i32
+    let half = |b: [u8; 2]| {
+        i32::from(if big {
+            i16::from_be_bytes(b)
+        } else {
+            i16::from_le_bytes(b)
+        })
     };
-    let x0 = word(0, 1) as i32;
-    let xn = word(0, 2) as i32;
-    // Differences, at most `count` (any beyond are padding).
-    let mut diffs: Vec<i32> = Vec::with_capacity(count.min(frames * 15 * 7));
-    'frames: for f in 0..frames {
-        let ctrl = word(f, 0);
-        for w in 1..16 {
-            if diffs.len() >= count {
+    let head = first.as_chunks::<4>().0;
+    let xn = word(head[2]) as i32;
+    // At most `count` samples are wanted (any beyond are padding); the last
+    // word may hold up to six more.
+    let mut series = Series {
+        out: Vec::with_capacity(count.min(frames.len() * 15 * 7) + 6),
+        x0: word(head[1]) as i32,
+        last: 0,
+    };
+    'frames: for (f, frame) in frames.iter().enumerate() {
+        let words = frame.as_chunks::<4>().0;
+        let ctrl = word(words[0]);
+        let skip = if f == 0 { 3 } else { 1 };
+        for (w, &b) in words.iter().enumerate().skip(skip) {
+            if series.out.len() >= count {
                 break 'frames;
             }
-            if f == 0 && (w == 1 || w == 2) {
-                continue;
-            }
             let nib = (ctrl >> (30 - 2 * w)) & 3;
-            let v = word(f, w);
+            let v = word(b);
             match (level, nib) {
                 (_, 0) => {}
-                (_, 1) => {
-                    for i in 0..4 {
-                        diffs.push(byte(f, w, i) as i8 as i32);
-                    }
-                }
-                (Level::One, 2) => {
-                    diffs.push(half(f, w, 0));
-                    diffs.push(half(f, w, 1));
-                }
-                (Level::One, _) => diffs.push(v as i32),
+                (_, 1) => series.push(b.map(|x| i32::from(x as i8))),
+                (Level::One, 2) => series.push([half([b[0], b[1]]), half([b[2], b[3]])]),
+                (Level::One, _) => series.push([v as i32]),
                 (Level::Two, 2) => match v >> 30 {
-                    1 => diffs.push(ext(v, 30)),
-                    2 => {
-                        diffs.push(ext(v >> 15, 15));
-                        diffs.push(ext(v, 15));
-                    }
-                    3 => {
-                        for s in [20, 10, 0] {
-                            diffs.push(ext(v >> s, 10));
-                        }
-                    }
+                    1 => series.push(fields::<1>(v, 30)),
+                    2 => series.push(fields::<2>(v, 15)),
+                    3 => series.push(fields::<3>(v, 10)),
                     _ => {
                         return Err(MseedError::Steim(format!(
                             "invalid Steim-2 dnib 0 for nibble 2 (frame {f}, word {w})"
@@ -116,21 +139,9 @@ fn decode(
                     }
                 },
                 (Level::Two, _) => match v >> 30 {
-                    0 => {
-                        for s in [24, 18, 12, 6, 0] {
-                            diffs.push(ext(v >> s, 6));
-                        }
-                    }
-                    1 => {
-                        for s in [25, 20, 15, 10, 5, 0] {
-                            diffs.push(ext(v >> s, 5));
-                        }
-                    }
-                    2 => {
-                        for s in [24, 20, 16, 12, 8, 4, 0] {
-                            diffs.push(ext(v >> s, 4));
-                        }
-                    }
+                    0 => series.push(fields::<5>(v, 6)),
+                    1 => series.push(fields::<6>(v, 5)),
+                    2 => series.push(fields::<7>(v, 4)),
                     _ => {
                         return Err(MseedError::Steim(format!(
                             "invalid Steim-2 dnib 3 for nibble 3 (frame {f}, word {w})"
@@ -140,20 +151,14 @@ fn decode(
             }
         }
     }
-    if diffs.is_empty() {
+    let mut out = series.out;
+    out.truncate(count);
+    let Some(&last) = out.last() else {
         return Err(MseedError::Steim(
             "no differences in Steim frames".to_string(),
         ));
-    }
-    diffs.truncate(count);
+    };
     let mut warnings = Vec::new();
-    let mut out = Vec::with_capacity(diffs.len());
-    let mut last = x0;
-    out.push(x0);
-    for &d in &diffs[1..] {
-        last = last.wrapping_add(d);
-        out.push(last);
-    }
     if out.len() < count {
         warnings.push(DecodeWarning::SampleCountMismatch {
             header: count,
@@ -481,5 +486,165 @@ mod tests {
         assert_eq!(b.len(), 128);
         assert_eq!(n, 13 + 15);
         assert_eq!(decode_steim1(&b, n, true).unwrap().0, big[..n].to_vec());
+    }
+
+    /// The decoder written step by step: all differences first, then their
+    /// integration.
+    fn decode_in_two_passes(
+        data: &[u8],
+        count: usize,
+        big: bool,
+        level: Level,
+    ) -> Result<(Vec<i32>, Vec<DecodeWarning>), String> {
+        if count == 0 {
+            return Ok((vec![], vec![]));
+        }
+        let frames = data.len() / FRAME_LEN;
+        if frames == 0 {
+            return Err(format!("{} data bytes hold no 64-byte frame", data.len()));
+        }
+        let bytes = |f: usize, w: usize| -> [u8; 4] {
+            let at = f * FRAME_LEN + w * 4;
+            data[at..at + 4].try_into().unwrap()
+        };
+        let word = |f: usize, w: usize| match big {
+            true => u32::from_be_bytes(bytes(f, w)),
+            false => u32::from_le_bytes(bytes(f, w)),
+        };
+        let mut diffs: Vec<i32> = Vec::new();
+        'frames: for f in 0..frames {
+            for w in 1..16 {
+                if diffs.len() >= count {
+                    break 'frames;
+                }
+                if f == 0 && w <= 2 {
+                    continue;
+                }
+                let v = word(f, w);
+                let b = bytes(f, w);
+                let half = |i: usize| match big {
+                    true => i16::from_be_bytes([b[i], b[i + 1]]) as i32,
+                    false => i16::from_le_bytes([b[i], b[i + 1]]) as i32,
+                };
+                let (bits, n) = match (level, (word(f, 0) >> (30 - 2 * w)) & 3, v >> 30) {
+                    (_, 0, _) => continue,
+                    (_, 1, _) => {
+                        diffs.extend(b.map(|x| x as i8 as i32));
+                        continue;
+                    }
+                    (Level::One, 2, _) => {
+                        diffs.extend([half(0), half(2)]);
+                        continue;
+                    }
+                    (Level::One, _, _) => {
+                        diffs.push(v as i32);
+                        continue;
+                    }
+                    (Level::Two, 2, 1) => (30, 1),
+                    (Level::Two, 2, 2) => (15, 2),
+                    (Level::Two, 2, 3) => (10, 3),
+                    (Level::Two, 3, 0) => (6, 5),
+                    (Level::Two, 3, 1) => (5, 6),
+                    (Level::Two, 3, 2) => (4, 7),
+                    (Level::Two, nib, dnib) => {
+                        return Err(format!(
+                            "invalid Steim-2 dnib {dnib} for nibble {nib} (frame {f}, word {w})"
+                        ));
+                    }
+                };
+                diffs.extend((0..n).rev().map(|i| ext(v >> (i * bits), bits)));
+            }
+        }
+        if diffs.is_empty() {
+            return Err("no differences in Steim frames".to_string());
+        }
+        diffs.truncate(count);
+        let mut out = vec![word(0, 1) as i32];
+        for d in &diffs[1..] {
+            out.push(out[out.len() - 1].wrapping_add(*d));
+        }
+        let (expected, actual) = (word(0, 2) as i32, out[out.len() - 1]);
+        let warnings = if out.len() < count {
+            vec![DecodeWarning::SampleCountMismatch {
+                header: count,
+                decoded: out.len(),
+            }]
+        } else if actual != expected {
+            vec![DecodeWarning::IntegrationConstantMismatch { expected, actual }]
+        } else {
+            vec![]
+        };
+        Ok((out, warnings))
+    }
+
+    #[test]
+    fn random_frames_decode_as_in_two_passes() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut decoded, mut failed, mut short) = (0, 0, 0);
+        for case in 0..20_000 {
+            let len = next() as usize % (5 * FRAME_LEN);
+            let mut data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let big = next() % 2 == 0;
+            // Mostly valid Steim-2 words, some empty ones, now and then
+            // whatever the random bytes say.
+            for frame in data.as_chunks_mut::<FRAME_LEN>().0 {
+                let mut ctrl = 0u32;
+                for w in 1..16 {
+                    let (nib, dnib) = match next() % 40 {
+                        0 => (next() as u32 % 4, next() as u32 % 4),
+                        1..8 => (0, 0),
+                        8..16 => (1, next() as u32 % 4),
+                        16..28 => (2, 1 + next() as u32 % 3),
+                        _ => (3, next() as u32 % 3),
+                    };
+                    ctrl |= nib << (30 - 2 * w);
+                    let top = if big { 4 * w } else { 4 * w + 3 };
+                    frame[top] = (frame[top] & 0x3f) | (dnib as u8) << 6;
+                }
+                let c = if big {
+                    ctrl.to_be_bytes()
+                } else {
+                    ctrl.to_le_bytes()
+                };
+                frame[..4].copy_from_slice(&c);
+            }
+            let count = match next() % 8 {
+                0 => next() as usize % 4,
+                1 => 600,
+                _ => next() as usize % 200,
+            };
+            for level in [Level::One, Level::Two] {
+                // The closing constant that belongs to the data, half the time.
+                if case % 2 == 0
+                    && let Ok((s, _)) = decode_in_two_passes(&data, count, big, level)
+                    && let Some(xn) = s.last()
+                {
+                    let c = if big {
+                        xn.to_be_bytes()
+                    } else {
+                        xn.to_le_bytes()
+                    };
+                    data[8..12].copy_from_slice(&c);
+                }
+                let got = decode(&data, count, big, level).map_err(|e| match e {
+                    MseedError::Steim(m) => m,
+                    other => panic!("{other}"),
+                });
+                match &got {
+                    Err(_) => failed += 1,
+                    Ok((s, _)) if s.len() < count => short += 1,
+                    Ok(_) => decoded += 1,
+                }
+                let want = decode_in_two_passes(&data, count, big, level);
+                assert_eq!(got, want, "case {case}, count {count}, {len} bytes");
+            }
+        }
+        assert!(decoded > 5000 && failed > 5000 && short > 1000);
     }
 }

@@ -35,7 +35,12 @@ pub const SNR_MIN_WINDOW_S: f64 = 1.0;
 /// the end shorten the burn-in or the windows. `None` when a window has less
 /// than [`SNR_MIN_WINDOW_S`] of data, a sample there is not finite, the rate
 /// cannot carry the band, or the noise is zero.
-pub fn arrival_snr(channels: &[&[f64]], start: Epoch, rate: f64, t: Epoch) -> Option<f64> {
+pub fn arrival_snr<T: Copy + Into<f64>>(
+    channels: &[&[T]],
+    start: Epoch,
+    rate: f64,
+    t: Epoch,
+) -> Option<f64> {
     let len = channels.iter().map(|c| c.len()).min()?;
     if !(rate.is_finite() && rate > 0.0 && t.is_finite() && start.is_finite()) || len == 0 {
         return None;
@@ -66,7 +71,7 @@ pub fn arrival_snr(channels: &[&[f64]], start: Epoch, rate: f64, t: Epoch) -> Op
     };
     let (mut sig, mut noise) = (0.0, 0.0);
     for c in channels {
-        let mut x = c[a..=b].to_vec();
+        let mut x: Vec<f64> = c[a..=b].iter().map(|&v| v.into()).collect();
         if x.iter().any(|v| !v.is_finite()) {
             return None;
         }
@@ -205,7 +210,7 @@ pub(crate) mod tests {
         );
         assert!(arrival_snr(&[&x], 0.0, f64::NAN, 30.0).is_none());
         assert!(arrival_snr(&[&x], 0.0, 1.0, 30.0).is_none());
-        assert!(arrival_snr(&[], 0.0, 100.0, 30.0).is_none());
+        assert!(arrival_snr::<f64>(&[], 0.0, 100.0, 30.0).is_none());
         assert!(arrival_snr(&[&vec![0.0; 6000]], 0.0, 100.0, 30.0).is_none());
         // 20 Hz data: the band's top is capped below Nyquist.
         let slow: Vec<f64> = x.iter().step_by(5).copied().collect();

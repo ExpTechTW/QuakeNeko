@@ -1,6 +1,5 @@
 //! Instrument response removal in the frequency domain (ObsPy's
-//! `remove_response` conventions, and gdms-eq's band-limited variant) and
-//! scalar-sensitivity correction.
+//! `remove_response` conventions, and gdms-eq's band-limited variant).
 
 use crate::detrend::{demean, detrend_linear};
 use crate::error::{DspError, Result, check_rate, invalid};
@@ -168,9 +167,43 @@ pub fn npts2nfft(npts: usize) -> usize {
     nfft
 }
 
-/// [`remove_response`]'s work: time-domain preparation, division by the
-/// response converted to `opts.output`, inverse transform.
-fn deconvolve(x: &[f64], fs: f64, paz: &Paz, opts: &RemoveResponseOptions) -> Result<Vec<f64>> {
+/// ObsPy's `cosine_sac_taper` value (closed intervals at the corners).
+fn cos_band_inclusive(f: f64, p: [f64; 4]) -> f64 {
+    if p[0] <= f && f <= p[1] {
+        0.5 * (1.0 - (PI * (f - p[0]) / (p[1] - p[0])).cos())
+    } else if p[1] < f && f < p[2] {
+        1.0
+    } else if p[2] <= f && f <= p[3] {
+        0.5 * (1.0 + (PI * (f - p[2]) / (p[3] - p[2])).cos())
+    } else {
+        0.0
+    }
+}
+
+/// Removes an instrument response given as poles and zeros, converting
+/// counts to `opts.output` (m, m/s or m/s²) — ObsPy
+/// `Trace.remove_response(output, water_level, pre_filt, zero_mean, taper,
+/// taper_fraction)` for a response of one PAZ stage with overall
+/// sensitivity `paz.sensitivity`:
+///
+/// 1. demean; SAC cosine taper over `taper_fraction` (ObsPy `cosine_taper(n,
+///    p, sactaper=True, halfcosine=False)`);
+/// 2. real FFT of [`npts2nfft`] points; frequencies `k·(fs/2)/(nfft/2)`;
+/// 3. times the pre-filter band; divided by `paz.response(f)·(2πif)^(p_in −
+///    p_out)` inverted with the water level (bins where that is not finite,
+///    e.g. 0 Hz to a higher derivative, count as zero);
+/// 4. the Nyquist bin replaced by its magnitude (as ObsPy does); inverse
+///    FFT, first `npts` samples.
+///
+/// Errors on empty or non-finite input (split gaps first), a bad rate,
+/// unsupported input units, a zero sensitivity, or a malformed
+/// `pre_filt`/`taper_fraction`.
+pub fn remove_response(
+    x: &[f64],
+    fs: f64,
+    paz: &Paz,
+    opts: &RemoveResponseOptions,
+) -> Result<Vec<f64>> {
     check_rate("fs", fs)?;
     if x.is_empty() {
         return Err(DspError::EmptyInput);
@@ -255,46 +288,6 @@ fn deconvolve(x: &[f64], fs: f64, paz: &Paz, opts: &RemoveResponseOptions) -> Re
     Ok(out)
 }
 
-/// ObsPy's `cosine_sac_taper` value (closed intervals at the corners).
-fn cos_band_inclusive(f: f64, p: [f64; 4]) -> f64 {
-    if p[0] <= f && f <= p[1] {
-        0.5 * (1.0 - (PI * (f - p[0]) / (p[1] - p[0])).cos())
-    } else if p[1] < f && f < p[2] {
-        1.0
-    } else if p[2] <= f && f <= p[3] {
-        0.5 * (1.0 + (PI * (f - p[2]) / (p[3] - p[2])).cos())
-    } else {
-        0.0
-    }
-}
-
-/// Removes an instrument response given as poles and zeros, converting
-/// counts to `opts.output` (m, m/s or m/s²) — ObsPy
-/// `Trace.remove_response(output, water_level, pre_filt, zero_mean, taper,
-/// taper_fraction)` for a response of one PAZ stage with overall
-/// sensitivity `paz.sensitivity`:
-///
-/// 1. demean; SAC cosine taper over `taper_fraction` (ObsPy `cosine_taper(n,
-///    p, sactaper=True, halfcosine=False)`);
-/// 2. real FFT of [`npts2nfft`] points; frequencies `k·(fs/2)/(nfft/2)`;
-/// 3. times the pre-filter band; divided by `paz.response(f)·(2πif)^(p_in −
-///    p_out)` inverted with the water level (bins where that is not finite,
-///    e.g. 0 Hz to a higher derivative, count as zero);
-/// 4. the Nyquist bin replaced by its magnitude (as ObsPy does); inverse
-///    FFT, first `npts` samples.
-///
-/// Errors on empty or non-finite input (split gaps first), a bad rate,
-/// unsupported input units, a zero sensitivity, or a malformed
-/// `pre_filt`/`taper_fraction`.
-pub fn remove_response(
-    x: &[f64],
-    fs: f64,
-    paz: &Paz,
-    opts: &RemoveResponseOptions,
-) -> Result<Vec<f64>> {
-    deconvolve(x, fs, paz, opts)
-}
-
 /// gdms-eq `dsp.RemoveResponse`, generalised to any input and output
 /// motion: the record is linearly detrended, tapered `taper_s` seconds at
 /// each end ([`taper_seconds`]), zero-padded to the next power of two `≥ 2n`,
@@ -348,21 +341,6 @@ pub fn remove_response_band(
     let mut out = irfft(&spec, m);
     out.truncate(n);
     Ok(out)
-}
-
-/// Converts counts to ground units with a scalar sensitivity (counts per
-/// unit), in place — valid inside the flat passband of the instrument.
-/// Errors when `sensitivity` is zero or not finite (`x` unchanged).
-pub fn remove_sensitivity(x: &mut [f64], sensitivity: f64) -> Result<()> {
-    if !sensitivity.is_finite() || sensitivity == 0.0 {
-        return Err(invalid(
-            "sensitivity",
-            format!("{sensitivity} must be finite and non-zero"),
-        ));
-    }
-    let inv = 1.0 / sensitivity;
-    x.iter_mut().for_each(|v| *v *= inv);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -464,11 +442,6 @@ mod tests {
                 x[i] / 1000.0
             );
         }
-        let mut z = x.clone();
-        remove_sensitivity(&mut z, 1000.0).unwrap();
-        assert!((z[7] - x[7] / 1000.0).abs() < 1e-15);
-        assert!(remove_sensitivity(&mut z, 0.0).is_err());
-        assert!(remove_sensitivity(&mut z, f64::NAN).is_err());
     }
 
     #[test]

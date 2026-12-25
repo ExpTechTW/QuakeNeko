@@ -1,23 +1,11 @@
-//! The few filters the pickers need, delegating baselines, steady-state
-//! filtering, and Kaiser-sinc resampling to `qn-dsp`, while keeping gdms-eq's
-//! per-section Butterworth factorisation for bit-exact parity.
+//! gdms-eq's per-section Butterworth factorisation, kept apart from
+//! `qn-dsp`'s design for bit-exact parity.
 
-/// One second-order section, re-exported from `qn-dsp`.
-pub(crate) type Sos = qn_dsp::Sos;
+use qn_dsp::Sos;
 
 /// Whether a sample rate is usable at all: finite and positive.
 pub(crate) fn positive_finite(rate: f64) -> bool {
     rate.is_finite() && rate > 0.0
-}
-
-/// Subtracts the mean in place and returns it (0 for an empty slice).
-pub(crate) fn demean(x: &mut [f64]) -> f64 {
-    qn_dsp::demean(x)
-}
-
-/// Removes the mean and the least-squares line in place (gdms-eq `Detrend`).
-pub(crate) fn detrend(x: &mut [f64]) {
-    qn_dsp::detrend_linear(x);
 }
 
 /// Even-order Butterworth high-pass by the bilinear transform with the corner
@@ -62,24 +50,10 @@ fn butter_sections(order: usize, fc: f64, fs: f64, high: bool) -> Vec<Sos> {
         .collect()
 }
 
-/// Runs the cascade causally over `x` in place (transposed direct form II).
-pub(crate) fn sosfilt(sos: &[Sos], x: &mut [f64], steady: bool) {
-    if steady {
-        qn_dsp::sosfilt_steady(sos, x);
-    } else {
-        qn_dsp::sosfilt(sos, x);
-    }
-}
-
-/// Interpolates `x`, sampled at `fs_in`, onto a grid at `fs_out` starting at
-/// the same instant (gdms-eq `Resample`, via `qn-dsp`).
-pub(crate) fn resample(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
-    qn_dsp::resample(x, fs_in, fs_out)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use qn_dsp::{demean, detrend_linear, resample, sosfilt, sosfilt_steady};
     use std::path::PathBuf;
 
     pub(crate) fn fixture(rel: &str) -> PathBuf {
@@ -132,23 +106,23 @@ pub(crate) mod tests {
     #[test]
     fn demean_and_detrend() {
         let mut x: Vec<f64> = (0..100).map(|i| 3.0 + 0.5 * i as f64).collect();
-        detrend(&mut x);
+        detrend_linear(&mut x);
         assert!(x.iter().all(|v| v.abs() < 1e-9));
         let mut y = vec![1.0, 2.0, 6.0];
         assert_eq!(demean(&mut y), 3.0);
         assert_eq!(y, vec![-2.0, -1.0, 3.0]);
         let mut e: Vec<f64> = vec![];
         assert_eq!(demean(&mut e), 0.0);
-        detrend(&mut e);
+        detrend_linear(&mut e);
         let mut one = vec![5.0];
-        detrend(&mut one);
+        detrend_linear(&mut one);
         assert_eq!(one, vec![0.0]);
     }
 
     #[test]
     fn detrend_matches_gdms_eq() {
         let mut x = read_f64("go/detrend_in.f64");
-        detrend(&mut x);
+        detrend_linear(&mut x);
         assert!(max_abs_diff(&x, &read_f64("go/detrend_out.f64")) < 1e-9);
     }
 
@@ -270,7 +244,7 @@ pub(crate) mod tests {
         let x = read_f64("go/hp_steady_in.f64");
         let hp = butter_highpass(4, 1.0, 100.0);
         let mut y = x.clone();
-        sosfilt(&hp, &mut y, true);
+        sosfilt_steady(&hp, &mut y);
         let want = read_f64("go/hp_steady_out.f64");
         assert!(
             max_abs_diff(&y, &want) < 1e-9,
@@ -278,7 +252,7 @@ pub(crate) mod tests {
             max_abs_diff(&y, &want)
         );
         let mut z = x;
-        sosfilt(&hp, &mut z, false);
+        sosfilt(&hp, &mut z);
         assert!(max_abs_diff(&z, &read_f64("go/hp_zero_out.f64")) < 1e-9);
     }
 
@@ -286,13 +260,13 @@ pub(crate) mod tests {
     fn sosfilt_steady_start_has_no_transient() {
         let hp = butter_highpass(4, 1.0, 100.0);
         let mut x = vec![1000.0; 500];
-        sosfilt(&hp, &mut x, true);
+        sosfilt_steady(&hp, &mut x);
         assert!(x.iter().all(|v| v.abs() < 1e-6), "{:?}", &x[..3]);
         let mut y = vec![1000.0; 500];
-        sosfilt(&hp, &mut y, false);
+        sosfilt(&hp, &mut y);
         assert!(y[0].abs() > 100.0);
         let mut e: Vec<f64> = vec![];
-        sosfilt(&hp, &mut e, true);
+        sosfilt_steady(&hp, &mut e);
     }
 
     #[test]

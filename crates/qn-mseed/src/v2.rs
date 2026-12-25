@@ -1,6 +1,6 @@
 //! miniSEED 2 (SEED 2.4 data-only records) decoding.
 
-use crate::bytes::{f32_at, f64_at, i16_at, i24_at, i32_at, u16_at};
+use crate::bytes::{f32_at, i16_at, i32_at, u16_at};
 use crate::steim::{decode_steim1, decode_steim2};
 use crate::{DecodeWarning, Encoding, Header, MseedError, Payload, Record, V2Header};
 use qn_core::Nslc;
@@ -294,6 +294,14 @@ pub(crate) fn empty_payload(encoding: Encoding) -> Payload {
     }
 }
 
+/// The first `count` samples of `N` bytes each in `data`, which holds them.
+fn fixed<const N: usize, T>(data: &[u8], count: usize, read: impl Fn([u8; N]) -> T) -> Vec<T> {
+    data.as_chunks::<N>().0[..count]
+        .iter()
+        .map(|&b| read(b))
+        .collect()
+}
+
 /// Decodes `count` samples from a data section.
 pub(crate) fn decode_payload(
     data: &[u8],
@@ -311,34 +319,40 @@ pub(crate) fn decode_payload(
             });
         }
     }
-    let idx = |i: usize, size: usize| i * size;
     Ok(match encoding {
         Encoding::Text => Payload::Text(String::from_utf8_lossy(&data[..count]).into_owned()),
-        Encoding::Int16 => Payload::Int(
-            (0..count)
-                .map(|i| i16_at(data, idx(i, 2), big).unwrap_or(0) as i32)
-                .collect(),
-        ),
-        Encoding::Int24 => Payload::Int(
-            (0..count)
-                .map(|i| i24_at(data, idx(i, 3), big).unwrap_or(0))
-                .collect(),
-        ),
-        Encoding::Int32 => Payload::Int(
-            (0..count)
-                .map(|i| i32_at(data, idx(i, 4), big).unwrap_or(0))
-                .collect(),
-        ),
-        Encoding::Float32 => Payload::Float(
-            (0..count)
-                .map(|i| f32_at(data, idx(i, 4), big).unwrap_or(0.0))
-                .collect(),
-        ),
-        Encoding::Float64 => Payload::Double(
-            (0..count)
-                .map(|i| f64_at(data, idx(i, 8), big).unwrap_or(0.0))
-                .collect(),
-        ),
+        Encoding::Int16 => Payload::Int(fixed(data, count, |b| {
+            i32::from(if big {
+                i16::from_be_bytes(b)
+            } else {
+                i16::from_le_bytes(b)
+            })
+        })),
+        Encoding::Int24 => Payload::Int(fixed(data, count, |[a, b, c]| {
+            let w = if big { [a, b, c, 0] } else { [c, b, a, 0] };
+            i32::from_be_bytes(w) >> 8
+        })),
+        Encoding::Int32 => Payload::Int(fixed(data, count, |b| {
+            if big {
+                i32::from_be_bytes(b)
+            } else {
+                i32::from_le_bytes(b)
+            }
+        })),
+        Encoding::Float32 => Payload::Float(fixed(data, count, |b| {
+            if big {
+                f32::from_be_bytes(b)
+            } else {
+                f32::from_le_bytes(b)
+            }
+        })),
+        Encoding::Float64 => Payload::Double(fixed(data, count, |b| {
+            if big {
+                f64::from_be_bytes(b)
+            } else {
+                f64::from_le_bytes(b)
+            }
+        })),
         Encoding::Steim1 | Encoding::Steim2 => {
             let (v, w) = if encoding == Encoding::Steim1 {
                 decode_steim1(data, count, big)?
@@ -396,5 +410,47 @@ mod tests {
         assert!(!looks_like_v2(&h), "control characters in codes");
         assert!(!looks_like_v2(&h[..47]));
         assert_eq!(header_order(&h[..40]), None);
+    }
+
+    #[test]
+    fn fixed_width_samples_in_both_byte_orders() {
+        let decode = |bytes: &[u8], count, encoding, big| {
+            decode_payload(bytes, encoding, count, big, &mut Vec::new()).unwrap()
+        };
+        // Bytes behind the last sample are padding.
+        let int24 = [0x01, 0x02, 0x03, 0xff, 0xff, 0xfe, 0x80, 0x00, 0x00, 0x7f];
+        assert_eq!(
+            decode(&int24, 3, Encoding::Int24, true),
+            Payload::Int(vec![0x01_02_03, -2, -0x80_00_00])
+        );
+        assert_eq!(
+            decode(&int24, 3, Encoding::Int24, false),
+            Payload::Int(vec![0x03_02_01, -0x01_00_01, 0x80])
+        );
+        for big in [true, false] {
+            let bytes = |be: &[u8]| -> Vec<u8> {
+                let mut b = be.to_vec();
+                if !big {
+                    b.reverse();
+                }
+                b
+            };
+            assert_eq!(
+                decode(&bytes(&(-2i16).to_be_bytes()), 1, Encoding::Int16, big),
+                Payload::Int(vec![-2])
+            );
+            assert_eq!(
+                decode(&bytes(&(-70_000i32).to_be_bytes()), 1, Encoding::Int32, big),
+                Payload::Int(vec![-70_000])
+            );
+            assert_eq!(
+                decode(&bytes(&(-1.5f32).to_be_bytes()), 1, Encoding::Float32, big),
+                Payload::Float(vec![-1.5])
+            );
+            assert_eq!(
+                decode(&bytes(&0.1f64.to_be_bytes()), 1, Encoding::Float64, big),
+                Payload::Double(vec![0.1])
+            );
+        }
     }
 }

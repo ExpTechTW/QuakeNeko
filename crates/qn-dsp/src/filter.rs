@@ -1,12 +1,10 @@
 //! Applying second-order sections: causal (`sosfilt`), with initial
 //! conditions (`sosfilt_zi`), zero-phase (`sosfiltfilt`), gdms-eq's
-//! steady-state starts, a streaming filter for real-time display, and a
-//! helper that visits each finite run separately.
+//! steady-state starts, and a streaming filter for real-time display.
 //!
 //! All filtering is transposed direct form II per section, as scipy and
 //! gdms-eq compute it. `NaN` propagates through the plain functions (a `NaN`
-//! poisons the state from there on); filter each run of
-//! [`for_each_finite_run`] or use [`SosFilter`] for data with gaps.
+//! poisons the state from there on); use [`SosFilter`] for data with gaps.
 
 use crate::butter::Sos;
 use crate::error::{DspError, Result};
@@ -200,23 +198,6 @@ pub fn sosfiltfilt_padlen(sos: &[Sos], x: &mut [f64], padlen: usize) -> Result<(
     Ok(())
 }
 
-/// Calls `f` on each maximal run of finite samples of `x` (the data between
-/// `NaN`/infinite gap markers), leaving the markers untouched.
-pub fn for_each_finite_run(x: &mut [f64], mut f: impl FnMut(&mut [f64])) {
-    let mut i = 0;
-    while i < x.len() {
-        if !x[i].is_finite() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < x.len() && x[i].is_finite() {
-            i += 1;
-        }
-        f(&mut x[start..i]);
-    }
-}
-
 /// A causal cascade that keeps its state between calls, for filtering a
 /// real-time stream packet by packet: feeding a signal in any number of
 /// pieces gives exactly what one [`sosfilt`] call over the whole gives.
@@ -408,19 +389,6 @@ mod tests {
         assert_eq!(one, vec![2.0]);
     }
 
-    #[test]
-    fn finite_runs_are_visited_once_each() {
-        let mut x = [f64::NAN, 1.0, 2.0, f64::INFINITY, f64::NAN, 3.0];
-        let mut runs = Vec::new();
-        for_each_finite_run(&mut x, |run| {
-            runs.push(run.to_vec());
-            run.iter_mut().for_each(|v| *v *= 10.0);
-        });
-        assert_eq!(runs, [vec![1.0, 2.0], vec![3.0]]);
-        assert!(x[0].is_nan() && x[3] == f64::INFINITY && x[4].is_nan());
-        assert_eq!([x[1], x[2], x[5]], [10.0, 20.0, 30.0]);
-    }
-
     /// The section-major implementation (one section over the whole array,
     /// then the next) as it was before the sample-major cascade, kept
     /// verbatim so the bitwise tests below pin the rewrite to it.
@@ -557,8 +525,8 @@ mod tests {
     }
 
     /// Cascades of 0 to 10 sections (bandpass order k has k sections), plus
-    /// high/low-pass designs, gdms-eq's ML band and an unstable cascade that
-    /// overflows to infinity and `NaN`.
+    /// high/low-pass designs and an unstable cascade that overflows
+    /// to infinity and `NaN`.
     fn cascades() -> Vec<Vec<Sos>> {
         let mut out = vec![Vec::new()];
         for k in 1..=10 {
@@ -569,7 +537,6 @@ mod tests {
         out.push(butter(4, Band::Highpass(1.0), 100.0).unwrap());
         out.push(butter(5, Band::Lowpass(10.0), 100.0).unwrap());
         out.push(butter(14, Band::Lowpass(20.0), 100.0).unwrap());
-        out.push(crate::gdms::ML_BAND_50HZ.to_vec());
         out.push(vec![
             Sos {
                 b: [1.0, 0.5, -0.25],

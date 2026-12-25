@@ -1,7 +1,7 @@
 //! Three-component input and its alignment into gap-free segments.
 
 use crate::error::{PickerError, Result};
-use qn_core::{Epoch, Nslc, Trace};
+use qn_core::{Epoch, Nslc, Trace, same_rate};
 
 /// One station's (or instrument's) three components, raw counts.
 ///
@@ -70,11 +70,6 @@ impl ThreeComponent {
         Ok(Self { z, n, e })
     }
 
-    /// Whether at least one horizontal is present.
-    pub fn has_horizontals(&self) -> bool {
-        self.n.is_some() || self.e.is_some()
-    }
-
     pub(crate) fn horizontals(&self) -> Horizontals {
         match (&self.n, &self.e) {
             (Some(_), Some(_)) => Horizontals::Both,
@@ -93,19 +88,17 @@ impl ThreeComponent {
 }
 
 /// One gap-free run where all three components have finite samples, on the
-/// vertical's sample grid; raw counts as `f64`.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Segment3 {
-    /// Index of the first sample within the aligned span.
-    pub offset: usize,
+/// vertical's sample grid; raw counts, borrowed from the traces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Segment3<'a> {
     /// Time of the first sample.
     pub start: Epoch,
-    pub z: Vec<f64>,
-    pub n: Vec<f64>,
-    pub e: Vec<f64>,
+    pub z: &'a [f32],
+    pub n: &'a [f32],
+    pub e: &'a [f32],
 }
 
-impl Segment3 {
+impl Segment3<'_> {
     pub(crate) fn len(&self) -> usize {
         self.z.len()
     }
@@ -113,28 +106,20 @@ impl Segment3 {
 
 /// The span the three components share and its gap-free segments.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Aligned {
+pub(crate) struct Aligned<'a> {
     /// Time of the first sample of the shared span (on Z's grid).
     pub start: Epoch,
     pub rate: f64,
     /// Samples in the shared span.
     pub len: usize,
-    pub segments: Vec<Segment3>,
-}
-
-/// Two sample rates are the same when they differ by less than this fraction
-/// (as in `qn_core::Trace`).
-const RATE_TOL: f64 = 1e-6;
-
-pub(crate) fn same_rate(a: f64, b: f64) -> bool {
-    (a - b).abs() <= RATE_TOL * a.abs().max(b.abs())
+    pub segments: Vec<Segment3<'a>>,
 }
 
 /// Puts the components on the vertical's grid (other components' starts
 /// rounded to the nearest Z sample, as gdms-eq's `Read3C` anchors its grid at
 /// Z), intersects their spans and splits the result wherever any component is
 /// non-finite. `min_rate` is the lowest acceptable rate.
-pub(crate) fn align(tc: &ThreeComponent, min_rate: f64) -> Result<Aligned> {
+pub(crate) fn align(tc: &ThreeComponent, min_rate: f64) -> Result<Aligned<'_>> {
     let rate = tc.z.rate;
     if !rate.is_finite() || rate < min_rate || rate <= 0.0 {
         return Err(PickerError::UnsupportedRate {
@@ -176,30 +161,30 @@ pub(crate) fn align(tc: &ThreeComponent, min_rate: f64) -> Result<Aligned> {
         });
     }
     let len = (hi - lo) as usize;
-    let at = |t: &Trace, o: i64, i: i64| t.data[(i - o) as usize] as f64;
+    let shared = |o: i64| (lo - o) as usize..(hi - o) as usize;
+    let z = &tc.z.data[shared(0)];
+    let n = &n.data[shared(on)];
+    let e = &e.data[shared(oe)];
+    let whole: Vec<bool> = z
+        .iter()
+        .zip(n)
+        .zip(e)
+        .map(|((z, n), e)| z.is_finite() & n.is_finite() & e.is_finite())
+        .collect();
     let mut segments = Vec::new();
-    let mut cur: Option<Segment3> = None;
-    for i in lo..hi {
-        let (vz, vn, ve) = (at(&tc.z, 0, i), at(n, on, i), at(e, oe, i));
-        if vz.is_finite() && vn.is_finite() && ve.is_finite() {
-            let seg = cur.get_or_insert_with(|| {
-                let rem = (hi - i) as usize;
-                Segment3 {
-                    offset: (i - lo) as usize,
-                    start: tc.z.start + i as f64 / rate,
-                    z: Vec::with_capacity(rem),
-                    n: Vec::with_capacity(rem),
-                    e: Vec::with_capacity(rem),
-                }
+    let mut i = 0;
+    for run in whole.chunk_by(|a, b| a == b) {
+        let r = i..i + run.len();
+        i = r.end;
+        if run[0] {
+            segments.push(Segment3 {
+                start: tc.z.start + (lo + r.start as i64) as f64 / rate,
+                z: &z[r.clone()],
+                n: &n[r.clone()],
+                e: &e[r],
             });
-            seg.z.push(vz);
-            seg.n.push(vn);
-            seg.e.push(ve);
-        } else if let Some(seg) = cur.take() {
-            segments.push(seg);
         }
     }
-    segments.extend(cur);
     Ok(Aligned {
         start,
         rate,
@@ -227,7 +212,6 @@ mod tests {
         assert_eq!(tc.z.data, vec![2.0]);
         assert_eq!(tc.n.as_ref().map(|t| t.data[0]), Some(1.0));
         assert_eq!(tc.e.as_ref().map(|t| t.data[0]), Some(3.0));
-        assert!(tc.has_horizontals());
         assert_eq!(tc.horizontals(), Horizontals::Both);
         assert_eq!(tc.s_nslc().cha, "HH1");
 
@@ -250,7 +234,6 @@ mod tests {
             Err(PickerError::UnknownComponent { component: 'X', .. })
         ));
         let v = ThreeComponent::vertical_only(tr("HHZ", 0.0, 100.0, vec![]));
-        assert!(!v.has_horizontals());
         assert_eq!(v.horizontals(), Horizontals::None);
         assert_eq!(v.s_nslc().cha, "HHZ");
         let one = ThreeComponent::new(
@@ -278,12 +261,13 @@ mod tests {
             100.0,
             (0..10).map(|i| 200.0 + i as f32).collect(),
         );
-        let a = align(&ThreeComponent::new(z, Some(n), Some(e)), 20.0).expect("aligned");
+        let tc = ThreeComponent::new(z, Some(n), Some(e));
+        let a = align(&tc, 20.0).expect("aligned");
         assert_eq!(a.len, 7); // Z 0..10, N 2..12, E -1..9 -> 2..9
         assert!((a.start - 100.02).abs() < 1e-9);
         assert_eq!(a.segments.len(), 1);
         let s = &a.segments[0];
-        assert_eq!(s.offset, 0);
+        assert_eq!(s.start, a.start);
         assert_eq!(s.z, vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
         assert_eq!(s.n[0], 100.0);
         assert_eq!(s.e[0], 203.0);
@@ -311,7 +295,8 @@ mod tests {
             Err(PickerError::RateMismatch { .. })
         ));
         let late = tr("HHN", 10.0, 100.0, vec![0.0; 10]);
-        let a = align(&ThreeComponent::new(z.clone(), Some(late), None), 20.0).expect("ok");
+        let tc = ThreeComponent::new(z.clone(), Some(late), None);
+        let a = align(&tc, 20.0).expect("ok");
         assert_eq!(a.len, 0);
         assert!(a.segments.is_empty());
         let empty = tr("HHZ", 0.0, 100.0, vec![]);
@@ -337,17 +322,96 @@ mod tests {
             Some(tr("HHE", 0.0, 100.0, e)),
         );
         let a = align(&tc, 20.0).expect("ok");
-        let spans: Vec<(usize, usize)> = a.segments.iter().map(|s| (s.offset, s.len())).collect();
+        let offset = |s: &Segment3| ((s.start - a.start) * 100.0).round() as usize;
+        let spans: Vec<(usize, usize)> = a.segments.iter().map(|s| (offset(s), s.len())).collect();
         assert_eq!(spans, vec![(0, 5), (7, 8), (16, 4)]);
         assert!((a.segments[1].start - 0.07).abs() < 1e-12);
 
         // vertical only: Z copied into both horizontals
-        let a = align(&ThreeComponent::vertical_only(z.clone()), 20.0).expect("ok");
+        let tc = ThreeComponent::vertical_only(z.clone());
+        let a = align(&tc, 20.0).expect("ok");
         assert_eq!(a.segments[0].n, a.segments[0].z);
         assert_eq!(a.segments[0].e, a.segments[0].z);
         // one horizontal: copied into the other
         let n = tr("HHN", 0.0, 100.0, vec![3.0; 20]);
-        let a = align(&ThreeComponent::new(z, Some(n), None), 20.0).expect("ok");
+        let tc = ThreeComponent::new(z, Some(n), None);
+        let a = align(&tc, 20.0).expect("ok");
         assert_eq!(a.segments[0].e, vec![3.0; 20]);
+    }
+
+    /// A segment's start and its samples, all as bits.
+    type SegmentBits = (u64, [Vec<u32>; 3]);
+
+    /// The segments of [`align`] collected sample by sample.
+    fn segments_by_sample(tc: &ThreeComponent) -> Vec<SegmentBits> {
+        let rate = tc.z.rate;
+        let n = tc.n.as_ref().unwrap_or(&tc.z);
+        let e = tc.e.as_ref().unwrap_or(n);
+        let parts = [&tc.z, n, e].map(|t| (((t.start - tc.z.start) * rate).round() as i64, t));
+        let lo = parts.map(|(o, _)| o).into_iter().max().unwrap();
+        let hi = parts.map(|(o, t)| o + t.data.len() as i64);
+        let mut out: Vec<SegmentBits> = Vec::new();
+        let mut open = false;
+        for i in lo..hi.into_iter().min().unwrap() {
+            let v = parts.map(|(o, t)| t.data[(i - o) as usize]);
+            if v.iter().all(|v| v.is_finite()) {
+                if !open {
+                    let start = tc.z.start + i as f64 / rate;
+                    out.push((start.to_bits(), Default::default()));
+                }
+                let seg = out.last_mut().unwrap();
+                for (c, v) in seg.1.iter_mut().zip(v) {
+                    c.push(v.to_bits());
+                }
+                open = true;
+            } else {
+                open = false;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn segments_equal_a_scan_by_sample() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut none, mut many) = (0, 0);
+        for case in 0..2000 {
+            let rate = [100.0, 40.0, 62.5, 20.0][next(4) as usize];
+            let holes = [0, 3, 40][next(3) as usize];
+            let mut channel = |cha: &str| {
+                let t0 = 1_712_102_289.123_456 + next(50) as f64 * 0.37 / rate;
+                let data = (0..next(200)).map(|_| match next(100) {
+                    v if v < holes => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][v as usize % 3],
+                    v => v as f32 - 50.0,
+                });
+                tr(cha, t0, rate, data.collect())
+            };
+            let (z, n, e) = (channel("HHZ"), channel("HHN"), channel("HHE"));
+            let tc = match case % 4 {
+                0 => ThreeComponent::vertical_only(z),
+                1 => ThreeComponent::new(z, Some(n), None),
+                _ => ThreeComponent::new(z, Some(n), Some(e)),
+            };
+            let want = segments_by_sample(&tc);
+            let got: Vec<SegmentBits> = align(&tc, 20.0)
+                .map(|a| a.segments)
+                .unwrap_or_default()
+                .iter()
+                .map(|s| {
+                    let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect();
+                    (s.start.to_bits(), [bits(s.z), bits(s.n), bits(s.e)])
+                })
+                .collect();
+            none += usize::from(want.is_empty());
+            many += usize::from(want.len() > 3);
+            assert_eq!(got, want, "case {case}");
+        }
+        assert!(none > 20 && many > 200, "{none} {many}");
     }
 }

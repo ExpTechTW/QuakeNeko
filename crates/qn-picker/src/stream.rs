@@ -41,10 +41,10 @@
 
 use std::collections::BTreeMap;
 
-use qn_core::{Epoch, Pick};
+use qn_core::{Epoch, Pick, same_rate};
 
 use crate::error::Result;
-use crate::input::{Segment3, ThreeComponent, align, same_rate};
+use crate::input::{Segment3, ThreeComponent, align};
 use crate::phasenet::{Candidate, Horizontals, PhaseNet, finish_stack, stack_into};
 use crate::trigger::{half_width_from, peak_of, runs_from};
 
@@ -530,7 +530,7 @@ impl PhaseNet {
             let (ls, le) = ((js - j0) as usize, (je - j0) as usize);
             let m_s = (js as f64 * t.mrate / t.rate).round() as i64;
             let off = (g0 - m_s) as usize;
-            let raw = [&seg.z[ls..=le], &seg.n[ls..=le], &seg.e[ls..=le]];
+            let raw = [seg.z, seg.n, seg.e].map(|c| &c[ls..=le]);
             let Some(prep) = self.prepare_span(raw, t.rate, t.resampled, horiz, off + w as usize)
             else {
                 return Ok(false);
