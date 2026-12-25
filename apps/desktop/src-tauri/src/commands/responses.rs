@@ -8,6 +8,14 @@ use qn_engine::SharedState;
 use super::blocking;
 use crate::hub::ShellHub;
 
+/// The page's `calibration` of a channel analysis; automatic without one.
+pub(crate) fn calibration_mode(name: Option<&str>) -> qn_engine::CalibrationMode {
+    match name {
+        Some("gdms") => qn_engine::CalibrationMode::Gdms,
+        _ => qn_engine::CalibrationMode::Auto,
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn analyze_channel(
     window: tauri::Window,
@@ -18,10 +26,7 @@ pub(crate) async fn analyze_channel(
     calibration: Option<String>,
 ) -> Result<qn_engine::ChannelAnalysisReport, String> {
     let shell = hub.shell_for(window.label())?;
-    let mode = match calibration.as_deref().unwrap_or("auto") {
-        "gdms" => qn_engine::CalibrationMode::Gdms,
-        _ => qn_engine::CalibrationMode::Auto,
-    };
+    let mode = calibration_mode(calibration.as_deref());
     blocking(move || shell.analyze_channel(nslc, t0, t1, mode)).await?
 }
 

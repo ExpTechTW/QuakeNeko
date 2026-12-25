@@ -23,6 +23,12 @@ pub(crate) fn open_saved_events_dir(
     hub.shell_for(window.label())?.open_saved_events_dir()
 }
 
+/// `png` as a page gets it: base64 text.
+pub(crate) fn png_base64(png: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(png)
+}
+
 #[tauri::command]
 pub(crate) async fn render_report_png(
     window: tauri::Window,
@@ -30,12 +36,11 @@ pub(crate) async fn render_report_png(
     theme: String,
     tz_offset_secs: i32,
 ) -> Result<String, String> {
-    use base64::Engine as _;
     let shell = hub.shell_for(window.label())?;
     let png = blocking(move || shell.render_report_png(&theme, tz_offset_secs))
         .await
         .map_err(|err| format!("report task failed: {err}"))??;
-    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    Ok(png_base64(&png))
 }
 
 #[tauri::command]
@@ -72,12 +77,11 @@ pub(crate) async fn render_intensity_png(
     t0: f64,
     t1: f64,
 ) -> Result<String, String> {
-    use base64::Engine as _;
     let shell = hub.shell_for(window.label())?;
     let png = blocking(move || shell.render_intensity_png(&theme, tz_offset_secs, scale, t0, t1))
         .await
         .map_err(|err| format!("intensity image task failed: {err}"))??;
-    Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    Ok(png_base64(&png))
 }
 
 /// The intensity map's share image, saved where the user picks: the path
@@ -211,7 +215,8 @@ pub(crate) async fn pick_mseed_files(
     if paths.is_empty() {
         return Ok(0);
     }
-    hub.load_mseed(window.label(), paths, append.unwrap_or(false))
+    hub.shell_for(window.label())?
+        .load_mseed(paths, append.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -221,7 +226,8 @@ pub(crate) fn import_mseed_paths(
     paths: Vec<String>,
     append: Option<bool>,
 ) -> Result<usize, String> {
-    hub.import_mseed_paths(window.label(), paths, append.unwrap_or(false))
+    hub.shell_for(window.label())?
+        .import_mseed_paths(paths, append.unwrap_or(false))
 }
 
 #[cfg(test)]

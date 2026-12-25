@@ -130,6 +130,7 @@ mod tests {
     use crate::modes::Mode;
     use crate::notice::tests::{page_channel, smoke_shared};
     use crate::shell::Shell;
+    use crate::test_support::temp_dir;
 
     /// Dialogs that must never open: every test passes a path.
     struct NoDialogs;
@@ -168,18 +169,6 @@ mod tests {
         let live =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
         ShellHub::new(live, None, None)
-    }
-
-    /// A fresh directory under the temp directory: never the user's files.
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "qn-desktop-backup-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
     }
 
     fn fixture() -> PathBuf {

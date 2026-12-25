@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use qn_engine::config::Locale;
 use qn_engine::{ClockSpec, SharedState};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -275,9 +276,7 @@ pub fn run() {
             // A window can only start hidden when there is a tray to bring it back.
             let mut tray_ready = false;
             if mode == Mode::Normal {
-                // In `general.locale`, following each change of it.
-                let locale = tray::stored_locale(&shared);
-                let labels = tray::tray_labels(locale);
+                let labels = tray::tray_labels(Locale::default());
                 let header = MenuItem::with_id(app, "version", &app_title, false, None::<&str>)?;
                 let sep = PredefinedMenuItem::separator(app)?;
                 let show = MenuItem::with_id(app, "show", labels.show, true, None::<&str>)?;
@@ -286,21 +285,17 @@ pub fn run() {
                 let quit_item = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
                 let tray_menu =
                     Menu::with_items(app, &[&header, &sep, &show, &restart, &quit_item])?;
-                {
-                    let (show, restart, quit_item) =
-                        (show.clone(), restart.clone(), quit_item.clone());
-                    tray::follow_locale(&shared, locale, move |labels| {
-                        for (item, text) in [
-                            (&show, labels.show),
-                            (&restart, labels.restart),
-                            (&quit_item, labels.quit),
-                        ] {
-                            if let Err(err) = item.set_text(text) {
-                                log::warn!("tray: cannot relabel the menu: {err}");
-                            }
+                tray::follow_locale(&shared, move |labels| {
+                    for (item, text) in [
+                        (&show, labels.show),
+                        (&restart, labels.restart),
+                        (&quit_item, labels.quit),
+                    ] {
+                        if let Err(err) = item.set_text(text) {
+                            log::warn!("tray: cannot relabel the menu: {err}");
                         }
-                    });
-                }
+                    }
+                });
                 let mut builder = TrayIconBuilder::new()
                     .tooltip(&app_title)
                     .menu(&tray_menu)
@@ -370,14 +365,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             let app = window.app_handle();
             if let Some(store) = app.try_state::<window_state::WindowStateStore>()
                 && let Some(win) = app.get_webview_window(window.label())
             {
                 store.on_event(&win, event);
             }
-            if window.label() == "main"
-                && let WindowEvent::CloseRequested { api, .. } = event
+            if let WindowEvent::CloseRequested { api, .. } = event
                 && app
                     .try_state::<window::BackgroundState>()
                     .is_some_and(|bg| bg.is_enabled())
@@ -476,20 +473,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     use qn_engine::ConfigCommand;
     use qn_net::FALLBACK_NTP;
     use serde_json::json;
-
-    /// A fresh directory under the temp directory: tests never touch the
-    /// user's real app data.
-    fn temp_root(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("qn-desktop-{tag}-{}-{nanos}", std::process::id()))
-    }
 
     fn hide_labels() -> ConfigCommand {
         ConfigCommand::Set {
@@ -504,11 +491,11 @@ mod tests {
 
     #[test]
     fn store_opens_in_app_data_dir_and_check_modes_use_memory() {
-        let root = temp_root("store");
+        let root = test_support::temp_dir("store");
 
         // The windowed app opens <app_data_dir>/quakeneko.db, creating the
-        // directory, and finds what it wrote after a restart.
-        let app_data = root.join("app data");
+        // directory and its parent, and finds what it wrote after a restart.
+        let app_data = root.join("parent").join("app data");
         let db = app_data.join(qn_engine::STORE_FILENAME);
         let shared = open_shared_state_with(Mode::Normal, Some(&app_data), ClockSpec::System)
             .expect("windowed store");

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveDate};
 use flate2::Compression;
@@ -24,6 +24,8 @@ use flate2::write::GzEncoder;
 use log::{Level, Log, Metadata, Record};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+
+use crate::lock;
 
 const FILE_PREFIX: &str = "quakeneko-";
 const FILE_SUFFIX: &str = ".log";
@@ -218,23 +220,18 @@ struct PendingRecord {
     line: String,
 }
 
+#[derive(Default)]
 struct PendingQueue {
     records: Vec<PendingRecord>,
     pending_bytes: usize,
     flush_requested: u64,
     flush_completed: u64,
-    shutdown: bool,
 }
 
 impl PendingQueue {
-    fn new() -> Self {
-        Self {
-            records: Vec::new(),
-            pending_bytes: 0,
-            flush_requested: 0,
-            flush_completed: 0,
-            shutdown: false,
-        }
+    /// Whether the writer thread has more to do before its timer runs out.
+    fn is_urgent(&self) -> bool {
+        self.flush_requested > self.flush_completed || self.pending_bytes >= MAX_PENDING_BYTES
     }
 }
 
@@ -389,7 +386,7 @@ impl PeriodicWriter {
         let today = Local::now().date_naive();
         // Validate directory & active log file synchronously so `init()` reports I/O errors.
         let mut state = WriterState::open_raw(dir, policy, today)?;
-        let shared = Arc::new((Mutex::new(PendingQueue::new()), Condvar::new()));
+        let shared: Arc<(Mutex<PendingQueue>, Condvar)> = Arc::default();
         let bg = Arc::clone(&shared);
 
         thread::Builder::new()
@@ -397,30 +394,15 @@ impl PeriodicWriter {
             .spawn(move || {
                 // Run initial pruning and gzip compression off the startup thread.
                 state.maintain(today);
-                let (lock, cvar) = &*bg;
+                let (queue, cvar) = &*bg;
                 loop {
-                    let deadline = Instant::now() + flush_interval;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        let now_inst = Instant::now();
-                        if guard.shutdown
-                            || guard.flush_requested > guard.flush_completed
-                            || guard.pending_bytes >= MAX_PENDING_BYTES
-                            || now_inst >= deadline
-                        {
-                            break;
-                        }
-                        let remaining = deadline.saturating_duration_since(now_inst);
-                        let (next_guard, _) = cvar
-                            .wait_timeout(guard, remaining)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = next_guard;
-                    }
-
+                    let (mut guard, _) = cvar
+                        .wait_timeout_while(lock(queue), flush_interval, |q| !q.is_urgent())
+                        .unwrap_or_else(|e| e.into_inner());
                     let batch = std::mem::take(&mut guard.records);
                     guard.pending_bytes = 0;
-                    let target_flush = guard.flush_requested;
-                    let stopping = guard.shutdown;
+                    let requested = guard.flush_requested;
+                    let flush = requested > guard.flush_completed;
                     drop(guard);
 
                     if !batch.is_empty() {
@@ -429,27 +411,20 @@ impl PeriodicWriter {
                         let _ = state.check_date_rollover(Local::now().date_naive());
                     }
 
-                    if target_flush > 0 || stopping {
+                    if flush {
                         let _ = state.flush();
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if target_flush > guard.flush_completed {
-                            guard.flush_completed = target_flush;
-                        }
+                        lock(queue).flush_completed = requested;
                         cvar.notify_all();
-                        if stopping {
-                            break;
-                        }
                     }
                 }
-                state.close_writer();
             })?;
 
         Ok(Self { shared })
     }
 
     fn push(&self, date: NaiveDate, line: String) {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (queue, cvar) = &*self.shared;
+        let mut guard = lock(queue);
         guard.pending_bytes = guard.pending_bytes.saturating_add(line.len());
         guard.records.push(PendingRecord { date, line });
         // Only wake early when the safety high-water mark is reached; normal
@@ -460,45 +435,12 @@ impl PeriodicWriter {
     }
 
     fn flush(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.flush_requested = guard.flush_requested.saturating_add(1);
+        let (queue, cvar) = &*self.shared;
+        let mut guard = lock(queue);
+        guard.flush_requested += 1;
         let target = guard.flush_requested;
         cvar.notify_all();
-        let deadline = Instant::now() + FLUSH_WAIT_TIMEOUT;
-        while guard.flush_completed < target {
-            let now_inst = Instant::now();
-            if now_inst >= deadline {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(now_inst);
-            let (next_guard, _) = cvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-        }
-    }
-
-    #[cfg(test)]
-    fn shutdown(&self) {
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.flush_requested = guard.flush_requested.saturating_add(1);
-        let target = guard.flush_requested;
-        guard.shutdown = true;
-        cvar.notify_all();
-        let deadline = Instant::now() + FLUSH_WAIT_TIMEOUT;
-        while guard.flush_completed < target {
-            let now_inst = Instant::now();
-            if now_inst >= deadline {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(now_inst);
-            let (next_guard, _) = cvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-        }
+        let _ = cvar.wait_timeout_while(guard, FLUSH_WAIT_TIMEOUT, |q| q.flush_completed < target);
     }
 }
 
@@ -729,21 +671,8 @@ mod tests {
     use chrono::TimeZone;
     use flate2::read::GzDecoder;
     use std::io::Read;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_log_dir(label: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "quakeneko-log-test-{}-{}-{seq}",
-            label,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_support::temp_dir;
 
     fn local_ts(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> DateTime<Local> {
         Local
@@ -767,7 +696,7 @@ mod tests {
 
     #[test]
     fn writes_formatted_daily_file() {
-        let dir = temp_log_dir("daily");
+        let dir = temp_dir("daily");
         let t = local_ts(2026, 12, 13, 21, 15, 3);
         let mut state = WriterState::open(dir.clone(), RotationPolicy::default(), t.date_naive())
             .expect("open logger");
@@ -786,7 +715,7 @@ mod tests {
 
     #[test]
     fn rotates_and_gzips_yesterday_when_date_advances() {
-        let dir = temp_log_dir("date-rollover");
+        let dir = temp_dir("date-rollover");
         let day1 = local_ts(2026, 12, 13, 23, 59, 59);
         let day2 = local_ts(2026, 12, 14, 0, 0, 1);
 
@@ -815,7 +744,7 @@ mod tests {
 
     #[test]
     fn compresses_existing_past_day_logs_on_open() {
-        let dir = temp_log_dir("startup-gzip");
+        let dir = temp_dir("startup-gzip");
         fs::write(dir.join("quakeneko-2026-12-12.1.log"), "part one\n").unwrap();
         fs::write(dir.join("quakeneko-2026-12-13.log"), "yesterday\n").unwrap();
 
@@ -839,7 +768,7 @@ mod tests {
 
     #[test]
     fn rotates_when_max_file_bytes_exceeded() {
-        let dir = temp_log_dir("size-rollover");
+        let dir = temp_dir("size-rollover");
         let t = local_ts(2026, 12, 13, 12, 0, 0);
         let policy = RotationPolicy {
             max_file_bytes: 120,
@@ -877,7 +806,7 @@ mod tests {
 
     #[test]
     fn prunes_expired_days_and_keeps_unrelated_files() {
-        let dir = temp_log_dir("prune-days");
+        let dir = temp_dir("prune-days");
         fs::write(dir.join("quakeneko-2026-12-05.log.gz"), "old gz").unwrap();
         fs::write(dir.join("quakeneko-2026-12-05.1.log"), "old part").unwrap();
         fs::write(dir.join("quakeneko-2026-12-10.log"), "recent").unwrap();
@@ -898,7 +827,7 @@ mod tests {
 
     #[test]
     fn prunes_oldest_files_when_exceeding_max_files() {
-        let dir = temp_log_dir("prune-count");
+        let dir = temp_dir("prune-count");
         fs::write(dir.join("quakeneko-2026-12-10.1.log.gz"), "1").unwrap();
         fs::write(dir.join("quakeneko-2026-12-10.log.gz"), "2").unwrap();
         fs::write(dir.join("quakeneko-2026-12-11.log.gz"), "3").unwrap();
@@ -930,7 +859,7 @@ mod tests {
 
     #[test]
     fn periodic_writer_defers_disk_io_until_timer_or_flush() {
-        let dir = temp_log_dir("periodic");
+        let dir = temp_dir("periodic");
         let today = Local::now().date_naive();
         let path = daily_path(&dir, today, None);
         // Use a long interval first to verify push() does NOT immediately flush.
@@ -954,7 +883,6 @@ mod tests {
 
         writer.flush();
         assert!(fs::read_to_string(&path).unwrap().contains("buffered"));
-        writer.shutdown();
 
         // Now verify a short periodic interval flushes automatically without explicit flush().
         let writer2 = PeriodicWriter::spawn(
@@ -969,7 +897,6 @@ mod tests {
         );
         thread::sleep(Duration::from_millis(120));
         assert!(fs::read_to_string(&path).unwrap().contains("timed"));
-        writer2.shutdown();
 
         let _ = fs::remove_dir_all(&dir);
     }

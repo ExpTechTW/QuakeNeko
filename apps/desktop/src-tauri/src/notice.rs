@@ -15,7 +15,7 @@ use tauri::ipc::{Channel, InvokeResponseBody, IpcResponse};
 use crate::lock;
 use crate::modes::Mode;
 use crate::nap;
-use crate::shell::{OutputItem, Shell};
+use crate::shell::Shell;
 
 fn phase_name(phase: LinkPhase) -> &'static str {
     match phase {
@@ -147,64 +147,64 @@ pub(crate) fn is_helicorder_window(label: &str) -> bool {
     label == HELICORDER_VIEWPORT || label.starts_with("helicorder-")
 }
 
-/// Sends a frame to the pages that draw its viewport and to the output. A new
-/// one (`count`) is also held for a page that subscribes later. A frame of the
-/// analyze viewport goes no further; only the event check holds and reads it.
-pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>, count: bool) {
-    let viewport = qn_engine::frame_viewport_id(&bytes).unwrap_or_default();
-    let is_heli = is_helicorder_window(&viewport);
-    if count {
-        let internal = viewport == ANALYZE_VIEWPORT;
-        if !internal || shell.mode == Mode::Eventcheck {
-            lock(&shell.held)
-                .entry(viewport.clone())
-                .or_default()
-                .apply(&bytes);
-        }
-        if internal {
-            return;
-        }
-        shell.received.fetch_add(1, Ordering::Relaxed);
+/// The page name of the bridge's client, which stands for every window.
+pub(crate) const BRIDGE_PAGE: &str = "bridge";
+
+/// Whether page `label` draws `viewport`: a helicorder window its own, every
+/// other window all but those, the bridge's client each one.
+pub(crate) fn draws(label: &str, viewport: &str) -> bool {
+    if label == BRIDGE_PAGE {
+        true
+    } else if is_helicorder_window(viewport) {
+        label == viewport
+    } else {
+        !is_helicorder_window(label)
     }
-    let targets: Vec<(String, Channel<InvokeResponseBody>)> = lock(&shell.frames)
-        .iter()
-        .filter(|(label, _)| {
-            if is_heli {
-                label.as_str() == viewport
-            } else {
-                !is_helicorder_window(label)
-            }
-        })
-        .map(|(label, ch)| (label.clone(), ch.clone()))
-        .collect();
-    let output = lock(&shell.output).clone();
-    // Move the bytes when only one destination is set, so the windowed app
-    // does not copy a frame it is about to hand to the webview.
-    if targets.len() == 1 && output.is_none() {
-        let (label, channel) = &targets[0];
-        if channel.send(InvokeResponseBody::Raw(bytes)).is_err() {
-            lock(&shell.frames).remove(label);
+}
+
+/// Sends `body` to every page `wants` names, and drops a page whose channel
+/// is gone. The last page takes `body` itself, the others a copy, so one
+/// page's frame is not copied.
+fn send_to(pages: &mut Pages, wants: impl Fn(&str) -> bool, body: InvokeResponseBody) {
+    let mut dead = Vec::new();
+    let mut targets = pages.iter().filter(|(label, _)| wants(label)).peekable();
+    let mut body = Some(body);
+    while let Some((label, channel)) = targets.next() {
+        let page_body = if targets.peek().is_some() {
+            body.clone()
+        } else {
+            body.take()
+        };
+        if !page_body.is_some_and(|page_body| channel.send(page_body).is_ok()) {
+            dead.push(label.clone());
         }
+    }
+    for label in dead {
+        pages.remove(&label);
+    }
+}
+
+/// Holds a new frame for a page that subscribes later and sends it to the
+/// pages that draw its viewport. A frame of the analyze viewport goes no
+/// further; only the event check holds and reads it.
+pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>) {
+    let viewport = qn_engine::frame_viewport_id(&bytes).unwrap_or_default();
+    let internal = viewport == ANALYZE_VIEWPORT;
+    if !internal || shell.mode == Mode::Eventcheck {
+        lock(&shell.held)
+            .entry(viewport.clone())
+            .or_default()
+            .apply(&bytes);
+    }
+    if internal {
         return;
     }
-    let mut dead = Vec::new();
-    for (label, channel) in targets {
-        if channel
-            .send(InvokeResponseBody::Raw(bytes.clone()))
-            .is_err()
-        {
-            dead.push(label);
-        }
-    }
-    if !dead.is_empty() {
-        let mut map = lock(&shell.frames);
-        for label in dead {
-            map.remove(&label);
-        }
-    }
-    if let Some(output) = output {
-        let _sent = output.tx.send(OutputItem::Frame(bytes));
-    }
+    shell.received.fetch_add(1, Ordering::Relaxed);
+    send_to(
+        &mut lock(&shell.frames),
+        |label| draws(label, &viewport),
+        InvokeResponseBody::Raw(bytes),
+    );
 }
 
 /// The notice kinds kept for a page that subscribes later, the latest of
@@ -262,7 +262,7 @@ impl Retained {
     }
 
     /// Every notice kept, in [`RETAINED`] order.
-    fn in_order(&self) -> Vec<Arc<Value>> {
+    pub(crate) fn in_order(&self) -> Vec<Arc<Value>> {
         self.0.iter().flatten().cloned().collect()
     }
 
@@ -295,26 +295,25 @@ pub(crate) fn send_notice(
     channel.send(IpcResponse::body(notice)?)
 }
 
-/// The pages' notice channels, by window label: [`Shell::notices`], locked.
-/// Every notice a page or the bridge client gets is stored and sent under
-/// this lock, and a page registers and gets its replay under it too, so the
-/// replay and the live notices reach each page as one ordered stream, and
-/// what a page holds of each retained kind ends equal to what is stored.
-/// Sending never blocks: a page's channel posts a script to its webview
-/// (`Webview::eval` sends to the event loop and does not wait), the bridge
-/// client's is an unbounded channel. Nothing under it calls the engine.
+/// The pages' channels, by window label, [`BRIDGE_PAGE`] for the bridge's
+/// client: [`Shell::frames`] and [`Shell::notices`]. Every notice a page gets
+/// is stored and sent under the lock of `notices`, and a page registers and
+/// gets its replay under it too, so the replay and the live notices reach
+/// each page as one ordered stream, and what a page holds of each retained
+/// kind ends equal to what is stored. Sending never blocks: a page's channel
+/// posts a script to its webview (`Webview::eval` sends to the event loop
+/// and does not wait), the bridge client's is an unbounded channel. That
+/// holds without tauri's `tracing` feature, which makes `eval` wait for the
+/// UI thread: with it, a send under a lock the UI thread wants would
+/// deadlock. Nothing under it calls the engine.
 pub(crate) type Pages = HashMap<String, Channel<InvokeResponseBody>>;
 
-/// Stores `notice` for later pages and sends it to every page and the
-/// bridge client. Its JSON text is made once, for every page: never from
-/// the typed views, whose key order differs without `preserve_order`.
+/// Stores `notice` for later pages and sends it to every page. Its JSON text
+/// is made once, for every page: never from the typed views, whose key order
+/// differs without `preserve_order`.
 pub(crate) fn publish_notice(shell: &Shell, notice: impl Into<Arc<Value>>) {
     let mut pages = lock(&shell.notices);
-    publish_locked(shell, &mut pages, notice.into());
-}
-
-/// [`publish_notice`] with the pages already locked.
-fn publish_locked(shell: &Shell, pages: &mut Pages, notice: Arc<Value>) {
+    let notice = notice.into();
     let kind = notice.get("type").and_then(Value::as_str);
     if let Some(kind) = kind {
         let mut retained = lock(&shell.retained);
@@ -327,24 +326,10 @@ fn publish_locked(shell: &Shell, pages: &mut Pages, notice: Arc<Value>) {
     if kind != Some("monitor_alert") {
         *lock(&shell.last_notice) = Some(Arc::clone(&notice));
     }
-    if !pages.is_empty() {
-        let mut body = IpcResponse::body(&*notice).ok();
-        let last = pages.len() - 1;
-        let mut dead = Vec::new();
-        for (n, (label, channel)) in pages.iter().enumerate() {
-            // The last page takes the text, the others a copy.
-            let page_body = if n == last { body.take() } else { body.clone() };
-            if !page_body.is_some_and(|page_body| channel.send(page_body).is_ok()) {
-                dead.push(label.clone());
-            }
-        }
-        for label in dead {
-            pages.remove(&label);
-        }
-    }
-    let output = lock(&shell.output).clone();
-    if let Some(output) = output {
-        let _sent = output.tx.send(OutputItem::Notice(notice));
+    if !pages.is_empty()
+        && let Ok(body) = IpcResponse::body(&*notice)
+    {
+        send_to(&mut pages, |_| true, body);
     }
 }
 
@@ -506,8 +491,8 @@ where
 }
 
 /// The `qn-frames` thread: frames and notices from `shell`'s engine to its
-/// pages. Never joined: a channel send waits for the webview, and
-/// [`Shell::shutdown`] runs on the webview thread.
+/// pages. Never joined: it ends with its engine's events, and
+/// [`Shell::shutdown`], on the UI thread, does not wait for that.
 pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
     let events = shell.engine.events();
     let shared = Arc::clone(shell);
@@ -525,18 +510,10 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
                 }
                 match event {
                     EngineEvent::Frame(_) if shared.mode == Mode::Smoke => {}
-                    EngineEvent::Frame(bytes) => publish_frame(&shared, bytes, true),
+                    EngineEvent::Frame(bytes) => publish_frame(&shared, bytes),
                     other => {
                         if let Some(notice) = notice_json(&shared, &other) {
-                            let notice = Arc::new(notice);
-                            if is_hub_wide(&notice) {
-                                publish_hub_wide(&shared, &notice);
-                            } else if is_mirrored(&notice) {
-                                publish_notice(&shared, Arc::clone(&notice));
-                                publish_mirrored(&shared, &notice);
-                            } else {
-                                publish_notice(&shared, notice);
-                            }
+                            publish_engine_notice(&shared, notice);
                         }
                     }
                 }
@@ -545,120 +522,27 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
         .expect("spawn frame forwarder");
 }
 
-/// Notice types the live engine owns for the whole app: its shell passes
-/// them on to every manual window's shell (docs/STATE.md 3.2, D21): the
-/// earthquake catalogue, and the data sources' connection status, which a
-/// manual window's Settings → 資料來源 shows and edits.
-const MIRRORED: &[&str] = &["catalog", "sources", "status"];
+/// Notice kinds the live engine owns for the whole app (docs/STATE.md 3.2,
+/// D21): the earthquake catalogue, and the data sources' connection status,
+/// which a manual window's Settings → 資料來源 shows and edits.
+pub(crate) const LIVE_OWNED: [&str; 3] = ["catalog", "sources", "status"];
 
-/// Notice types every shell of the hub shows the same, whichever engine
-/// sends them: `saved_events`, the listing of the one events folder every
-/// engine saves to (docs/STATE.md 3.2). A save in a manual window updates
-/// the main window's list too.
-const HUB_WIDE: &[&str] = &["saved_events"];
-
-fn is_hub_wide(notice: &Value) -> bool {
-    notice
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| HUB_WIDE.contains(&kind))
-}
-
-/// Publish `notice` into every shell of `source`'s hub, retained; into
-/// `source` alone before it is listed in one.
-fn publish_hub_wide(source: &Shell, notice: &Arc<Value>) {
-    let hub = lock(&source.hub).upgrade();
-    match hub {
-        Some(hub) => {
-            for shell in hub.shells() {
-                publish_notice(&shell, Arc::clone(notice));
-            }
-        }
-        None => publish_notice(source, Arc::clone(notice)),
-    }
-}
-
-fn is_mirrored(notice: &Value) -> bool {
-    notice
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| MIRRORED.contains(&kind))
-}
-
-/// Publish `notice` into every shell `source` mirrors to, retained. The
-/// list stays locked while it publishes, so a shell being added gets either
-/// this notice or the retained one, never the older one last.
-fn publish_mirrored(source: &Shell, notice: &Arc<Value>) {
-    let mut mirrors = lock(&source.mirrors);
-    mirrors.retain(|shell| shell.strong_count() > 0);
-    for shell in mirrors.iter().filter_map(std::sync::Weak::upgrade) {
-        publish_notice(&shell, Arc::clone(notice));
-    }
-}
-
-/// Make `target` a mirror of `source`, and give it `source`'s retained
-/// mirrored notices now (docs/STATE.md D21: a manual window shows the live
-/// catalogue and the sources' status at once).
-pub(crate) fn add_mirror(source: &Shell, target: &Arc<Shell>) {
-    let mut mirrors = lock(&source.mirrors);
-    mirrors.retain(|shell| shell.strong_count() > 0);
-    mirrors.push(Arc::downgrade(target));
-    for kind in MIRRORED {
-        let retained = source.retained_notice(kind);
-        if let Some(notice) = retained {
-            publish_notice(target, notice);
-        }
-    }
-}
-
-/// Stop mirroring into `target`.
-pub(crate) fn remove_mirror(source: &Shell, target: &Shell) {
-    lock(&source.mirrors)
-        .retain(|shell| shell.strong_count() > 0 && !std::ptr::eq(shell.as_ptr(), target));
-}
-
-/// The retained notices, in [`RETAINED`] order.
-pub(crate) fn retained_notices(shell: &Shell) -> Vec<Arc<Value>> {
-    lock(&shell.retained).in_order()
-}
-
-/// Sends the latest notice again for a client that just attached. Read and
-/// sent under the pages' lock ([`Pages`]), so no other notice falls between.
-/// The last notice's own lock is released first: publishing takes it.
-#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
-pub(crate) fn replay_last_notice(shell: &Shell) {
-    let mut pages = lock(&shell.notices);
-    let last = lock(&shell.last_notice).clone();
-    if let Some(notice) = last {
-        publish_locked(shell, &mut pages, notice);
-    }
-}
-
-/// The engine starts before the page subscribes, so what it has already
-/// announced is repeated to a client that has just attached: read and sent
-/// under the pages' lock ([`Pages`]), so a newer notice cannot be stored
-/// between and then replaced by the older one read before it.
-#[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
-pub(crate) fn replay_retained(shell: &Shell) {
-    let mut pages = lock(&shell.notices);
-    for notice in retained_notices(shell) {
-        publish_locked(shell, &mut pages, notice);
-    }
-}
-
-/// A bridge client attaches after stats notices have replaced the status.
-/// The windowed page subscribes first, so this is not part of that replay.
-#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
-pub(crate) fn replay_status(shell: &Shell) {
-    let mut pages = lock(&shell.notices);
-    let Some(status) = shell.retained_notice("status") else {
-        return;
+/// Publishes a notice of `source`'s engine: in every shell of its hub when
+/// every window shows the same, else in `source` alone, as before it is
+/// listed in one. Every window shows what the live engine owns, and
+/// `saved_events` from any engine, the listing of the one events folder they
+/// all save to: a save in a manual window updates the main window's list too.
+fn publish_engine_notice(source: &Shell, notice: Value) {
+    let app_wide = match notice.get("type").and_then(Value::as_str) {
+        Some("saved_events") => true,
+        Some(kind) => source.mode != Mode::Manual && LIVE_OWNED.contains(&kind),
+        None => false,
     };
-    let last = lock(&shell.last_notice).clone();
-    if last.as_deref() == Some(&*status) {
-        return;
+    let hub = app_wide.then(|| lock(&source.hub).upgrade()).flatten();
+    match hub {
+        Some(hub) => hub.publish_everywhere(&Arc::new(notice)),
+        None => publish_notice(source, notice),
     }
-    publish_locked(shell, &mut pages, status);
 }
 
 #[cfg(test)]
@@ -684,7 +568,6 @@ pub(crate) mod tests {
     use qn_net::{NetClock, NetClockHandle};
 
     use crate::modes::SMOKE_FRAME;
-    use crate::shell::OutputSink;
 
     /// Local SNTP responder. Replies echo the client's transmit timestamp, so
     /// the offset stays near zero and the test never leaves the machine.
@@ -772,24 +655,6 @@ pub(crate) mod tests {
             shared.clock(),
         );
         Shell::new(engine, shared, None, mode)
-    }
-
-    #[test]
-    fn replaying_the_last_notice_does_not_deadlock() {
-        let shell =
-            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
-        *lock(&shell.last_notice) = Some(Arc::new(serde_json::json!({ "type": "status" })));
-        let (done, finished) = mpsc::channel();
-        let worker = Arc::clone(&shell);
-        thread::spawn(move || {
-            replay_last_notice(&worker);
-            let _sent = done.send(());
-        });
-        assert!(
-            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "replaying the last notice deadlocked on its own mutex"
-        );
-        shell.shutdown();
     }
 
     fn auto_item() -> AutoEventItem {
@@ -1238,49 +1103,58 @@ pub(crate) mod tests {
         shell.shutdown();
     }
 
-    fn next_item(rx: &mpsc::Receiver<OutputItem>) -> OutputItem {
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("output sink item")
-    }
-
-    #[test]
-    fn output_sink_receives_frames_notices_and_the_subscribe_replay() {
-        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+    /// A page channel that hands the test the frames it is sent.
+    fn frame_channel() -> (Channel<InvokeResponseBody>, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
-        let status = json!({
-            "type": "status",
-            "source": "EarthScope",
-            "phase": "connected",
-            "detail": ""
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Raw(bytes) = body {
+                let _sent = tx.send(bytes);
+            }
+            Ok(())
         });
-        let stats = json!({"type": "stats", "packets_per_s": 1.0});
-        publish_notice(&shell, status.clone());
-        publish_notice(&shell, stats.clone());
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == status));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == stats));
-
-        shell.replay_frames();
-        replay_last_notice(&shell);
-        replay_status(&shell);
-        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == SMOKE_FRAME));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == stats));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == status));
-
-        replay_last_notice(&shell);
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == status));
-        replay_status(&shell);
-        assert!(rx.try_recv().is_err(), "status was already the last notice");
-        shell.shutdown();
+        (channel, rx)
     }
 
+    /// The bridge's client gets what each window would: every viewport's
+    /// frames and every notice, now and when it subscribes.
     #[test]
-    fn the_engines_analyze_viewport_never_reaches_the_page() {
-        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
-        let (tx, rx) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
-        let meta = |viewport: &str| qn_engine::FrameMeta {
-            viewport: viewport.into(),
+    fn the_bridge_client_gets_the_frames_of_every_window() {
+        let shell = shell_with(Mode::Normal, None);
+        let frame = |viewport: &str| {
+            let mut meta = main_meta();
+            meta.viewport = viewport.into();
+            qn_engine::encode_frame(&meta, &[]).expect("frame")
+        };
+        let (page, rx) = frame_channel();
+        shell
+            .subscribe_frames(BRIDGE_PAGE, page)
+            .expect("subscribed");
+        let sent = ["main", "helicorder", "helicorder-2"].map(frame);
+        for bytes in &sent {
+            publish_frame(&shell, bytes.clone());
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), sent);
+        let mut replayed = frames_on_subscribe(&shell, BRIDGE_PAGE);
+        replayed.sort();
+        let mut held = sent.to_vec();
+        held.sort();
+        assert_eq!(replayed, held);
+        // A window gets its own only.
+        assert_eq!(frames_on_subscribe(&shell, "main"), [sent[0].clone()]);
+        assert_eq!(
+            frames_on_subscribe(&shell, "helicorder-2"),
+            [sent[2].clone()]
+        );
+        shell.shutdown();
+        let smoke = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        assert_eq!(frames_on_subscribe(&smoke, BRIDGE_PAGE), [SMOKE_FRAME]);
+        smoke.shutdown();
+    }
+
+    /// The meta of an empty frame of the main window.
+    fn main_meta() -> qn_engine::FrameMeta {
+        qn_engine::FrameMeta {
+            viewport: "main".into(),
             now: 0.0,
             t0: 0.0,
             t1: 1.0,
@@ -1289,39 +1163,38 @@ pub(crate) mod tests {
             rows: Vec::new(),
             ticks: Vec::new(),
             helicorder: None,
-        };
-        let hidden = qn_engine::encode_frame(&meta(ANALYZE_VIEWPORT), &[]).expect("frame");
-        let shown = qn_engine::encode_frame(&meta("main"), &[]).expect("frame");
-        publish_frame(&shell, hidden.clone(), true);
-        publish_frame(&shell, shown.clone(), true);
-        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == shown));
-        assert!(
-            rx.try_recv().is_err(),
-            "the analyze frame was not forwarded"
-        );
+        }
+    }
+
+    #[test]
+    fn the_engines_analyze_viewport_never_reaches_the_page() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let (page, rx) = frame_channel();
+        lock(&shell.frames).insert("main".into(), page);
+        let mut meta = main_meta();
+        let shown = qn_engine::encode_frame(&meta, &[]).expect("frame");
+        meta.viewport = ANALYZE_VIEWPORT.into();
+        let hidden = qn_engine::encode_frame(&meta, &[]).expect("frame");
+        publish_frame(&shell, hidden.clone());
+        publish_frame(&shell, shown.clone());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![shown.clone()]);
         assert_eq!(shell.held_frame("main").as_ref(), Some(&shown));
         assert_eq!(shell.held_frame(ANALYZE_VIEWPORT), None);
         shell.shutdown();
         // The event check reads it, and it is not replayed there either.
         let check = shell_with(Mode::Eventcheck, None);
-        publish_frame(&check, hidden.clone(), true);
+        publish_frame(&check, hidden.clone());
         assert_eq!(check.held_frame(ANALYZE_VIEWPORT), Some(hidden));
         assert!(frames_on_subscribe(&check, "main").is_empty());
         check.unsubscribe_window("main");
-        publish_frame(&check, shown.clone(), true);
+        publish_frame(&check, shown.clone());
         assert_eq!(frames_on_subscribe(&check, "main"), vec![shown]);
         check.shutdown();
     }
 
     /// The frames window `label` is sent when it subscribes.
     fn frames_on_subscribe(shell: &Shell, label: &str) -> Vec<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        let channel = Channel::new(move |body| {
-            if let InvokeResponseBody::Raw(bytes) = body {
-                tx.send(bytes).expect("the test holds the receiver");
-            }
-            Ok(())
-        });
+        let (channel, rx) = frame_channel();
         shell.subscribe_frames(label, channel).expect("subscribed");
         rx.try_iter().collect()
     }
@@ -1374,25 +1247,16 @@ pub(crate) mod tests {
     fn a_page_gets_kept_helicorder_lines_but_a_later_page_gets_them_whole() {
         // Not a smoke shell: its replay is the smoke frame.
         let shell = shell_with(Mode::Normal, None);
-        let (tx, rx) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
+        let (page, rx) = frame_channel();
+        lock(&shell.frames).insert("helicorder-1".into(), page);
         let first = heli_frame([false, false], [[1.0, 2.0], [3.0, f32::NAN]]);
         let next = heli_frame([true, false], [[1.0, 2.0], [3.0, 4.0]]);
-        publish_frame(&shell, first.clone(), true);
-        publish_frame(&shell, next.clone(), true);
-        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == first));
-        assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if bytes == next));
+        publish_frame(&shell, first.clone());
+        publish_frame(&shell, next.clone());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [first, next]);
         let whole = heli_frame([false, false], [[1.0, 2.0], [3.0, 4.0]]);
         assert_eq!(shell.held_frame("helicorder-1").as_ref(), Some(&whole));
         // The replay to a page that subscribes now is the whole frame.
-        shell.replay_frames();
-        let mut replayed = Vec::new();
-        while let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
-            if let OutputItem::Frame(bytes) = item {
-                replayed.push(bytes);
-            }
-        }
-        assert_eq!(replayed, vec![whole.clone()]);
         assert_eq!(frames_on_subscribe(&shell, "helicorder-1"), vec![whole]);
         assert!(frames_on_subscribe(&shell, "helicorder-2").is_empty());
         assert!(frames_on_subscribe(&shell, "main").is_empty());
@@ -1452,27 +1316,17 @@ pub(crate) mod tests {
     #[test]
     fn a_page_gets_spectrogram_patches_but_a_later_page_gets_the_whole_grid() {
         let shell = shell_with(Mode::Normal, None);
-        let (tx, rx) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
+        let (page, rx) = frame_channel();
+        lock(&shell.frames).insert("main".into(), page);
         let first = spectro_frame(None, &[1.0, 2.0, 3.0, 4.0, f32::NAN, f32::NAN]);
         let withheld = spectro_frame(None, &[]);
         let patch = spectro_frame(Some((7, 1)), &[5.0, 6.0]);
         for frame in [&first, &withheld, &patch] {
-            publish_frame(&shell, frame.clone(), true);
+            publish_frame(&shell, frame.clone());
         }
-        for frame in [&first, &withheld, &patch] {
-            assert!(matches!(next_item(&rx), OutputItem::Frame(bytes) if &bytes == frame));
-        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [first, withheld, patch]);
         let whole = spectro_frame(None, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(shell.held_frame("main").as_ref(), Some(&whole));
-        shell.replay_frames();
-        let mut replayed = Vec::new();
-        while let Ok(item) = rx.recv_timeout(Duration::from_millis(200)) {
-            if let OutputItem::Frame(bytes) = item {
-                replayed.push(bytes);
-            }
-        }
-        assert_eq!(replayed, vec![whole.clone()]);
         // A page that reloads or opens again gets it too.
         shell.unsubscribe_window("main");
         assert_eq!(frames_on_subscribe(&shell, "main"), vec![whole.clone()]);
@@ -1496,20 +1350,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_page_the_output_and_the_replay_get_the_same_notice() {
+    fn every_page_and_the_replay_get_the_same_notice() {
         let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let (main, main_rx) = page_channel();
         let (heli, heli_rx) = page_channel();
         lock(&shell.notices).insert("main".into(), main);
         lock(&shell.notices).insert("helicorder".into(), heli);
-        let (tx, rx) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
 
         let monitor = json!({"type": "monitor", "monitor": {"state": "running", "rows": [1, 2]}});
         publish_notice(&shell, monitor.clone());
         assert_eq!(main_rx.try_recv().ok(), Some(monitor.clone()));
         assert_eq!(heli_rx.try_recv().ok(), Some(monitor.clone()));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == monitor));
         assert_eq!(shell.retained_notice("monitor").as_deref(), Some(&monitor));
         assert_eq!(lock(&shell.last_notice).as_deref(), Some(&monitor));
 
@@ -1517,37 +1368,17 @@ pub(crate) mod tests {
         publish_notice(&shell, alert.clone());
         assert_eq!(main_rx.try_recv().ok(), Some(alert.clone()));
         assert_eq!(heli_rx.try_recv().ok(), Some(alert.clone()));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == alert));
         assert_eq!(
             lock(&shell.last_notice).as_deref(),
             Some(&monitor),
             "an alert is not replayed"
         );
 
-        shell.set_output(None);
         lock(&shell.notices).clear();
         let stats = json!({"type": "stats", "packets_per_s": 2.0});
         publish_notice(&shell, stats.clone());
         assert_eq!(lock(&shell.last_notice).as_deref(), Some(&stats));
         assert_eq!(shell.retained_notice("monitor").as_deref(), Some(&monitor));
-        shell.shutdown();
-    }
-
-    #[test]
-    fn a_late_subscriber_gets_what_was_announced_before_it_attached() {
-        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
-        let stations = json!({"type": "stations", "stations": []});
-        let catalog = json!({"type": "catalog", "catalog": {"state": "ready"}});
-        let stats = json!({"type": "stats", "packets_per_s": 1.0});
-        publish_notice(&shell, stations.clone());
-        publish_notice(&shell, catalog.clone());
-        publish_notice(&shell, stats);
-
-        let (tx, rx) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
-        replay_retained(&shell);
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == stations));
-        assert!(matches!(next_item(&rx), OutputItem::Notice(value) if *value == catalog));
         shell.shutdown();
     }
 
@@ -1585,13 +1416,6 @@ pub(crate) mod tests {
         (channel, rx)
     }
 
-    fn notice_of(item: OutputItem) -> Value {
-        match item {
-            OutputItem::Notice(value) => Value::clone(&value),
-            OutputItem::Frame(_) => panic!("a frame, not a notice"),
-        }
-    }
-
     fn kind_of(notice: &Value) -> String {
         notice["type"].as_str().unwrap_or_default().to_owned()
     }
@@ -1612,7 +1436,8 @@ pub(crate) mod tests {
         let stats = json!({"type": "stats", "packets_per_s": 1.0});
         publish_notice(&shell, stats.clone());
 
-        let replayed: Vec<Value> = retained_notices(&shell)
+        let replayed: Vec<Value> = lock(&shell.retained)
+            .in_order()
             .iter()
             .map(|notice| Value::clone(notice))
             .collect();
@@ -1629,15 +1454,6 @@ pub(crate) mod tests {
         let mut want = replayed.clone();
         want.push(stats);
         assert_eq!(got, want);
-
-        // So does a bridge client.
-        let (tx, out) = mpsc::channel();
-        shell.set_output(Some(OutputSink::new(tx)));
-        replay_retained(&shell);
-        for notice in &replayed {
-            assert_eq!(notice_of(next_item(&out)), *notice);
-        }
-        assert!(out.try_recv().is_err());
         shell.shutdown();
     }
 

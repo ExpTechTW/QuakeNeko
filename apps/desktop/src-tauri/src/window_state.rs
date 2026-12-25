@@ -7,7 +7,7 @@
 //! validates against currently connected monitors so unplugging an external
 //! display never strands the window off-screen.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,10 @@ pub use qn_engine::config::WindowBounds;
 use qn_engine::config::WindowSettings;
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
+use crate::lock;
+
+/// The one window whose geometry is kept, and its label in the section.
+const MAIN: &str = "main";
 const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 220;
 const MIN_VISIBLE_W: i64 = 80;
@@ -32,34 +36,33 @@ struct MonitorRect {
 
 #[derive(Default)]
 struct Inner {
-    /// The geometry last restored or captured, per label: what a capture
-    /// compares with.
-    known: HashMap<String, WindowBounds>,
-    /// Captured since the last save, per label.
-    pending: BTreeMap<String, WindowBounds>,
+    /// The geometry last restored or captured: what a capture compares with.
+    known: Option<WindowBounds>,
+    /// Captured since the last save.
+    pending: Option<WindowBounds>,
     last_change: Option<Instant>,
     flushing: bool,
 }
 
 impl Inner {
-    /// Note the geometry of window `label`: `live` is its current bounds
-    /// (`None` when they cannot be read or are unusable). A maximized window
-    /// keeps the bounds it had before, so un-maximizing after a restart goes
-    /// back to them. Returns whether anything changed.
-    fn note(&mut self, label: &str, live: Option<WindowBounds>, maximized: bool) -> bool {
-        let next = match (maximized, self.known.get(label)) {
+    /// Note the window's geometry: `live` is its current bounds (`None` when
+    /// they cannot be read or are unusable). A maximized window keeps the
+    /// bounds it had before, so un-maximizing after a restart goes back to
+    /// them. Returns whether anything changed.
+    fn note(&mut self, live: Option<WindowBounds>, maximized: bool) -> bool {
+        let next = match (maximized, &self.known) {
             (true, Some(existing)) if existing.maximized => return false,
             (true, Some(existing)) => WindowBounds {
                 maximized: true,
                 ..existing.clone()
             },
             (_, _) => match live {
-                Some(b) if self.known.get(label) != Some(&b) => b,
+                Some(b) if self.known.as_ref() != Some(&b) => b,
                 _ => return false,
             },
         };
-        self.known.insert(label.to_owned(), next.clone());
-        self.pending.insert(label.to_owned(), next);
+        self.known = Some(next.clone());
+        self.pending = Some(next);
         true
     }
 }
@@ -73,33 +76,26 @@ pub struct WindowStateStore {
 
 impl WindowStateStore {
     pub fn new(config: Option<ConfigStore>) -> Self {
-        let known = config
-            .as_ref()
-            .map(|c| stored_windows(c).into_iter().collect())
-            .unwrap_or_default();
         Self {
             config,
-            inner: Arc::new(Mutex::new(Inner {
-                known,
-                ..Inner::default()
-            })),
+            inner: Arc::default(),
         }
     }
 
-    /// Applies any remembered geometry to `window` before it becomes visible.
+    /// The stored geometry, which later captures are compared with.
+    fn recall(&self) -> Option<WindowBounds> {
+        let saved = stored_windows(self.config.as_ref()?).remove(MAIN)?;
+        lock(&self.inner).known = Some(saved.clone());
+        Some(saved)
+    }
+
+    /// Applies any remembered geometry to the main window before it becomes visible.
     /// It is read from the store now, so a change made since this store was
     /// created (another process, an imported backup) is used.
     pub fn restore(&self, window: &WebviewWindow) {
-        let Some(config) = &self.config else {
+        let Some(saved) = self.recall() else {
             return;
         };
-        let label = window.label();
-        let Some(saved) = stored_windows(config).remove(label) else {
-            return;
-        };
-        lock(&self.inner)
-            .known
-            .insert(label.to_owned(), saved.clone());
         let monitors = collect_monitors(window);
         let Some(resolved) = sanitize_bounds(&saved, &monitors) else {
             return;
@@ -114,8 +110,7 @@ impl WindowStateStore {
             let _ = window.maximize();
         }
         log::debug!(
-            "window_state: restored '{}' ({}x{} at {:?}, maximized={})",
-            label,
+            "window_state: restored '{MAIN}' ({}x{} at {:?}, maximized={})",
             resolved.width,
             resolved.height,
             resolved.position,
@@ -123,13 +118,10 @@ impl WindowStateStore {
         );
     }
 
-    /// Records a Tauri window event (`Moved`, `Resized`, `CloseRequested`, `Destroyed`).
+    /// Records an event of the main window (`Moved`, `Resized`,
+    /// `CloseRequested`, `Destroyed`).
     pub fn on_event(&self, window: &WebviewWindow, event: &WindowEvent) {
         if self.config.is_none() {
-            return;
-        }
-        let label = window.label();
-        if label != "main" {
             return;
         }
         match event {
@@ -149,8 +141,8 @@ impl WindowStateStore {
         let Some(config) = &self.config else {
             return;
         };
-        let pending = std::mem::take(&mut lock(&self.inner).pending);
-        save(config, &pending);
+        let pending = lock(&self.inner).pending.take();
+        save(config, pending);
     }
 
     fn capture(&self, window: &WebviewWindow, immediate: bool) {
@@ -159,13 +151,13 @@ impl WindowStateStore {
         }
         let maximized = window.is_maximized().unwrap_or(false);
         let live = read_live_bounds(window, maximized);
-        self.record(window.label(), live, maximized, immediate);
+        self.record(live, maximized, immediate);
     }
 
-    /// Note `live` for `label`; save it after the debounce, or leave it for
-    /// the [`Self::flush_now`] that follows when `immediate`.
-    fn record(&self, label: &str, live: Option<WindowBounds>, maximized: bool, immediate: bool) {
-        let changed = lock(&self.inner).note(label, live, maximized);
+    /// Note `live`; save it after the debounce, or leave it for the
+    /// [`Self::flush_now`] that follows when `immediate`.
+    fn record(&self, live: Option<WindowBounds>, maximized: bool, immediate: bool) {
+        let changed = lock(&self.inner).note(live, maximized);
         if changed && !immediate {
             self.schedule_flush();
         }
@@ -196,7 +188,7 @@ impl WindowStateStore {
                     std::thread::sleep(SAVE_DEBOUNCE);
                     let pending = {
                         let mut guard = lock(&inner);
-                        if guard.pending.is_empty() {
+                        if guard.pending.is_none() {
                             guard.flushing = false;
                             return;
                         }
@@ -205,17 +197,13 @@ impl WindowStateStore {
                         {
                             continue;
                         }
-                        std::mem::take(&mut guard.pending)
+                        guard.pending.take()
                     };
-                    save(&config, &pending);
+                    save(&config, pending);
                 }
             })
             .ok();
     }
-}
-
-fn lock(inner: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
-    inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The stored geometry per label; none when the store cannot be read.
@@ -229,12 +217,13 @@ fn stored_windows(config: &ConfigStore) -> BTreeMap<String, WindowBounds> {
     }
 }
 
-/// Store the captured labels, keeping every other one in the section.
-fn save(config: &ConfigStore, pending: &BTreeMap<String, WindowBounds>) {
-    if pending.is_empty() {
+/// Store the captured geometry, if any, keeping every other label in the
+/// section.
+fn save(config: &ConfigStore, pending: Option<WindowBounds>) {
+    let Some(bounds) = pending else {
         return;
-    }
-    if let Err(err) = config.save_windows(pending) {
+    };
+    if let Err(err) = config.save_windows(&BTreeMap::from([(MAIN.to_owned(), bounds)])) {
         log::warn!("window_state: cannot save the window geometry: {err}");
     }
 }
@@ -429,7 +418,7 @@ mod tests {
     fn round_trips_through_the_store() {
         let config = memory_config();
         let store = WindowStateStore::new(Some(config.clone()));
-        store.record("main", Some(b(42, 84, 720, 540, false)), false, true);
+        store.record(Some(b(42, 84, 720, 540, false)), false, true);
         store.flush_now();
         assert_eq!(
             config.window().expect("window").windows["main"],
@@ -437,17 +426,16 @@ mod tests {
         );
 
         // Maximizing keeps the bounds from before, marked maximized.
-        store.record("main", Some(b(0, 25, 1440, 875, true)), true, true);
+        store.record(Some(b(0, 25, 1440, 875, true)), true, true);
         store.flush_now();
         let saved = b(42, 84, 720, 540, true);
         assert_eq!(config.window().expect("window").windows["main"], saved);
 
         let next = WindowStateStore::new(Some(config.clone()));
-        assert_eq!(lock(&next.inner).known.get("main"), Some(&saved));
-        assert_eq!(stored_windows(&config).remove("main"), Some(saved.clone()));
+        assert_eq!(next.recall(), Some(saved));
         // Nothing changed: nothing is written.
         let revision = config.store().revision().expect("revision");
-        next.record("main", Some(b(0, 25, 1440, 875, true)), true, true);
+        next.record(Some(b(0, 25, 1440, 875, true)), true, true);
         next.flush_now();
         assert_eq!(config.store().revision().expect("revision"), revision);
     }
@@ -480,7 +468,7 @@ mod tests {
         assert!(change.sections.iter().any(|s| s == "window"));
         assert!(!crate::notice::sends_config(&change));
 
-        store.record("main", Some(b(200, 150, 1000, 760, false)), false, true);
+        store.record(Some(b(200, 150, 1000, 760, false)), false, true);
         store.flush_now();
         let stored = stored_windows(&other);
         assert_eq!(stored["main"], b(200, 150, 1000, 760, false));

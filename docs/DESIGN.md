@@ -63,7 +63,7 @@ them, and a command goes to the engine of the caller's window label (`ShellHub::
 |---|---|---|---|
 | live | `main` | app start | the live shell: SeedLink / FDSN streams, auto monitor, catalogue, NTP clock |
 | manual | `manual-N` | `open_manual_window{tab?, t0?, t1?, event?}` | its own shell (`create_manual_shell`, `Mode::Manual`), offline, system clock |
-| helicorder | `helicorder-N` | `open_helicorder_window{nslc?}` | the opening window's shell (`heli_parents`) |
+| helicorder | `helicorder-N` | `open_helicorder_window{nslc?}` | the opening window's shell (`owners` in the hub) |
 | analysis | `analysis-N` | `open_analysis_window{nslc, t0?, t1?}` | the opening window's shell |
 | log | `log` | `open_log_window` | none; it follows the live shell's notices |
 

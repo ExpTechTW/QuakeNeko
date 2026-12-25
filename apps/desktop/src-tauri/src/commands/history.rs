@@ -6,10 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qn_core::Nslc;
-use qn_engine::{
-    HistorySourceCatalog, HistorySourceRequest, history_queries,
-    probe_history_region as engine_probe_history_region,
-};
+use qn_engine::{HistorySourceCatalog, HistorySourceRequest, SharedState, history_queries};
 use serde::Deserialize;
 
 use super::blocking;
@@ -43,6 +40,31 @@ pub(crate) fn parse_history_targets(
     Ok(out)
 }
 
+/// What the archives `source_ids` names hold in a region and time range.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_region(
+    shared: &SharedState,
+    source_ids: &[String],
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    t0: f64,
+    t1: f64,
+) -> Result<Vec<HistorySourceCatalog>, String> {
+    let sources = shared.config.view().map_err(|err| err.to_string())?.sources;
+    Ok(qn_engine::probe_history_region(
+        &history_queries(&sources, source_ids),
+        min_lat,
+        max_lat,
+        min_lon,
+        max_lon,
+        t0,
+        t1,
+        Duration::from_secs(20),
+    ))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn probe_history_region(
@@ -55,26 +77,20 @@ pub(crate) async fn probe_history_region(
     t0: f64,
     t1: f64,
 ) -> Result<Vec<HistorySourceCatalog>, String> {
-    let sources = hub
-        .shared
-        .config
-        .view()
-        .map_err(|err| err.to_string())?
-        .sources;
-    let queries = history_queries(&sources, &source_ids);
+    let shared = Arc::clone(&hub.shared);
     blocking(move || {
-        engine_probe_history_region(
-            &queries,
+        probe_region(
+            &shared,
+            &source_ids,
             min_lat,
             max_lat,
             min_lon,
             max_lon,
             t0,
             t1,
-            Duration::from_secs(20),
         )
     })
-    .await
+    .await?
 }
 
 #[tauri::command]
@@ -94,5 +110,7 @@ pub(crate) fn fetch_history(
     t1: f64,
     targets: Vec<HistoryTargetInput>,
 ) -> Result<(), String> {
-    hub.fetch_history(window.label(), t0, t1, parse_history_targets(targets)?)
+    let requests = parse_history_targets(targets)?;
+    hub.shell_for(window.label())?
+        .fetch_history(t0, t1, requests)
 }

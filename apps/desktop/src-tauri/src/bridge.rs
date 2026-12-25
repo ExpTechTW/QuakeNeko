@@ -10,24 +10,27 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use qn_engine::backup::BackupTokens;
+use qn_engine::test_source_connection;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tungstenite::protocol::WebSocket;
 use tungstenite::{Error, Message, accept};
 
-use crate::commands::config::MAIN_WINDOW;
-use crate::commands::history::{HistoryTargetInput, parse_history_targets};
+use crate::commands::config::{self, MAIN_WINDOW};
+use crate::commands::engine::SOURCE_TEST_TIMEOUT;
+use crate::commands::files::png_base64;
+use crate::commands::history::{parse_history_targets, probe_region};
+use crate::commands::responses::calibration_mode;
+use crate::commands::{logs, monitor};
 use crate::modes::Mode;
-use crate::notice::{
-    replay_last_notice, replay_retained, replay_status, spawn_forwarder, spawn_shared_forwarder,
-};
-use crate::shell::{OutputItem, OutputSink, Shell};
+use crate::notice::{BRIDGE_PAGE, spawn_forwarder, spawn_shared_forwarder};
+use crate::shell::Shell;
 
 /// How often a blocked read returns so queued frames can be written.
 const POLL: Duration = Duration::from_millis(20);
@@ -59,7 +62,7 @@ pub(crate) fn run() -> Result<(), String> {
     let addr = listener.local_addr().map_err(|err| err.to_string())?;
     eprintln!("bridge: listening on {addr}");
     let _ = io::stderr().flush();
-    serve(shell, listener, Arc::new(AtomicBool::new(false)))
+    serve(&shell, &listener)
 }
 
 /// The bridge's `qn-shared` thread: the settings view and the responses
@@ -106,19 +109,13 @@ fn cache_base() -> Option<PathBuf> {
     }
 }
 
-fn serve(shell: Arc<Shell>, listener: TcpListener, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn serve(shell: &Shell, listener: &TcpListener) -> Result<(), String> {
     // The preview token cache, which the hub holds in the windowed app.
     let backups = BackupTokens::new();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
         match listener.accept() {
             Ok((stream, _)) => {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if let Err(err) = handle_client(&shell, &backups, stream) {
+                if let Err(err) = handle_client(shell, &backups, stream) {
                     eprintln!("bridge: {err}");
                 }
             }
@@ -135,21 +132,25 @@ fn handle_client(shell: &Shell, backups: &BackupTokens, stream: TcpStream) -> Re
         .get_mut()
         .set_read_timeout(Some(POLL))
         .map_err(|err| err.to_string())?;
+    // The client subscribes as a page of the windowed app does.
     let (tx, rx) = std::sync::mpsc::channel();
-    shell.set_output(Some(OutputSink::new(tx)));
-    let _clear = ClearOutput(shell);
-    shell.replay_frames();
-    replay_retained(shell);
-    replay_last_notice(shell);
-    replay_status(shell);
-    session(shell, backups, &mut socket, &rx)
+    let page = Channel::new(move |body| {
+        let _sent = tx.send(message(body));
+        Ok(())
+    });
+    shell.subscribe_frames(BRIDGE_PAGE, page.clone())?;
+    shell.subscribe_events(BRIDGE_PAGE, page)?;
+    let ended = session(shell, backups, &mut socket, &rx);
+    shell.unsubscribe_window(BRIDGE_PAGE);
+    ended
 }
 
-struct ClearOutput<'a>(&'a Shell);
-
-impl Drop for ClearOutput<'_> {
-    fn drop(&mut self) {
-        self.0.set_output(None);
+/// The message for a frame, its bytes, or for a notice, `{ "notice" }`
+/// around its JSON text.
+fn message(body: InvokeResponseBody) -> Message {
+    match body {
+        InvokeResponseBody::Raw(frame) => Message::binary(frame),
+        InvokeResponseBody::Json(notice) => Message::text(format!("{{\"notice\":{notice}}}")),
     }
 }
 
@@ -157,11 +158,11 @@ fn session(
     shell: &Shell,
     backups: &BackupTokens,
     socket: &mut WebSocket<TcpStream>,
-    rx: &Receiver<OutputItem>,
+    rx: &Receiver<Message>,
 ) -> Result<(), String> {
     loop {
-        while let Ok(item) = rx.try_recv() {
-            send_item(socket, item)?;
+        while let Ok(message) = rx.try_recv() {
+            socket.send(message).map_err(|err| err.to_string())?;
         }
         match socket.read() {
             Ok(Message::Text(text)) => command(shell, backups, socket, text.as_str())?,
@@ -238,158 +239,90 @@ fn command(
     send_text(socket, &payload)
 }
 
+/// Runs one command and returns its answer, as the windowed app's command of
+/// the same name gives it.
 fn dispatch(
     shell: &Shell,
     backups: &BackupTokens,
     cmd: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    let shared = &shell.shared;
     match cmd {
-        "set_viewport" => {
-            shell.set_viewport(argument(args, "spec")?)?;
-            Ok(Value::Null)
-        }
-        "set_helicorder" => {
-            shell.set_helicorder(argument(args, "spec")?)?;
-            Ok(Value::Null)
-        }
-        "remove_viewport" => {
-            shell.remove_viewport(argument(args, "id")?)?;
-            Ok(Value::Null)
-        }
+        "set_viewport" => answer(shell.set_viewport(argument(args, "spec")?)),
+        "set_helicorder" => answer(shell.set_helicorder(argument(args, "spec")?)),
+        "remove_viewport" => answer(shell.remove_viewport(argument(args, "id")?)),
         "search_available_streams" => {
-            let query: String = argument(args, "query")?;
-            let limit: usize = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(60, |v| v as usize);
-            let matches = shell.search_available_streams(query, limit)?;
-            serde_json::to_value(matches).map_err(|e| e.to_string())
+            let query = argument(args, "query")?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(60);
+            answer(shell.search_available_streams(query, limit as usize))
         }
-        "list_available_stations" => {
-            let list = shell.list_available_stations()?;
-            serde_json::to_value(list).map_err(|e| e.to_string())
-        }
-        "subscribe_channels" => {
-            shell.subscribe_channels(argument(args, "nslcs")?)?;
-            Ok(Value::Null)
-        }
-        "unsubscribe_channels" => {
-            shell.unsubscribe_channels(argument(args, "nslcs")?)?;
-            Ok(Value::Null)
-        }
+        "list_available_stations" => answer(shell.list_available_stations()),
+        "subscribe_channels" => answer(shell.subscribe_channels(argument(args, "nslcs")?)),
+        "unsubscribe_channels" => answer(shell.unsubscribe_channels(argument(args, "nslcs")?)),
         "test_source" => {
-            let source: qn_engine::DataSourceConfig = argument(args, "source")?;
-            let result =
-                qn_engine::test_source_connection(&source, std::time::Duration::from_secs(12));
-            serde_json::to_value(result).map_err(|e| e.to_string())
+            let source = argument(args, "source")?;
+            answer(Ok(test_source_connection(&source, SOURCE_TEST_TIMEOUT)))
         }
-        "event_command" => {
-            shell.event_command(argument(args, "cmd")?)?;
-            Ok(Value::Null)
-        }
+        "event_command" => answer(shell.event_command(argument(args, "cmd")?)),
         // The bridge serves the browser harness, so replays are allowed here.
-        "monitor_command" => {
-            crate::commands::monitor::run(shell, argument(args, "cmd")?, true)?;
-            Ok(Value::Null)
-        }
-        "play_alert_sound" => Ok(Value::Null),
-        "open_auto_events_dir" => {
-            shell.open_auto_events_dir()?;
-            Ok(Value::Null)
-        }
-        "open_saved_events_dir" => {
-            shell.open_saved_events_dir()?;
-            Ok(Value::Null)
-        }
+        "monitor_command" => answer(monitor::run(shell, argument(args, "cmd")?, true)),
+        "open_auto_events_dir" => answer(shell.open_auto_events_dir()),
+        "open_saved_events_dir" => answer(shell.open_saved_events_dir()),
         "render_report_png" => {
-            use base64::Engine as _;
-            let theme: String = args
-                .get("theme")
-                .and_then(Value::as_str)
-                .unwrap_or("dark")
-                .to_string();
-            let tz_offset_secs: i32 = args
-                .get("tzOffsetSecs")
-                .or_else(|| args.get("tz_offset_secs"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as i32;
-            let png = shell.render_report_png(&theme, tz_offset_secs)?;
-            Ok(Value::String(
-                base64::engine::general_purpose::STANDARD.encode(png),
-            ))
+            let theme = args.get("theme").and_then(Value::as_str).unwrap_or("dark");
+            let tz_offset_secs = args.get("tzOffsetSecs").and_then(Value::as_i64);
+            let png = shell.render_report_png(theme, tz_offset_secs.unwrap_or(0) as i32)?;
+            answer(Ok(png_base64(&png)))
         }
         "render_intensity_png" => {
-            use base64::Engine as _;
-            let theme: String = optional(args, "theme")?.unwrap_or_else(|| "dark".to_string());
-            let tz_offset_secs: i32 = optional(args, "tzOffsetSecs")?.unwrap_or(0);
-            let scale: String = argument(args, "scale")?;
-            let t0: f64 = argument(args, "t0")?;
-            let t1: f64 = argument(args, "t1")?;
+            let theme = optional(args, "theme")?.unwrap_or_else(|| "dark".to_string());
+            let tz_offset_secs = optional(args, "tzOffsetSecs")?.unwrap_or(0);
+            let scale = argument(args, "scale")?;
+            let t0 = argument(args, "t0")?;
+            let t1 = argument(args, "t1")?;
             let png = shell.render_intensity_png(&theme, tz_offset_secs, scale, t0, t1)?;
-            Ok(Value::String(
-                base64::engine::general_purpose::STANDARD.encode(png),
-            ))
+            answer(Ok(png_base64(&png)))
         }
         "save_report_png" | "save_intensity_png" | "save_png_bytes" => {
             Err("PNG save dialog is only available in the desktop app".into())
         }
-        "log_dir" => Ok(crate::logging::active_dir()
-            .map(|dir| Value::String(dir.display().to_string()))
-            .unwrap_or(Value::Null)),
-        "open_log_dir" => {
-            crate::commands::logs::open_log_dir()?;
-            Ok(Value::Null)
-        }
-        "open_log_window" => Err("open_log_window is only available in the desktop app".into()),
-        "open_helicorder_window" => {
-            Err("open_helicorder_window is only available in the desktop app".into())
-        }
-        "open_analysis_window" => {
-            Err("open_analysis_window is only available in the desktop app".into())
-        }
+        "log_dir" => answer(Ok(logs::log_dir())),
+        "open_log_dir" => answer(logs::open_log_dir()),
+        "open_log_window"
+        | "open_helicorder_window"
+        | "open_analysis_window"
+        | "open_manual_window"
+        | "pick_mseed_files" => Err(format!("{cmd} is only available in the desktop app")),
         "analyze_channel" => {
-            let nslc: String = argument(args, "nslc")?;
-            let t0: Option<f64> = optional(args, "t0")?;
-            let t1: Option<f64> = optional(args, "t1")?;
-            let cal: Option<String> = optional(args, "calibration")?;
-            let mode = match cal.as_deref().unwrap_or("auto") {
-                "gdms" => qn_engine::CalibrationMode::Gdms,
-                _ => qn_engine::CalibrationMode::Auto,
-            };
-            let report = shell.analyze_channel(nslc, t0, t1, mode)?;
-            serde_json::to_value(report).map_err(|e| e.to_string())
+            let nslc = argument(args, "nslc")?;
+            let t0 = optional(args, "t0")?;
+            let t1 = optional(args, "t1")?;
+            let mode = calibration_mode(optional::<String>(args, "calibration")?.as_deref());
+            answer(shell.analyze_channel(nslc, t0, t1, mode))
         }
         "intensity_map" => {
-            let t0: f64 = argument(args, "t0")?;
-            let t1: f64 = argument(args, "t1")?;
-            let view = shell.intensity_map(t0, t1)?;
-            serde_json::to_value(view).map_err(|e| e.to_string())
+            answer(shell.intensity_map(argument(args, "t0")?, argument(args, "t1")?))
         }
-        "get_responses_summary" | "import_response_files" => {
-            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
-        }
-        "pick_and_import_response_files" | "pick_and_import_response_folders" => Ok(Value::Null),
+        "get_responses_summary" | "import_response_files" => answer(Ok(shared.responses_summary())),
         "classify_dropped_paths" => {
             let paths: Vec<PathBuf> = argument(args, "paths")?;
-            serde_json::to_value(qn_engine::classify_dropped_paths(&paths))
-                .map_err(|e| e.to_string())
+            answer(Ok(qn_engine::classify_dropped_paths(&paths)))
         }
         "import_temporary_response_files" => {
             let paths: Vec<PathBuf> = argument(args, "paths")?;
-            shell.shared.temporary_responses.import_paths(&paths)?;
-            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
+            shared.temporary_responses.import_paths(&paths)?;
+            answer(Ok(shared.responses_summary()))
         }
         "query_responses" | "query_temporary_responses" => {
-            let filter: String = optional::<String>(args, "filter")?.unwrap_or_default();
-            let limit: usize = optional::<usize>(args, "limit")?.unwrap_or(100);
+            let filter: String = optional(args, "filter")?.unwrap_or_default();
+            let limit = optional(args, "limit")?.unwrap_or(100);
             let store = if cmd == "query_responses" {
-                &shell.shared.responses
+                &shared.responses
             } else {
-                &shell.shared.temporary_responses
+                &shared.temporary_responses
             };
-            let rows = store.query(&filter, limit)?;
-            serde_json::to_value(rows).map_err(|e| e.to_string())
+            answer(store.query(&filter, limit))
         }
         "delete_response_epoch"
         | "delete_temporary_response_epoch"
@@ -399,121 +332,94 @@ fn dispatch(
             let loc: String = argument(args, "loc")?;
             let cha: String = argument(args, "cha")?;
             let start_ms: i64 = argument(args, "startMs")?;
-            let shared = &shell.shared;
+            let (saved, temporary) = (&shared.responses, &shared.temporary_responses);
             match cmd {
                 "delete_response_epoch" => {
-                    shared
-                        .responses
-                        .delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
+                    saved.delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
                 }
                 "delete_temporary_response_epoch" => {
-                    shared
-                        .temporary_responses
-                        .delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
+                    temporary.delete_epoch(&net, &sta, &loc, &cha, start_ms)?;
                 }
                 _ => {
-                    shared.temporary_responses.promote_epoch_into(
-                        &shared.responses,
-                        &net,
-                        &sta,
-                        &loc,
-                        &cha,
-                        start_ms,
-                    )?;
+                    temporary.promote_epoch_into(saved, &net, &sta, &loc, &cha, start_ms)?;
                 }
             }
-            serde_json::to_value(shared.responses_summary()).map_err(|e| e.to_string())
+            answer(Ok(shared.responses_summary()))
         }
         "clear_responses" => {
-            shell.shared.responses.clear()?;
-            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
+            shared.responses.clear()?;
+            answer(Ok(shared.responses_summary()))
         }
         "clear_temporary_responses" => {
-            shell.shared.temporary_responses.clear()?;
-            serde_json::to_value(shell.shared.responses_summary()).map_err(|e| e.to_string())
+            shared.temporary_responses.clear()?;
+            answer(Ok(shared.responses_summary()))
         }
         "save_temporary_responses" => {
-            let shared = &shell.shared;
             shared
                 .temporary_responses
                 .promote_all_into(&shared.responses)?;
-            serde_json::to_value(shared.responses_summary()).map_err(|e| e.to_string())
-        }
-        "open_manual_window" => {
-            Err("open_manual_window is only available in the desktop app".into())
+            answer(Ok(shared.responses_summary()))
         }
         "probe_history_region" => {
             let source_ids: Vec<String> = argument(args, "sourceIds")?;
-            let min_lat: f64 = argument(args, "minLat")?;
-            let max_lat: f64 = argument(args, "maxLat")?;
-            let min_lon: f64 = argument(args, "minLon")?;
-            let max_lon: f64 = argument(args, "maxLon")?;
-            let t0: f64 = argument(args, "t0")?;
-            let t1: f64 = argument(args, "t1")?;
-            let sources = shell
-                .shared
-                .config
-                .view()
-                .map_err(|err| err.to_string())?
-                .sources;
-            let list = qn_engine::probe_history_region(
-                &qn_engine::history_queries(&sources, &source_ids),
-                min_lat,
-                max_lat,
-                min_lon,
-                max_lon,
-                t0,
-                t1,
-                std::time::Duration::from_secs(20),
-            );
-            serde_json::to_value(list).map_err(|err| err.to_string())
+            answer(probe_region(
+                shared,
+                &source_ids,
+                argument(args, "minLat")?,
+                argument(args, "maxLat")?,
+                argument(args, "minLon")?,
+                argument(args, "maxLon")?,
+                argument(args, "t0")?,
+                argument(args, "t1")?,
+            ))
         }
         "search_global_stations" => {
             let query: String = argument(args, "query")?;
-            let limit: Option<usize> = optional(args, "limit")?;
-            let list = qn_net::search_global_stations(&query, limit.unwrap_or(60).clamp(1, 200));
-            serde_json::to_value(list).map_err(|err| err.to_string())
+            let limit = optional(args, "limit")?.unwrap_or(60).clamp(1, 200);
+            answer(Ok(qn_net::search_global_stations(&query, limit)))
         }
         "fetch_history" => {
-            let t0: f64 = argument(args, "t0")?;
-            let t1: f64 = argument(args, "t1")?;
-            let targets: Vec<HistoryTargetInput> = argument(args, "targets")?;
-            shell.fetch_history(t0, t1, parse_history_targets(targets)?)?;
-            Ok(Value::Null)
+            let t0 = argument(args, "t0")?;
+            let t1 = argument(args, "t1")?;
+            let targets = parse_history_targets(argument(args, "targets")?)?;
+            answer(shell.fetch_history(t0, t1, targets))
         }
-        "pick_mseed_files" => Err("pick_mseed_files is only available in the desktop app".into()),
         "import_mseed_paths" => {
-            let paths: Vec<String> = argument(args, "paths")?;
-            let append: bool = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-            Ok(json!(shell.import_mseed_paths(paths, append)?))
+            let paths = argument(args, "paths")?;
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            answer(shell.import_mseed_paths(paths, append))
         }
         "frame_drawn" => {
             shell.frame_drawn(None);
             Ok(Value::Null)
         }
-        "engine_info" => Ok(Value::String(shell.engine_info().to_owned())),
+        "engine_info" => answer(Ok(shell.engine_info())),
         // One client, which stands for the main window.
-        "config_command" => {
-            let view = crate::commands::config::run(shell, MAIN_WINDOW, argument(args, "cmd")?)?;
-            serde_json::to_value(view).map_err(|err| err.to_string())
-        }
+        "config_command" => answer(config::run(shell, MAIN_WINDOW, argument(args, "cmd")?)),
         // No dialogs here: `path` is required.
-        "backup_command" => {
-            let reply = qn_engine::backup::run(&shell.shared, backups, argument(args, "cmd")?)
-                .map_err(|err| err.to_string())?;
-            serde_json::to_value(reply).map_err(|err| err.to_string())
-        }
+        "backup_command" => answer(
+            qn_engine::backup::run(shared, backups, argument(args, "cmd")?)
+                .map_err(|err| err.to_string()),
+        ),
         "inspect_channel" => {
-            let nslc: String = argument(args, "nslc")?;
-            let t0: Option<f64> = optional(args, "t0")?;
-            let t1: Option<f64> = optional(args, "t1")?;
-            let report = shell.inspect_channel(nslc, t0, t1)?;
-            serde_json::to_value(report).map_err(|err| err.to_string())
+            let nslc = argument(args, "nslc")?;
+            let t0 = optional(args, "t0")?;
+            let t1 = optional(args, "t1")?;
+            answer(shell.inspect_channel(nslc, t0, t1))
         }
-        // The windowed app exits. This process keeps serving until it is killed.
-        "quit" => Ok(Value::Null),
+        // The windowed app plays a sound, opens a dialog or exits. This
+        // process does nothing and keeps serving until it is killed.
+        "play_alert_sound"
+        | "pick_and_import_response_files"
+        | "pick_and_import_response_folders"
+        | "quit" => Ok(Value::Null),
         other => Err(format!("unknown command {other}")),
     }
+}
+
+/// A command's result as its reply carries it; `()` is null.
+fn answer(result: Result<impl Serialize, String>) -> Result<Value, String> {
+    serde_json::to_value(result?).map_err(|err| err.to_string())
 }
 
 fn argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
@@ -543,27 +449,6 @@ fn reply_err(id: u64, err: String) -> String {
     serde_json::to_string(&json!({ "reply": id, "err": err })).expect("reply json")
 }
 
-fn send_item(socket: &mut WebSocket<TcpStream>, item: OutputItem) -> Result<(), String> {
-    match item {
-        OutputItem::Frame(bytes) => socket
-            .send(Message::binary(bytes))
-            .map_err(|err| err.to_string()),
-        OutputItem::Notice(notice) => send_text(socket, &notice_text(&notice)?),
-    }
-}
-
-/// A notice message, `{ "notice" }` around the notice.
-#[derive(Serialize)]
-struct NoticeMessage<'a> {
-    notice: &'a Value,
-}
-
-/// The text of a notice message: the notice serialised as it is, without a
-/// copy.
-fn notice_text(notice: &Value) -> Result<String, String> {
-    serde_json::to_string(&NoticeMessage { notice }).map_err(|err| err.to_string())
-}
-
 fn send_text(socket: &mut WebSocket<TcpStream>, text: &str) -> Result<(), String> {
     socket
         .send(Message::text(text))
@@ -574,46 +459,27 @@ fn send_text(socket: &mut WebSocket<TcpStream>, text: &str) -> Result<(), String
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::net::SocketAddr;
-    use std::thread::{self, JoinHandle};
+    use std::thread;
     use std::time::Instant;
 
     use crate::notice::tests::smoke_shared;
+    use crate::test_support::temp_dir;
 
-    struct Server {
-        stop: Arc<AtomicBool>,
-        addr: SocketAddr,
-        join: Option<JoinHandle<Result<(), String>>>,
-    }
-
-    impl Drop for Server {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.join.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn dial(addr: SocketAddr) -> WebSocket<TcpStream> {
-        let started = Instant::now();
-        loop {
-            let url = format!("ws://{addr}/");
-            match TcpStream::connect(addr) {
-                Ok(stream) => match tungstenite::client(url, stream) {
-                    Ok((socket, _)) => return socket,
-                    Err(_) if started.elapsed() < Duration::from_secs(2) => {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(err) => panic!("handshake: {err}"),
-                },
-                Err(_) if started.elapsed() < Duration::from_secs(2) => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(err) => panic!("connect: {err}"),
-            }
-        }
+    /// A client of a bridge on `shell`, whose server thread waits for the
+    /// next client until the test process ends.
+    fn client_of(shell: &Arc<Shell>) -> WebSocket<TcpStream> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let shell = Arc::clone(shell);
+        thread::spawn(move || serve(&shell, &listener));
+        let stream = TcpStream::connect(addr).expect("connect");
+        let (mut socket, _) =
+            tungstenite::client(format!("ws://{addr}/"), stream).expect("handshake");
+        socket
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("read timeout");
+        socket
     }
 
     fn read_message(socket: &mut WebSocket<TcpStream>) -> Message {
@@ -766,13 +632,7 @@ mod tests {
         let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
         let backups = BackupTokens::new();
         let call = |cmd: &str, args: Value| dispatch(&shell, &backups, cmd, &args);
-        let dir = std::env::temp_dir().join(format!(
-            "qn-bridge-temp-responses-{}-{:?}",
-            std::process::id(),
-            thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("bridge-responses");
         let xml = |sta: &str| {
             format!(
                 r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
@@ -849,17 +709,10 @@ mod tests {
             "type": "monitor",
             "monitor": {"zeta": 1, "alpha": [1.5, null, "é\"\n"], "mid": {"b": true, "a": {}}},
         });
-        let text = notice_text(&notice).expect("text");
+        let body = tauri::ipc::IpcResponse::body(&notice).expect("body");
         assert_eq!(
-            text,
+            text_of(message(body)),
             serde_json::to_string(&json!({ "notice": notice })).expect("json")
-        );
-        assert_eq!(
-            text,
-            format!(
-                "{{\"notice\":{}}}",
-                serde_json::to_string(&notice).expect("json")
-            )
         );
     }
 
@@ -874,23 +727,7 @@ mod tests {
     fn websocket_speaks_the_tauri_command_protocol() {
         let shell =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::clone(&shell);
-        let flag = Arc::clone(&stop);
-        let join = thread::spawn(move || serve(shared, listener, flag));
-        let server = Server {
-            stop,
-            addr,
-            join: Some(join),
-        };
-
-        let mut socket = dial(addr);
-        socket
-            .get_mut()
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        let mut socket = client_of(&shell);
         match read_message(&mut socket) {
             Message::Binary(bytes) => assert_eq!(&bytes[..], crate::modes::SMOKE_FRAME),
             other => panic!("expected the smoke frame, got {other}"),
@@ -927,8 +764,6 @@ mod tests {
         assert_eq!(value, json!({"notice": notice}));
 
         let _ = socket.close(None);
-        drop(socket);
-        drop(server);
         shell.shutdown();
     }
 
@@ -963,22 +798,7 @@ mod tests {
         let shell =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
         attach_shared(&shell);
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::clone(&shell);
-        let flag = Arc::clone(&stop);
-        let join = thread::spawn(move || serve(shared, listener, flag));
-        let server = Server {
-            stop,
-            addr,
-            join: Some(join),
-        };
-        let mut socket = dial(addr);
-        socket
-            .get_mut()
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        let mut socket = client_of(&shell);
 
         // A client that attaches gets the retained settings view.
         let first = read_until(&mut socket, |v| is_config_notice(v, 0));
@@ -1055,8 +875,6 @@ mod tests {
         );
 
         let _ = socket.close(None);
-        drop(socket);
-        drop(server);
         shell.shutdown();
     }
 
@@ -1069,22 +887,7 @@ mod tests {
         let shell =
             Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts"));
         attach_shared(&shell);
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::clone(&shell);
-        let flag = Arc::clone(&stop);
-        let join = thread::spawn(move || serve(shared, listener, flag));
-        let server = Server {
-            stop,
-            addr,
-            join: Some(join),
-        };
-        let mut socket = dial(addr);
-        socket
-            .get_mut()
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        let mut socket = client_of(&shell);
         let mut next_id = 100;
         let mut call = |socket: &mut WebSocket<TcpStream>, cmd: Value| -> Value {
             next_id += 1;
@@ -1096,13 +899,7 @@ mod tests {
                 .unwrap();
             read_until(socket, |v| v["reply"] == json!(id))
         };
-        let dir = std::env::temp_dir().join(format!(
-            "qn-bridge-backup-{}-{:?}",
-            std::process::id(),
-            thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("bridge-backup");
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../crates/qn-engine/tests/fixtures/settings/settings-v1-all.json.gz");
         let names: Vec<&str> = qn_engine::config::backup_codecs()
@@ -1179,8 +976,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = socket.close(None);
-        drop(socket);
-        drop(server);
         shell.shutdown();
     }
 }

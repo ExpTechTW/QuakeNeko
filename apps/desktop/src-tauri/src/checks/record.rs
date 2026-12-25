@@ -8,14 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qn_core::Nslc;
 use qn_engine::{
-    DisplayOptions, EngineCommand, HelicorderSpec, RowKind, RowSpec, TimeWindow, ViewportSpec,
-    decode_frame, taiwan_bhz,
+    DisplayOptions, EngineCommand, FrameMeta, HelicorderSpec, RowKind, RowMeta, RowSpec,
+    TimeWindow, ViewportSpec, decode_frame, taiwan_bhz,
 };
 use tauri::Manager;
 
 use super::{coverage_seconds, park_offscreen};
 use crate::EXIT_CODE;
 use crate::hub::ShellHub;
+use crate::shell::Shell;
 
 /// How long the recorder waits for the views to fill.
 const RECORD_TIMEOUT: Duration = Duration::from_secs(360);
@@ -78,52 +79,159 @@ fn record_dir() -> PathBuf {
     )
 }
 
-fn taiwan_rows() -> Vec<RowSpec> {
-    taiwan_bhz()
-        .into_iter()
-        .map(|nslc| RowSpec {
-            nslc,
-            kind: RowKind::Wave,
-            spectro_window_s: None,
+/// One recorded frame: its file, the view that draws it, and what makes a
+/// held frame of that view fit to save.
+struct Fixture {
+    file: &'static str,
+    /// The id of the view `show` sets.
+    viewport: &'static str,
+    show: EngineCommand,
+    judge: fn(&[u8]) -> Option<Status>,
+}
+
+/// How a held frame looks as a fixture.
+struct Status {
+    /// Fit to save.
+    met: bool,
+    /// Until one is, the frame of the highest rank above zero is kept, to be
+    /// saved when the wait is over.
+    rank: f64,
+    /// For the log.
+    text: String,
+}
+
+/// The five fixtures, for the clock at `now`.
+fn fixtures(now: f64) -> [Fixture; 5] {
+    let nacb = || Nslc::new("TW", "NACB", "", "BHZ");
+    let row = |nslc: Nslc, kind: RowKind| RowSpec {
+        nslc,
+        kind,
+        spectro_window_s: None,
+    };
+    let taipei = DisplayOptions {
+        utc_offset_secs: 28_800,
+        filter: qn_engine::WaveFilter::None,
+        axis_px_width: 0.0,
+    };
+    let view = |id: &str, rows: Vec<RowSpec>, window: TimeWindow, display: DisplayOptions| {
+        EngineCommand::SetViewport(ViewportSpec {
+            id: id.into(),
+            rows,
+            window,
+            px_width: 2_000.0,
+            display,
         })
-        .collect()
+    };
+    let taiwan = || -> Vec<RowSpec> {
+        let waves = taiwan_bhz().into_iter();
+        waves.map(|nslc| row(nslc, RowKind::Wave)).collect()
+    };
+    // The SeedLink tail does not cover a full 120 s: the last three minutes
+    // stay on the live link. This is the newest window the archive has closed.
+    let t1 = now - 240.0;
+    let half_hour = TimeWindow::Fixed {
+        t0: t1 - 30.0 * 60.0,
+        t1,
+    };
+    [
+        Fixture {
+            file: "heli-6h.bin",
+            viewport: "heli",
+            show: EngineCommand::SetHelicorder(HelicorderSpec {
+                id: "heli".into(),
+                nslc: nacb(),
+                line_s: 900.0,
+                lines: 24,
+                end: None,
+                px_width: 1_200.0,
+                display: taipei,
+                kind: RowKind::Wave,
+                spectro_window_s: None,
+            }),
+            judge: heli_status,
+        },
+        Fixture {
+            file: "spectro-30m.bin",
+            viewport: "spectro",
+            show: view(
+                "spectro",
+                vec![
+                    row(nacb(), RowKind::Spectrogram),
+                    row(nacb(), RowKind::Wave),
+                ],
+                half_hour,
+                DisplayOptions::default(),
+            ),
+            judge: spectro_status,
+        },
+        Fixture {
+            file: "xy-30m.bin",
+            viewport: "xy",
+            show: view(
+                "xy",
+                vec![
+                    row(nacb(), RowKind::Spectra),
+                    row(nacb(), RowKind::ParticleMotion),
+                ],
+                half_hour,
+                DisplayOptions::default(),
+            ),
+            judge: xy_status,
+        },
+        Fixture {
+            file: "live-120s.bin",
+            viewport: "live",
+            show: view(
+                "live",
+                taiwan(),
+                TimeWindow::Fixed { t0: t1 - 120.0, t1 },
+                taipei,
+            ),
+            judge: |bytes| wave_status(bytes, 0.6),
+        },
+        Fixture {
+            file: "archive-3h.bin",
+            viewport: "span3h",
+            show: view(
+                "span3h",
+                taiwan(),
+                TimeWindow::Live {
+                    span_s: 3.0 * 3_600.0,
+                },
+                taipei,
+            ),
+            judge: |bytes| wave_status(bytes, 0.95),
+        },
+    ]
 }
 
-/// Minimum held fraction of the view before a frame is worth saving.
-fn frame_held(bytes: &[u8]) -> Option<(f64, f64, usize)> {
-    let (meta, _) = decode_frame(bytes).ok()?;
-    if meta.rows.len() != 8 || bytes.len() > 500_000 {
-        return None;
-    }
-    if meta.rows.iter().any(|row| row.mode != "columns") {
-        return None;
-    }
+/// The view's span, if it has one, and the seconds of it a row holds.
+fn held_of(meta: &FrameMeta, row: &RowMeta) -> Option<(f64, f64)> {
     let span = meta.t1 - meta.t0;
-    if !(span.is_finite() && span > 0.0) {
+    (span.is_finite() && span > 0.0).then(|| (coverage_seconds(&row.coverage, "held"), span))
+}
+
+/// The eight wave rows, each holding `share` of the view.
+fn wave_status(bytes: &[u8], share: f64) -> Option<Status> {
+    let (meta, _) = decode_frame(bytes).ok()?;
+    if meta.rows.len() != 8 || meta.rows.iter().any(|row| row.mode != "columns") {
         return None;
     }
-    let held = meta
-        .rows
-        .iter()
-        .map(|row| coverage_seconds(&row.coverage, "held"))
-        .fold(f64::MAX, f64::min);
-    Some((held, span, bytes.len()))
+    let (mut held, mut span) = (f64::MAX, 0.0);
+    for row in &meta.rows {
+        let (row_held, row_span) = held_of(&meta, row)?;
+        (held, span) = (held.min(row_held), row_span);
+    }
+    Some(Status {
+        met: bytes.len() <= RECORD_BYTES && held >= span * share,
+        rank: 0.0,
+        text: format!("held={held:.1}/{span:.1}s"),
+    })
 }
 
-fn fixture_present(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
-}
-
-struct HeliStatus {
-    with_data: usize,
-    /// Every line except the newest [`HELI_OPEN_LINES`] has a finite column.
-    older_filled: bool,
-    half: f64,
-    now_line: Option<usize>,
-    bytes: usize,
-}
-
-fn heli_status(bytes: &[u8]) -> Option<HeliStatus> {
+/// Every helicorder line except the newest [`HELI_OPEN_LINES`] has a finite
+/// column; else the more lines have one the better.
+fn heli_status(bytes: &[u8]) -> Option<Status> {
     let (meta, samples) = decode_frame(bytes).ok()?;
     let heli = meta.helicorder.as_ref()?;
     let lines = heli.lines.len();
@@ -138,93 +246,69 @@ fn heli_status(bytes: &[u8]) -> Option<HeliStatus> {
         .chunks(cols * 2)
         .map(|line| line.iter().any(|sample| sample.is_finite()))
         .collect();
-    let open = HELI_OPEN_LINES.min(lines);
-    Some(HeliStatus {
-        with_data: filled.iter().filter(|line| **line).count(),
-        older_filled: filled[..lines - open].iter().all(|line| *line),
-        half: heli.half,
-        now_line: heli.now_line,
-        bytes: bytes.len(),
+    let with_data = filled.iter().filter(|line| **line).count();
+    let fits = bytes.len() <= RECORD_BYTES;
+    Some(Status {
+        met: fits && filled[..lines - HELI_OPEN_LINES].iter().all(|line| *line),
+        rank: if fits { with_data as f64 } else { 0.0 },
+        text: format!(
+            "lines={with_data}/24 half={} now_line={:?}",
+            heli.half, heli.now_line
+        ),
     })
 }
 
-fn heli_met(status: &HeliStatus) -> bool {
-    status.bytes <= RECORD_BYTES && status.older_filled
-}
-
-struct SpectroStatus {
-    held: f64,
-    span: f64,
-    has_payload: bool,
-    bytes: usize,
-}
-
-fn spectro_status(bytes: &[u8]) -> Option<SpectroStatus> {
+/// The spectrogram row has its grid and holds [`SPECTRO_HELD`] of the view;
+/// else the more it holds the better.
+fn spectro_status(bytes: &[u8]) -> Option<Status> {
     let (meta, _) = decode_frame(bytes).ok()?;
     let row = meta.rows.iter().find(|row| row.mode == "spectrogram")?;
-    let grid = row.grid.as_ref()?;
-    let span = meta.t1 - meta.t0;
-    if !(span.is_finite() && span > 0.0) {
-        return None;
-    }
-    Some(SpectroStatus {
-        held: coverage_seconds(&row.coverage, "held"),
-        span,
-        has_payload: grid.has_payload,
-        bytes: bytes.len(),
+    let payload = row.grid.as_ref()?.has_payload;
+    let (held, span) = held_of(&meta, row)?;
+    let fits = bytes.len() <= RECORD_BYTES;
+    Some(Status {
+        met: fits && payload && held >= span * SPECTRO_HELD,
+        rank: if fits { held } else { 0.0 },
+        text: format!("held={held:.1}/{span:.1}s payload={payload}"),
     })
 }
 
-fn spectro_met(status: &SpectroStatus) -> bool {
-    status.bytes <= RECORD_BYTES && status.has_payload && status.held >= status.span * SPECTRO_HELD
-}
-
-struct XyStatus {
-    spectra: usize,
-    particle: usize,
-    x_min: f64,
-    x_max: f64,
-    bytes: usize,
-}
-
-fn xy_status(bytes: &[u8]) -> Option<XyStatus> {
+/// Both the spectra and the particle-motion row have points.
+fn xy_status(bytes: &[u8]) -> Option<Status> {
     let (meta, _) = decode_frame(bytes).ok()?;
-    if meta.rows.len() != 2 {
+    let [first, second] = meta.rows.as_slice() else {
         return None;
-    }
-    let spectra = meta
-        .rows
-        .iter()
-        .find(|row| row.xy.as_ref().is_some_and(|xy| xy.kind == "spectra"))?;
-    let particle = meta
-        .rows
-        .iter()
-        .find(|row| row.xy.as_ref().is_some_and(|xy| xy.kind == "particle"))?;
-    if spectra.mode != "xy" || particle.mode != "xy" {
-        return None;
-    }
+    };
+    let of_kind = |kind: &str| {
+        [first, second]
+            .into_iter()
+            .find(|row| row.xy.as_ref().is_some_and(|xy| xy.kind == kind))
+            .filter(|row| row.mode == "xy")
+    };
+    let (spectra, particle) = (of_kind("spectra")?, of_kind("particle")?);
     let axes = spectra.xy.as_ref()?;
-    Some(XyStatus {
-        spectra: spectra.count,
-        particle: particle.count,
-        x_min: axes.x_min,
-        x_max: axes.x_max,
-        bytes: bytes.len(),
+    Some(Status {
+        met: bytes.len() <= RECORD_BYTES && spectra.count > 0 && particle.count > 0,
+        rank: 0.0,
+        text: format!(
+            "spectra={} particle={} x={:.4}..{:.4}",
+            spectra.count, particle.count, axes.x_min, axes.x_max
+        ),
     })
 }
 
-fn xy_met(status: &XyStatus) -> bool {
-    status.bytes <= RECORD_BYTES && status.spectra > 0 && status.particle > 0
+fn fixture_present(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
 }
 
-fn write_record(path: &Path, bytes: &[u8]) -> bool {
-    if std::fs::write(path, bytes).is_err() {
-        eprintln!("record: cannot write {}", path.display());
-        false
-    } else {
-        eprintln!("record: wrote {} ({} bytes)", path.display(), bytes.len());
-        true
-    }
+/// A fixture still to be saved.
+struct Wanted {
+    file: &'static str,
+    viewport: &'static str,
+    judge: fn(&[u8]) -> Option<Status>,
+    met: bool,
+    rank: f64,
+    frame: Option<Vec<u8>>,
 }
 
 /// Records viewport frames into the fixture directory.
@@ -236,405 +320,120 @@ pub(crate) fn arm_record(app: &tauri::App) {
     let _ignored = park_offscreen(app);
     let handle = app.handle().clone();
     thread::spawn(move || {
-        let Some(hub) = handle.try_state::<Arc<ShellHub>>() else {
-            handle.exit(1);
-            return;
+        let code = match handle.try_state::<Arc<ShellHub>>() {
+            Some(hub) => record(&hub.live, &record_dir()),
+            None => 1,
         };
-        let shell = Arc::clone(&hub.live);
-        let dir = record_dir();
-        let live_path = dir.join("live-120s.bin");
-        let span_path = dir.join("archive-3h.bin");
-        let heli_path = dir.join("heli-6h.bin");
-        let spectro_path = dir.join("spectro-30m.bin");
-        let xy_path = dir.join("xy-30m.bin");
-        let want_live = !fixture_present(&live_path);
-        let want_span = !fixture_present(&span_path);
-        let want_heli = !fixture_present(&heli_path);
-        let want_spectro = !fixture_present(&spectro_path);
-        let want_xy = !fixture_present(&xy_path);
-        for (wanted, name) in [
-            (want_live, "live-120s.bin"),
-            (want_span, "archive-3h.bin"),
-            (want_heli, "heli-6h.bin"),
-            (want_spectro, "spectro-30m.bin"),
-            (want_xy, "xy-30m.bin"),
-        ] {
-            if !wanted {
-                eprintln!("record: keeping {name}");
-            }
-        }
-        if !(want_live || want_span || want_heli || want_spectro || want_xy) {
-            let code = i32::from(std::fs::write(dir.join("README.md"), RECORD_README).is_err());
-            EXIT_CODE.store(code, Ordering::SeqCst);
-            handle.exit(code);
-            return;
-        }
-        let display = DisplayOptions {
-            utc_offset_secs: 28_800,
-            filter: qn_engine::WaveFilter::None,
-            axis_px_width: 0.0,
-        };
-        // The SeedLink tail does not cover a full 120 s: the last three minutes
-        // stay on the live link. This is the newest window the archive has closed.
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0.0, |dur| dur.as_secs_f64());
-        let t1 = now - 240.0;
-        let nslc = Nslc::new("TW", "NACB", "", "BHZ");
-        let mut failed = false;
-        if want_heli {
-            let heli = HelicorderSpec {
-                id: "heli".into(),
-                nslc: nslc.clone(),
-                line_s: 900.0,
-                lines: 24,
-                end: None,
-                px_width: 1_200.0,
-                display,
-                kind: RowKind::Wave,
-                spectro_window_s: None,
-            };
-            failed = shell
-                .engine
-                .send(EngineCommand::SetHelicorder(heli))
-                .is_err();
-        }
-        if want_spectro {
-            let spectro = ViewportSpec {
-                id: "spectro".into(),
-                rows: vec![
-                    RowSpec {
-                        nslc: nslc.clone(),
-                        kind: RowKind::Spectrogram,
-                        spectro_window_s: None,
-                    },
-                    RowSpec {
-                        nslc: nslc.clone(),
-                        kind: RowKind::Wave,
-                        spectro_window_s: None,
-                    },
-                ],
-                window: TimeWindow::Fixed {
-                    t0: t1 - 30.0 * 60.0,
-                    t1,
-                },
-                px_width: 2_000.0,
-                display: DisplayOptions::default(),
-            };
-            failed = failed
-                || shell
-                    .engine
-                    .send(EngineCommand::SetViewport(spectro))
-                    .is_err();
-        }
-        if want_xy {
-            let xy = ViewportSpec {
-                id: "xy".into(),
-                rows: vec![
-                    RowSpec {
-                        nslc: nslc.clone(),
-                        kind: RowKind::Spectra,
-                        spectro_window_s: None,
-                    },
-                    RowSpec {
-                        nslc: nslc.clone(),
-                        kind: RowKind::ParticleMotion,
-                        spectro_window_s: None,
-                    },
-                ],
-                window: TimeWindow::Fixed {
-                    t0: t1 - 30.0 * 60.0,
-                    t1,
-                },
-                px_width: 2_000.0,
-                display: DisplayOptions::default(),
-            };
-            failed = failed || shell.engine.send(EngineCommand::SetViewport(xy)).is_err();
-        }
-        if want_live || want_span {
-            let rows = taiwan_rows();
-            if want_live {
-                let live = ViewportSpec {
-                    id: "live".into(),
-                    rows: rows.clone(),
-                    window: TimeWindow::Fixed { t0: t1 - 120.0, t1 },
-                    px_width: 2_000.0,
-                    display,
-                };
-                failed = failed || shell.engine.send(EngineCommand::SetViewport(live)).is_err();
-            }
-            if want_span {
-                let span3h = ViewportSpec {
-                    id: "span3h".into(),
-                    rows,
-                    window: TimeWindow::Live {
-                        span_s: 3.0 * 3_600.0,
-                    },
-                    px_width: 2_000.0,
-                    display,
-                };
-                failed = failed
-                    || shell
-                        .engine
-                        .send(EngineCommand::SetViewport(span3h))
-                        .is_err();
-            }
-        }
-        if failed {
-            eprintln!("record: failed to set viewports");
-            handle.exit(1);
-            return;
-        }
-        let deadline = Instant::now() + RECORD_TIMEOUT;
-        let mut live_bytes = None;
-        let mut span_bytes = None;
-        let mut heli_bytes: Option<Vec<u8>> = None;
-        let mut heli_met_flag = false;
-        let mut heli_rank = 0usize;
-        let mut spectro_bytes: Option<Vec<u8>> = None;
-        let mut spectro_met_flag = false;
-        let mut spectro_rank = 0.0;
-        let mut xy_bytes: Option<Vec<u8>> = None;
-        let mut xy_met_flag = false;
-        let mut xy_spectra = 0usize;
-        let mut xy_particle = 0usize;
-        let mut last_log = Instant::now();
-        loop {
-            let waiting = (want_live && live_bytes.is_none())
-                || (want_span && span_bytes.is_none())
-                || (want_heli && !heli_met_flag)
-                || (want_spectro && !spectro_met_flag)
-                || (want_xy && !xy_met_flag);
-            if Instant::now() >= deadline || !waiting {
-                break;
-            }
-            thread::sleep(Duration::from_millis(500));
-            if last_log.elapsed() >= Duration::from_secs(15) {
-                let wave = |id: &str| -> String {
-                    shell.held_frame(id).map_or_else(
-                        || "missing".into(),
-                        |bytes| {
-                            frame_held(&bytes).map_or_else(
-                                || format!("{} bytes, not ready", bytes.len()),
-                                |(held, span, size)| {
-                                    format!("held={held:.0}/{span:.0}s bytes={size}")
-                                },
-                            )
-                        },
-                    )
-                };
-                let heli_log = shell.held_frame("heli").map_or_else(
-                    || "missing".into(),
-                    |bytes| {
-                        heli_status(&bytes).map_or_else(
-                            || format!("{} bytes, not a helicorder", bytes.len()),
-                            |status| {
-                                format!(
-                                    "lines={}/24 half={} now_line={:?} bytes={}",
-                                    status.with_data, status.half, status.now_line, status.bytes
-                                )
-                            },
-                        )
-                    },
-                );
-                let spectro_log = shell.held_frame("spectro").map_or_else(
-                    || "missing".into(),
-                    |bytes| {
-                        spectro_status(&bytes).map_or_else(
-                            || format!("{} bytes, not a spectrogram", bytes.len()),
-                            |status| {
-                                format!(
-                                    "held={:.0}/{:.0}s payload={} bytes={}",
-                                    status.held, status.span, status.has_payload, status.bytes
-                                )
-                            },
-                        )
-                    },
-                );
-                let xy_log = shell.held_frame("xy").map_or_else(
-                    || "missing".into(),
-                    |bytes| {
-                        xy_status(&bytes).map_or_else(
-                            || format!("{} bytes, not spectra and particle", bytes.len()),
-                            |status| {
-                                format!(
-                                    "spectra={} particle={} x={:.4}..{:.4} bytes={}",
-                                    status.spectra,
-                                    status.particle,
-                                    status.x_min,
-                                    status.x_max,
-                                    status.bytes
-                                )
-                            },
-                        )
-                    },
-                );
-                eprintln!(
-                    "record: waiting live={} 3h={} heli={heli_log} spectro={spectro_log} xy={xy_log}",
-                    wave("live"),
-                    wave("span3h")
-                );
-                last_log = Instant::now();
-            }
-            if want_live
-                && live_bytes.is_none()
-                && let Some(bytes) = shell.held_frame("live")
-                && let Some((held, span, size)) = frame_held(&bytes)
-                && held >= span * 0.6
-            {
-                eprintln!("record: live held={held:.1}s span={span:.1}s bytes={size}");
-                live_bytes = Some(bytes);
-            }
-            if want_span
-                && span_bytes.is_none()
-                && let Some(bytes) = shell.held_frame("span3h")
-                && let Some((held, span, size)) = frame_held(&bytes)
-                && held >= span * 0.95
-            {
-                eprintln!("record: 3h held={held:.1}s span={span:.1}s bytes={size}");
-                span_bytes = Some(bytes);
-            }
-            if want_heli
-                && !heli_met_flag
-                && let Some(bytes) = shell.held_frame("heli")
-                && let Some(status) = heli_status(&bytes)
-                && status.bytes <= RECORD_BYTES
-                && (heli_met(&status) || status.with_data > heli_rank)
-            {
-                heli_rank = status.with_data;
-                heli_met_flag = heli_met(&status);
-                if heli_met_flag {
-                    eprintln!(
-                        "record: heli lines={}/24 half={} now_line={:?} bytes={}",
-                        status.with_data, status.half, status.now_line, status.bytes
-                    );
-                }
-                heli_bytes = Some(bytes);
-            }
-            if want_spectro
-                && !spectro_met_flag
-                && let Some(bytes) = shell.held_frame("spectro")
-                && let Some(status) = spectro_status(&bytes)
-                && status.bytes <= RECORD_BYTES
-                && (spectro_met(&status) || status.held > spectro_rank)
-            {
-                spectro_rank = status.held;
-                spectro_met_flag = spectro_met(&status);
-                if spectro_met_flag {
-                    eprintln!(
-                        "record: spectro held={:.1}/{:.1}s payload={} bytes={}",
-                        status.held, status.span, status.has_payload, status.bytes
-                    );
-                }
-                spectro_bytes = Some(bytes);
-            }
-            if want_xy
-                && !xy_met_flag
-                && let Some(bytes) = shell.held_frame("xy")
-                && let Some(status) = xy_status(&bytes)
-            {
-                xy_spectra = status.spectra;
-                xy_particle = status.particle;
-                if xy_met(&status) {
-                    xy_met_flag = true;
-                    xy_bytes = Some(bytes);
-                    eprintln!(
-                        "record: xy spectra={} particle={} x={:.4}..{:.4} bytes={}",
-                        status.spectra, status.particle, status.x_min, status.x_max, status.bytes
-                    );
-                }
-            }
-        }
-        if want_heli && !heli_met_flag {
-            eprintln!("record: heli timed out with {heli_rank}/24 lines of data");
-        }
-        if want_spectro && !spectro_met_flag {
-            eprintln!("record: spectro timed out, best held {spectro_rank:.1}s");
-        }
-        if want_xy && !xy_met_flag {
-            eprintln!("record: xy timed out, spectra={xy_spectra} particle={xy_particle}");
-        }
-        if std::fs::create_dir_all(&dir).is_err() {
-            eprintln!("record: cannot create {}", dir.display());
-            handle.exit(1);
-            return;
-        }
-        let mut code = 0;
-        if want_live {
-            match live_bytes {
-                Some(bytes) => {
-                    if !write_record(&live_path, &bytes) {
-                        code = 1;
-                    }
-                }
-                None => {
-                    eprintln!("record: live 120s frame was not ready");
-                    code = 1;
-                }
-            }
-        }
-        if want_span {
-            match span_bytes {
-                Some(bytes) => {
-                    if !write_record(&span_path, &bytes) {
-                        code = 1;
-                    }
-                }
-                None => {
-                    eprintln!("record: 3h frame was not ready");
-                    code = 1;
-                }
-            }
-        }
-        if want_heli {
-            match heli_bytes {
-                Some(bytes) => {
-                    if !write_record(&heli_path, &bytes) {
-                        code = 1;
-                    }
-                }
-                None => {
-                    eprintln!("record: helicorder frame was not ready");
-                    code = 1;
-                }
-            }
-        }
-        if want_spectro {
-            match spectro_bytes {
-                Some(bytes) => {
-                    if !write_record(&spectro_path, &bytes) {
-                        code = 1;
-                    }
-                }
-                None => {
-                    eprintln!("record: spectrogram frame was not ready");
-                    code = 1;
-                }
-            }
-        }
-        if want_xy {
-            match xy_bytes {
-                Some(bytes) => {
-                    if !write_record(&xy_path, &bytes) {
-                        code = 1;
-                    }
-                }
-                None => {
-                    eprintln!("record: spectra and particle frame was not ready");
-                    code = 1;
-                }
-            }
-        }
-        if (want_heli && !heli_met_flag)
-            || (want_spectro && !spectro_met_flag)
-            || (want_xy && !xy_met_flag)
-        {
-            code = 1;
-        }
-        if code == 0 && std::fs::write(dir.join("README.md"), RECORD_README).is_err() {
-            code = 1;
-        }
         EXIT_CODE.store(code, Ordering::SeqCst);
         handle.exit(code);
     });
+}
+
+/// Saves the fixtures missing from `dir`; the exit code.
+fn record(shell: &Shell, dir: &Path) -> i32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |dur| dur.as_secs_f64());
+    let mut wanted = Vec::new();
+    for fixture in fixtures(now) {
+        if fixture_present(&dir.join(fixture.file)) {
+            eprintln!("record: keeping {}", fixture.file);
+            continue;
+        }
+        if shell.engine.send(fixture.show).is_err() {
+            eprintln!("record: failed to set viewports");
+            return 1;
+        }
+        wanted.push(Wanted {
+            file: fixture.file,
+            viewport: fixture.viewport,
+            judge: fixture.judge,
+            met: false,
+            rank: 0.0,
+            frame: None,
+        });
+    }
+    let deadline = Instant::now() + RECORD_TIMEOUT;
+    let mut last_log = Instant::now();
+    while Instant::now() < deadline && wanted.iter().any(|w| !w.met) {
+        thread::sleep(Duration::from_millis(500));
+        let log = last_log.elapsed() >= Duration::from_secs(15);
+        if log {
+            last_log = Instant::now();
+        }
+        for w in wanted.iter_mut().filter(|w| !w.met) {
+            let frame = shell.held_frame(w.viewport);
+            let status = frame.as_deref().and_then(w.judge);
+            if log || status.as_ref().is_some_and(|status| status.met) {
+                eprintln!(
+                    "record: {} {} ({} bytes)",
+                    w.file,
+                    status.as_ref().map_or("not ready", |status| &status.text),
+                    frame.as_ref().map_or(0, Vec::len)
+                );
+            }
+            if let Some(status) = status
+                && (status.met || status.rank > w.rank)
+            {
+                (w.met, w.rank, w.frame) = (status.met, status.rank, frame);
+            }
+        }
+    }
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!("record: cannot create {}: {err}", dir.display());
+        return 1;
+    }
+    let mut code = 0;
+    for w in wanted {
+        if !w.met {
+            eprintln!("record: {} timed out", w.file);
+            code = 1;
+        }
+        if let Some(frame) = w.frame
+            && !write_record(&dir.join(w.file), &frame)
+        {
+            code = 1;
+        }
+    }
+    if code == 0 && std::fs::write(dir.join("README.md"), RECORD_README).is_err() {
+        code = 1;
+    }
+    code
+}
+
+fn write_record(path: &Path, bytes: &[u8]) -> bool {
+    match std::fs::write(path, bytes) {
+        Ok(()) => {
+            eprintln!("record: wrote {} ({} bytes)", path.display(), bytes.len());
+            true
+        }
+        Err(err) => {
+            eprintln!("record: cannot write {}: {err}", path.display());
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each checked-in fixture is one its own view would save, and no other
+    /// view takes it for its own.
+    #[test]
+    fn the_checked_in_frames_are_fit_to_save() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/fixtures");
+        let all = fixtures(1.7e9);
+        for (n, fixture) in all.iter().enumerate() {
+            let bytes = std::fs::read(dir.join(fixture.file)).expect(fixture.file);
+            let status = (fixture.judge)(&bytes).expect(fixture.file);
+            assert!(status.met, "{}: {}", fixture.file, status.text);
+            for (m, other) in all.iter().enumerate() {
+                // Both wave views draw the same eight rows.
+                let same = n == m || (n >= 3 && m >= 3);
+                assert_eq!((other.judge)(&bytes).is_some(), same, "{}", other.file);
+            }
+            assert!((fixture.judge)(&bytes[..bytes.len() - 1]).is_none());
+        }
+    }
 }

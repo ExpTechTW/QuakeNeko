@@ -185,7 +185,7 @@ fn wait_event(
     shell: &Shell,
     deadline: Instant,
     step: &str,
-    mut ready: impl FnMut(&Shell, &Value) -> bool,
+    ready: impl Fn(&Value) -> bool,
 ) -> Result<Value, i32> {
     let mut last_log = Instant::now() - Duration::from_secs(15);
     loop {
@@ -212,7 +212,7 @@ fn wait_event(
             if failed {
                 return Err(eventcheck_fail(step, &engine_message(event)));
             }
-            if ready(shell, event) {
+            if ready(event) {
                 return Ok(event.clone());
             }
         }
@@ -336,7 +336,7 @@ pub(crate) fn arm_eventcheck(app: &tauri::App) {
             return;
         };
         let shell = Arc::clone(&hub.live);
-        let code = run_eventcheck(&shell);
+        let code = run_eventcheck(&shell).unwrap_or_else(|code| code);
         EXIT_CODE.store(code, Ordering::SeqCst);
         handle.exit(code);
     });
@@ -363,66 +363,40 @@ fn wait_stations(shell: &Shell, deadline: Instant) -> Result<(), i32> {
     Ok(())
 }
 
-fn run_eventcheck(shell: &Shell) -> i32 {
+/// The exit code; `Err` when a step failed and said so.
+fn run_eventcheck(shell: &Shell) -> Result<i32, i32> {
     let started = Instant::now();
     let deadline = started + EVENTCHECK_TIMEOUT;
     let Some((t0, t1)) = event_window() else {
-        return eventcheck_fail("window", "could not parse the window");
+        return Err(eventcheck_fail("window", "could not parse the window"));
     };
-    if wait_stations(shell, deadline).is_err() {
-        return 1;
-    }
+    wait_stations(shell, deadline)?;
     // Auto-pick makes the window the scope, waits for the archive, then picks.
-    if send_event(
+    let channels = event_channels();
+    send_event(
         shell,
         "autopick",
-        EngineCommand::AutoPick {
-            channels: event_channels(),
-            t0,
-            t1,
-        },
-    )
-    .is_err()
-    {
-        return 1;
-    }
-    if wait_event(shell, deadline, "autopick", |_shell, event| {
+        EngineCommand::AutoPick { channels, t0, t1 },
+    )?;
+    wait_event(shell, deadline, "autopick", |event| {
         pending_clear(event)
             && event
                 .get("picks")
                 .and_then(Value::as_array)
                 .is_some_and(|picks| !picks.is_empty())
-    })
-    .is_err()
-    {
-        return 1;
-    }
-    if send_event(
-        shell,
-        "locate",
-        EngineCommand::Locate {
-            model: "taiwan_h14_1d".into(),
-            station_terms: true,
-        },
-    )
-    .is_err()
-    {
-        return 1;
-    }
-    if wait_event(shell, deadline, "locate", |_shell, event| {
+    })?;
+    let locate = EngineCommand::Locate {
+        model: "taiwan_h14_1d".into(),
+        station_terms: true,
+    };
+    send_event(shell, "locate", locate)?;
+    wait_event(shell, deadline, "locate", |event| {
         pending_clear(event) && event.get("origin").is_some_and(Value::is_object)
-    })
-    .is_err()
-    {
-        return 1;
-    }
+    })?;
     // The location measures the magnitudes (and a desk measures them again
     // once their inputs change): no command, only the wait.
-    let event = match wait_event(shell, deadline, "magnitudes", |_shell, event| {
+    let event = wait_event(shell, deadline, "magnitudes", |event| {
         pending_clear(event) && measuring_clear(event) && magnitude_line(event).is_some()
-    }) {
-        Ok(event) => event,
-        Err(_) => return 1,
-    };
-    finish_eventcheck(&event, started)
+    })?;
+    Ok(finish_eventcheck(&event, started))
 }

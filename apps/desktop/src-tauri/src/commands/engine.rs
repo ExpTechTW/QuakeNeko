@@ -15,6 +15,9 @@ use crate::audio;
 use crate::hub::ShellHub;
 use crate::intents::EventCommand;
 
+/// How long a source gets to answer its connection test.
+pub(crate) const SOURCE_TEST_TIMEOUT: Duration = Duration::from_secs(12);
+
 #[tauri::command]
 pub(crate) fn engine_info(
     window: tauri::Window,
@@ -109,7 +112,7 @@ pub(crate) fn unsubscribe_channels(
 
 #[tauri::command]
 pub(crate) async fn test_source(source: DataSourceConfig) -> Result<SourceTestResult, String> {
-    blocking(move || test_source_connection(&source, Duration::from_secs(12))).await
+    blocking(move || test_source_connection(&source, SOURCE_TEST_TIMEOUT)).await
 }
 
 #[tauri::command]
@@ -128,7 +131,8 @@ pub(crate) fn subscribe_events(
     hub: tauri::State<'_, Arc<ShellHub>>,
     channel: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
-    hub.subscribe_events(window.label(), channel)
+    hub.notice_shell_for(window.label())?
+        .subscribe_events(window.label(), channel)
 }
 
 #[tauri::command]

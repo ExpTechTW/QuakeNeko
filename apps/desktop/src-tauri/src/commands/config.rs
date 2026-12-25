@@ -80,7 +80,7 @@ pub(crate) async fn config_command(
     hub: tauri::State<'_, Arc<ShellHub>>,
     cmd: ConfigCommand,
 ) -> Result<ConfigView, String> {
-    let live = hub.live();
+    let live = Arc::clone(&hub.live);
     let caller = window.label().to_owned();
     blocking(move || run(&live, &caller, cmd)).await?
 }

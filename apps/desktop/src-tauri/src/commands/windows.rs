@@ -8,6 +8,7 @@ use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEven
 use crate::hub::{LOG_WINDOW, ShellHub};
 use crate::review::{DeskChoice, EventRef, choose_desk};
 use crate::version;
+use crate::window::bring_to_front;
 
 /// The title of a child window: the app, its version and `what`.
 fn window_title(what: &str) -> String {
@@ -47,12 +48,28 @@ fn child_window(
         .map_err(|err| err.to_string())
 }
 
+/// Runs `closed` once `win` is gone.
+fn on_destroyed(win: &WebviewWindow, closed: impl Fn() + Send + 'static) {
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            closed();
+        }
+    });
+}
+
+/// Tells the hub once `win`, the log window or a child window, is gone.
+fn forget_when_closed(win: &WebviewWindow, hub: &Arc<ShellHub>) {
+    let (hub, label) = (Arc::clone(hub), win.label().to_string());
+    on_destroyed(win, move || hub.window_closed(&label));
+}
+
 #[tauri::command]
-pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn open_log_window(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(LOG_WINDOW) {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        bring_to_front(&existing);
         return Ok(());
     }
     let win = child_window(
@@ -64,12 +81,7 @@ pub(crate) async fn open_log_window(app: tauri::AppHandle) -> Result<(), String>
         (480.0, 320.0),
     )?;
     // Its page follows the live shell's notices (`subscribe_events`).
-    let hub = Arc::clone(app.state::<Arc<ShellHub>>().inner());
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            hub.log_window_closed();
-        }
-    });
+    forget_when_closed(&win, &hub);
     Ok(())
 }
 
@@ -99,9 +111,7 @@ pub(crate) async fn open_manual_window(
         && let Some(win) = app.get_webview_window(&label)
     {
         hub.shell_for(&label)?.hand_off(&label, reference.notice());
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        bring_to_front(&win);
         return Ok(label);
     }
     let (label, _) = hub.create_manual_shell()?;
@@ -133,16 +143,13 @@ pub(crate) async fn open_manual_window(
     .inspect_err(|_| hub.remove_file_shell(&label))?;
     let hub_ref = Arc::clone(hub.inner());
     let close_label = label.clone();
-    let app_for_close = app.clone();
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            for heli_child in hub_ref.take_child_helicorders(&close_label) {
-                if let Some(child) = app_for_close.get_webview_window(&heli_child) {
-                    let _ = child.close();
-                }
+    on_destroyed(&win, move || {
+        for child in hub_ref.take_children(&close_label) {
+            if let Some(child) = app.get_webview_window(&child) {
+                let _ = child.close();
             }
-            hub_ref.remove_file_shell(&close_label);
         }
+        hub_ref.remove_file_shell(&close_label);
     });
     Ok(label)
 }
@@ -171,18 +178,8 @@ pub(crate) async fn open_helicorder_window(
         (1120.0, 680.0),
         (600.0, 380.0),
     )
-    .inspect_err(|_| hub.unregister_helicorder(&heli_label))?;
-    let hub_ref = Arc::clone(hub.inner());
-    let close_label = heli_label.clone();
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            if let Ok(shell) = hub_ref.shell_for(&close_label) {
-                shell.unsubscribe_window(&close_label);
-                let _ = shell.remove_viewport(close_label.clone());
-            }
-            hub_ref.unregister_helicorder(&close_label);
-        }
-    });
+    .inspect_err(|_| hub.window_closed(&heli_label))?;
+    forget_when_closed(&win, &hub);
     Ok(heli_label)
 }
 
@@ -216,14 +213,8 @@ pub(crate) async fn open_analysis_window(
         (1280.0, 860.0),
         (760.0, 520.0),
     )
-    .inspect_err(|_| hub.unregister_helicorder(&label))?;
-    let hub_ref = Arc::clone(hub.inner());
-    let close_label = label.clone();
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            hub_ref.unregister_helicorder(&close_label);
-        }
-    });
+    .inspect_err(|_| hub.window_closed(&label))?;
+    forget_when_closed(&win, &hub);
     Ok(label)
 }
 

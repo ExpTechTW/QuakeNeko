@@ -2,14 +2,13 @@
 //! docs/SETTINGS_FORMAT.md 4.1). The menu follows each change of it, from
 //! any window, an import or another process on the same store.
 
-use std::sync::{Arc, Weak};
-use std::thread;
+use std::cell::Cell;
+use std::sync::Arc;
 
 use qn_engine::SharedState;
 use qn_engine::config::Locale;
 
-/// The section the labels follow.
-const GENERAL: &str = "general";
+use crate::window::follow_general;
 
 /// The tray menu's item labels in one language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,58 +49,19 @@ pub(crate) fn tray_labels(locale: Locale) -> TrayLabels {
     }
 }
 
-/// The stored `general.locale`; the default when the store cannot be read.
-pub(crate) fn stored_locale(shared: &SharedState) -> Locale {
-    match shared.config.general() {
-        Ok(general) => general.locale,
-        Err(err) => {
-            log::warn!("tray: cannot read the language: {err}");
-            Locale::default()
+/// Calls `apply` with the labels of the stored `general.locale` now, unless
+/// it is the default one, which the menu is made with, and of each new one
+/// from then on.
+pub(crate) fn follow_locale(
+    shared: &Arc<SharedState>,
+    apply: impl Fn(TrayLabels) + Send + 'static,
+) {
+    let shown = Cell::new(Locale::default());
+    follow_general("tray", "the language", shared, move |general| {
+        if shown.replace(general.locale) != general.locale {
+            apply(tray_labels(general.locale));
         }
-    }
-}
-
-/// Call `apply` with the labels of each new `general.locale` from now on,
-/// the menu showing `current`'s now. A change made before this call, after
-/// `current` was read, is applied at once. The `qn-tray` thread holds
-/// `shared` weakly and ends with the store.
-pub(crate) fn follow_locale<F>(shared: &Arc<SharedState>, current: Locale, apply: F)
-where
-    F: Fn(TrayLabels) + Send + 'static,
-{
-    // Subscribed before the first read in the thread, so no change falls
-    // between.
-    let changes = shared.config.subscribe();
-    let weak: Weak<SharedState> = Arc::downgrade(shared);
-    let spawned = thread::Builder::new()
-        .name("qn-tray".into())
-        .spawn(move || {
-            let mut shown = current;
-            let mut general = true;
-            loop {
-                if general {
-                    let Some(shared) = weak.upgrade() else {
-                        break;
-                    };
-                    let locale = stored_locale(&shared);
-                    if locale != shown {
-                        shown = locale;
-                        apply(tray_labels(locale));
-                    }
-                }
-                let Ok(change) = changes.recv() else {
-                    break;
-                };
-                general = change.sections.iter().any(|s| s == GENERAL);
-                // One read for a burst of commits.
-                while let Ok(more) = changes.try_recv() {
-                    general |= more.sections.iter().any(|s| s == GENERAL);
-                }
-            }
-        });
-    if let Err(err) = spawned {
-        log::warn!("tray: cannot follow the language: {err}");
-    }
+    });
 }
 
 #[cfg(test)]
@@ -144,7 +104,7 @@ mod tests {
         shared
             .config
             .apply(ConfigCommand::Set {
-                section: GENERAL.into(),
+                section: "general".into(),
                 patch: patch.as_object().cloned().expect("object"),
                 base_revision: None,
             })
@@ -156,12 +116,14 @@ mod tests {
     #[test]
     fn follow_locale_sends_the_labels_of_each_new_language() {
         let shared = SharedState::in_memory(ClockSpec::System).expect("shared");
-        let current = stored_locale(&shared);
-        assert_eq!(current, Locale::ZhTw);
         let (tx, rx) = mpsc::channel();
-        follow_locale(&shared, current, move |labels| {
-            let _ = tx.send(labels);
-        });
+        let follow = |tx: mpsc::Sender<TrayLabels>| {
+            follow_locale(&shared, move |labels| {
+                let _ = tx.send(labels);
+            });
+        };
+        follow(tx);
+        assert!(rx.try_recv().is_err(), "the menu starts in this language");
 
         set_general(&shared, json!({ "locale": "en" }));
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("labels");
@@ -172,5 +134,10 @@ mod tests {
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("labels");
         assert_eq!(got, tray_labels(Locale::Ja), "the theme alone sent none");
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // The next launch starts in the stored language.
+        let (tx, rx) = mpsc::channel();
+        follow(tx);
+        assert_eq!(rx.try_recv(), Ok(tray_labels(Locale::Ja)));
     }
 }

@@ -1,11 +1,12 @@
 //! Main-window background lifecycle, Dock visibility, and foreground popup
 //! helpers (patterned after TREM-Lite).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::thread;
 
-use qn_engine::SharedState;
+use qn_engine::config::GeneralSettings;
+use qn_engine::{SharedState, StoreChange};
 use tauri::{Manager, WebviewWindow};
 
 /// The section the flag follows (docs/SETTINGS_FORMAT.md 4.1).
@@ -32,57 +33,77 @@ impl BackgroundState {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Take the stored `general.run_in_background` now, then follow each
-    /// change of the `general` section from then on: `set{general}` from any
-    /// window, an import, or another process on the same store
-    /// (docs/STATE.md 3.5). The `qn-background` thread holds
-    /// `shared` weakly and ends with the store.
+    /// Take the stored `general.run_in_background` now and at each change
+    /// from then on ([`follow_general`]).
     pub fn follow(&self, shared: &Arc<SharedState>) {
-        // Subscribed before the first read, so no change falls between.
-        let changes = shared.config.subscribe();
-        follow_general(&self.enabled, shared);
         let enabled = Arc::clone(&self.enabled);
-        let weak: Weak<SharedState> = Arc::downgrade(shared);
-        let spawned = thread::Builder::new()
-            .name("qn-background".into())
-            .spawn(move || {
-                while let Ok(change) = changes.recv() {
-                    let mut general = change.sections.iter().any(|s| s == GENERAL);
-                    // One read for a burst of commits.
-                    while let Ok(more) = changes.try_recv() {
-                        general |= more.sections.iter().any(|s| s == GENERAL);
-                    }
-                    if !general {
-                        continue;
-                    }
-                    let Some(shared) = weak.upgrade() else {
-                        break;
-                    };
-                    follow_general(&enabled, &shared);
+        follow_general(
+            "window",
+            "the run-in-background setting",
+            shared,
+            move |general| {
+                let next = general.run_in_background;
+                if enabled.swap(next, Ordering::Relaxed) != next {
+                    log::info!("window: background running = {next}");
                 }
-            });
-        if let Err(err) = spawned {
-            log::warn!("window: cannot follow the run-in-background setting: {err}");
-        }
+            },
+        );
     }
 }
 
-/// Set `enabled` to the stored `general.run_in_background`. A store that
-/// cannot be read leaves it as it is.
-fn follow_general(enabled: &AtomicBool, shared: &SharedState) {
-    match shared.config.general() {
-        Ok(general) => {
-            let next = general.run_in_background;
-            if enabled.swap(next, Ordering::Relaxed) != next {
-                log::info!("window: background running = {next}");
+/// Calls `apply` with the stored `general` section now, on this thread, and
+/// after each change of it from then on, on the `qn-<area>` thread:
+/// `set{general}` from any window, an import, or another process on the same
+/// store (docs/STATE.md 3.5). A store that cannot be read is logged as
+/// `area` failing to read `what`, and skipped. The thread holds `shared`
+/// weakly and ends with the store.
+pub(crate) fn follow_general(
+    area: &'static str,
+    what: &'static str,
+    shared: &Arc<SharedState>,
+    apply: impl Fn(&GeneralSettings) + Send + 'static,
+) {
+    // Subscribed before the first read, so no change falls between.
+    let changes = shared.config.subscribe();
+    let read = move |shared: &SharedState| match shared.config.general() {
+        Ok(general) => apply(&general),
+        Err(err) => log::warn!("{area}: cannot read {what}: {err}"),
+    };
+    read(shared);
+    let weak = Arc::downgrade(shared);
+    let names_general = |change: &StoreChange| change.sections.iter().any(|s| s == GENERAL);
+    let spawned = thread::Builder::new()
+        .name(format!("qn-{area}"))
+        .spawn(move || {
+            while let Ok(change) = changes.recv() {
+                let mut general = names_general(&change);
+                // One read for a burst of commits.
+                while let Ok(more) = changes.try_recv() {
+                    general |= names_general(&more);
+                }
+                if !general {
+                    continue;
+                }
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
+                read(&shared);
             }
-        }
-        Err(err) => log::warn!("window: cannot read the run-in-background setting: {err}"),
+        });
+    if let Err(err) = spawned {
+        log::warn!("{area}: cannot follow {what}: {err}");
     }
 }
 
 fn main_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("main")
+}
+
+/// Unminimizes, shows and focuses `window`.
+pub fn bring_to_front(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// On macOS, toggles the Dock icon via `ActivationPolicy`: hidden while closed
@@ -119,9 +140,7 @@ pub fn hide_main(app: &tauri::AppHandle) {
 pub fn focus_main(app: &tauri::AppHandle) {
     set_dock(app, true);
     if let Some(w) = main_window(app) {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        bring_to_front(&w);
     }
 }
 

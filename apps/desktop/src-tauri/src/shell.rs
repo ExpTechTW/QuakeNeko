@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 
 use qn_engine::{
@@ -16,8 +15,7 @@ use crate::hub::ShellHub;
 use crate::lock;
 use crate::modes::{Mode, SMOKE_DONE, SMOKE_FRAME, bridge_override, smoke_ok};
 use crate::notice::{
-    MAIN_VIEWPORT, Pages, Retained, is_helicorder_window, publish_frame, retained_notices,
-    send_notice,
+    MAIN_VIEWPORT, Pages, Retained, draws, is_helicorder_window, publish_frame, send_notice,
 };
 
 pub(crate) struct Shell {
@@ -25,13 +23,12 @@ pub(crate) struct Shell {
     /// The process's one store, settings and NTP clock, shared by every shell
     /// (docs/STATE.md 3.2). Manual windows read the same clock as `main`.
     pub(crate) shared: Arc<SharedState>,
-    pub(crate) frames: Mutex<HashMap<String, Channel<InvokeResponseBody>>>,
+    /// Each page's frame channel.
+    pub(crate) frames: Mutex<Pages>,
     /// Each page's notice channel. A notice reaches it as JSON text
     /// ([`crate::notice::send_notice`]). Every notice is stored and sent
     /// under this lock ([`Pages`]).
     pub(crate) notices: Mutex<Pages>,
-    /// Frames and notices for one bridge client. `None` in the windowed app.
-    pub(crate) output: Mutex<Option<OutputSink>>,
     /// The latest frame of each viewport, by viewport id, for a page that
     /// subscribes later and for the checks ([`Self::held_frame`]).
     pub(crate) held: Mutex<HashMap<String, HeldFrame>>,
@@ -46,13 +43,9 @@ pub(crate) struct Shell {
     pub(crate) handoffs: Mutex<HashMap<String, Value>>,
     pub(crate) received: AtomicU64,
     pub(crate) drawn: AtomicU64,
-    /// Shells that also get this shell's app-wide notices (`catalog`,
-    /// `sources`, `status`): the manual windows' shells, on the live one
-    /// (docs/STATE.md 3.2, D21).
-    /// Empty on a manual shell.
-    pub(crate) mirrors: Mutex<Vec<Weak<Shell>>>,
-    /// The hub this shell belongs to, once it is listed there: hub-wide
-    /// notices (`saved_events`) from its engine go to every shell of it.
+    /// The hub this shell belongs to, once it is listed there: app-wide
+    /// notices from its engine go to every shell of it
+    /// ([`crate::notice::spawn_forwarder`]).
     pub(crate) hub: Mutex<Weak<ShellHub>>,
     pub(crate) events_dir: Option<PathBuf>,
     pub(crate) mode: Mode,
@@ -62,28 +55,6 @@ pub(crate) struct Shell {
     /// publishes from another thread there.
     #[cfg(test)]
     pub(crate) subscribe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-/// One frame or notice for a bridge client.
-#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
-#[derive(Debug)]
-pub(crate) enum OutputItem {
-    Frame(Vec<u8>),
-    Notice(Arc<Value>),
-}
-
-/// Extra destination beside the two Tauri channels. Absent in the windowed app.
-#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
-#[derive(Clone)]
-pub(crate) struct OutputSink {
-    pub(crate) tx: mpsc::Sender<OutputItem>,
-}
-
-#[cfg_attr(not(feature = "bridge"), allow(dead_code))]
-impl OutputSink {
-    pub(crate) fn new(tx: mpsc::Sender<OutputItem>) -> Self {
-        Self { tx }
-    }
 }
 
 /// Whether the engine runs its startup steps (docs/STATE.md P9–P11) and so
@@ -158,14 +129,12 @@ impl Shell {
             shared,
             frames: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
-            output: Mutex::new(None),
             held: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             retained: Mutex::new(Retained::default()),
             handoffs: Mutex::new(HashMap::new()),
             received: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
-            mirrors: Mutex::new(Vec::new()),
             hub: Mutex::new(Weak::new()),
             events_dir,
             mode,
@@ -200,43 +169,23 @@ impl Shell {
         label: &str,
         channel: Channel<InvokeResponseBody>,
     ) -> Result<(), String> {
-        lock(&self.frames).insert(label.to_string(), channel.clone());
+        // Registered and replayed under the pages' lock, so a frame published
+        // meanwhile follows the replay.
+        let mut pages = lock(&self.frames);
+        pages.insert(label.to_string(), channel.clone());
         if self.mode == Mode::Smoke {
+            drop(pages);
             decode_frame(SMOKE_FRAME).expect("smoke fixture decodes");
-            publish_frame(self, SMOKE_FRAME.to_vec(), true);
+            publish_frame(self, SMOKE_FRAME.to_vec());
             return Ok(());
         }
-        let viewport = if is_helicorder_window(label) {
-            label
-        } else {
-            MAIN_VIEWPORT
-        };
-        if let Some(frame) = self.held_frame(viewport) {
-            let _sent = channel.send(InvokeResponseBody::Raw(frame));
-        }
-        Ok(())
-    }
-
-    /// Same replay `subscribe_frames` runs after the channel is stored.
-    #[cfg_attr(not(any(feature = "bridge", test)), allow(dead_code))]
-    pub(crate) fn replay_frames(&self) {
-        if self.mode == Mode::Smoke {
-            decode_frame(SMOKE_FRAME).expect("smoke fixture decodes");
-            publish_frame(self, SMOKE_FRAME.to_vec(), true);
-            return;
-        }
-        let mut viewports = vec![MAIN_VIEWPORT.to_string()];
-        viewports.extend(
-            lock(&self.held)
-                .keys()
-                .filter(|id| is_helicorder_window(id))
-                .cloned(),
-        );
-        for viewport in viewports {
-            if let Some(frame) = self.held_frame(&viewport) {
-                publish_frame(self, frame, false);
+        for (viewport, held) in lock(&self.held).iter() {
+            let shown = viewport == MAIN_VIEWPORT || is_helicorder_window(viewport);
+            if shown && draws(label, viewport) {
+                let _sent = channel.send(InvokeResponseBody::Raw(held.to_bytes()));
             }
         }
+        Ok(())
     }
 
     pub(crate) fn subscribe_events(
@@ -249,7 +198,7 @@ impl Shell {
         // first, whole, then every later notice in order.
         let mut pages = lock(&self.notices);
         pages.insert(label.to_string(), channel.clone());
-        let replay = retained_notices(self);
+        let replay = lock(&self.retained).in_order();
         #[cfg(test)]
         if let Some(hook) = lock(&self.subscribe_hook).take() {
             hook();
@@ -292,11 +241,6 @@ impl Shell {
             lock(&self.held).remove(label);
         }
         lock(&self.handoffs).remove(label);
-    }
-
-    #[cfg_attr(not(feature = "bridge"), allow(dead_code))]
-    pub(crate) fn set_output(&self, sink: Option<OutputSink>) {
-        *lock(&self.output) = sink;
     }
 
     /// Stop this shell's engine. The shared clock keeps running for the

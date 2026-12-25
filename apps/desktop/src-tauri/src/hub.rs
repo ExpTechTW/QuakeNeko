@@ -6,15 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use qn_engine::backup::{BackupCommand, BackupReply, BackupTokens};
-use qn_engine::{EngineCommand, HistorySourceRequest, SharedState};
+use qn_engine::{EngineCommand, SharedState};
+use serde_json::Value;
 
 use crate::commands::backup::Dialogs;
 use crate::intents::{EventCommand, MonitorCommand};
 use crate::lock;
 use crate::modes::Mode;
 use crate::notice::{
-    HELICORDER_VIEWPORT, add_mirror, publish_config, publish_responses, remove_mirror,
-    spawn_forwarder, spawn_shared_forwarder,
+    HELICORDER_VIEWPORT, LIVE_OWNED, is_helicorder_window, publish_config, publish_notice,
+    publish_responses, spawn_forwarder, spawn_shared_forwarder,
 };
 use crate::review::workspace_dirty;
 use crate::shell::Shell;
@@ -35,9 +36,10 @@ pub(crate) struct ShellHub {
     /// token (docs/STATE.md 3.5): one at a time, for ten minutes.
     pub(crate) backups: BackupTokens,
     files: Mutex<HashMap<String, Arc<Shell>>>,
-    /// Maps each standalone helicorder window label (`helicorder-<n>`) to its
-    /// backing owner window label (`main` or `manual-<m>`).
-    heli_parents: Mutex<HashMap<String, String>>,
+    /// The window whose engine each child window uses: `main` or
+    /// `manual-<m>`, by the label of the helicorder (`helicorder-<n>`) or
+    /// analysis (`analysis-<n>`) window.
+    owners: Mutex<HashMap<String, String>>,
     /// Cache directory (FDSN / global catalog caches).
     data_dir: Option<PathBuf>,
     events_dir: Option<PathBuf>,
@@ -66,7 +68,7 @@ impl ShellHub {
                 shared,
                 backups: BackupTokens::new(),
                 files: Mutex::new(HashMap::new()),
-                heli_parents: Mutex::new(HashMap::new()),
+                owners: Mutex::new(HashMap::new()),
                 data_dir,
                 events_dir,
                 next_file: AtomicU64::new(1),
@@ -86,6 +88,17 @@ impl ShellHub {
         shells
     }
 
+    /// Publishes `notice` into every shell, retained. The list stays locked
+    /// meanwhile, so a shell being added ([`Self::create_manual_shell`])
+    /// gets either this notice or the live shell's retained one, never the
+    /// older one last.
+    pub(crate) fn publish_everywhere(&self, notice: &Arc<Value>) {
+        let files = lock(&self.files);
+        for shell in std::iter::once(&self.live).chain(files.values()) {
+            publish_notice(shell, Arc::clone(notice));
+        }
+    }
+
     /// The global station catalogue has loaded: every engine fills its
     /// stations from it, the manual ones included (docs/STATE.md D19).
     pub(crate) fn global_catalog_ready(&self) {
@@ -94,69 +107,66 @@ impl ShellHub {
         }
     }
 
-    pub(crate) fn register_analysis(&self, caller_label: &str) -> Result<(String, String), String> {
-        let owner = self.owner_for(caller_label);
+    /// The window whose engine window `label` uses: a child window's owner,
+    /// else `label` itself.
+    fn owner_for(&self, label: &str) -> String {
+        let owner = lock(&self.owners).get(label).cloned();
+        owner.unwrap_or_else(|| label.to_string())
+    }
+
+    /// The label for a new child window of the window `caller` belongs to,
+    /// and that owner's label.
+    fn register_child(
+        &self,
+        kind: &str,
+        next: &AtomicU64,
+        caller: &str,
+    ) -> Result<(String, String), String> {
+        let owner = self.owner_for(caller);
         let _ = self.shell_for(&owner)?;
-        let seq = self.next_analysis.fetch_add(1, Ordering::SeqCst);
-        let label = format!("analysis-{seq}");
-        lock(&self.heli_parents).insert(label.clone(), owner.clone());
+        let label = format!("{kind}-{}", next.fetch_add(1, Ordering::SeqCst));
+        lock(&self.owners).insert(label.clone(), owner.clone());
         Ok((label, owner))
     }
 
-    fn owner_for(&self, label: &str) -> String {
-        if label == "main" {
-            return "main".to_string();
-        }
-        if let Some(parent) = lock(&self.heli_parents).get(label).cloned() {
-            return parent;
-        }
-        label.to_string()
+    pub(crate) fn register_helicorder(&self, caller: &str) -> Result<(String, String), String> {
+        self.register_child(HELICORDER_VIEWPORT, &self.next_heli, caller)
     }
 
-    pub(crate) fn register_helicorder(
-        &self,
-        caller_label: &str,
-    ) -> Result<(String, String), String> {
-        let owner = self.owner_for(caller_label);
-        let _ = self.shell_for(&owner)?;
-        let seq = self.next_heli.fetch_add(1, Ordering::SeqCst);
-        let heli_label = format!("{HELICORDER_VIEWPORT}-{seq}");
-        lock(&self.heli_parents).insert(heli_label.clone(), owner.clone());
-        Ok((heli_label, owner))
+    pub(crate) fn register_analysis(&self, caller: &str) -> Result<(String, String), String> {
+        self.register_child("analysis", &self.next_analysis, caller)
     }
 
-    pub(crate) fn unregister_helicorder(&self, label: &str) {
-        lock(&self.heli_parents).remove(label);
-    }
-
-    pub(crate) fn take_child_helicorders(&self, owner: &str) -> Vec<String> {
-        let mut map = lock(&self.heli_parents);
-        let children: Vec<String> = map
-            .iter()
-            .filter(|(_, v)| v.as_str() == owner)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for child in &children {
-            map.remove(child);
+    /// The log window or a child window closed, or could not open: its page
+    /// gets no more frames and notices, and a helicorder window's viewport
+    /// goes with it. Only that one: the engine answers a command once it is
+    /// free, and this runs on the UI thread, so closing any other window
+    /// must not wait for a file being loaded or a channel being analysed.
+    pub(crate) fn window_closed(&self, label: &str) {
+        if let Ok(shell) = self.notice_shell_for(label) {
+            shell.unsubscribe_window(label);
+            if is_helicorder_window(label) {
+                let _ = shell.remove_viewport(label.to_string());
+            }
         }
-        children
+        lock(&self.owners).remove(label);
+    }
+
+    /// Forgets the child windows of `owner`, and returns their labels.
+    pub(crate) fn take_children(&self, owner: &str) -> Vec<String> {
+        lock(&self.owners)
+            .extract_if(|_, of| of == owner)
+            .map(|(child, _)| child)
+            .collect()
     }
 
     pub(crate) fn shell_for(&self, label: &str) -> Result<Arc<Shell>, String> {
-        if label == "main" || label == HELICORDER_VIEWPORT {
+        let owner = self.owner_for(label);
+        if owner == "main" || owner == HELICORDER_VIEWPORT {
             return Ok(Arc::clone(&self.live));
         }
-        if let Some(parent) = lock(&self.heli_parents).get(label).cloned() {
-            if parent == "main" {
-                return Ok(Arc::clone(&self.live));
-            }
-            return lock(&self.files)
-                .get(&parent)
-                .cloned()
-                .ok_or_else(|| format!("unknown window {label}"));
-        }
         lock(&self.files)
-            .get(label)
+            .get(&owner)
             .cloned()
             .ok_or_else(|| format!("unknown window {label}"))
     }
@@ -166,30 +176,10 @@ impl ShellHub {
     /// settings it draws with (`general`: theme and language).
     pub(crate) fn notice_shell_for(&self, label: &str) -> Result<Arc<Shell>, String> {
         if label == LOG_WINDOW {
-            Ok(self.live())
+            Ok(Arc::clone(&self.live))
         } else {
             self.shell_for(label)
         }
-    }
-
-    /// `subscribe_events` from window `label` (see [`Self::notice_shell_for`]).
-    pub(crate) fn subscribe_events(
-        &self,
-        label: &str,
-        channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
-    ) -> Result<(), String> {
-        self.notice_shell_for(label)?
-            .subscribe_events(label, channel)
-    }
-
-    /// The log window closed: its page gets no more notices.
-    pub(crate) fn log_window_closed(&self) {
-        self.live.unsubscribe_window(LOG_WINDOW);
-    }
-
-    /// The live shell: the streaming engine, the auto monitor and the NTP clock.
-    pub(crate) fn live(&self) -> Arc<Shell> {
-        Arc::clone(&self.live)
     }
 
     /// The live shell, for a command from window `caller` that changes
@@ -199,7 +189,7 @@ impl ShellHub {
     /// settings, which `config_command` sends to the live engine.
     fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
         let _ = self.shell_for(caller)?;
-        Ok(self.live())
+        Ok(Arc::clone(&self.live))
     }
 
     /// The monitor's settings are validated and stored before the live
@@ -269,15 +259,24 @@ impl ShellHub {
             self.events_dir.clone(),
         )?);
         *lock(&shell.hub) = self.me.clone();
-        spawn_forwarder(&shell);
         // Listed first, so a change from now on reaches it through the
-        // `qn-shared` thread; then the current view and responses summary,
-        // for its page. The live catalogue likewise: mirrored from now on,
-        // the latest one now.
+        // `qn-shared` thread, and an app-wide notice of any engine through
+        // the hub. The forwarder starts only then: its engine's first
+        // `saved_events` goes to the listed shells, and would miss this one.
+        // Last the current view and responses summary, for its page, and
+        // what the live engine owns.
         lock(&self.files).insert(label.clone(), Arc::clone(&shell));
+        spawn_forwarder(&shell);
         publish_config(std::slice::from_ref(&shell));
         publish_responses(std::slice::from_ref(&shell));
-        add_mirror(&self.live, &shell);
+        // Under the list's lock (see `publish_everywhere`).
+        let _files = lock(&self.files);
+        for notice in LIVE_OWNED
+            .iter()
+            .filter_map(|k| self.live.retained_notice(k))
+        {
+            publish_notice(&shell, notice);
+        }
         Ok((label, shell))
     }
 
@@ -302,42 +301,8 @@ impl ShellHub {
     pub(crate) fn remove_file_shell(&self, label: &str) {
         let removed = lock(&self.files).remove(label);
         if let Some(shell) = removed {
-            remove_mirror(&self.live, &shell);
             shell.shutdown();
         }
-    }
-
-    /// Waveform files picked in window `label`, loaded in its engine.
-    pub(crate) fn load_mseed(
-        &self,
-        label: &str,
-        paths: Vec<PathBuf>,
-        append: bool,
-    ) -> Result<usize, String> {
-        self.shell_for(label)?.load_mseed(paths, append)
-    }
-
-    /// `import_mseed_paths` from window `label` (see
-    /// [`Shell::import_mseed_paths`]).
-    pub(crate) fn import_mseed_paths(
-        &self,
-        label: &str,
-        paths: Vec<String>,
-        append: bool,
-    ) -> Result<usize, String> {
-        self.shell_for(label)?.import_mseed_paths(paths, append)
-    }
-
-    /// A history fetch in window `label`'s engine, of archives named by
-    /// source id (see [`Shell::fetch_history`]).
-    pub(crate) fn fetch_history(
-        &self,
-        label: &str,
-        t0: f64,
-        t1: f64,
-        requests: Vec<HistorySourceRequest>,
-    ) -> Result<(), String> {
-        self.shell_for(label)?.fetch_history(t0, t1, requests)
     }
 
     pub(crate) fn shutdown_all(&self) {
@@ -371,6 +336,7 @@ mod tests {
     use crate::commands::config::run;
     use crate::notice::tests::{NtpProbe, page_channel, shell_on, shell_with, smoke_shared};
     use crate::notice::{config_notice, ntp_json, publish_notice};
+    use crate::test_support::temp_dir;
 
     #[test]
     fn shell_hub_isolates_live_and_file_windows() {
@@ -436,13 +402,17 @@ mod tests {
             "kind": "auto", "id": "qn-a", "time": 100.0, "stations": ["TW.NACB"],
         }))
         .expect("reference");
+        // The engines send notices of their own meanwhile.
+        let reviews = |rx: &mpsc::Receiver<Value>| -> Vec<Value> {
+            rx.try_iter().filter(|n| n["type"] == "review").collect()
+        };
         let (page1, rx1) = page_channel();
         let (heli, heli_rx) = page_channel();
         lock(&file1.notices).insert(label1.clone(), page1);
         lock(&file1.notices).insert("helicorder-1".into(), heli);
         file1.hand_off(&label1, reference.notice());
-        assert_eq!(rx1.try_recv().ok(), Some(reference.notice()));
-        assert!(heli_rx.try_recv().is_err());
+        assert_eq!(reviews(&rx1), [reference.notice()]);
+        assert!(reviews(&heli_rx).is_empty());
         assert!(
             lock(&file1.last_notice)
                 .as_ref()
@@ -450,13 +420,27 @@ mod tests {
         );
         assert!(lock(&file1.handoffs).is_empty());
 
-        // To a page still loading: once, when it subscribes.
+        // To a page still loading: once, when it subscribes, right after
+        // what it would have got anyway: the retained notices and the last
+        // one, counted under the pages' lock, so none comes between.
         let shell2 = hub.shell_for(&label2).expect("manual 2");
         shell2.hand_off(&label2, reference.notice());
+        let (counted, replayed) = mpsc::channel();
+        let counting = Arc::clone(&shell2);
+        *lock(&shell2.subscribe_hook) = Some(Box::new(move || {
+            let retained = lock(&counting.retained).in_order().len();
+            let last = usize::from(lock(&counting.last_notice).is_some());
+            counted.send(retained + last).expect("the test waits");
+        }));
         let (page2, rx2) = page_channel();
         shell2.subscribe_events(&label2, page2).expect("subscribe");
         let got: Vec<Value> = rx2.try_iter().collect();
-        assert_eq!(got.last(), Some(&reference.notice()));
+        let replayed = replayed.try_recv().expect("the replay was counted");
+        assert_eq!(got.get(replayed), Some(&reference.notice()), "{got:?}");
+        assert!(
+            got[..replayed].iter().any(|n| n["type"] == "config"),
+            "{got:?}"
+        );
         assert_eq!(
             got.iter().filter(|n| n["type"] == "review").count(),
             1,
@@ -466,8 +450,46 @@ mod tests {
         shell2
             .subscribe_events(&label2, again)
             .expect("subscribe again");
-        assert!(rx_again.try_iter().all(|n| n["type"] != "review"));
+        assert!(reviews(&rx_again).is_empty());
 
+        hub.shutdown_all();
+    }
+
+    /// A helicorder or analysis window belongs to the window it was opened
+    /// from, or that one's owner. Once closed, its page is forgotten: no
+    /// later notice is sent to it.
+    #[test]
+    fn a_closed_child_window_is_forgotten() {
+        let hub = smoke_hub();
+        let named = |a: &str, b: &str| Ok((a.to_owned(), b.to_owned()));
+        assert_eq!(
+            hub.register_helicorder("main"),
+            named("helicorder-1", "main")
+        );
+        assert_eq!(
+            hub.register_analysis("helicorder-1"),
+            named("analysis-1", "main")
+        );
+        for label in ["helicorder-1", "analysis-1"] {
+            let shell = hub.notice_shell_for(label).expect("the owner's shell");
+            assert!(Arc::ptr_eq(&shell, &hub.live));
+            let (page, _rx) = page_channel();
+            shell.subscribe_events(label, page).expect("subscribe");
+            assert!(lock(&hub.live.notices).contains_key(label));
+            hub.window_closed(label);
+            assert!(!lock(&hub.live.notices).contains_key(label));
+            assert!(hub.shell_for(label).is_err());
+        }
+
+        // A manual window's go with it.
+        let (manual, _shell) = hub.create_manual_shell().expect("manual starts");
+        assert_eq!(
+            hub.register_analysis(&manual),
+            named("analysis-2", "manual-1")
+        );
+        assert!(hub.register_analysis("manual-9").is_err());
+        assert_eq!(hub.take_children(&manual), ["analysis-2"]);
+        assert!(hub.take_children(&manual).is_empty());
         hub.shutdown_all();
     }
 
@@ -532,7 +554,7 @@ mod tests {
         assert_eq!(from, "manual-1");
 
         counted_source(&hub);
-        let now = hub.live().engine.inspect().expect("live inspect");
+        let now = hub.live.engine.inspect().expect("live inspect");
         assert_eq!(now.source, "P1 local");
 
         // Monitor settings: excluding TW.P1T empties the live monitor.
@@ -1069,7 +1091,8 @@ mod tests {
         assert!(Arc::ptr_eq(&shell, &hub.live));
 
         let (page, rx) = page_channel();
-        hub.subscribe_events(LOG_WINDOW, page)
+        shell
+            .subscribe_events(LOG_WINDOW, page)
             .expect("the log window subscribes");
         let at = hub.shared.config.view().expect("view").revision;
         config_until(&rx, at);
@@ -1078,10 +1101,9 @@ mod tests {
         let (config, _) = config_until(&rx, view.revision);
         assert_eq!(config["general"]["theme"], json!("light"));
 
-        hub.log_window_closed();
+        hub.window_closed(LOG_WINDOW);
         assert!(!lock(&hub.live.notices).contains_key(LOG_WINDOW));
-        let (other, _rx) = page_channel();
-        assert!(hub.subscribe_events("manual-99", other).is_err());
+        assert!(hub.notice_shell_for("manual-99").is_err());
         hub.shutdown_all();
     }
 
@@ -1189,12 +1211,11 @@ mod tests {
         }
 
         let nacb = Nslc::parse("TW.NACB.*.*").expect("code");
-        let err = hub
+        let err = file
             .fetch_history(
-                &label,
                 1_700_000_000.0,
                 1_700_000_600.0,
-                vec![HistorySourceRequest {
+                vec![qn_engine::HistorySourceRequest {
                     source_id: "local".into(),
                     channels: vec![nacb],
                 }],
@@ -1431,12 +1452,7 @@ mod tests {
 
         // A manual window shows a file of a station nobody has a response for.
         let (label, file) = hub.create_manual_shell().expect("manual starts");
-        let dir = std::env::temp_dir().join(format!(
-            "qn-analyze-manual-{}-{}",
-            std::process::id(),
-            qn_core::time::now().to_bits()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("hub-analyze-manual");
         let path = dir.join("qzz9.ascii");
         let samples: Vec<String> = (0..400)
             .map(|i| format!("{:.1}", (f64::from(i) * 0.3).sin() * 100.0))
@@ -1449,8 +1465,7 @@ mod tests {
             ),
         )
         .expect("write the file");
-        hub.load_mseed(&label, vec![path], false)
-            .expect("import the file");
+        file.load_mseed(vec![path], false).expect("import the file");
         wait_for("the file to load", || {
             file.retained_notice("mseed_loaded").is_some()
         });
@@ -1538,10 +1553,7 @@ mod tests {
         assert!(Arc::ptr_eq(&own, &file));
 
         hub.remove_file_shell(&label);
-        assert!(
-            lock(&hub.live.mirrors).is_empty(),
-            "a closed window is let go"
-        );
+        assert_eq!(hub.shells().len(), 1, "a closed window is let go");
         hub.shutdown_all();
     }
 
@@ -1551,12 +1563,7 @@ mod tests {
     /// later.
     #[test]
     fn a_save_in_a_manual_window_updates_every_saved_events_list() {
-        let dir = std::env::temp_dir().join(format!(
-            "qn-hub-saved-{}-{}",
-            std::process::id(),
-            qn_core::time::now().to_bits()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("hub-saved");
         let live = Arc::new(
             Shell::start(Mode::Smoke, smoke_shared(), None, Some(dir.clone()))
                 .expect("live starts"),
@@ -1662,12 +1669,7 @@ mod tests {
     /// A file of `samples` zeros for `code` (`NET_STA_LOC_CHA`) at 20 Hz, as
     /// ObsPy ASCII, in a new temporary directory, which is returned too.
     fn ascii_file(tag: &str, code: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "qn-hub-{tag}-{}-{}",
-            std::process::id(),
-            qn_core::time::now().to_bits()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir(tag);
         let path = dir.join(format!("{tag}.ascii"));
         let samples = vec!["0.0"; 200].join("\n");
         std::fs::write(
@@ -1696,10 +1698,9 @@ mod tests {
     #[test]
     fn global_catalog_ready_reaches_every_shell() {
         let hub = smoke_hub();
-        let (label, file) = hub.create_manual_shell().expect("manual starts");
+        let (_, file) = hub.create_manual_shell().expect("manual starts");
         let (dir, path) = ascii_file("qzg1", "XQ_QZG1_00_HHZ");
-        hub.load_mseed(&label, vec![path], false)
-            .expect("import the file");
+        file.load_mseed(vec![path], false).expect("import the file");
         wait_for("the loaded station", || {
             notice_lat(&file, "QZG1") == Some(Value::Null)
         });
@@ -1775,13 +1776,7 @@ mod tests {
         file.subscribe_events(&label, file_page)
             .expect("manual subscribes");
 
-        let dir = std::env::temp_dir().join(format!(
-            "qn-hub-responses-{}-{:?}",
-            std::process::id(),
-            thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("hub-responses");
         let xml = |sta: &str| {
             format!(
                 r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
@@ -1902,13 +1897,7 @@ mod tests {
         file.subscribe_events(&label, file_page)
             .expect("manual subscribes");
 
-        let dir = std::env::temp_dir().join(format!(
-            "qn-hub-temp-responses-{}-{:?}",
-            std::process::id(),
-            thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = temp_dir("hub-temp-responses");
         let write = |sta: &str| {
             let path = dir.join(format!("{sta}.xml"));
             std::fs::write(
