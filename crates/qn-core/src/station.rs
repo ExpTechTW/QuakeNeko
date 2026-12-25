@@ -19,17 +19,32 @@ pub enum ResponseUnits {
 }
 
 impl ResponseUnits {
-    /// Interprets StationXML / SEED unit names (`M`, `M/S`, `M/S**2`, `m/s2`, …).
-    pub fn from_seed(s: &str) -> Self {
-        let u = s.trim().to_ascii_uppercase().replace(' ', "");
-        match u.as_str() {
-            "M" | "METER" | "METERS" | "NM" => Self::Displacement,
-            "M/S" | "M/SEC" | "NM/S" | "CM/S" => Self::Velocity,
-            "M/S**2" | "M/S2" | "M/SEC**2" | "M/S/S" | "NM/S**2" | "CM/S**2" | "CM/S2" | "GAL" => {
+    /// Interprets StationXML / SEED unit names (`M`, `nm/s`, `M/S**2`,
+    /// `cm/s2`, `gal`, …): the quantity, and how many of the named unit make
+    /// one of its SI unit (1e9 for `NM/S`, 100 for `GAL`, 1 for a name that
+    /// is no ground motion). A sensitivity in counts per named unit times
+    /// this is in counts per SI unit, which [`Paz`] and [`ChannelInfo`] hold.
+    pub fn from_seed(s: &str) -> (Self, f64) {
+        let name = s.trim().to_ascii_uppercase().replace(' ', "");
+        let name = if name == "GAL" { "CM/S**2" } else { &name };
+        let (per_si, metric) = if let Some(rest) = name.strip_prefix('N') {
+            (1e9, rest)
+        } else if let Some(rest) = name.strip_prefix('C') {
+            (1e2, rest)
+        } else if name.starts_with("MM") {
+            (1e3, &name[1..])
+        } else {
+            (1.0, name)
+        };
+        let units = match metric {
+            "M" | "METER" | "METERS" => Self::Displacement,
+            "M/S" | "M/SEC" => Self::Velocity,
+            "M/S**2" | "M/(S**2)" | "M/SEC**2" | "M/(SEC**2)" | "M/S^2" | "M/S2" | "M/S/S" => {
                 Self::Acceleration
             }
-            _ => Self::Other(s.trim().to_string()),
-        }
+            _ => return (Self::Other(s.trim().to_string()), 1.0),
+        };
+        (units, per_si)
     }
 }
 
@@ -47,7 +62,7 @@ pub struct Paz {
     /// A0.
     pub normalization: f64,
     pub normalization_freq: f64,
-    /// Overall sensitivity, counts per input unit.
+    /// Overall sensitivity, counts per SI unit of `input_units`.
     pub sensitivity: f64,
     pub sensitivity_freq: f64,
     pub input_units: ResponseUnits,
@@ -96,7 +111,7 @@ pub struct ChannelInfo {
     pub depth_m: f64,
     pub start: Option<Epoch>,
     pub end: Option<Epoch>,
-    /// Overall sensitivity in counts per `units`.
+    /// Overall sensitivity in counts per SI unit of `units`.
     pub sensitivity: Option<f64>,
     pub sensitivity_freq: Option<f64>,
     pub units: ResponseUnits,
@@ -220,20 +235,33 @@ mod tests {
 
     #[test]
     fn units_from_seed_names() {
-        assert_eq!(ResponseUnits::from_seed("M/S"), ResponseUnits::Velocity);
-        assert_eq!(
-            ResponseUnits::from_seed("m/s**2"),
-            ResponseUnits::Acceleration
-        );
-        assert_eq!(
-            ResponseUnits::from_seed("M/S2"),
-            ResponseUnits::Acceleration
-        );
-        assert_eq!(ResponseUnits::from_seed("m"), ResponseUnits::Displacement);
-        assert_eq!(
-            ResponseUnits::from_seed("V"),
-            ResponseUnits::Other("V".into())
-        );
+        use ResponseUnits::{Acceleration, Displacement, Other, Velocity};
+        for (name, units, per_si) in [
+            ("m", Displacement, 1.0),
+            ("Meters", Displacement, 1.0),
+            ("CM", Displacement, 1e2),
+            ("MM", Displacement, 1e3),
+            ("nm", Displacement, 1e9),
+            ("M/S", Velocity, 1.0),
+            ("cm / s", Velocity, 1e2),
+            ("MM/SEC", Velocity, 1e3),
+            ("nm/s", Velocity, 1e9),
+            ("m/s**2", Acceleration, 1.0),
+            ("M/S2", Acceleration, 1.0),
+            ("M/(S**2)", Acceleration, 1.0),
+            ("CM/S**2", Acceleration, 1e2),
+            ("Gal", Acceleration, 1e2),
+            ("MM/S/S", Acceleration, 1e3),
+            ("NM/SEC**2", Acceleration, 1e9),
+            // Strain, not a length; and no ground motion at all.
+            ("M/M", Other("M/M".into()), 1.0),
+            (" V ", Other("V".into()), 1.0),
+            ("COUNTS", Other("COUNTS".into()), 1.0),
+            ("NT", Other("NT".into()), 1.0),
+            ("", Other(String::new()), 1.0),
+        ] {
+            assert_eq!(ResponseUnits::from_seed(name), (units, per_si), "{name}");
+        }
     }
 
     #[test]

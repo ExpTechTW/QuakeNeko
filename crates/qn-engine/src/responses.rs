@@ -51,7 +51,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use num_complex::Complex64;
-use qn_core::Nslc;
+use qn_core::{Nslc, ResponseUnits};
 use qn_dsp::{FirSymmetry, RespDecimation, RespEpoch, RespFilter, RespFir, RespPaz, RespStage};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -1212,6 +1212,18 @@ pub fn parse_stationxml_responses(text: &str, source_file: &str) -> Result<Vec<R
                     "Channel" => {
                         if let Some(mut ep) = cur_ep.take() {
                             ep.stages.sort_by_key(|s| s.sequence);
+                            // The sensitivity may name another unit than the
+                            // first stage; the epoch has only the stage's.
+                            if let (Some((g, _)), Some(first)) =
+                                (ep.sensitivity.as_mut(), ep.stages.first())
+                            {
+                                let (units, per_si) = ResponseUnits::from_seed(&sens_input_unit);
+                                let (stage_units, stage_per_si) =
+                                    ResponseUnits::from_seed(&first.input_units);
+                                if units == stage_units {
+                                    *g *= per_si / stage_per_si;
+                                }
+                            }
                             if ep.stages.is_empty()
                                 && let Some((g, f)) = ep.sensitivity
                                 && !sens_input_unit.is_empty()
@@ -1297,6 +1309,36 @@ mod tests {
         let enz = eps.iter().find(|e| e.cha == "ENZ").unwrap();
         assert!(enz.contains(1_700_000_000.0));
         assert!(!enz.contains(1_800_000_000.0));
+    }
+
+    /// The overall sensitivity is kept in the unit of the first stage, the
+    /// one the epoch names, whatever unit the document gives it in.
+    #[test]
+    fn a_sensitivity_follows_the_unit_of_the_first_stage() {
+        let sensitivity = |sensitivity_unit: &str, stage_unit: &str| {
+            let xml = format!(
+                r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
+  <Network code="XX"><Station code="MIX">
+    <Channel code="HHZ" locationCode="" startDate="2018-01-01T00:00:00Z">
+      <Response>
+        <InstrumentSensitivity><Value>1e9</Value><Frequency>1</Frequency>
+          <InputUnits><Name>{sensitivity_unit}</Name></InputUnits></InstrumentSensitivity>
+        <Stage number="1"><PolesZeros><InputUnits><Name>{stage_unit}</Name></InputUnits>
+          <Pole number="0"><Real>-1</Real><Imaginary>0</Imaginary></Pole></PolesZeros>
+          <StageGain><Value>1</Value><Frequency>1</Frequency></StageGain></Stage>
+      </Response>
+    </Channel>
+  </Station></Network>
+</FDSNStationXML>"#
+            );
+            let epoch = parse_stationxml_responses(&xml, "x.xml").unwrap().remove(0);
+            epoch.sensitivity.unwrap().0
+        };
+        assert_eq!(sensitivity("M/S", "M/S"), 1e9);
+        assert_eq!(sensitivity("nm/s", "nm/s"), 1e9);
+        assert_eq!(sensitivity("m/s", "nm/s"), 1.0);
+        assert_eq!(sensitivity("NM/S", "M/S"), 1e18);
+        assert_eq!(sensitivity("M/S", "V"), 1e9, "no unit to convert to");
     }
 
     #[test]

@@ -134,6 +134,47 @@ fn stationxml_without_sensitivity_uses_stage_gains() {
     assert_eq!(c.paz.as_ref().unwrap().sensitivity, 1183.0 * 1_677_720.0);
 }
 
+/// The sensitivity comes in counts per SI unit whatever unit the document
+/// or the table names.
+#[test]
+fn sensitivities_are_per_si_unit() {
+    let xml = fixture_str("fdsn/anmo_response.xml");
+    let named = xml.matches("<Name>m/s</Name>").count();
+    assert!(named >= 2, "{named}");
+    let si = parse_station_xml(&xml)
+        .unwrap()
+        .remove(0)
+        .channels
+        .remove(0);
+    for (name, per_si) in [("nm/s", 1e9), ("CM/S", 1e2)] {
+        let xml = xml.replace("<Name>m/s</Name>", &format!("<Name>{name}</Name>"));
+        let c = parse_station_xml(&xml)
+            .unwrap()
+            .remove(0)
+            .channels
+            .remove(0);
+        assert_eq!(c.units, ResponseUnits::Velocity);
+        assert_eq!(c.sensitivity, si.sensitivity.map(|s| s * per_si));
+        let (paz, si_paz) = (c.paz.unwrap(), si.paz.clone().unwrap());
+        assert_eq!(paz.input_units, ResponseUnits::Velocity);
+        assert_eq!(paz.sensitivity, si_paz.sensitivity * per_si);
+        assert_eq!(paz.normalization, si_paz.normalization);
+    }
+
+    let row = |units: &str| {
+        format!("XX|A||HNZ|23.5|121|10|0|0|-90|x|2500|1|{units}|100|2020-01-01T00:00:00|\n")
+    };
+    for (name, sensitivity) in [("m/s**2", 2_500.0), ("cm/s**2", 250_000.0)] {
+        let c = parse_station_text(&row(name))
+            .unwrap()
+            .remove(0)
+            .channels
+            .remove(0);
+        assert_eq!(c.units, ResponseUnits::Acceleration);
+        assert_eq!(c.sensitivity, Some(sensitivity), "{name}");
+    }
+}
+
 const HANDMADE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <q:FDSNStationXML xmlns:q="http://www.fdsn.org/xml/station/1" schemaVersion="1.1">
  <q:Source>test</q:Source>

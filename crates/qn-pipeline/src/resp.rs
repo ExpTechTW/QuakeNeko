@@ -58,7 +58,14 @@ pub struct RespEpoch {
 impl RespEpoch {
     /// The input units as QuakeNeko's enum.
     pub fn units(&self) -> ResponseUnits {
-        ResponseUnits::from_seed(&self.input_units)
+        self.si().0
+    }
+
+    /// The quantity of the input, and the sensitivity in counts per SI unit
+    /// of it.
+    fn si(&self) -> (ResponseUnits, f64) {
+        let (units, per_si) = ResponseUnits::from_seed(&self.input_units);
+        (units, self.sensitivity * per_si)
     }
 
     /// Whether the epoch is in force at `t` (start inclusive, end exclusive).
@@ -72,6 +79,7 @@ impl RespEpoch {
         if self.poles.is_empty() || self.a0 == 0.0 || !self.a0.is_finite() {
             return None;
         }
+        let (input_units, sensitivity) = self.si();
         Some(Paz {
             zeros: self.zeros.clone(),
             poles: self.poles.clone(),
@@ -81,9 +89,9 @@ impl RespEpoch {
             } else {
                 self.sensitivity_freq
             },
-            sensitivity: self.sensitivity,
+            sensitivity,
             sensitivity_freq: self.sensitivity_freq,
-            input_units: self.units(),
+            input_units,
             hertz: self.hertz,
         })
     }
@@ -113,6 +121,7 @@ impl RespEpoch {
             'E' | '2' => (90.0, 0.0),
             _ => (0.0, 0.0),
         };
+        let (units, sensitivity) = self.si();
         ChannelInfo {
             loc: self.nslc.loc.clone(),
             cha: self.nslc.cha.clone(),
@@ -122,9 +131,9 @@ impl RespEpoch {
             depth_m: 0.0,
             start: self.start,
             end: self.end,
-            sensitivity: Some(self.sensitivity),
+            sensitivity: Some(sensitivity),
             sensitivity_freq: Some(self.sensitivity_freq),
-            units: self.units(),
+            units,
             paz: self.paz(),
         }
     }
@@ -543,6 +552,15 @@ B058F04     Sensitivity:                           0
         assert_eq!(a.a0, 5.715e8);
         assert_eq!(a.normalization_freq, 1.0);
         assert!(!a.hertz);
+        // Metadata is per SI unit, whatever unit the file names.
+        let gal = RespEpoch {
+            input_units: "CM/S**2".into(),
+            ..a.clone()
+        };
+        let info = gal.channel_info(100.0);
+        assert_eq!(info.units, ResponseUnits::Acceleration);
+        assert_eq!(info.sensitivity, Some(2.51875e10));
+        assert_eq!(info.paz.unwrap().sensitivity, 2.51875e10);
         let p = a.paz().unwrap();
         // A0 normalises stage 1 at 1 Hz: |response(1 Hz)| = sensitivity
         assert!(

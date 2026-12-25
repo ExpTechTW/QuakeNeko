@@ -255,11 +255,11 @@ fn finish_channel(c: ChannelBuild) -> ChannelInfo {
         .map(|(pz, _)| pz.units.clone())
         .filter(|u| !u.is_empty());
     let units_name = c.sens_units.or(pz_units);
-    info.units = units_name
+    let (units, per_si) = units_name
         .as_deref()
-        .map(ResponseUnits::from_seed)
-        .unwrap_or_default();
-    info.sensitivity = c.sens.or(c.gain_product);
+        .map_or((ResponseUnits::default(), 1.0), ResponseUnits::from_seed);
+    info.units = units;
+    info.sensitivity = c.sens.or(c.gain_product).map(|s| s * per_si);
     info.sensitivity_freq = if c.sens.is_some() {
         c.sens_freq
     } else {

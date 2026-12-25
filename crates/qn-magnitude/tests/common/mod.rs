@@ -141,10 +141,13 @@ pub fn instruments(st: &Value) -> Vec<Instrument3C> {
             let start = num(&ins["start"]);
             let gap = spec["gap_at"].as_i64().unwrap();
             let units = spec["units"].as_str().unwrap();
-            let response = (!units.is_empty()).then(|| ChannelResponse {
-                sensitivity: num(&spec["sensitivity"]),
-                units: ResponseUnits::from_seed(units),
-                paz: None,
+            let response = (!units.is_empty()).then(|| {
+                let (units, per_si) = ResponseUnits::from_seed(units);
+                ChannelResponse {
+                    sensitivity: num(&spec["sensitivity"]) * per_si,
+                    units,
+                    paz: None,
+                }
             });
             let band = spec["band"].as_str().unwrap();
             let loc = spec["location"].as_str().unwrap();

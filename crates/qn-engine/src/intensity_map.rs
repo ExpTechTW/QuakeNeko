@@ -355,6 +355,7 @@ fn hash_station(station: &Station, instruments: &[InstrumentChannels], hasher: &
             z.re.to_bits().hash(hasher);
             z.im.to_bits().hash(hasher);
         }
+        paz.hertz.hash(hasher);
         format!("{:?}", paz.input_units).hash(hasher);
     }
 }

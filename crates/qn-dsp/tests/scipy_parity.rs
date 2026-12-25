@@ -248,7 +248,7 @@ fn paz_from(c: &Value) -> Paz {
         normalization_freq: 1.0,
         sensitivity: c["gain"].as_f64().unwrap(),
         sensitivity_freq: 1.0,
-        input_units: ResponseUnits::from_seed(c["units"].as_str().unwrap()),
+        input_units: ResponseUnits::from_seed(c["units"].as_str().unwrap()).0,
         hertz: c["hertz"].as_bool().unwrap(),
     }
 }

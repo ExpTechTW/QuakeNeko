@@ -114,6 +114,11 @@ pub fn parse_station_text(text: &str) -> Result<Vec<Station>, FdsnError> {
                     opt_num(line, "elevation", f[6])?.unwrap_or(0.0),
                 );
                 let start = opt_time(line, "start time", f[15])?;
+                let (units, per_si) = if f[13].is_empty() {
+                    (ResponseUnits::default(), 1.0)
+                } else {
+                    ResponseUnits::from_seed(f[13])
+                };
                 let ch = ChannelInfo {
                     loc: if f[2] == "--" {
                         String::new()
@@ -127,13 +132,9 @@ pub fn parse_station_text(text: &str) -> Result<Vec<Station>, FdsnError> {
                     depth_m: opt_num(line, "depth", f[7])?.unwrap_or(0.0),
                     start,
                     end: opt_time(line, "end time", f[16])?,
-                    sensitivity: opt_num(line, "scale", f[11])?,
+                    sensitivity: opt_num(line, "scale", f[11])?.map(|s| s * per_si),
                     sensitivity_freq: opt_num(line, "scale frequency", f[12])?,
-                    units: if f[13].is_empty() {
-                        ResponseUnits::default()
-                    } else {
-                        ResponseUnits::from_seed(f[13])
-                    },
+                    units,
                     paz: None,
                 };
                 // Channel rows: the station takes its first row's coordinates.

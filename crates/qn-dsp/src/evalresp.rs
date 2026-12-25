@@ -166,7 +166,7 @@ impl RespEpoch {
             input_units,
             output_units: "COUNTS".to_string(),
             filter: Some(RespFilter::Paz(RespPaz {
-                laplace_hz: false,
+                laplace_hz: paz.hertz,
                 a0: paz.normalization,
                 a0_freq: if paz.normalization_freq.is_finite() && paz.normalization_freq > 0.0 {
                     paz.normalization_freq
@@ -207,31 +207,19 @@ enum UnitCode {
 }
 
 fn unit_code(raw: &str) -> UnitCode {
+    match ResponseUnits::from_seed(raw).0 {
+        ResponseUnits::Displacement => return UnitCode::Dis,
+        ResponseUnits::Velocity => return UnitCode::Vel,
+        ResponseUnits::Acceleration => return UnitCode::Acc,
+        ResponseUnits::Other(_) => {}
+    }
     match raw.trim().to_ascii_uppercase().as_str() {
-        "M" | "NM" | "CM" | "MM" | "M/M" | "M**3/M**3" => UnitCode::Dis,
-        "M/S" | "M/SEC" | "NM/S" | "NM/SEC" | "CM/S" | "CM/SEC" | "MM/S" | "MM/SEC" => {
-            UnitCode::Vel
-        }
-        "M/S**2" | "M/(S**2)" | "M/SEC**2" | "M/(SEC**2)" | "M/S/S" | "M/S2" | "NM/S**2"
-        | "NM/(S**2)" | "NM/SEC**2" | "NM/(SEC**2)" | "CM/S**2" | "CM/(S**2)" | "CM/SEC**2"
-        | "CM/(SEC**2)" | "GAL" | "MM/S**2" | "MM/(S**2)" | "MM/SEC**2" | "MM/(SEC**2)" => {
-            UnitCode::Acc
-        }
+        "M/M" | "M**3/M**3" => UnitCode::Dis,
         "V" | "VOLT" | "VOLTS" | "V/M" => UnitCode::Volts,
         "COUNT" | "COUNTS" => UnitCode::Counts,
         "T" => UnitCode::Tesla,
         "PA" | "PASCAL" | "PASCALS" | "MBAR" => UnitCode::Pressure,
         _ => UnitCode::Undef,
-    }
-}
-
-fn unit_scale_factor(raw: &str) -> f64 {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "CM/S**2" | "CM/(S**2)" | "CM/SEC**2" | "CM/(SEC**2)" | "GAL" | "CM/S" | "CM/SEC"
-        | "CM" => 1e2,
-        "MM/S**2" | "MM/(S**2)" | "MM/SEC**2" | "MM/(SEC**2)" | "MM/S" | "MM/SEC" | "MM" => 1e3,
-        "NM/S**2" | "NM/(S**2)" | "NM/SEC**2" | "NM/(SEC**2)" | "NM/S" | "NM/SEC" | "NM" => 1e9,
-        _ => 1.0,
     }
 }
 
@@ -688,7 +676,7 @@ pub fn eval_response(
         }
     }
 
-    let scale = calc_sensit * unit_scale_factor(&input_unit);
+    let scale = calc_sensit * ResponseUnits::from_seed(&input_unit).1;
     let to_vel: i8 = match input {
         GroundMotion::Displacement => -1,
         GroundMotion::Velocity => 0,
@@ -818,6 +806,36 @@ pub fn remove_response_epoch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An epoch made of poles and zeros evaluates to what they do, whether
+    /// they are in rad/s or in Hz.
+    #[test]
+    fn an_epoch_of_poles_and_zeros_keeps_their_unit() {
+        for hertz in [false, true] {
+            let mut paz = Paz {
+                zeros: vec![Complex64::new(0.0, 0.0); 2],
+                poles: vec![Complex64::new(-0.7, 0.7), Complex64::new(-0.7, -0.7)],
+                normalization: 1.0,
+                normalization_freq: 5.0,
+                sensitivity: 850.0,
+                sensitivity_freq: 5.0,
+                input_units: ResponseUnits::Velocity,
+                hertz,
+            };
+            paz.normalization = paz.computed_normalization();
+            let nslc = Nslc::new("XX", "HZ", "", "EHZ");
+            let epoch = RespEpoch::from_paz(&nslc, &paz, "x.xml");
+            let freqs = [0.1, 0.2, 1.0, 5.0, 20.0];
+            let got = eval_response(&epoch, &freqs, GroundMotion::Velocity).unwrap();
+            for (f, h) in freqs.into_iter().zip(got) {
+                let want = paz.response(f);
+                assert!(
+                    (h - want).norm() < 1e-9 * want.norm(),
+                    "hertz {hertz}, {f} Hz: {h} is not {want}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn flat_acc_response_recovers_exact_amplitude() {
@@ -999,7 +1017,7 @@ mod tests {
                 }
             }
 
-            let scale = calc_sensit * unit_scale_factor(&input_unit);
+            let scale = calc_sensit * ResponseUnits::from_seed(&input_unit).1;
             let to_vel: i8 = match input {
                 GroundMotion::Displacement => -1,
                 GroundMotion::Velocity => 0,

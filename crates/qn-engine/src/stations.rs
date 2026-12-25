@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
+use qn_core::{ChannelInfo, Epoch, Nslc, ResponseUnits, Station, StationId};
 
 /// Station metadata every engine shares: each station an engine learned with
 /// finite coordinates, from an FDSN station query, discovery, a history
@@ -448,7 +448,9 @@ pub(crate) fn enrich_stations_from_response_db(
                 sensitivity: None,
                 paz: None,
             };
-            let sens = epoch.overall_sensitivity();
+            let named = ground_motion_units(epoch.input_units());
+            let per_si = named.as_ref().map_or(1.0, |(_, per_si)| *per_si);
+            let sens = epoch.overall_sensitivity() * per_si;
             if !has_sens && sens.is_finite() && sens != 0.0 {
                 fill.sensitivity = Some(SensitivityFill {
                     filled: sens,
@@ -458,7 +460,7 @@ pub(crate) fn enrich_stations_from_response_db(
                 });
                 ch.sensitivity = Some(sens);
                 ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
-                if let Some(units) = ground_motion_units(epoch.input_units()) {
+                if let Some((units, _)) = named {
                     ch.units = units;
                 }
             }
@@ -475,33 +477,31 @@ pub(crate) fn enrich_stations_from_response_db(
 }
 
 /// The ground motion a response's input units name (SEED or StationXML
-/// spellings), `None` for any other.
-fn ground_motion_units(units: &str) -> Option<qn_core::ResponseUnits> {
-    let u = units.trim().to_ascii_uppercase();
-    let u_head = u.split(['-', '(']).next().unwrap_or(&u).trim();
-    if u.contains("M/S**2")
-        || u.contains("M/S^2")
-        || u.contains("M/S2")
-        || u.contains("M/S/S")
-        || u.contains("M/SEC**2")
-        || u.contains("CM/S**2")
-        || u.contains("CM/S2")
-        || u.contains("ACCELERATION")
-        || u_head == "GAL"
-    {
-        Some(qn_core::ResponseUnits::Acceleration)
-    } else if u_head == "M/S"
-        || u_head == "M/SEC"
-        || u_head == "NM/S"
-        || u_head == "CM/S"
-        || u.contains("VELOCITY")
-    {
-        Some(qn_core::ResponseUnits::Velocity)
-    } else if u_head == "M" || u_head == "NM" || u_head == "CM" || u.contains("DISPLACEMENT") {
-        Some(qn_core::ResponseUnits::Displacement)
-    } else {
-        None
+/// spellings, or a description such as `Velocity`), and how many of the
+/// named unit make one SI unit ([`ResponseUnits::from_seed`]). `None` for
+/// any other.
+fn ground_motion_units(name: &str) -> Option<(ResponseUnits, f64)> {
+    // The name may come with a description: `M/S - Velocity in ...`,
+    // `M (displacement)`, `M/S**2(ACC)`.
+    let heads = ["-", " ("].map(|end| name.split(end).next().unwrap_or(name));
+    let words = name.split([' ', '(']).filter(|word| word.contains('/'));
+    let named = heads
+        .into_iter()
+        .chain(words)
+        .map(ResponseUnits::from_seed)
+        .find(|(units, _)| !matches!(units, ResponseUnits::Other(_)));
+    if named.is_some() {
+        return named;
     }
+    let name = name.to_ascii_uppercase();
+    [
+        ("ACCELERATION", ResponseUnits::Acceleration),
+        ("VELOCITY", ResponseUnits::Velocity),
+        ("DISPLACEMENT", ResponseUnits::Displacement),
+    ]
+    .into_iter()
+    .find(|(word, _)| name.contains(word))
+    .map(|(_, units)| (units, 1.0))
 }
 
 /// The poles and zeros of a stored response epoch as station metadata
@@ -511,19 +511,16 @@ fn ground_motion_units(units: &str) -> Option<qn_core::ResponseUnits> {
 /// without such a stage or a finite, non-zero sensitivity and
 /// normalisation.
 pub(crate) fn paz_of_epoch(epoch: &qn_dsp::RespEpoch) -> Option<qn_core::Paz> {
-    use qn_core::ResponseUnits;
-    let (stage, pz) = epoch.stages.iter().find_map(|s| match &s.filter {
-        Some(qn_dsp::RespFilter::Paz(pz))
-            if !matches!(
-                ResponseUnits::from_seed(&s.input_units),
-                ResponseUnits::Other(_)
-            ) =>
-        {
-            Some((s, pz))
+    let (input_units, per_si, pz) = epoch.stages.iter().find_map(|s| {
+        let Some(qn_dsp::RespFilter::Paz(pz)) = &s.filter else {
+            return None;
+        };
+        match ResponseUnits::from_seed(&s.input_units) {
+            (ResponseUnits::Other(_), _) => None,
+            (units, per_si) => Some((units, per_si, pz)),
         }
-        _ => None,
     })?;
-    let sensitivity = epoch.overall_sensitivity();
+    let sensitivity = epoch.overall_sensitivity() * per_si;
     if !(sensitivity.is_finite() && sensitivity != 0.0 && pz.a0.is_finite() && pz.a0 != 0.0) {
         return None;
     }
@@ -538,7 +535,7 @@ pub(crate) fn paz_of_epoch(epoch: &qn_dsp::RespEpoch) -> Option<qn_core::Paz> {
             .map(|(_, f)| f)
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(pz.a0_freq),
-        input_units: ResponseUnits::from_seed(&stage.input_units),
+        input_units,
         hertz: pz.laplace_hz,
     })
 }
@@ -801,6 +798,11 @@ mod tests {
             p.laplace_hz = true;
         }
         assert!(paz_of_epoch(&epoch).is_some_and(|p| p.hertz));
+        // Counts per nm/s are a billion times as many per m/s.
+        epoch.stages[0].input_units = "NM/S".into();
+        let nano = paz_of_epoch(&epoch).expect("nm/s is ground motion");
+        assert_eq!(nano.input_units, ResponseUnits::Velocity);
+        assert_eq!(nano.sensitivity, 2.5e18);
         epoch.stages[0].input_units = "COUNTS".into();
         assert_eq!(paz_of_epoch(&epoch), None);
         let mut flat = qn_dsp::RespEpoch::from_paz(&nslc, &paz, "IU.xml");
@@ -1465,6 +1467,31 @@ mod tests {
         assert!(!fill_from_global_catalog(&mut list), "nothing left");
     }
 
+    #[test]
+    fn unit_names_may_come_with_a_description() {
+        use ResponseUnits::{Acceleration, Displacement, Velocity};
+        for (name, want) in [
+            ("M/S", Some((Velocity, 1.0))),
+            ("M/S - Velocity in Meters per Second", Some((Velocity, 1.0))),
+            ("nm/s", Some((Velocity, 1e9))),
+            ("M/S**2 (acceleration)", Some((Acceleration, 1.0))),
+            ("M/(S**2)", Some((Acceleration, 1.0))),
+            ("M/S**2(ACC)", Some((Acceleration, 1.0))),
+            ("ACC CM/S**2", Some((Acceleration, 1e2))),
+            ("M (displacement)", Some((Displacement, 1.0))),
+            ("Meters per second", None),
+            ("GAL", Some((Acceleration, 1e2))),
+            ("CM/S**2 - Acceleration", Some((Acceleration, 1e2))),
+            ("Ground velocity", Some((Velocity, 1.0))),
+            ("NM", Some((Displacement, 1e9))),
+            ("V - Volts", None),
+            ("COUNTS", None),
+            ("", None),
+        ] {
+            assert_eq!(ground_motion_units(name), want, "{name}");
+        }
+    }
+
     /// D18: what the response store filled can be taken out exactly, and
     /// filled again from the store as it is now; values of other origins
     /// stay.
@@ -1476,22 +1503,23 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let store = ResponseStore::open_in_memory().unwrap();
         install_responses(store.clone());
-        let xml = |gain: f64| {
+        let xml = |gain: f64, units: &str| {
             format!(
                 r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1">
   <Network code="XX"><Station code="FILL">
     <Channel code="HHZ" locationCode="00" startDate="2018-01-01T00:00:00Z">
       <Response><InstrumentSensitivity><Value>{gain}</Value><Frequency>2.0</Frequency>
-        <InputUnits><Name>M/S**2</Name></InputUnits></InstrumentSensitivity></Response>
+        <InputUnits><Name>{units}</Name></InputUnits></InstrumentSensitivity></Response>
     </Channel>
   </Station></Network>
 </FDSNStationXML>"#
             )
         };
-        let epochs =
-            |gain| crate::responses::parse_stationxml_responses(&xml(gain), "x.xml").unwrap();
+        let epochs = |gain, units| {
+            crate::responses::parse_stationxml_responses(&xml(gain, units), "x.xml").unwrap()
+        };
         store
-            .insert_epochs(epochs(500.0), ResponseOrigin::User)
+            .insert_epochs(epochs(500.0, "M/S**2"), ResponseOrigin::User)
             .unwrap();
 
         let at = 1_600_000_000.0;
@@ -1522,10 +1550,11 @@ mod tests {
             ResponseFills::default()
         );
 
-        // Replaced in the store: strip, fill again, the new value.
+        // Replaced in the store: strip, fill again, the new value, per
+        // m/s² like every other.
         store.clear().unwrap();
         store
-            .insert_epochs(epochs(800.0), ResponseOrigin::User)
+            .insert_epochs(epochs(8.0, "CM/S**2"), ResponseOrigin::User)
             .unwrap();
         assert!(fills.strip(&mut stations));
         assert_eq!(responses(&stations), responses(&original));
