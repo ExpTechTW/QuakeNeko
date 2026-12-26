@@ -27,7 +27,7 @@ const GF_STORE_FILENAME: &str = "gf_taiwan_reg.bin.zst";
 /// to Big5 level 1 (`assets/fonts/README.md`).
 const REPORT_REGULAR_FONT_FILES: &[&str] = &["NotoSansCJKtc-Regular-subset.otf"];
 /// The report's bold faces (titles, headline numbers), in fallback order.
-const REPORT_BOLD_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black.ttf"];
+const REPORT_BOLD_FONT_FILES: &[&str] = &["mplus-2p-bold.ttf", "NotoSansTC-Black-subset.ttf"];
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GF_STORE_CACHE: OnceLock<Option<Arc<GfStore>>> = OnceLock::new();
 static REPORT_FONTS_CACHE: OnceLock<Result<Arc<qn_report::Fonts>, String>> = OnceLock::new();

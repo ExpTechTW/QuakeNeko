@@ -8,7 +8,7 @@ and `qn_engine::assets::load_report_fonts` loads them.
 |---|---|---|
 | `NotoSansCJKtc-Regular-subset.otf` | body text (regular) | Noto Sans CJK TC Regular 2.004, subset (below) |
 | `mplus-2p-bold.ttf` | titles, headline numbers (bold) | M+ 2p Bold |
-| `NotoSansTC-Black.ttf` | bold fallback for CJK | Noto Sans TC Black |
+| `NotoSansTC-Black-subset.ttf` | bold fallback for CJK | Noto Sans TC Black, subset (below) |
 
 All are under the SIL Open Font License 1.1 (the notice is in each font's
 `name` table).
@@ -32,3 +32,10 @@ hb-subset NotoSansCJKtc-Regular.otf --text-file=chars.txt \
 
 where `chars.txt` holds those characters (Big5 by decoding its code ranges
 `A440–C67E` and `A140–A3BF`).
+
+The black subset is the last fallback of both weights, for names the program
+does not choose (stations, catalogue places). It keeps what
+`mplus-2p-bold.ttf` lacks of the regular subset's characters, Big5 (code page
+950, levels 1 and 2), JIS X 0208 and `磘坔廍濓槺堃埗嫺峯羣双脚温畑沢` (Taiwanese
+place names and variants outside both), made with the same options from
+`NotoSansTC-Black.ttf`.

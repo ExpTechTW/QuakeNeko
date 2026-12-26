@@ -1332,7 +1332,10 @@ mod tests {
         };
         Fonts::with_weights(
             vec![read("NotoSansCJKtc-Regular-subset.otf")],
-            vec![read("mplus-2p-bold.ttf"), read("NotoSansTC-Black.ttf")],
+            vec![
+                read("mplus-2p-bold.ttf"),
+                read("NotoSansTC-Black-subset.ttf"),
+            ],
         )
         .expect("parse bundled fonts")
     }
