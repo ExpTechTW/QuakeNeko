@@ -48,8 +48,8 @@ it("writes magnitude · origin · quality, or an em dash", () => {
     statusEventSummary(emptyEventView({ origin: origin() }), tw)
   ).toMatchObject({
     magnitude: null,
-    rest: "23.95N 121.60E 14.6 km · B",
-    text: "23.95N 121.60E 14.6 km · B",
+    rest: "23.95°N 121.60°E 14.6 km · B",
+    text: "23.95°N 121.60°E 14.6 km · B",
   })
   const located = statusEventSummary(
     emptyEventView({
@@ -63,9 +63,16 @@ it("writes magnitude · origin · quality, or an em dash", () => {
   expect(located).toEqual({
     magnitude: "ML 4.6",
     warnings: [],
-    rest: "23.95N 121.60E 14.6 km",
-    text: "ML 4.6 · 23.95N 121.60E 14.6 km",
+    rest: "23.95°N 121.60°E 14.6 km",
+    text: "ML 4.6 · 23.95°N 121.60°E 14.6 km",
   })
+  // South and west as such, not as negative north and east.
+  expect(
+    statusEventSummary(
+      emptyEventView({ origin: origin({ lat: -23.5, lon: -70.04 }) }),
+      tw
+    ).rest
+  ).toBe("23.50°S 70.04°W 14.6 km · B")
   // A magnitude alone.
   expect(
     statusEventSummary(
@@ -114,7 +121,7 @@ it("carries the headline's warnings, a lower bound's too", () => {
   expect(summary).toEqual({
     magnitude: "Mw ≥6.6",
     warnings: [FEW],
-    rest: "23.95N 121.60E 14.6 km · B",
-    text: "Mw ≥6.6 · 23.95N 121.60E 14.6 km · B",
+    rest: "23.95°N 121.60°E 14.6 km · B",
+    text: "Mw ≥6.6 · 23.95°N 121.60°E 14.6 km · B",
   })
 })

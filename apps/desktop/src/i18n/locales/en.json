@@ -899,7 +899,6 @@
   "station.unsubscribe_band": "Unsubscribe {band}",
   "status.counts": "counts",
   "status.latency": "latency {t}",
-  "status.origin": "{lat}N {lon}E {depth}",
   "status.packets": "{n} packets/s",
   "status.problems_tip": "Engine problems; click to open the log",
   "status.s_minus_p": "S−P {s} s ≈ {km} km",

@@ -1,15 +1,14 @@
 import type { EventView, MessageView } from "@/engine/client.ts"
-import { depthText, fixed, preferredMagnitude } from "@/event/format.ts"
+import { depthText, preferredMagnitude } from "@/event/format.ts"
 import { magnitudeWarnings, NO_WARNINGS } from "@/event/panel.ts"
-import { fill } from "@/i18n/index.ts"
-import { magnitudeLabel } from "@/monitor/format.ts"
+import { latLonText, magnitudeLabel } from "@/monitor/format.ts"
 
 type Translate = (key: string) => string
 
 const DASH = "—"
 const SEP = " · "
 
-/** The status bar's event summary: `ML 4.6 · 23.95N 121.60E 14.6 km · B`. */
+/** The status bar's event summary: `ML 4.6 · 23.95°N 121.60°E 14.6 km · B`. */
 interface StatusEventSummary {
   /** `ML 4.6` (`Mw ≥6.6` for a lower bound), or null without one. */
   magnitude: string | null
@@ -40,19 +39,14 @@ export function statusEventSummary(
     : null
   const rest: string[] = []
   if (origin) {
-    rest.push(
-      fill(t("status.origin"), {
-        lat: fixed(origin.lat, 2),
-        lon: fixed(origin.lon, 2),
-        depth: depthText(
-          origin.depth_km,
-          origin.depth_fixed,
-          origin.depth_source,
-          1,
-          t
-        ),
-      })
+    const depth = depthText(
+      origin.depth_km,
+      origin.depth_fixed,
+      origin.depth_source,
+      1,
+      t
     )
+    rest.push(`${latLonText(origin.lat, origin.lon)} ${depth}`)
     if (origin.quality) {
       rest.push(origin.quality)
     }

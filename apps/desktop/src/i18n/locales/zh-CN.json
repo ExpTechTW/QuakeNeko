@@ -899,7 +899,6 @@
   "station.unsubscribe_band": "取消订阅 {band}",
   "status.counts": "counts",
   "status.latency": "延迟 {t}",
-  "status.origin": "{lat}N {lon}E {depth}",
   "status.packets": "{n} 包/秒",
   "status.problems_tip": "引擎问题；点击打开日志",
   "status.s_minus_p": "S−P {s} s ≈ {km} km",

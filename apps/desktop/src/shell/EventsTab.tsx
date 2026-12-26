@@ -35,6 +35,7 @@ import { useGoToEvent } from "@/event/useGoToEvent.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   depthText,
+  latLonText,
   magnitudeBadge,
   magnitudeLabel,
   monitorActive,
@@ -306,7 +307,7 @@ function DetectedSection() {
             const stamp = localStamp(row.time, offsetSeconds)
             const coords =
               row.lat !== null && row.lon !== null
-                ? `${Math.abs(row.lat).toFixed(2)}°${row.lat < 0 ? "S" : "N"} ${Math.abs(row.lon).toFixed(2)}°${row.lon < 0 ? "W" : "E"}`
+                ? latLonText(row.lat, row.lon)
                 : null
             return (
               <button
