@@ -1339,8 +1339,9 @@ mod tests {
                 sorted[i] * (1.0 - frac) + sorted[(i + 1).min(sorted.len() - 1)] * frac
             });
             for p in 0..2 {
+                // By value: which of 0 and -0 comes first is up to the search.
                 let selected = percentile_select(&mut sorted.clone(), DB_PERCENTILES[p]);
-                assert_eq!(selected.to_bits(), [lo, hi][p].to_bits());
+                assert_eq!(selected, [lo, hi][p]);
             }
             let held = (
                 lo + (8.0 * random() - 4.0) as f32,
