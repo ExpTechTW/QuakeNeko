@@ -61,6 +61,11 @@ fn parsers_survive_truncation_and_mutation() {
 
 #[test]
 fn seedlink_client_survives_garbage_records() {
+    garbage_records(false);
+    garbage_records(true);
+}
+
+fn garbage_records(v4: bool) {
     let (l, addr) = sl_listener();
     let mut rng = Rng(42);
     let real = anmo_packets();
@@ -76,11 +81,31 @@ fn seedlink_client_survives_garbage_records() {
             };
             rec[i] = rng.next() as u8;
         }
-        junk.push(data_packet(k, &rec));
+        junk.push(if v4 {
+            // Also cut short, and miniSEED 2 announced as 3.
+            rec.truncate(513 - (rng.next() % 513 * (rng.next() % 2)) as usize);
+            packet4(["2D", "3D"][(k % 2) as usize], k.into(), "IU_ANMO", &rec)
+        } else {
+            data_packet(k, &rec)
+        });
     }
+    // A good packet at the end shows that the client kept in step.
+    let mut last = real[0][8..].to_vec();
+    last[8..13].copy_from_slice(b"GOOD ");
+    junk.push(if v4 {
+        packet4("2D", 200, "IU_GOOD", &last)
+    } else {
+        data_packet(200, &last)
+    });
+    let want = expected_trace(&last);
     let server = std::thread::spawn(move || {
         let mut c = sl_accept(&l);
-        c.handshake(&[("ANMO", "IU", &["00BHZ"], "DATA")]);
+        if v4 {
+            c.greet4(HELLO_V4, "", "");
+            c.subscribe4(&["STATION IU_ANMO", "SELECT 00_B_H_Z", "DATA"], &[], &[]);
+        } else {
+            c.handshake(&[("ANMO", "IU", &["00BHZ"], "DATA")]);
+        }
         for p in &junk {
             c.send(p);
         }
@@ -90,19 +115,19 @@ fn seedlink_client_survives_garbage_records() {
     });
     let cfg = SeedLinkConfig::new(&addr, vec![StreamRequest::new("IU", "ANMO", &["00BHZ"])]);
     let h = spawn(cfg);
-    let mut n = 0;
-    // 200 data packets each yield a Data or an Error event; nothing else.
-    while n < 200 {
-        match h
-            .events
-            .recv_timeout(Duration::from_secs(10))
-            .expect("event")
-        {
-            SeedLinkEvent::Data(_) | SeedLinkEvent::Error(_) => n += 1,
-            SeedLinkEvent::Connected { .. } => {}
-            other => panic!("unexpected {other:?}"),
-        }
+    // Each data packet yields a Data or an Error event, or none when the
+    // damage makes it a text record.
+    let events = until(&h, |e| *e == SeedLinkEvent::Data(want.clone()));
+    for e in &events {
+        assert!(
+            matches!(
+                e,
+                SeedLinkEvent::Data(_) | SeedLinkEvent::Error(_) | SeedLinkEvent::Connected { .. }
+            ),
+            "unexpected {e:?}"
+        );
     }
+    assert!(events.len() > 150, "{} events", events.len());
     h.stop();
     while let Ok(e) = h.events.recv_timeout(Duration::from_secs(2)) {
         if e == SeedLinkEvent::Stopped {

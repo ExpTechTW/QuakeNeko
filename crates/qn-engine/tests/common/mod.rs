@@ -467,6 +467,7 @@ fn sl_session(
     {
         return;
     }
+    let mut silent = false;
     while !stop.load(Ordering::SeqCst) {
         let Some(cmd) = read_cmd(&mut stream, &mut buf, stop) else {
             break;
@@ -475,6 +476,11 @@ fn sl_session(
         if cmd == "BYE" {
             break;
         }
+        // After BATCH the requests get no replies.
+        if silent && cmd != "END" && !cmd.starts_with("INFO") {
+            continue;
+        }
+        silent |= cmd == "BATCH";
         if cmd == "END" {
             let (packets, queue) = {
                 let script = script.lock().expect("script");

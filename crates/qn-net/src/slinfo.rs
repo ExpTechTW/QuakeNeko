@@ -1,9 +1,11 @@
-//! Parsers for SeedLink `INFO STATIONS` / `INFO STREAMS` XML.
+//! Parsers for SeedLink `INFO` answers: XML from v3, JSON from v4.
 
 use crate::seedlink::SeedLinkError;
 use qn_core::{Epoch, Nslc};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
+use serde::Deserialize;
+use serde_json::Value;
 use std::borrow::Cow;
 
 /// One station from `INFO STATIONS`.
@@ -12,8 +14,8 @@ pub struct StationInfo {
     pub net: String,
     pub sta: String,
     pub description: String,
-    /// Oldest packet sequence number in the server's ring (decimal in
-    /// SeedLink 4 servers; hex in classic SeedLink 3).
+    /// Oldest packet sequence number in the server's ring (in the XML of
+    /// SeedLink 3: decimal from SeedLink 4 servers, else hex).
     pub begin_seq: Option<u64>,
     /// Newest packet sequence number.
     pub end_seq: Option<u64>,
@@ -136,10 +138,95 @@ fn walk(xml: &str, mut f: impl FnMut(&str, &Attrs<'_>, bool)) -> Result<(), Seed
     Ok(())
 }
 
-/// Parses the XML of an `INFO STATIONS` response.
-pub fn parse_info_stations(xml: &str) -> Result<Vec<StationInfo>, SeedLinkError> {
+/// What `INFO STATIONS` and `INFO STREAMS` answer in v4. Servers add keys of
+/// their own, and leave out what they have nothing for.
+#[derive(Deserialize)]
+struct JsonInfo {
+    station: Option<Vec<JsonStation>>,
+}
+
+#[derive(Deserialize)]
+struct JsonStation {
+    /// `NET_STA`.
+    id: String,
+    description: Option<String>,
+    start_seq: Option<serde_json::Number>,
+    /// The number after the newest packet's.
+    end_seq: Option<serde_json::Number>,
+    stream: Option<Vec<JsonStream>>,
+}
+
+#[derive(Deserialize)]
+struct JsonStream {
+    /// `LOC_B_S_SS`.
+    id: String,
+    format: Option<String>,
+    subformat: Option<String>,
+    start_time: Option<String>,
+    end_time: Option<String>,
+}
+
+fn parse_json(json: &str) -> Result<Vec<JsonStation>, SeedLinkError> {
+    serde_json::from_str::<JsonInfo>(json)
+        .map(|info| info.station.unwrap_or_default())
+        .map_err(|e| SeedLinkError::Json(e.to_string()))
+}
+
+fn is_json(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+}
+
+/// Whether the JSON of `INFO CAPABILITIES` or `INFO FORMATS` names `name`
+/// under `key`: in a list, or as a key of an object. False for any other
+/// text, and when there is no `key`.
+pub(crate) fn info_lists(json: &str, key: &str, name: &str) -> bool {
+    match serde_json::from_str::<Value>(json) {
+        Ok(info) => match &info[key] {
+            Value::Array(names) => names.iter().any(|n| n == name),
+            Value::Object(names) => names.contains_key(name),
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// The error of a refused v4 `INFO`: `CODE message`.
+pub(crate) fn info_error(json: &str) -> String {
+    let info: Value = serde_json::from_str(json).unwrap_or_default();
+    match (
+        info["error"]["code"].as_str(),
+        info["error"]["message"].as_str(),
+    ) {
+        (Some(code), Some(message)) => format!("{code} {message}"),
+        (Some(text), None) | (None, Some(text)) => text.to_string(),
+        (None, None) => "INFO refused".to_string(),
+    }
+}
+
+/// Parses the answer to `INFO STATIONS`, XML or JSON.
+pub fn parse_info_stations(text: &str) -> Result<Vec<StationInfo>, SeedLinkError> {
+    if is_json(text) {
+        return Ok(parse_json(text)?
+            .into_iter()
+            .map(|s| {
+                let begin = s.start_seq.and_then(|n| n.as_u64());
+                let next = s.end_seq.and_then(|n| n.as_u64());
+                let (net, sta) = s.id.split_once('_').unwrap_or(("", &s.id));
+                StationInfo {
+                    net: net.to_string(),
+                    sta: sta.to_string(),
+                    description: s.description.unwrap_or_default(),
+                    begin_seq: begin,
+                    // An empty ring has no newest packet.
+                    end_seq: next
+                        .filter(|n| Some(*n) > begin)
+                        .and_then(|n| n.checked_sub(1)),
+                }
+            })
+            .collect());
+    }
     let mut out = Vec::new();
-    walk(xml, |name, a, start| {
+    walk(text, |name, a, start| {
         if start && name == "station" {
             out.push(StationInfo {
                 net: get(a, "network").to_string(),
@@ -153,11 +240,43 @@ pub fn parse_info_stations(xml: &str) -> Result<Vec<StationInfo>, SeedLinkError>
     Ok(out)
 }
 
-/// Parses the XML of an `INFO STREAMS` response (streams nested in stations).
-pub fn parse_info_streams(xml: &str) -> Result<Vec<StreamInfo>, SeedLinkError> {
+/// Parses the answer to `INFO STREAMS` (streams nested in stations), XML or
+/// JSON. Of a JSON answer only miniSEED streams with FDSN codes are listed,
+/// and once each: a server that converts lists them in both formats.
+pub fn parse_info_streams(text: &str) -> Result<Vec<StreamInfo>, SeedLinkError> {
     let mut out = Vec::new();
+    if is_json(text) {
+        for station in parse_json(text)? {
+            let first = out.len();
+            for s in station.stream.unwrap_or_default() {
+                if !matches!(s.format.as_deref(), None | Some("2" | "3")) {
+                    continue;
+                }
+                // The same codes as in the records of the stream.
+                let sid = format!("FDSN:{}_{}", station.id, s.id);
+                let Ok(nslc) = qn_mseed::sid_to_nslc(&sid) else {
+                    continue;
+                };
+                let kind = s.subformat.and_then(|f| f.chars().next()).unwrap_or('D');
+                let listed = |o: &StreamInfo| o.kind == kind && o.nslc() == nslc;
+                if out[first..].iter().any(listed) {
+                    continue;
+                }
+                out.push(StreamInfo {
+                    net: nslc.net,
+                    sta: nslc.sta,
+                    loc: nslc.loc,
+                    cha: nslc.cha,
+                    kind,
+                    begin: s.start_time.as_deref().and_then(parse_time),
+                    end: s.end_time.as_deref().and_then(parse_time),
+                });
+            }
+        }
+        return Ok(out);
+    }
     let mut station: Option<(String, String)> = None;
-    walk(xml, |name, a, start| match (name, start) {
+    walk(text, |name, a, start| match (name, start) {
         ("station", true) => {
             station = Some((get(a, "network").to_string(), get(a, "name").to_string()))
         }
@@ -285,5 +404,83 @@ mod tests {
         assert_eq!(parse_info_stations("<seedlink/>").unwrap(), vec![]);
         assert_eq!(parse_seq("zz"), None);
         assert_eq!(parse_time(""), None);
+    }
+
+    #[test]
+    fn json_lists_and_errors() {
+        let caps = r#"{"software":"x","capability":["SLPROTO:4.0","TIME"]}"#;
+        assert!(info_lists(caps, "capability", "TIME"));
+        assert!(!info_lists(caps, "capability", "SEQWILDCARD"));
+        assert!(!info_lists(caps, "filter", "3"), "no such key");
+        let formats = r#"{"format":{"3":{}},"filter":{"native":"","3":"miniSEED 3"}}"#;
+        assert!(info_lists(formats, "filter", "3"));
+        assert!(!info_lists(r#"{"filter":{"native":""}}"#, "filter", "3"));
+        for other in ["", "<seedlink/>", "[]", r#"{"filter":3}"#] {
+            assert!(!info_lists(other, "filter", "3"), "{other:?}");
+        }
+        let refusal = r#"{"error":{"code":"LIMIT","message":"too large"}}"#;
+        assert_eq!(info_error(refusal), "LIMIT too large");
+        assert_eq!(info_error(r#"{"error":{"code":"AUTH"}}"#), "AUTH");
+        assert_eq!(info_error("not JSON"), "INFO refused");
+    }
+
+    #[test]
+    fn json_stations_and_streams() {
+        let json = r#" {"software":"x","started":1,"station":[
+            {"id":"TW_NACB","description":null,"start_seq":0,"end_seq":0,"stream":[
+                {"id":"_B_H_Z","format":"3","subformat":"D","start_time":"2026-11-07T10:56:43.5Z"},
+                {"id":"00_BB_H_Z1"},
+                {"id":"OCF","format":"2","subformat":"O"},
+                {"id":"00_B_H_Z","format":"X","subformat":"D"}]},
+            {"id":"LONE","start_seq":-1,"end_seq":7}]}"#;
+        let s = parse_info_streams(json).unwrap();
+        assert_eq!(s.len(), 2, "miniSEED with FDSN codes only: {s:?}");
+        assert_eq!(s[0].nslc(), Nslc::new("TW", "NACB", "", "BHZ"));
+        assert_eq!(
+            (s[0].kind, s[0].begin, s[0].end),
+            ('D', Some(from_ymdhms(2026, 11, 7, 10, 56, 43.5)), None)
+        );
+        assert_eq!(s[1].nslc(), Nslc::new("TW", "NACB", "00", "BB_H_Z1"));
+        let st = parse_info_stations(json).unwrap();
+        assert_eq!((st[0].begin_seq, st[0].end_seq), (Some(0), None));
+        assert_eq!((st[1].net.as_str(), st[1].sta.as_str()), ("", "LONE"));
+        assert_eq!((st[1].begin_seq, st[1].end_seq), (None, Some(6)));
+        assert_eq!(parse_info_stations(r#"{"software":"x"}"#), Ok(vec![]));
+        for bad in ["{", r#"{"station":[{}]}"#, r#"{"station":7}"#] {
+            assert!(
+                matches!(parse_info_streams(bad), Err(SeedLinkError::Json(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Two formats of a stream are one stream. Null and missing members are
+    /// empty lists.
+    #[test]
+    fn json_lists_with_formats_and_nulls() {
+        let json = r#"{"station":[
+            {"id":"IU_ANMO","stream":[
+                {"id":"00_B_H_Z","format":"2","subformat":"D","end_time":"2026-12-26T04:35:04Z"},
+                {"id":"00_B_H_Z","format":"3","subformat":"D","origin":"converted"},
+                {"id":"00_B_H_Z","format":"2","subformat":"L"}]},
+            {"id":"IU_COLA","stream":null},
+            {"id":"IU_MAJO"},
+            {"id":"IU_TATO","stream":[{"id":"00_B_H_Z","format":"3"}]}]}"#;
+        let streams = parse_info_streams(json).unwrap();
+        let short: Vec<_> = streams
+            .iter()
+            .map(|s| (s.sta.as_str(), s.kind, s.end.is_some()))
+            .collect();
+        assert_eq!(
+            short,
+            [
+                ("ANMO", 'D', true),
+                ("ANMO", 'L', false),
+                ("TATO", 'D', false)
+            ]
+        );
+        assert_eq!(parse_info_stations(json).unwrap().len(), 4);
+        assert_eq!(parse_info_stations(r#"{"station":null}"#), Ok(Vec::new()));
+        assert_eq!(parse_info_streams("{}"), Ok(Vec::new()));
     }
 }

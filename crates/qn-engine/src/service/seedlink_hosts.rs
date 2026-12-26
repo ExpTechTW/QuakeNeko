@@ -12,8 +12,9 @@ use super::api::LinkPhase;
 use super::streams::{group_streams, sort_unique};
 use super::{Actor, HostSeedLink, HostSeedLinkConnection};
 
-// ExpTech closes the connection after 200 commands. Leave room for HELLO,
-// INFO STREAMS on a reused socket, END and keepalives.
+// ExpTech closes the connection after 200 commands. Leave room for HELLO, the
+// choice of the protocol (SLPROTO, USERAGENT and two INFO, or BATCH), INFO
+// STREAMS on a reused socket, END and keepalives.
 const EXPTECH_SUBSCRIPTION_BUDGET: usize = 180;
 
 fn connection_requests(
@@ -31,7 +32,7 @@ fn connection_requests(
                 stream.net, stream.sta
             ));
         }
-        // Each station stays on one socket, so its resume sequence has one owner.
+        // Each station stays on one socket, so its resume point has one owner.
         if cost > remaining {
             groups.push(std::mem::take(&mut group));
             remaining = budget;
@@ -286,8 +287,8 @@ impl Actor {
             let mut cfg = SeedLinkConfig::new(&host, streams);
             for stream in &cfg.streams {
                 let station = StationId::new(&stream.net, &stream.sta);
-                if let Some(&seq) = link.resume.get(&station) {
-                    cfg.resume.insert(station, seq);
+                if let Some(&point) = link.resume.get(&station) {
+                    cfg.resume.insert(station, point);
                 }
             }
             cfg.keepalive = self.cfg.seedlink_keepalive;
@@ -415,7 +416,7 @@ mod tests {
             match command {
                 "HELLO" => buf
                     .get_mut()
-                    .write_all(b"SeedLink v3.1\r\nTest\r\n")
+                    .write_all(b"SeedLink v3.0\r\nTest\r\n")
                     .unwrap(),
                 "END" => return commands,
                 _ => buf.get_mut().write_all(b"OK\r\n").unwrap(),
@@ -568,8 +569,9 @@ mod tests {
 
         actor.stop_host_link(EXPTECH_SEEDLINK);
         let host = &actor.host_links[EXPTECH_SEEDLINK];
-        assert_eq!(host.resume[&a.station_id()], 43);
-        assert_eq!(host.resume[&b.station_id()], 101);
+        assert_eq!(host.resume[&a.station_id()].seq, 43);
+        assert_eq!(host.resume[&b.station_id()].seq, 101);
+        assert_eq!(host.resume[&b.station_id()].end, NOW);
         finish.send(()).unwrap();
         server.join().unwrap();
     }

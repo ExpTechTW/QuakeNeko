@@ -74,7 +74,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use qn_core::{Epoch, Nslc, Station, StationId, Trace};
-use qn_net::{FdsnClient, SeedLinkConn, SeedLinkEvent, SeedLinkHandle, WaveServerClient};
+use qn_net::{
+    FdsnClient, ResumePoint, SeedLinkConn, SeedLinkEvent, SeedLinkHandle, WaveServerClient,
+};
 use qn_picker::PhaseNet;
 use qn_pipeline::models::{ModelRegistry, TableProgress};
 
@@ -222,8 +224,8 @@ struct HostSeedLink {
     /// Original `host:port` string for dialing and logging.
     host: String,
     connections: Vec<HostSeedLinkConnection>,
-    /// Last packet sequence number per station, preserved across reconnects.
-    resume: HashMap<StationId, u32>,
+    /// Where each station's data stopped, preserved across reconnects.
+    resume: HashMap<StationId, ResumePoint>,
     /// Sorted union of NSLCs requested across the active sockets.
     active_streams: Vec<Nslc>,
     /// Already-open SeedLink socket from `INFO STREAMS`, consumed on first start.

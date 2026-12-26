@@ -1,81 +1,26 @@
-//! SeedLink client against an in-process mock server that checks the exact
-//! command sequence and streams real records (see tests/fixtures/README.md).
+//! SeedLink client in protocol 3 against an in-process mock server that
+//! checks the exact command sequence and streams real records (see
+//! tests/fixtures/README.md). Protocol 4: `seedlink_v4.rs`.
 
 mod common;
 
 use common::*;
 use qn_core::{Nslc, StationId, Trace};
 use qn_net::{
-    SeedLinkConfig, SeedLinkError, SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations,
-    list_streams, parse_info_stations, parse_info_streams, spawn,
+    Protocol, ResumePoint, SeedLinkConfig, SeedLinkError, SeedLinkEvent, StreamRequest,
+    list_stations, list_streams, parse_info_stations, parse_info_streams, spawn,
 };
 use std::time::{Duration, Instant};
 
-fn cfg(addr: &str, streams: Vec<StreamRequest>) -> SeedLinkConfig {
-    SeedLinkConfig {
-        keepalive: Duration::from_secs(30),
-        timeout: Duration::from_secs(10),
-        connect_timeout: Duration::from_secs(2),
-        reconnect_min: Duration::from_millis(50),
-        reconnect_max: Duration::from_millis(200),
-        ..SeedLinkConfig::new(addr, streams)
+/// The resume point after a v3 packet, for a station with one stream.
+fn point(packet: &[u8]) -> ResumePoint {
+    let t = expected_trace(packet);
+    ResumePoint {
+        seq: packet_seq(packet).into(),
+        protocol: Protocol::V3,
+        start: t.start,
+        end: t.end_exclusive(),
     }
-}
-
-fn anmo() -> StreamRequest {
-    StreamRequest::new("IU", "ANMO", &["00BHZ"])
-}
-
-fn next(h: &SeedLinkHandle) -> SeedLinkEvent {
-    h.events
-        .recv_timeout(Duration::from_secs(10))
-        .expect("no event within 10 s")
-}
-
-/// Collects events up to and including the first one matching `pred`.
-fn until(h: &SeedLinkHandle, pred: impl Fn(&SeedLinkEvent) -> bool) -> Vec<SeedLinkEvent> {
-    let mut out = Vec::new();
-    loop {
-        let e = next(h);
-        let done = pred(&e);
-        out.push(e);
-        if done {
-            return out;
-        }
-    }
-}
-
-fn traces(evs: &[SeedLinkEvent]) -> Vec<Trace> {
-    evs.iter()
-        .filter_map(|e| match e {
-            SeedLinkEvent::Data(t) => Some(t.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn expected_trace(packet_or_record: &[u8]) -> Trace {
-    let rec = if packet_or_record.len() == 520 {
-        &packet_or_record[8..]
-    } else {
-        packet_or_record
-    };
-    qn_mseed::decode(rec).unwrap().to_trace().unwrap()
-}
-
-fn stop_and_expect_stopped(h: SeedLinkHandle) {
-    let t = Instant::now();
-    h.stop();
-    let evs = until(&h, |e| *e == SeedLinkEvent::Stopped);
-    assert!(evs.iter().filter(|e| **e == SeedLinkEvent::Stopped).count() == 1);
-    assert!(
-        t.elapsed() < Duration::from_secs(1),
-        "stop took {:?}",
-        t.elapsed()
-    );
-    // Channel closes once the worker exits.
-    assert!(h.events.recv_timeout(Duration::from_secs(2)).is_err());
-    h.join();
 }
 
 #[test]
@@ -129,9 +74,9 @@ fn streams_two_stations_and_tracks_sequences() {
     assert_eq!(got[0].nslc, Nslc::new("IU", "ANMO", "00", "BHZ"));
     assert_eq!(got[1].nslc, Nslc::new("TW", "NACB", "", "BHZ"));
     let seqs = h.sequences();
-    assert_eq!(seqs[&StationId::new("IU", "ANMO")], packet_seq(&anmo_pk[4]));
-    assert_eq!(seqs[&StationId::new("IU", "ANMO")], 0xF6F0EB);
-    assert_eq!(seqs[&StationId::new("TW", "NACB")], 6);
+    assert_eq!(seqs[&StationId::new("IU", "ANMO")], point(&anmo_pk[4]));
+    assert_eq!(seqs[&StationId::new("IU", "ANMO")].seq, 0xF6F0EB);
+    assert_eq!(seqs[&StationId::new("TW", "NACB")].seq, 6);
     stop_and_expect_stopped(h);
     server.join().unwrap();
 }
@@ -376,10 +321,7 @@ fn malformed_packets() {
     );
     assert_eq!(traces(&evs), vec![expected_trace(&pk[1])]);
     // A corrupt record does not move the resume point.
-    assert_eq!(
-        h.sequences()[&StationId::new("IU", "ANMO")],
-        packet_seq(&pk[1])
-    );
+    assert_eq!(h.sequences()[&StationId::new("IU", "ANMO")], point(&pk[1]));
     stop_and_expect_stopped(h);
     server.join().unwrap();
 }
@@ -412,7 +354,7 @@ fn seeded_sequences_resume_a_new_client() {
     let (l, addr) = sl_listener();
     let pk = anmo_packets();
     let p2 = pk.clone();
-    let seq1 = packet_seq(&pk[1]);
+    let point1 = point(&pk[1]);
     let server = std::thread::spawn(move || {
         let mut c = sl_accept(&l);
         let resume = format!("DATA {:06X}", packet_seq(&p2[1]) + 1);
@@ -433,11 +375,11 @@ fn seeded_sequences_resume_a_new_client() {
         ],
     );
     config.start_time = Some(qn_core::time::from_ymdhms(2024, 4, 2, 23, 58, 9.25));
-    config.resume.insert(StationId::new("IU", "ANMO"), seq1);
+    config.resume.insert(StationId::new("IU", "ANMO"), point1);
     let h = spawn(config);
     assert_eq!(
         h.sequences().get(&StationId::new("IU", "ANMO")),
-        Some(&seq1),
+        Some(&point1),
         "seeded before any packet"
     );
     let last = expected_trace(pk.last().unwrap());
@@ -453,7 +395,7 @@ fn seeded_sequences_resume_a_new_client() {
     );
     assert_eq!(
         h.sequences().get(&StationId::new("IU", "ANMO")),
-        Some(&packet_seq(pk.last().unwrap()))
+        Some(&point(pk.last().unwrap()))
     );
     stop_and_expect_stopped(h);
     assert!(server.join().unwrap(), "BYE");

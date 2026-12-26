@@ -1,6 +1,6 @@
 //! SeedLink, FDSN and SNTP clients.
 //!
-//! - [`seedlink`]: a threaded SeedLink v3 client ([`spawn`]) streaming
+//! - [`seedlink`]: a threaded SeedLink 4 and 3 client ([`spawn`]) streaming
 //!   [`qn_core::Trace`]s over a channel with keepalive, reconnect and resume,
 //!   plus [`list_stations`] / [`list_streams`] (`INFO STATIONS|STREAMS`).
 //! - [`fdsn`]: a blocking FDSN client ([`FdsnClient`]) for `fdsnws-station`
@@ -50,8 +50,8 @@ pub use global_stations::{
     lookup_global_station, search_global_stations, set_global_catalog, spawn_global_catalog_loader,
 };
 pub use seedlink::{
-    DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, SeedLinkConfig, SeedLinkConn, SeedLinkError,
-    SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams,
+    DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, Protocol, ResumePoint, SeedLinkConfig, SeedLinkConn,
+    SeedLinkError, SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams,
     list_streams_keep_conn, spawn, spawn_with_conn,
 };
 pub use selector::StreamFilter;

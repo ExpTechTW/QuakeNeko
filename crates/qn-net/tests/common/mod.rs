@@ -1,6 +1,8 @@
 //! In-process mock servers (HTTP/1.1 and SeedLink) and fixture helpers.
 #![allow(dead_code)]
 
+use qn_core::{Epoch, Nslc, Trace};
+use qn_net::{SeedLinkConfig, SeedLinkEvent, SeedLinkHandle, StreamRequest};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -195,7 +197,11 @@ pub fn refused_addr() -> String {
 
 // ---------------------------------------------------------------- SeedLink
 
-pub const HELLO_REPLY: &[u8] = b"SeedLink v3.1 (QuakeNeko mock) :: SLPROTO:3.1\r\nMock Ring\r\n";
+/// A v3 server without `BATCH`: it takes one command at a time.
+pub const HELLO_REPLY: &[u8] = b"SeedLink v3.0 (QuakeNeko mock) :: SLPROTO:3.0\r\nMock Ring\r\n";
+pub const HELLO_V31: &[u8] = b"SeedLink v3.1 (QuakeNeko mock) :: SLPROTO:3.1\r\nMock Ring\r\n";
+pub const HELLO_V4: &[u8] =
+    b"SeedLink v4.0 (QuakeNeko mock) :: SLPROTO:3.1 SLPROTO:4.0\r\nMock Ring\r\n";
 
 /// The 512-byte records of a miniSEED file.
 pub fn records(name: &str) -> Vec<Vec<u8>> {
@@ -231,6 +237,55 @@ pub fn info_packet(more: bool, record: &[u8]) -> Vec<u8> {
     p
 }
 
+/// A v4 packet, e.g. of format `2D`.
+pub fn packet4(format: &str, seq: u64, station: &str, payload: &[u8]) -> Vec<u8> {
+    let mut p = format!("SE{format}").into_bytes();
+    p.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    p.extend_from_slice(&seq.to_le_bytes());
+    p.push(station.len() as u8);
+    p.extend_from_slice(station.as_bytes());
+    p.extend_from_slice(payload);
+    p
+}
+
+/// The JSON answer to a v4 `INFO`, with the members every server adds.
+pub fn json_packet(members: &str) -> Vec<u8> {
+    let json = format!(
+        r#"{{"software":"QuakeNeko mock","organization":"Mock Ring","started":"2026-12-26T04:35:04Z"{members}}}"#
+    );
+    packet4("JI", 0, "", json.as_bytes())
+}
+
+/// A miniSEED 3 record of 32-bit integers.
+pub fn ms3_record(nslc: &Nslc, start: Epoch, rate: f64, samples: &[i32]) -> Vec<u8> {
+    let cha: Vec<String> = nslc.cha.chars().map(String::from).collect();
+    let sid = format!(
+        "FDSN:{}_{}_{}_{}",
+        nslc.net,
+        nslc.sta,
+        nslc.loc,
+        cha.join("_")
+    );
+    let field = |f: &str| -> u16 { qn_core::time::format(start, f).parse().unwrap() };
+    let mut r = b"MS\x03\x00".to_vec();
+    r.extend_from_slice(&((start.fract() * 1e9).round() as u32).to_le_bytes());
+    r.extend_from_slice(&field("%Y").to_le_bytes());
+    r.extend_from_slice(&field("%j").to_le_bytes());
+    r.extend([field("%H") as u8, field("%M") as u8, field("%S") as u8, 3]);
+    r.extend_from_slice(&rate.to_le_bytes());
+    r.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    r.extend_from_slice(&[0; 4]);
+    r.extend([1, sid.len() as u8, 0, 0]);
+    r.extend_from_slice(&(samples.len() as u32 * 4).to_le_bytes());
+    r.extend_from_slice(sid.as_bytes());
+    for s in samples {
+        r.extend_from_slice(&s.to_le_bytes());
+    }
+    let crc = qn_mseed::crc32c::crc32c(&r);
+    r[28..32].copy_from_slice(&crc.to_le_bytes());
+    r
+}
+
 /// The server side of one SeedLink connection.
 pub struct SlConn {
     pub stream: TcpStream,
@@ -251,9 +306,10 @@ impl SlConn {
     }
 
     pub fn read_cmd_within(&mut self, timeout: Duration) -> Option<String> {
-        self.stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
+        // Fails on a connection that the client has reset; so does the read.
+        let _ = self
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(20)));
         let deadline = Instant::now() + timeout;
         let mut chunk = [0u8; 1024];
         loop {
@@ -301,6 +357,42 @@ impl SlConn {
         self.send(HELLO_REPLY);
     }
 
+    /// The v4 greeting: `HELLO`, then four commands that come together.
+    /// `capabilities` and `filters` are JSON names, e.g. `"TIME"` and
+    /// `"3":"…"`.
+    pub fn greet4(&mut self, hello: &[u8], capabilities: &str, filters: &str) {
+        self.expect("HELLO");
+        self.send(hello);
+        self.expect("SLPROTO 4.0");
+        self.expect(concat!("USERAGENT QuakeNeko/", env!("CARGO_PKG_VERSION")));
+        self.expect("INFO CAPABILITIES");
+        self.expect("INFO FORMATS");
+        let mut answer = b"OK\r\nOK\r\n".to_vec();
+        answer.extend(json_packet(&format!(
+            r#","capability":["SLPROTO:4.0"{capabilities}]"#
+        )));
+        answer.extend(json_packet(&format!(
+            r#","format":{{"2":{{"mimetype":"application/vnd.fdsn.mseed","subformat":{{"D":"Data"}}}}}}{filters}"#
+        )));
+        self.send(&answer);
+    }
+
+    /// Reads `commands` and `END` before it answers any of them, then sends
+    /// one reply each (`OK` where `replies` is short) and `data`.
+    pub fn subscribe4(&mut self, commands: &[&str], replies: &[&str], data: &[u8]) {
+        for c in commands {
+            self.expect(c);
+        }
+        self.expect("END");
+        let mut answer = Vec::new();
+        for i in 0..commands.len() {
+            answer.extend_from_slice(replies.get(i).unwrap_or(&"OK").as_bytes());
+            answer.extend_from_slice(b"\r\n");
+        }
+        answer.extend_from_slice(data);
+        self.send(&answer);
+    }
+
     /// Full multi-station handshake: `(sta, net, selectors, data command)`.
     pub fn handshake(&mut self, stations: &[(&str, &str, &[&str], &str)]) {
         self.hello();
@@ -334,4 +426,73 @@ pub fn sl_listener() -> (TcpListener, String) {
 
 pub fn sl_accept(l: &TcpListener) -> SlConn {
     SlConn::new(accept_within(l, Duration::from_secs(10)).expect("client did not connect"))
+}
+
+// ------------------------------------------------------- SeedLink client
+
+pub fn cfg(addr: &str, streams: Vec<StreamRequest>) -> SeedLinkConfig {
+    SeedLinkConfig {
+        keepalive: Duration::from_secs(30),
+        timeout: Duration::from_secs(10),
+        connect_timeout: Duration::from_secs(2),
+        reconnect_min: Duration::from_millis(50),
+        reconnect_max: Duration::from_millis(200),
+        ..SeedLinkConfig::new(addr, streams)
+    }
+}
+
+pub fn anmo() -> StreamRequest {
+    StreamRequest::new("IU", "ANMO", &["00BHZ"])
+}
+
+pub fn next(h: &SeedLinkHandle) -> SeedLinkEvent {
+    h.events
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no event within 10 s")
+}
+
+/// Collects events up to and including the first one matching `pred`.
+pub fn until(h: &SeedLinkHandle, pred: impl Fn(&SeedLinkEvent) -> bool) -> Vec<SeedLinkEvent> {
+    let mut out = Vec::new();
+    loop {
+        let e = next(h);
+        let done = pred(&e);
+        out.push(e);
+        if done {
+            return out;
+        }
+    }
+}
+
+pub fn traces(evs: &[SeedLinkEvent]) -> Vec<Trace> {
+    evs.iter()
+        .filter_map(|e| match e {
+            SeedLinkEvent::Data(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn expected_trace(packet_or_record: &[u8]) -> Trace {
+    let rec = if packet_or_record.len() == 520 {
+        &packet_or_record[8..]
+    } else {
+        packet_or_record
+    };
+    qn_mseed::decode(rec).unwrap().to_trace().unwrap()
+}
+
+pub fn stop_and_expect_stopped(h: SeedLinkHandle) {
+    let t = Instant::now();
+    h.stop();
+    let evs = until(&h, |e| *e == SeedLinkEvent::Stopped);
+    assert!(evs.iter().filter(|e| **e == SeedLinkEvent::Stopped).count() == 1);
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "stop took {:?}",
+        t.elapsed()
+    );
+    // Channel closes once the worker exits.
+    assert!(h.events.recv_timeout(Duration::from_secs(2)).is_err());
+    h.join();
 }
