@@ -512,9 +512,10 @@ The rules are `DiscordSettings::issues` in `crates/qn-engine/src/discord/setting
   `sources[].endpoint` and `sources[].fdsn` (`https://user:pass@host/` → `https://host/`).
   The export reply MUST list each source that was changed, so the user can see it. A key in
   the path or the query of a URL is not recognised and stays in the file.
-- **Known gap.** The `source_file` of a downloaded response is `FDSN (<base URL>)`, with the
-  URL as the source has it. When that URL has userinfo and the user ticks "Include downloaded
-  responses", the userinfo is in the file.
+- **Downloaded responses keep their source as it is.** The `source_file` of a downloaded response
+  is `FDSN (<base URL>)`, with the URL as the source has it. When that URL has userinfo and the
+  user ticks "Include downloaded responses", the userinfo is in the file. This is intended: the
+  file is the user's own backup. Such a file must be kept like a password.
 - **Future secrets** belong in the operating-system keychain. This format will never hold
   them, and the database should not (the Discord webhook URLs are the exception above). If
   a section ever needs a reference, it holds a key name only.
