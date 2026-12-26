@@ -1,0 +1,47 @@
+{
+  "version": "26.1.0-26w52f",
+  "notes": "",
+  "pub_date": "2026-12-26T13:48:34.317Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eGpDWDBwWlEwSEpoQ2ZqeDQzU0RtRW5TMUpyd0w1SU96aEhvdmtNQ0JhL1NIM0hMdjdlT1R1NkZPbUxSZk9XdWoxcTRXazNOL3lSYmdEZXVqZTA1WVFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkxNzMyCWZpbGU6UXVha2VOZWtvLmFwcC50YXIuZ3oJdmVyc2lvbjoyNi4xLjAtMjZ3NTJmClhvN0N0SVE4ZDE2azczTHVlUUVVVGowditTdGR1TGR5blNZUGdwY0NiUlpKdGdKQVFvbER1a29HRStvbFVNU0lacHRxVG9DSlJkUUM1NVAwNFMrSURRPT0K",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-mac-arm64.app.tar.gz"
+    },
+    "darwin-aarch64-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eGpDWDBwWlEwSEpoQ2ZqeDQzU0RtRW5TMUpyd0w1SU96aEhvdmtNQ0JhL1NIM0hMdjdlT1R1NkZPbUxSZk9XdWoxcTRXazNOL3lSYmdEZXVqZTA1WVFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkxNzMyCWZpbGU6UXVha2VOZWtvLmFwcC50YXIuZ3oJdmVyc2lvbjoyNi4xLjAtMjZ3NTJmClhvN0N0SVE4ZDE2azczTHVlUUVVVGowditTdGR1TGR5blNZUGdwY0NiUlpKdGdKQVFvbER1a29HRStvbFVNU0lacHRxVG9DSlJkUUM1NVAwNFMrSURRPT0K",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-mac-arm64.app.tar.gz"
+    },
+    "darwin-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eGkwUlRxZU80ZVRaV2hpbmxYSjlYR253OXVsc1pzaVA3a0Fob3hWTVptZVovWlpvYzZ0eGxLSXJzSHNpRExVai95amFqRWdYN2ZhbGxpckRxaDh0WGdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkyODE5CWZpbGU6UXVha2VOZWtvLmFwcC50YXIuZ3oJdmVyc2lvbjoyNi4xLjAtMjZ3NTJmCmMrS2dyUkdrdlA0VktQUGVQRjlObjF4RGNaSExZaG11dkxKVzZFZFhuakUzREpIS2pPZ0xLWmJoMjkxQVhOU2pSaGZFaGdCbUZRZG8zUFU5RG1NUEF3PT0K",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-mac-x64.app.tar.gz"
+    },
+    "darwin-x86_64-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eGkwUlRxZU80ZVRaV2hpbmxYSjlYR253OXVsc1pzaVA3a0Fob3hWTVptZVovWlpvYzZ0eGxLSXJzSHNpRExVai95amFqRWdYN2ZhbGxpckRxaDh0WGdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkyODE5CWZpbGU6UXVha2VOZWtvLmFwcC50YXIuZ3oJdmVyc2lvbjoyNi4xLjAtMjZ3NTJmCmMrS2dyUkdrdlA0VktQUGVQRjlObjF4RGNaSExZaG11dkxKVzZFZFhuakUzREpIS2pPZ0xLWmJoMjkxQVhOU2pSaGZFaGdCbUZRZG8zUFU5RG1NUEF3PT0K",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-mac-x64.app.tar.gz"
+    },
+    "linux-aarch64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eG9UTnovdVpTbnVtR0pTUnQ4UW9tZk5ud203NVFJdHVwQ1ZYcGVReThvblZGY29CVVgwWW1zLy9PSTF1ZVI5MXpsdzE5MWlyd1dTQlplYUZMRUVlQ1FZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkwNjU0CWZpbGU6UXVha2VOZWtvXzI2LjEuMC0yNnc1MmZfYXJtNjQuZGViCXZlcnNpb246MjYuMS4wLTI2dzUyZgpFczlRdDRkRlpEQVdZZGJodXRVd0ltcHVScmJ0cnRKaVVRSUtBSmJSTm8vZTE5K2xqWEd3QlBSWHBRTXc4RjN6SmxCK3h3bm5QT0NiUHpWOVN3eU5CQT09Cg==",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-linux-arm64.deb"
+    },
+    "linux-x86_64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eHJYSjNKYThubExNMm1RblBMQWJMSVY4MGJGbEUrYkVUdmhnUC80TE9pRVdBaHZFOHVxN24zYTNCUytxeE1nU2JlSGk3QXUvSmttMVRKZVhwSS9mZWdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkwNzA0CWZpbGU6UXVha2VOZWtvXzI2LjEuMC0yNnc1MmZfYW1kNjQuZGViCXZlcnNpb246MjYuMS4wLTI2dzUyZgorOUkxU3dhR1NyaVJac1cvU3c4QnNWVDBEbFRvL0tFazkzZFhNdkV4ektxdU9ha3dqaXhoWWNxVUpCajlkcGF0Tnh6VmVsWHl2TGNMYkZrQ2JxUWtEUT09Cg==",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-linux-x64.deb"
+    },
+    "windows-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eG9BaUUvQWhla1h3Y2c3aFV0TEdOVHVsNlMzdmFITlYwNm9Ba1JXWG8vYnpzYnlpdFloenJJWW5YR2JPWmU3S0lOa2JwYW5vcGVpMU9MOTdEb25qc0FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkwOTYxCWZpbGU6UXVha2VOZWtvXzI2LjEuMC0yNnc1MmZfYXJtNjQtc2V0dXAuZXhlCXZlcnNpb246MjYuMS4wLTI2dzUyZgo5SDYrMi9BM3UrTW9jbXlrQXFDNEFES2hpRnp2YlRkM25MWWJaTWhRUVNyQkZ0TEFWWUZKTjVKNS9oanZlbjJTTWNhellUbXZ3VUZPQVJYR3doWlNDZz09Cg==",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-win-arm64.exe"
+    },
+    "windows-aarch64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eG9BaUUvQWhla1h3Y2c3aFV0TEdOVHVsNlMzdmFITlYwNm9Ba1JXWG8vYnpzYnlpdFloenJJWW5YR2JPWmU3S0lOa2JwYW5vcGVpMU9MOTdEb25qc0FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkwOTYxCWZpbGU6UXVha2VOZWtvXzI2LjEuMC0yNnc1MmZfYXJtNjQtc2V0dXAuZXhlCXZlcnNpb246MjYuMS4wLTI2dzUyZgo5SDYrMi9BM3UrTW9jbXlrQXFDNEFES2hpRnp2YlRkM25MWWJaTWhRUVNyQkZ0TEFWWUZKTjVKNS9oanZlbjJTTWNhellUbXZ3VUZPQVJYR3doWlNDZz09Cg==",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-win-arm64.exe"
+    },
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eG9ObWJyd2R0SEVUaGtQN2pZMDM3TG1GRWdZSkVlbU0zdkVtRm5lajdhMHJoZjJoRkFvTmF1eEVQTWxzZ0JsdXlPVGN2RXh0d1M3akZsc2U2N1RxQ1FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkwOTQzCWZpbGU6UXVha2VOZWtvXzI2LjEuMC0yNnc1MmZfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjI2LjEuMC0yNnc1MmYKSE5SeVhDOEtqaWpxeXY0c3hTQjR1cDNOYlNrRDMyWXNYb2xCUzhjZlBlS09zNHU0cEU4T2FRRFpiVU16VVNGZlI3emVuWDJBMjd0QnhId0IrOXZPQ1E9PQo=",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-win-x64.exe"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQkdxc0VWNld3eG9ObWJyd2R0SEVUaGtQN2pZMDM3TG1GRWdZSkVlbU0zdkVtRm5lajdhMHJoZjJoRkFvTmF1eEVQTWxzZ0JsdXlPVGN2RXh0d1M3akZsc2U2N1RxQ1FNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MjkwOTQzCWZpbGU6UXVha2VOZWtvXzI2LjEuMC0yNnc1MmZfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjI2LjEuMC0yNnc1MmYKSE5SeVhDOEtqaWpxeXY0c3hTQjR1cDNOYlNrRDMyWXNYb2xCUzhjZlBlS09zNHU0cEU4T2FRRFpiVU16VVNGZlI3emVuWDJBMjd0QnhId0IrOXZPQ1E9PQo=",
+      "url": "https://github.com/ExpTechTW/QuakeNeko/releases/download/26w52f/QuakeNeko-26w52f-win-x64.exe"
+    }
+  }
+}
