@@ -153,6 +153,8 @@ pub struct NiedAnalysis {
 /// USGS Modified Mercalli Intensity (Worden et al. 2012) result.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MmiAnalysis {
+    /// False without a horizontal component to read.
+    pub available: bool,
     pub intensity: f64,
     pub level: u8,
     pub roman: String,
@@ -782,6 +784,16 @@ fn downsample_scalar_max(x: &[f64], fs: f64, max_pts: usize) -> ScalarSeries {
     ScalarSeries { t_s, values }
 }
 
+/// MMI from the larger of the two horizontal peaks, the vertical left out:
+/// what ShakeMap takes PGA and PGV as ("We depict the larger of the two
+/// horizontal components, rather than as either a vector sum, or as a mean
+/// value", ShakeMap manual, USGS Techniques and Methods 12-A1), and with it
+/// the equations of Worden et al. (2012). A vertical alone has no MMI.
+fn mmi_of(nied: &NiedAnalysis) -> MmiAnalysis {
+    let larger = |peaks: &AxisPeaks| peaks.ns.max(peaks.ew);
+    analyze_mmi(larger(&nied.max_acc), larger(&nied.max_vel))
+}
+
 /// Worden et al. (2012) reversible PGA/PGV-to-MMI equations (`pga` in gal, `pgv` in cm/s).
 fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
     let from_pga = if pga_gal > 0.0 {
@@ -815,6 +827,7 @@ fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
     let intensity = raw.clamp(1.0, 10.0);
     let level = intensity.round().clamp(1.0, 10.0) as u8;
     MmiAnalysis {
+        available: pga_gal > 0.0,
         intensity,
         level,
         roman: roman_numeral(level).to_string(),
@@ -1039,7 +1052,7 @@ pub fn analyze_intensity(
     let jma = jma_path(&raw, sample_rate, &nied).analysis;
     let lpgm = compute_lpgm(&raw[0], &raw[1], sample_rate);
     let csis = compute_csis(&raw, sample_rate);
-    let mmi = analyze_mmi(nied.pga_gal, nied.pgv_cm_s);
+    let mmi = mmi_of(&nied);
     IntensitySummary {
         sample_rate,
         duration_s: n as f64 / sample_rate,
@@ -1130,7 +1143,7 @@ pub fn analyze_ground_motion(
     let csis = compute_csis(&raw, sample_rate);
 
     // 7. USGS MMI (Worden et al. 2012).
-    let mmi = analyze_mmi(nied.pga_gal, nied.pgv_cm_s);
+    let mmi = mmi_of(&nied);
 
     // 8. Wideband acceleration (0.05 Hz 2nd-order HPF) for FAS, HVSR, and Response Spectra.
     let wb_sos = butter(2, Band::Highpass(0.05), sample_rate).ok();
@@ -1702,6 +1715,32 @@ mod tests {
         // From 80 gal CWA 2020 reads PGV; the old scale stays on PGA.
         assert_eq!(cwa_old_class(300.0), 6);
         assert_eq!(cwa_class(300.0, 10.0), "4");
+    }
+
+    /// MMI reads the larger horizontal peak: a stronger vertical and the
+    /// other horizontal do not raise it, whichever axis is the larger.
+    #[test]
+    fn mmi_reads_the_larger_horizontal() {
+        let peaks = |ns, ew, ud| AxisPeaks { ns, ew, ud };
+        let mmi = |acc, vel| {
+            mmi_of(&NiedAnalysis {
+                pga_gal: 999.0,
+                pgv_cm_s: 99.0,
+                max_acc: acc,
+                max_vel: vel,
+            })
+        };
+        let want = analyze_mmi(100.0, 8.0);
+        let read = mmi(peaks(100.0, 80.0, 300.0), peaks(5.0, 8.0, 20.0));
+        assert_eq!(read, want);
+        let turned = mmi(peaks(80.0, 100.0, 300.0), peaks(8.0, 5.0, 20.0));
+        assert_eq!(turned, want);
+        // −1.60 + 3.70·log10 100 = 5.8 and 2.89 + 3.16·log10 8 = 5.74.
+        assert!((read.from_pga - 5.8).abs() < 1e-12);
+        assert!((read.intensity - (2.89 + 3.16 * 8f64.log10())).abs() < 1e-12);
+        // One horizontal is read; a vertical alone is no "not felt".
+        assert!(mmi(peaks(0.0, 80.0, 300.0), peaks(0.0, 5.0, 20.0)).available);
+        assert!(!mmi(peaks(0.0, 0.0, 300.0), peaks(0.0, 0.0, 20.0)).available);
     }
 
     #[test]

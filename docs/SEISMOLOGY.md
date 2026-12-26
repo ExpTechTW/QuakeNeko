@@ -339,7 +339,7 @@ prefers accelerometers, then low-gain, then high-gain seismometers.
 | CWA pre-2020 (in force until 2019-12-31) | unfiltered PGA | largest single axis, vertical included | 0–7 from PGA alone, no 5- / 5+ or 6- / 6+ |
 | Japan JMA | acceleration through JMA's frequency filter, the level exceeded for 0.3 s in total | vector sum of all three | `2 log10 a + 0.94` |
 | Japan LPGM | absolute velocity response, 5 % damping, 1.6–7.8 s | vector sum of the horizontals | 0–4 at 5, 15, 50, 100 cm/s |
-| USGS MMI | unfiltered PGA and high-passed PGV, Worden et al. (2012) | vector sum of all three | below MMI 4.5 by PGA, PGV above 5.5, their mean between |
+| USGS MMI | unfiltered PGA and high-passed PGV, Worden et al. (2012) | the larger horizontal, no vertical | below MMI 4.5 by PGA, PGV above 5.5, their mean between |
 | China CSIS (GB/T 17742-2020) | PGA and PGV after a 0.1–10 Hz band-pass | vector sum of all three | mean of both; PGV alone when both reach 6; needs more than 20 Hz sampling |
 
 The bounds are the constants `CWA_PGA_BOUNDS`, `CWA_PGV_BOUNDS`, `CWA_OLD_PGA_BOUNDS` and `JMA_LOWER_BOUNDS`.
@@ -348,11 +348,12 @@ The two CWA scales can differ by a class at the same station even below 80 gal: 
 any one axis, and the low-pass lowers it. CWA does not state the single-axis rule; it was read off the
 bureau's own maps of one earthquake in both scales (`cwa_old_pga`).
 
-MMI, JMA, CWA 2020 and CSIS include the vertical, and a vector sum is never smaller than any of its components. A
-value here can therefore be higher than one that another service takes from the horizontals alone, above all for MMI.
+MMI reads what ShakeMap reads: "the larger of the two horizontal components, rather than as either a vector sum,
+or as a mean value" (Wald et al. 2005, ShakeMap manual, USGS Techniques and Methods 12-A1). How the PGA and the PGV
+value are joined is this program's own rule. JMA, CWA 2020 and CSIS include the vertical in their vector sum.
 
-A missing component counts as zero, so the result is then too low. The reading says whether all three were
-there.
+A missing component counts as zero, so the result is then too low; without any horizontal there is no MMI. The
+reading says whether all three were there.
 
 ## Response removal
 

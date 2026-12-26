@@ -31,6 +31,7 @@
   "analysis.pga_single_axis": "単成分 PGA {pga} gal",
   "analysis.pgv_note_under_80": "PGA 80 gal 未満：CWA 震度は PGA 基準",
   "analysis.pgv_series_title": "PGV（3 成分合成）· CWA PGV 階級（PGA ≥ 80 gal）",
+  "analysis.no_horizontal": "水平成分なし",
   "analysis.rate_too_low": "サンプリング不足",
   "analysis.resp_col_epoch": "応答有効期間",
   "analysis.resp_col_file": "応答ファイル",

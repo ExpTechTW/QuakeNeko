@@ -2438,6 +2438,8 @@ export interface GroundMotionAnalysis {
     max_vel: AxisPeaks
   }
   mmi: {
+    /** False without a horizontal component. */
+    available: boolean
     intensity: number
     level: number
     roman: string
@@ -2528,7 +2530,8 @@ export interface StationScales {
   cwa_old: ScaleReading
   jma: ScaleReading
   lpgm: ScaleReading
-  mmi: ScaleReading
+  /** Null without a horizontal component. */
+  mmi: ScaleReading | null
   /** Null when the sample rate is too low for the GB/T 17742 band-pass. */
   csis: ScaleReading | null
   /** CWA 2020 PGA (10 Hz low-passed vector), gal. */

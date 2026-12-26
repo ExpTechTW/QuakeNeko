@@ -601,10 +601,14 @@ function intensityCards(
     {
       id: "mmi",
       title: t("analysis.scale_mmi"),
-      badge: a.mmi.roman,
-      style: romanLevelStyle(a.mmi.level),
-      primary: a.mmi.intensity.toFixed(1),
-      sub: `PGA ${a.mmi.from_pga.toFixed(1)} / PGV ${a.mmi.from_pgv.toFixed(1)}`,
+      badge: a.mmi.available ? a.mmi.roman : "—",
+      style: a.mmi.available ? romanLevelStyle(a.mmi.level) : null,
+      primary: a.mmi.available
+        ? a.mmi.intensity.toFixed(1)
+        : t("analysis.no_horizontal"),
+      sub: a.mmi.available
+        ? `PGA ${a.mmi.from_pga.toFixed(1)} / PGV ${a.mmi.from_pgv.toFixed(1)}`
+        : "N / E",
     },
   ]
 }

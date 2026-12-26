@@ -31,6 +31,7 @@
   "analysis.pga_single_axis": "Single-axis PGA {pga} gal",
   "analysis.pgv_note_under_80": "PGA < 80 gal: CWA tier uses PGA",
   "analysis.pgv_series_title": "PGV (3D vector) · CWA PGV tiers (PGA ≥ 80 gal)",
+  "analysis.no_horizontal": "No horizontals",
   "analysis.rate_too_low": "Rate too low",
   "analysis.resp_col_epoch": "Valid Epoch Range",
   "analysis.resp_col_file": "Response File",

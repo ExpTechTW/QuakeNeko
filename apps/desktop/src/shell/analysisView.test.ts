@@ -141,6 +141,7 @@ function fixtureAnalysis(
       max_vel: peaks(0.85, 0.71, 0.31),
     },
     mmi: {
+      available: true,
       intensity: 3.62,
       level: 4,
       roman: "IV",
@@ -376,6 +377,7 @@ describe("the analysis view model", () => {
     const strong = fixtureAnalysis()
     strong.cwa = { ...strong.cwa, uses_pgv: true, class_label: "5-" }
     strong.csis = { ...strong.csis, available: false }
+    strong.mmi = { ...strong.mmi, available: false }
     strong.cwa_old = { intensity: 5.654, class_label: "6", pga_gal: 301.23 }
     const s = view({}, strong)
     expect(s.cards[0]).toMatchObject({
@@ -394,6 +396,11 @@ describe("the analysis view model", () => {
       badge: "—",
       style: null,
       primary: t("analysis.rate_too_low"),
+    })
+    expect(s.cards[5]).toMatchObject({
+      badge: "—",
+      style: null,
+      primary: t("analysis.no_horizontal"),
     })
   })
 

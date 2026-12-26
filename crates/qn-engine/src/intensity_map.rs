@@ -96,7 +96,8 @@ pub struct StationScales {
     pub cwa_old: ScaleReading,
     pub jma: ScaleReading,
     pub lpgm: ScaleReading,
-    pub mmi: ScaleReading,
+    /// `None` without a horizontal component.
+    pub mmi: Option<ScaleReading>,
     /// `None` when the sample rate is too low for the GB/T 17742 band-pass.
     pub csis: Option<ScaleReading>,
     /// CWA 2020 PGA (10 Hz low-passed vector), gal.
@@ -471,11 +472,11 @@ fn scales_of(summary: &IntensitySummary) -> StationScales {
             class: summary.lpgm.class_level.to_string(),
             level: summary.lpgm.class_level,
         },
-        mmi: ScaleReading {
+        mmi: summary.mmi.available.then(|| ScaleReading {
             value: summary.mmi.intensity,
             class: summary.mmi.roman.clone(),
             level: summary.mmi.level,
-        },
+        }),
         csis: summary.csis.available.then(|| ScaleReading {
             value: summary.csis.intensity,
             class: summary.csis.roman.clone(),
@@ -994,7 +995,7 @@ mod tests {
         assert_eq!(scales.jma.class, "1");
         assert_eq!(scales.lpgm.level, 0);
         // Worden et al. (2012): 1.78 + 1.55·log10 1.5 ≈ 2.05.
-        assert_eq!(scales.mmi.class, "II");
+        assert_eq!(scales.mmi.expect("horizontals").class, "II");
 
         let stations = vec![gal_station("JP", "SHAKEN", 35.0, 139.0)];
         let read = read_station(

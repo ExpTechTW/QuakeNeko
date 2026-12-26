@@ -150,7 +150,7 @@ fn reading_on(scales: &StationScales, scale: IntensityScale) -> Option<ScaleRead
         IntensityScale::CwaOld => &scales.cwa_old,
         IntensityScale::Jma => &scales.jma,
         IntensityScale::Lpgm => &scales.lpgm,
-        IntensityScale::Mmi => &scales.mmi,
+        IntensityScale::Mmi => scales.mmi.as_ref()?,
         IntensityScale::Csis => scales.csis.as_ref()?,
     };
     Some(ScaleReadingInput {
@@ -564,7 +564,7 @@ mod tests {
             cwa_old: reading(4.7, "5", 5),
             jma: reading(4.6, "5-", 5),
             lpgm: reading(12.0, "1", 1),
-            mmi: reading(6.8, "VII", 7),
+            mmi: Some(reading(6.8, "VII", 7)),
             csis: None,
             pga_gal: 120.0,
             pga_axis_gal: 96.0,

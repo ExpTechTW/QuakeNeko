@@ -31,6 +31,7 @@
   "analysis.pga_single_axis": "单轴 PGA {pga} gal",
   "analysis.pgv_note_under_80": "PGA 未达 80 gal：CWA 震度依 PGA 判定",
   "analysis.pgv_series_title": "PGV（三分量合成）· CWA PGV 分级（PGA ≥ 80 gal）",
+  "analysis.no_horizontal": "缺少水平分量",
   "analysis.rate_too_low": "采样率不足",
   "analysis.resp_col_epoch": "响应有效时间范围",
   "analysis.resp_col_file": "响应来源文件",

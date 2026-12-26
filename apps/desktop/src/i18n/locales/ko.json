@@ -31,6 +31,7 @@
   "analysis.pga_single_axis": "단일 성분 PGA {pga} gal",
   "analysis.pgv_note_under_80": "PGA < 80 gal: CWA 계급은 PGA 기준 사용",
   "analysis.pgv_series_title": "PGV (3D 벡터) · CWA PGV 계급 (PGA ≥ 80 gal)",
+  "analysis.no_horizontal": "수평 성분 없음",
   "analysis.rate_too_low": "샘플링률 너무 낮음",
   "analysis.resp_col_epoch": "유효 기간",
   "analysis.resp_col_file": "응답 파일",
