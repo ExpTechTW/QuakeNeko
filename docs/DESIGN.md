@@ -27,8 +27,8 @@ Code cites these by number. Do not renumber them.
 2. **One current event, many in the workspace.** The workspace holds every pick and any number of
    events. Exactly one event is current, possibly an empty one, and the event panel shows it.
    Adding, opening or loading an event never discards anything. Only removing an event, clearing the
-   workspace or loading other waveforms does. The first two ask first when unsaved edits would be
-   lost.
+   workspace, loading other waveforms or closing the desk does. All but loading ask first when
+   unsaved edits would be lost.
 3. **Links are visible.** When one pane drives another, the driven state is drawn in the driving
    pane: the wave window is a band on the helicorder, the wave rows are filled station dots on the
    map.
@@ -107,7 +107,7 @@ It opens with no rows, 資料 on the left and the right column folded. `open_man
 fetched at once when stations are selected; otherwise the station picker opens.
 
 Its layout is not kept. Closing it closes its helicorder and analysis windows and drops its engine,
-with everything not saved. It does not ask.
+with everything not saved. With unsaved events it asks first; see [Modals](#modals).
 
 ### Review hand-off
 
@@ -625,7 +625,12 @@ One at a time: while a dialog is open, another does not open over it (`openModal
 - **Settings** (`⚙`, `⌘,`; `?` opens 快捷鍵): 一般, 資料來源, 儀器響應, 顯示與波形, 自動監測,
   Discord 通知, 時間與網路, 快捷鍵, 備份, 關於與更新.
 - **Unsaved changes**, before an event is removed or the workspace cleared: 儲存後繼續, 捨棄 or
-  取消.
+  取消. Before the review desk closes: 儲存後關閉, 捨棄 or 取消, in place of any dialog that is
+  open. Quitting and restarting, also for an update, ask every desk with unsaved events in the same
+  way and go on once all of them have closed; one 取消 keeps the app running
+  (`src-tauri/src/leave.rs`). A desk whose page crashed or hangs cannot ask: closing or quitting
+  again more than 3 s later goes on without. The Dock's own Quit, and logging out, cannot be held up
+  and do not ask.
 - **自動挑選 with manual picks present**: 清除並自動挑選 clears the whole workspace first, all
   events included. Undo brings them back.
 - **Delete an automatic event**, with its file.

@@ -222,6 +222,7 @@
   "confirm.autopick_title": "Clear Manual Picks",
   "confirm.cancel": "Cancel",
   "confirm.discard": "Discard",
+  "confirm.save_close": "Save and close",
   "confirm.save_continue": "Save and continue",
   "confirm.separator": ", ",
   "confirm.title": "Unsaved changes",

@@ -14,6 +14,7 @@ use super::blocking;
 use crate::audio;
 use crate::hub::ShellHub;
 use crate::intents::EventCommand;
+use crate::leave::{self, Leave};
 
 /// How long a source gets to answer its connection test.
 pub(crate) const SOURCE_TEST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -28,7 +29,7 @@ pub(crate) fn engine_info(
 
 #[tauri::command]
 pub(crate) fn quit(app: tauri::AppHandle) {
-    app.exit(0);
+    leave::request(&app, Leave::Quit);
 }
 
 #[tauri::command]

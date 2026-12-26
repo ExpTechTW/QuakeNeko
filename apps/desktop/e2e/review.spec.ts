@@ -940,3 +940,57 @@ test("the role chip names the desk, the event's magnitude, and an unsaved edit u
   await expect(chip).toHaveAttribute("data-dirty", "false")
   await expect(chip.locator("[data-role-unsaved]")).toHaveCount(0)
 })
+
+test("closing the desk with unsaved events asks, and the answer goes to the shell", async ({
+  page,
+}) => {
+  await openDesk(page, null)
+  // Every question is taken at once (null), so the shell waits for it.
+  const answers = async () => {
+    const all = await page.evaluate(
+      () => (window.__QN_ENGINE as MockEngine).closeAnswers
+    )
+    expect(all.filter((_, i) => i % 2 === 0).every((a) => a === null)).toBe(
+      true
+    )
+    return all.filter((a) => a !== null)
+  }
+  const ask = () => pushNotice(page, { type: "close_requested" })
+  const confirm = page.locator("[data-modal=confirm]")
+  const edited = { picks: PICKS, origin: origin({ time: T }), dirty: true }
+
+  // Nothing unsaved any more: no question.
+  await ask()
+  await expect.poll(answers).toEqual([true])
+  await expect(confirm).toHaveCount(0)
+
+  // 取消 and Escape keep the desk; the question takes the place of Settings.
+  await pushEvent(page, edited)
+  await page.keyboard.press("ControlOrMeta+,")
+  await expect(page.locator("[data-modal=settings]")).toBeVisible()
+  await ask()
+  await expect(page.locator("[data-modal=settings]")).toHaveCount(0)
+  await expect(confirm.locator("[data-confirm-text]")).toContainText("#")
+  await expect(confirm.locator("[data-confirm=save]")).toHaveText(
+    "Save and close"
+  )
+  await confirm.locator("[data-confirm=cancel]").click()
+  await expect(confirm).toHaveCount(0)
+  await ask()
+  await expect(confirm).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(confirm).toHaveCount(0)
+  expect(await answers()).toEqual([true, false, false])
+  expect(await commands(page)).toEqual([])
+
+  // 捨棄 closes at once, 儲存後關閉 once the event is saved.
+  await ask()
+  await confirm.locator("[data-confirm=discard]").click()
+  await expect.poll(answers).toEqual([true, false, false, true])
+  expect(await commands(page)).toEqual([])
+  await ask()
+  await confirm.locator("[data-confirm=save]").click()
+  await expect.poll(answers).toEqual([true, false, false, true, true])
+  expect(await commands(page)).toEqual([{ type: "save_event" }])
+  await expect(confirm).toHaveCount(0)
+})

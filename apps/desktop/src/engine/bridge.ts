@@ -172,6 +172,10 @@ export class BridgeEngine implements EngineClient {
     return this.call("quit", {})
   }
 
+  answerClose(close: boolean | null): Promise<void> {
+    return this.call("answer_close", { close })
+  }
+
   config(cmd: ConfigCommand): Promise<ConfigView> {
     return this.request("config_command", { cmd })
   }

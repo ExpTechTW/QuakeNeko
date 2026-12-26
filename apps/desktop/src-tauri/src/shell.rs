@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use qn_engine::{
     Engine, EngineCommand, EngineConfig, EngineHandle, HeldFrame, SharedState, decode_frame,
@@ -41,6 +42,9 @@ pub(crate) struct Shell {
     /// handed over ([`Self::hand_off`]), by window label: sent once when
     /// that page subscribes.
     pub(crate) handoffs: Mutex<HashMap<String, Value>>,
+    /// Since when a page has not taken a question ([`Self::ask`]), by window
+    /// label.
+    pub(crate) unheard: Mutex<HashMap<String, Instant>>,
     pub(crate) received: AtomicU64,
     pub(crate) drawn: AtomicU64,
     /// The hub this shell belongs to, once it is listed there: app-wide
@@ -56,6 +60,11 @@ pub(crate) struct Shell {
     #[cfg(test)]
     pub(crate) subscribe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+
+/// How long a page may take to say that it took a question. Only another
+/// request to close after that goes on without an answer: the user asked
+/// twice, and the page showed nothing in between.
+pub(crate) const PAGE_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Whether the engine runs its startup steps (docs/STATE.md, "Startup") and so
 /// connects the saved sources: only the desktop app's live engine does, at
@@ -129,6 +138,7 @@ impl Shell {
             shared,
             frames: Mutex::new(HashMap::new()),
             notices: Mutex::new(HashMap::new()),
+            unheard: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
             last_notice: Mutex::new(None),
             retained: Mutex::new(Retained::default()),
@@ -198,6 +208,7 @@ impl Shell {
         // first, whole, then every later notice in order.
         let mut pages = lock(&self.notices);
         pages.insert(label.to_string(), channel.clone());
+        lock(&self.unheard).remove(label);
         let replay = lock(&self.retained).in_order();
         #[cfg(test)]
         if let Some(hook) = lock(&self.subscribe_hook).take() {
@@ -237,6 +248,36 @@ impl Shell {
         }
     }
 
+    /// Sends the question `notice` to window `label`'s page only, which says
+    /// that it took it through [`Self::heard`]. False when nobody can
+    /// answer: no page listens, or it has not taken an earlier question for
+    /// [`PAGE_PATIENCE`], as one that crashed or hangs.
+    pub(crate) fn ask(&self, label: &str, notice: &Value) -> bool {
+        let pages = lock(&self.notices);
+        let mut unheard = lock(&self.unheard);
+        if unheard
+            .get(label)
+            .is_some_and(|since| since.elapsed() > PAGE_PATIENCE)
+        {
+            log::warn!("{label}: the page takes no question");
+            return false;
+        }
+        let sent = pages
+            .get(label)
+            .is_some_and(|channel| send_notice(channel, notice).is_ok());
+        if sent {
+            unheard
+                .entry(label.to_string())
+                .or_insert_with(Instant::now);
+        }
+        sent
+    }
+
+    /// Window `label`'s page took the question ([`Self::ask`]).
+    pub(crate) fn heard(&self, label: &str) {
+        lock(&self.unheard).remove(label);
+    }
+
     pub(crate) fn unsubscribe_window(&self, label: &str) {
         lock(&self.frames).remove(label);
         lock(&self.notices).remove(label);
@@ -244,6 +285,7 @@ impl Shell {
             lock(&self.held).remove(label);
         }
         lock(&self.handoffs).remove(label);
+        lock(&self.unheard).remove(label);
     }
 
     /// Stop this shell's engine. The shared clock keeps running for the

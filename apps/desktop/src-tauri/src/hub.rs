@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use qn_engine::backup::{BackupCommand, BackupReply, BackupTokens};
 use qn_engine::{EngineCommand, SharedState};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::commands::backup::Dialogs;
 use crate::intents::{EventCommand, MonitorCommand};
+use crate::leave::{Leave, Leaving};
 use crate::lock;
 use crate::modes::Mode;
 use crate::notice::{
@@ -40,6 +41,8 @@ pub(crate) struct ShellHub {
     /// `manual-<m>`, by the label of the helicorder (`helicorder-<n>`) or
     /// analysis (`analysis-<n>`) window.
     owners: Mutex<HashMap<String, String>>,
+    /// The quit or restart that waits for desks with unsaved changes.
+    leaving: Mutex<Option<Leaving>>,
     /// Cache directory (FDSN / global catalog caches).
     data_dir: Option<PathBuf>,
     events_dir: Option<PathBuf>,
@@ -69,6 +72,7 @@ impl ShellHub {
                 backups: BackupTokens::new(),
                 files: Mutex::new(HashMap::new()),
                 owners: Mutex::new(HashMap::new()),
+                leaving: Mutex::new(None),
                 data_dir,
                 events_dir,
                 next_file: AtomicU64::new(1),
@@ -298,6 +302,48 @@ impl ShellHub {
             .collect()
     }
 
+    /// Asks the desk `label` about its unsaved changes before it closes;
+    /// false when it has none, or no page that can answer ([`Shell::ask`]).
+    pub(crate) fn ask_desk(&self, label: &str) -> bool {
+        let dirty = self.manual_desks().iter().any(|(l, d)| l == label && *d);
+        dirty
+            && self
+                .shell_for(label)
+                .is_ok_and(|shell| shell.ask(label, &json!({ "type": "close_requested" })))
+    }
+
+    /// Asks every desk with unsaved changes before `what`, which waits for
+    /// them ([`Self::answered`]). Returns the desks asked; none, and nothing
+    /// waits.
+    pub(crate) fn ask_before(&self, what: Leave) -> Vec<String> {
+        // Held while asking, so no answer comes before the list is there.
+        let mut leaving = lock(&self.leaving);
+        let mut asked: Vec<String> = self.manual_desks().into_iter().map(|(l, _)| l).collect();
+        asked.retain(|label| self.ask_desk(label));
+        asked.sort();
+        *leaving = (!asked.is_empty()).then(|| Leaving {
+            what,
+            asked: asked.clone(),
+        });
+        asked
+    }
+
+    /// The desk `label` closed: what waited for it alone may go on.
+    pub(crate) fn answered(&self, label: &str) -> Option<Leave> {
+        let mut leaving = lock(&self.leaving);
+        let waiting = leaving.as_mut()?;
+        waiting.asked.retain(|l| l != label);
+        if !waiting.asked.is_empty() {
+            return None;
+        }
+        leaving.take().map(|done| done.what)
+    }
+
+    /// A desk stays open, so nothing quits or restarts.
+    pub(crate) fn stay(&self) {
+        *lock(&self.leaving) = None;
+    }
+
     pub(crate) fn remove_file_shell(&self, label: &str) {
         let removed = lock(&self.files).remove(label);
         if let Some(shell) = removed {
@@ -324,6 +370,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::shell::PAGE_PATIENCE;
     use qn_core::Nslc;
     use qn_engine::config::ViewPart;
     use qn_engine::{
@@ -362,6 +409,82 @@ mod tests {
         assert!(hub.shell_for("main").is_ok());
 
         hub.shutdown_all();
+    }
+
+    /// A desk with unsaved changes is asked before it closes and before the
+    /// app quits, which goes on once every desk asked has closed, or not at
+    /// all when one stays. A saved desk, and one whose page cannot answer,
+    /// is not waited for.
+    #[test]
+    fn unsaved_desks_are_asked_before_leaving() {
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        let hub = ShellHub::new(live, None, None);
+        let mut pages = Vec::new();
+        for _ in 0..3 {
+            let (label, shell) = hub.create_manual_shell().expect("manual starts");
+            let (page, rx) = page_channel();
+            lock(&shell.notices).insert(label.clone(), page);
+            pages.push((label, shell, rx));
+        }
+        let questions = |rx: &mpsc::Receiver<Value>| {
+            rx.try_iter()
+                .filter(|n| n["type"] == "close_requested")
+                .count()
+        };
+        let edit = |shell: &Shell| {
+            let event = json!({"type": "event", "event": {"dirty": true, "events": []}});
+            lock(&shell.retained).keep("event", Arc::new(event));
+        };
+        assert!(!hub.ask_desk(&pages[0].0), "nothing to save");
+        assert!(hub.ask_before(Leave::Quit).is_empty());
+        assert_eq!(*lock(&hub.leaving), None);
+
+        edit(&pages[0].1);
+        edit(&pages[1].1);
+        assert!(hub.ask_desk(&pages[0].0));
+        assert_eq!(questions(&pages[0].2), 1);
+        assert_eq!(hub.answered(&pages[0].0), None, "only that desk closes");
+
+        let both = [pages[0].0.clone(), pages[1].0.clone()];
+        assert_eq!(hub.ask_before(Leave::Restart), both);
+        let asked: Vec<usize> = pages.iter().map(|(_, _, rx)| questions(rx)).collect();
+        assert_eq!(asked, [1, 1, 0]);
+        assert_eq!(hub.answered(&pages[2].0), None);
+        assert_eq!(hub.answered(&both[0]), None);
+        assert_eq!(hub.answered(&both[1]), Some(Leave::Restart));
+        assert_eq!(hub.answered(&both[1]), None);
+        // The third was edited meanwhile: asked again, it is not lost.
+        edit(&pages[2].1);
+        assert!(hub.ask_before(Leave::Restart).contains(&pages[2].0));
+        hub.stay();
+        lock(&pages[2].1.retained).keep("event", Arc::new(json!({"type": "event"})));
+        assert_eq!(hub.ask_before(Leave::Restart), both);
+
+        // One stays: nothing goes on when the other closes.
+        assert_eq!(hub.ask_before(Leave::Quit).len(), 2);
+        hub.stay();
+        assert_eq!(hub.answered(&both[0]), None);
+        assert_eq!(hub.answered(&both[1]), None);
+
+        // A page that took no question for a while will not take this one,
+        // until it says so or starts again.
+        let long_ago = Instant::now().checked_sub(PAGE_PATIENCE * 2).unwrap();
+        let hung = || lock(&pages[0].1.unheard).insert(both[0].clone(), long_ago);
+        hung();
+        assert!(!hub.ask_desk(&both[0]));
+        assert_eq!(hub.ask_before(Leave::Quit), both[1..]);
+        pages[0].1.heard(&both[0]);
+        assert!(hub.ask_desk(&both[0]));
+        hung();
+        let (page, _rx) = page_channel();
+        pages[0].1.subscribe_events(&both[0], page).unwrap();
+        assert!(hub.ask_desk(&both[0]));
+
+        // Without a page there is nobody to ask.
+        lock(&pages[0].1.notices).clear();
+        assert!(!hub.ask_desk(&both[0]));
+        assert_eq!(hub.ask_before(Leave::Quit), both[1..]);
     }
 
     /// `open_manual_window{event}` asks the hub which manual windows have

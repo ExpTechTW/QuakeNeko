@@ -28,6 +28,13 @@ export const RETAINED_NOTICES = [
 
 const RETAINED: ReadonlySet<string> = new Set(RETAINED_NOTICES)
 
+/** The notices said once, to the listeners there are then. */
+const ONCE: ReadonlySet<string> = new Set([
+  "monitor_alert",
+  "review",
+  "close_requested",
+] satisfies EngineNotice["type"][])
+
 /**
  * The webview's one `subscribeEvents` call, fanned out to listeners
  * (docs/STATE.md, "The mirror"). A second subscription from the same webview
@@ -37,8 +44,8 @@ const RETAINED: ReadonlySet<string> = new Set(RETAINED_NOTICES)
  * A listener added before `start` gets what the engine sends when the page
  * subscribes. One added later gets what a new subscription would get: the
  * latest notice of each retained kind, in the engine's order, then the last
- * notice when it is another one (never an alert or a review hand-off, which
- * are said once).
+ * notice when it is another one (never an alert, a review hand-off or the
+ * question before closing, which are said once).
  */
 export class NoticeHub {
   readonly engine: EngineClient
@@ -94,9 +101,9 @@ export class NoticeHub {
     if (RETAINED.has(notice.type)) {
       this.retained.set(notice.type, notice)
     }
-    // An alert or a review hand-off is said once: a listener added later
-    // must not raise or load it again.
-    if (notice.type !== "monitor_alert" && notice.type !== "review") {
+    // An alert, a review hand-off or a question is said once: a listener
+    // added later must not raise, load or ask it again.
+    if (!ONCE.has(notice.type)) {
       this.last = notice
     }
     let failed = false

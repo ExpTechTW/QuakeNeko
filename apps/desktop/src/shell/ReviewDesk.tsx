@@ -24,6 +24,7 @@ import {
 } from "@/state/provider.tsx"
 import {
   reviewDesk,
+  useCloseRequests,
   useDesk,
   useReferenceOrigin,
   useReviewNotices,
@@ -56,12 +57,14 @@ import { progressPercent } from "./job.ts"
  * - files that load become the desk's data scope;
  * - a catalogue hand-off's earthquake is looked up in the catalogue the
  *   desk mirrors, which may come after the hand-off, and kept as the
- *   desk's reference (`ReviewDesk.resolveReference`).
+ *   desk's reference (`ReviewDesk.resolveReference`);
+ * - closing the window with unsaved events asks about them.
  */
 export function ReviewDeskEffects() {
   const engine = useEngine()
   const actions = useActions()
   useReviewNotices(engine)
+  useCloseRequests(engine, actions.askClose)
   const seq = useDesk(engine, (state) => state.seq)
   const catalog = useSessionSelector((state) => state.catalog)
   const waiting = useDesk(

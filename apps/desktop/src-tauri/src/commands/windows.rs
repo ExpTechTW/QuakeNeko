@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::hub::{LOG_WINDOW, ShellHub};
+use crate::leave;
 use crate::review::{DeskChoice, EventRef, choose_desk};
 use crate::version;
 use crate::window::bring_to_front;
@@ -141,6 +142,14 @@ pub(crate) async fn open_manual_window(
         (320.0, 220.0),
     )
     .inspect_err(|_| hub.remove_file_shell(&label))?;
+    let (asking, asked) = (Arc::clone(hub.inner()), label.clone());
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event
+            && asking.ask_desk(&asked)
+        {
+            api.prevent_close();
+        }
+    });
     let hub_ref = Arc::clone(hub.inner());
     let close_label = label.clone();
     on_destroyed(&win, move || {
@@ -150,8 +159,29 @@ pub(crate) async fn open_manual_window(
             }
         }
         hub_ref.remove_file_shell(&close_label);
+        leave::desk_closed(&app, &close_label);
     });
     Ok(label)
+}
+
+/// A review desk's answer to `close_requested` ([`leave`]): true closes its
+/// window, false keeps it, and so the app. None: the page took the question
+/// and asks the user.
+#[tauri::command]
+pub(crate) fn answer_close(
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    close: Option<bool>,
+) -> Result<(), String> {
+    if !window.label().starts_with("manual-") {
+        return Err(format!("{} is not a review desk", window.label()));
+    }
+    match close {
+        None => hub.shell_for(window.label())?.heard(window.label()),
+        Some(true) => window.destroy().map_err(|err| err.to_string())?,
+        Some(false) => hub.stay(),
+    }
+    Ok(())
 }
 
 #[tauri::command]

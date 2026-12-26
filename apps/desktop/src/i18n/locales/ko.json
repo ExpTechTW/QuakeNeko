@@ -222,6 +222,7 @@
   "confirm.autopick_title": "수동 피킹 지우기",
   "confirm.cancel": "취소",
   "confirm.discard": "버리기",
+  "confirm.save_close": "저장 후 닫기",
   "confirm.save_continue": "저장 후 계속",
   "confirm.separator": ", ",
   "confirm.title": "저장되지 않은 변경 사항",

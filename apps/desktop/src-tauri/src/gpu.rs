@@ -204,7 +204,7 @@ pub fn get_hardware_acceleration(state: State<'_, GpuState>) -> HardwareAccelera
 #[tauri::command]
 pub fn restart_app(app: tauri::AppHandle) {
     log::info!("app: restart requested");
-    app.restart();
+    crate::leave::request(&app, crate::leave::Leave::Restart);
 }
 
 #[cfg(test)]

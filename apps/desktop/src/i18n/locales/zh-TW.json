@@ -222,6 +222,7 @@
   "confirm.autopick_title": "清除手動挑選並自動挑選",
   "confirm.cancel": "取消",
   "confirm.discard": "捨棄",
+  "confirm.save_close": "儲存後關閉",
   "confirm.save_continue": "儲存後繼續",
   "confirm.separator": "、",
   "confirm.title": "未儲存的變更",

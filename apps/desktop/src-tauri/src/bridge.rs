@@ -412,6 +412,7 @@ fn dispatch(
         "play_alert_sound"
         | "pick_and_import_response_files"
         | "pick_and_import_response_folders"
+        | "answer_close"
         | "quit" => Ok(Value::Null),
         other => Err(format!("unknown command {other}")),
     }

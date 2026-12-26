@@ -923,6 +923,12 @@ export type EngineNotice =
    * neither retained nor replayed.
    */
   | { type: "review"; event: ReviewRef }
+  /**
+   * The user is closing this review desk, or quitting, while its workspace
+   * has unsaved changes. The desk asks and replies with `answerClose`. Sent
+   * to this window only, once: neither retained nor replayed.
+   */
+  | { type: "close_requested" }
 
 /**
  * The event a review desk (manual window) is asked to review: an automatic
@@ -2663,6 +2669,13 @@ export interface EngineClient {
   frameDrawn(frame: Frame): Promise<void>
   engineInfo(): Promise<string>
   quit(): Promise<void>
+  /**
+   * The answer to a `close_requested` notice: true closes this window (and
+   * goes on quitting when that was what the user asked), false keeps it.
+   * Null first, at once: the page took the question and asks the user. The
+   * shell does not wait for a page that never says so.
+   */
+  answerClose(close: boolean | null): Promise<void>
   monitor(cmd: MonitorCommand): Promise<void>
   openAutoEventsDir(): Promise<void>
   openSavedEventsDir(): Promise<void>
@@ -2847,6 +2860,10 @@ export class TauriEngine implements EngineClient {
 
   quit(): Promise<void> {
     return invoke("quit")
+  }
+
+  answerClose(close: boolean | null): Promise<void> {
+    return invoke("answer_close", { close })
   }
 
   monitor(cmd: MonitorCommand): Promise<void> {
@@ -3186,6 +3203,8 @@ export class MockEngine implements EngineClient {
   /** True while the mock runs at least one source. */
   connected = false
   quitRequested = false
+  /** Every answer to a `close_requested` notice, in order. */
+  readonly closeAnswers: (boolean | null)[] = []
   /** The mock event folder. Saving adds to it; tests may fill it directly. */
   readonly savedDir = "/mock/QuakeNeko/events"
   readonly saved = new Map<string, EventView>()
@@ -4007,6 +4026,11 @@ export class MockEngine implements EngineClient {
 
   quit(): Promise<void> {
     this.quitRequested = true
+    return Promise.resolve()
+  }
+
+  answerClose(close: boolean | null): Promise<void> {
+    this.closeAnswers.push(close)
     return Promise.resolve()
   }
 

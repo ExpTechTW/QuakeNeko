@@ -3,6 +3,7 @@ import { useActions, useWorkspace } from "@/state/provider.tsx"
 import { ChannelDetailsModal } from "@/wave/ChannelDetailsModal.tsx"
 import {
   ConfirmAutoPick,
+  ConfirmCloseDesk,
   ConfirmDeleteAuto,
   ConfirmDiscard,
 } from "./ConfirmModals.tsx"
@@ -24,6 +25,8 @@ export function Modals() {
       return <ConfirmDiscard then={modal.then} />
     case "confirm_autopick":
       return <ConfirmAutoPick manualCount={modal.manualCount} cmd={modal.cmd} />
+    case "close_desk":
+      return <ConfirmCloseDesk />
     case "delete_auto":
       return <ConfirmDeleteAuto event={modal.event} />
     case "share_report":

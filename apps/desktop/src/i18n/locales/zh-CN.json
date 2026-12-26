@@ -222,6 +222,7 @@
   "confirm.autopick_title": "清除手动拾取并自动拾取",
   "confirm.cancel": "取消",
   "confirm.discard": "舍弃",
+  "confirm.save_close": "保存后关闭",
   "confirm.save_continue": "保存后继续",
   "confirm.separator": "、",
   "confirm.title": "未保存的更改",

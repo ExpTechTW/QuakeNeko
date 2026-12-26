@@ -19,6 +19,7 @@ use crate::checks::realcheck::arm_realcheck;
 use crate::checks::record::arm_record;
 use crate::checks::smoke::arm_smoke_timeout;
 use crate::hub::ShellHub;
+use crate::leave::Leave;
 use crate::modes::{Mode, bridge_override, mode_from_env};
 use crate::notice::spawn_forwarder;
 use crate::paths::{events_dir, resolve_log_dir};
@@ -33,6 +34,7 @@ mod commands;
 mod gpu;
 mod hub;
 mod intents;
+mod leave;
 mod logging;
 mod modes;
 mod nap;
@@ -273,6 +275,10 @@ pub fn run() {
                 win_state.restore(&main_win);
             }
             app.manage(win_state);
+            #[cfg(target_os = "macos")]
+            if let Err(err) = leave::guard_menu_quit(app) {
+                log::warn!("menu: ⌘Q will not ask about unsaved changes: {err}");
+            }
             // A window can only start hidden when there is a tray to bring it back.
             let mut tray_ready = false;
             if mode == Mode::Normal {
@@ -307,12 +313,11 @@ pub fn run() {
                         }
                         "restart" => {
                             log::info!("tray: restart");
-                            updater::mark_restart_hidden(app);
-                            app.restart();
+                            leave::request(app, Leave::Restart);
                         }
                         "quit" => {
                             log::info!("tray: quit");
-                            app.exit(0);
+                            leave::request(app, Leave::Quit);
                         }
                         _ => {}
                     })
@@ -418,6 +423,7 @@ pub fn run() {
             commands::windows::open_log_window,
             commands::windows::open_helicorder_window,
             commands::windows::open_analysis_window,
+            commands::windows::answer_close,
             commands::responses::analyze_channel,
             commands::responses::intensity_map,
             commands::responses::inspect_channel,

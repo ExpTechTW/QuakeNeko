@@ -39,7 +39,7 @@ The program looks for an update every 10 minutes, downloads it in the background
 1. Start the program. It connects to its two built-in sources (EarthScope and ExpTech Studio), shows the last 10 minutes of stations in Taiwan and starts the auto monitor.
 2. Press "Open review desk" in the top bar to open a second window. Under "Data" on the left, choose stations and a time to fetch past waveforms, or drop waveform files on the window.
 3. Press "Auto-pick", or point at an arrival and press `P` or `S`. An event can be located from at least 4 picks on 3 stations; 5 seconds after your last change it is located and its magnitudes are computed.
-4. Press `⌘S` (`Ctrl+S`) to save. Closing the review desk discards unsaved work without asking.
+4. Press `⌘S` (`Ctrl+S`) to save. Closing the review desk or quitting asks first when there is unsaved work.
 
 ## Two kinds of window
 

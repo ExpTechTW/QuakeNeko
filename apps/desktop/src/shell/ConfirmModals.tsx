@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import { useTimeZone } from "@/components/timezone-provider.tsx"
 import { Button } from "@/components/ui/button.tsx"
@@ -24,7 +24,13 @@ import {
 import { ModalShell } from "./ModalShell.tsx"
 
 /** Every confirm dialog's 取消. */
-function CancelButton({ disabled }: { disabled?: boolean }) {
+function CancelButton({
+  disabled,
+  onCancel,
+}: {
+  disabled?: boolean
+  onCancel?: () => void
+}) {
   const { t } = useLocale()
   const actions = useActions()
   return (
@@ -34,26 +40,80 @@ function CancelButton({ disabled }: { disabled?: boolean }) {
       size="xs"
       variant="ghost"
       disabled={disabled}
-      onClick={() => actions.closeModal()}
+      onClick={onCancel ?? actions.closeModal}
     >
       {t("confirm.cancel")}
     </Button>
   )
 }
 
-/**
- * `事件 #n 有未儲存的變更。` before a remove or clear that would lose them.
- * 儲存後繼續 saves each of those events (selecting it first when it is not
- * current, and going back to the current one after a remove), waits until
- * none is dirty, then runs the action. 捨棄 runs it at once.
- */
+/** The question before a remove or clear that would lose unsaved edits. */
 export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
-  const { t } = useLocale()
   const actions = useActions()
+  const events = useEventActions()
+  const proceed = useCallback(() => {
+    events.send(then)
+    actions.closeModal()
+  }, [actions, events, then])
+  return (
+    <UnsavedDialog
+      removed={then.kind === "remove_event" ? then.id : null}
+      saveKey="confirm.save_continue"
+      proceed={proceed}
+    />
+  )
+}
+
+/**
+ * The question before the review desk closes with unsaved events, asked by
+ * the shell (`close_requested`). The answer goes back to it: it closes the
+ * window, and quits when that is what the user asked for.
+ */
+export function ConfirmCloseDesk() {
+  const actions = useActions()
+  const engine = useEngine()
+  const answer = useCallback(
+    (close: boolean) => {
+      void engine.answerClose(close).catch(() => undefined)
+      actions.closeModal()
+    },
+    [actions, engine]
+  )
+  const proceed = useCallback(() => answer(true), [answer])
+  const cancel = useCallback(() => answer(false), [answer])
+  return (
+    <UnsavedDialog
+      removed={null}
+      saveKey="confirm.save_close"
+      proceed={proceed}
+      cancel={cancel}
+    />
+  )
+}
+
+/**
+ * `事件 #n 有未儲存的變更。` before `proceed` loses them: of the event
+ * `removed`, or of every event when null. 儲存後繼續 saves each of those
+ * events (selecting it first when it is not current, and going back to the
+ * current one after a remove), waits until none is dirty, then proceeds.
+ * 捨棄 proceeds at once.
+ */
+function UnsavedDialog({
+  removed,
+  saveKey,
+  proceed,
+  cancel,
+}: {
+  removed: string | null
+  saveKey: string
+  proceed: () => void
+  cancel?: () => void
+}) {
+  const { t } = useLocale()
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
   const [saving, setSaving] = useState(false)
-  const ids = then.kind === "remove_event" ? [then.id] : null
+  const ids = removed === null ? null : [removed]
   const numbers = dirtyNumbers(event, ids)
   const message = event?.message ?? null
   const unsaved = numbers.length > 0
@@ -68,12 +128,19 @@ export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
   // The text stays as it was asked, while the saves clear the dirty flags.
   const [shown] = useState(text)
 
-  useEffect(() => {
-    if (saving && !unsaved) {
-      events.send(then)
-      actions.closeModal()
+  // Once: an effect may run again before the dialog is gone.
+  const done = useRef(false)
+  const finish = useCallback(() => {
+    if (!done.current) {
+      done.current = true
+      proceed()
     }
-  }, [actions, events, saving, then, unsaved])
+  }, [proceed])
+  useEffect(() => {
+    if (!unsaved) {
+      finish()
+    }
+  }, [finish, unsaved])
 
   const save = () => {
     if (!event) {
@@ -94,14 +161,14 @@ export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
       cmds.push({ type: "save_event" })
     }
     const away = targets.some((item) => item.id !== current)
-    if (then.kind === "remove_event" && away && then.id !== current) {
+    if (removed !== null && away && removed !== current) {
       cmds.push({ type: "select_event", id: current })
     }
     void events.sequence(cmds)
   }
 
   return (
-    <ModalShell kind="confirm" title={t("confirm.title")}>
+    <ModalShell kind="confirm" title={t("confirm.title")} onClose={cancel}>
       <p data-confirm-text>{shown}</p>
       {saving && message ? (
         <p
@@ -112,17 +179,14 @@ export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
         </p>
       ) : null}
       <div className="mt-4 flex items-center justify-end gap-1">
-        <CancelButton />
+        <CancelButton onCancel={cancel} />
         <Button
           data-ui="control"
           data-confirm="discard"
           size="xs"
           variant="destructive"
           disabled={saving}
-          onClick={() => {
-            events.send(then)
-            actions.closeModal()
-          }}
+          onClick={finish}
         >
           {t("confirm.discard")}
         </Button>
@@ -135,7 +199,7 @@ export function ConfirmDiscard({ then }: { then: ConfirmAction }) {
           onClick={save}
         >
           {saving ? <Spinner /> : null}
-          {t("confirm.save_continue")}
+          {t(saveKey)}
         </Button>
       </div>
     </ModalShell>
@@ -148,6 +212,14 @@ export function ConfirmDeleteAuto({ event }: { event: AutoEventItem }) {
   const actions = useActions()
   const engine = useEngine()
   const [deleting, setDeleting] = useState(false)
+  // Another dialog may have taken the place of this one meanwhile.
+  const shown = useRef(true)
+  useEffect(() => {
+    shown.current = true
+    return () => {
+      shown.current = false
+    }
+  }, [])
 
   const confirm = () => {
     setDeleting(true)
@@ -155,7 +227,9 @@ export function ConfirmDeleteAuto({ event }: { event: AutoEventItem }) {
       .monitor({ type: "monitor_delete", id: event.id })
       .catch(() => undefined)
       .finally(() => {
-        actions.closeModal()
+        if (shown.current) {
+          actions.closeModal()
+        }
       })
   }
 

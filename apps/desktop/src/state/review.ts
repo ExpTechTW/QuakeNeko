@@ -689,6 +689,24 @@ export function useReviewNotices(engine: EngineClient): void {
 }
 
 /**
+ * Calls `ask` when the shell asks whether this desk may close with unsaved
+ * events (docs/DESIGN.md, "Modals"): the dialog it opens gives the answer.
+ * Mounted once per review desk.
+ */
+export function useCloseRequests(engine: EngineClient, ask: () => void): void {
+  useEffect(
+    () =>
+      noticeHub(engine).listen((notice) => {
+        if (notice.type === "close_requested") {
+          void engine.answerClose(null).catch(() => undefined)
+          ask()
+        }
+      }),
+    [ask, engine]
+  )
+}
+
+/**
  * The desk's pending hand-off and its `done`, for the history query that
  * loads it.
  */

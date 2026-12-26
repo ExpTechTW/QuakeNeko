@@ -303,8 +303,8 @@ A notice is a JSON object with a `type`, sent from the shell to a page over one 
   engine, go to every shell. All other notices stay with the shell of their engine.
 - `config` is sent after a change of any section except `workspace` and `window`, which the view
   leaves out.
-- `monitor_alert` and `review` (an event handed to an open review desk) are said once and never
-  replayed.
+- `monitor_alert`, `review` (an event handed to an open review desk) and `close_requested` (the
+  question before a desk with unsaved events closes) are said once and never replayed.
 
 `config` carries a `ConfigView`: every section except `workspace` and `window`, the revision of
 each stored section, and what the engine derives (`needs_apply`, `history_sources`, `builtin_ids`,

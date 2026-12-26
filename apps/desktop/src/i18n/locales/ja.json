@@ -222,6 +222,7 @@
   "confirm.autopick_title": "手動ピックの削除確認",
   "confirm.cancel": "キャンセル",
   "confirm.discard": "破棄",
+  "confirm.save_close": "保存して閉じる",
   "confirm.save_continue": "保存して続行",
   "confirm.separator": "、",
   "confirm.title": "未保存の変更",

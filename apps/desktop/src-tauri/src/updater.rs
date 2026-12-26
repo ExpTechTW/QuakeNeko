@@ -317,10 +317,8 @@ pub async fn update_check(
 /// Restarts the app so `apply_staged` installs the downloaded update immediately.
 #[tauri::command]
 pub fn update_restart(app: AppHandle) {
-    log::info!("updater: restarting to install staged update");
-    mark_restart_hidden(&app);
-    crate::shutdown_shell(&app);
-    app.restart();
+    log::info!("updater: restart to install the staged update requested");
+    crate::leave::request(&app, crate::leave::Leave::Update);
 }
 
 fn hidden_marker(app: &AppHandle) -> Option<PathBuf> {

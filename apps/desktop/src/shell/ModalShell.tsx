@@ -14,7 +14,7 @@ import { useActions, useLocale } from "@/state/provider.tsx"
  * The open `workspace.modal`: a titled dialog that closes the modal.
  * `className` lays out the popup (Settings: a column whose body fills it).
  * `initialFocus` is the element focused when it opens (the first control
- * otherwise: the close button).
+ * otherwise: the close button). `onClose` runs in place of closing the modal.
  */
 export function ModalShell({
   kind,
@@ -22,6 +22,7 @@ export function ModalShell({
   size = "sm",
   className,
   initialFocus,
+  onClose,
   children,
 }: {
   kind: string
@@ -29,15 +30,17 @@ export function ModalShell({
   size?: DialogSize
   className?: string
   initialFocus?: RefObject<HTMLElement | null>
+  onClose?: () => void
   children: ReactNode
 }) {
   const { t } = useLocale()
   const actions = useActions()
+  const close = onClose ?? actions.closeModal
   return (
     <Dialog
       onOpenChange={(open) => {
         if (!open) {
-          actions.closeModal()
+          close()
         }
       }}
       size={size}

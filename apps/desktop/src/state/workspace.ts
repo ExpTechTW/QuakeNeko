@@ -47,8 +47,8 @@ export interface WaveRow {
 
 /**
  * What runs after the confirm-discard dialog, or at once when it would lose
- * no unsaved edits (docs/DESIGN.md, principle 2: only these two ask before they
- * discard unsaved edits).
+ * no unsaved edits (docs/DESIGN.md, principle 2: these two and closing the
+ * desk ask before they discard unsaved edits).
  */
 export type ConfirmAction =
   | { kind: "remove_event"; id: string; keep_picks: boolean }
@@ -86,6 +86,8 @@ type Modal =
       manualCount: number
       cmd: EventCommand
     }
+  /** The user closes the review desk with unsaved events. */
+  | { kind: "close_desk" }
   | { kind: "delete_auto"; event: AutoEventItem }
   | { kind: "share_report"; waitAutoId?: string }
   /** The 震度 map as an image: the scale and window the map showed. */
@@ -1057,6 +1059,11 @@ function openModal(state: WorkspaceState, modal: Modal): WorkspaceState {
   return withSlice(state, "modal", modal)
 }
 
+/** Asks about the unsaved events of a desk being closed, in place of any open modal. */
+function askClose(state: WorkspaceState): WorkspaceState {
+  return withSlice(state, "modal", { kind: "close_desk" })
+}
+
 /**
  * Closes the open modal. Response files dropped meanwhile are asked about
  * next: their dialog takes the slot.
@@ -1204,6 +1211,7 @@ export const actions = {
   markAutoSeen,
   openModal,
   closeModal,
+  askClose,
   askResponses,
   focusMap,
   resetMapFocus,
