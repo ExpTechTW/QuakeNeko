@@ -4,7 +4,7 @@
 
 # QuakeNeko
 
-**Cross-platform desktop application for real-time seismic waveform viewing, spectrogram analysis, automatic phase picking, earthquake location, and CMT moment-tensor inversion.**
+**A desktop program to watch seismic waveforms live, pick arrivals, locate earthquakes, and compute their magnitudes and intensities. For macOS, Windows and Linux.**
 
 [繁體中文](README.md) • **English** • [日本語](README.ja.md) • [한국어](README.ko.md)
 
@@ -12,131 +12,144 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/ExpTechTW/QuakeNeko/ci.yml?branch=main&label=CI)](https://github.com/ExpTechTW/QuakeNeko/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 
-[Releases & Changelog](https://github.com/ExpTechTW/QuakeNeko/releases) • [Architecture](docs/ARCHITECTURE.md) • [Design Doc](docs/DESIGN.md) • [Commit Guide](commit.md)
+[Downloads & changelog](https://github.com/ExpTechTW/QuakeNeko/releases) • [Documents](docs/README.md) • [Commit guide](commit.md)
 
 </div>
 
 ---
 
-## Overview
+QuakeNeko is open-source earthquake analysis software by [ExpTech Studio](https://exptech.dev/). It receives live data from seismic stations, finds earthquakes by itself and alerts you. It also fetches past waveforms or opens files you already have, so that you can pick arrivals, locate the event and compute its magnitudes and intensities yourself. The interface is available in Traditional Chinese, Simplified Chinese, English, Japanese and Korean.
 
-**QuakeNeko** is an open-source seismic analysis desktop suite developed by [ExpTech Studio](https://exptech.dev/), built with **Rust + Tauri 2 + React + WebGL2**.
+## Download and install
 
-All DSP, filtering, FFTs, neural-network phase picking, 3-D travel-time location, magnitude computation, and Centroid Moment Tensor (CMT) inversion run natively inside the Rust engine (`qn-engine`), while the frontend focuses on 60 FPS GPU rendering and low-latency interactive analysis.
+Get an installer from [GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases):
 
----
+| Operating system | Architecture | Installer |
+| :--- | :--- | :--- |
+| macOS | Apple Silicon, Intel | `.dmg` |
+| Windows | x64, ARM64 | `.exe` |
+| Linux (Debian, Ubuntu and relatives) | x64, ARM64 | `.deb` |
+
+There are two kinds of version. A name like `26w50a` is a **snapshot** (a pre-release), published whenever there is a new feature or fix. A name like `v26.1` is a **release**. Each kind updates only to its own kind.
+
+The program looks for an update every 10 minutes, downloads it in the background and checks its signature. Press "Restart to update" in the top bar or in Settings → About & updates to install it now, or let it install at the next start.
+
+## Getting started
+
+1. Start the program. It connects to its two built-in sources (EarthScope and ExpTech Studio), shows the last 10 minutes of stations in Taiwan and starts the auto monitor.
+2. Press "Open review desk" in the top bar to open a second window. Under "Data" on the left, choose stations and a time to fetch past waveforms, or drop waveform files on the window.
+3. Press "Auto-pick", or point at an arrival and press `P` or `S`. An event can be located from at least 4 picks on 3 stations; 5 seconds after your last change it is located and its magnitudes are computed.
+4. Press `⌘S` (`Ctrl+S`) to save. Closing the review desk discards unsaved work without asking.
+
+## Two kinds of window
+
+| Window | What it is for |
+| :--- | :--- |
+| **Live window** | Live waveforms, the auto monitor and earthquake alerts. Picks and events are read-only here |
+| **Review desk** (open as many as you like) | Load past waveforms or files, then pick, locate, compute magnitudes and save. Live monitoring goes on undisturbed |
+
+"Review" on an alert or an automatic event opens it in a review desk and fetches its waveforms. On a catalogue earthquake it fetches only the waveforms; you pick and locate it yourself. The helicorder, the intensity analysis of a channel and the log have windows of their own.
 
 ## Features
 
-| Area | Highlights |
+### Data sources
+
+| Kind | Supported |
 | :--- | :--- |
-| **Three Independent Modes** | **Live Mode** (SeedLink streaming + background auto-monitor), **File Mode** (standalone offline waveform analysis window), and **History Mode** (on-demand FDSN historical query & location) can all run side by side |
-| **Multi-Format Waveform Import** | MiniSEED 2/3, SAC Binary / Alpha, SEG-Y / SU, ObsPy SLIST / TSPAIR, CWA / GDMS / TSMIP TXT, and generic CSV / TSV |
-| **60 FPS WebGL2 Visualization** | Per-channel or all-channel switching between **Wave (`W`) / Spectra (`S`) / Spectrogram (`G`) / Particle Motion (`O`)**, one-click All-channels / Vertical-Z toggle, and zero-phase Butterworth display filters |
-| **Spectrogram Colormaps & dB Scale** | 7 colormaps (Inferno, **classic Swarm Jet**, Viridis, Magma, Plasma, Turbo, Grayscale) with live GPU-side auto/manual dB range sliders and numeric inputs |
-| **Automatic Monitoring & Location** | Deep-learning (ONNX) automatic picker + STA/LTA wake trigger scanning a rolling 5-minute window every 30 s, Taiwan 3-D `TW-PS-H14` & 1-D velocity models, `gdms-eq` arrival circles, interactive map, and helicorder |
-| **Full `gdms-eq` Magnitudes & CMT** | **ML** (Shin 1993), **ML\*** (Guan 2020), **Mw** (Brune ω² S-wave spectra), **Mw\*** (CMT inversion with bundled Taiwan Green's functions + SVG beachball), **Mpd** (P-wave initial displacement), **Md** (duration magnitude), **Mj** (JMA displacement magnitude, Tsuboi 1954), and the IASPEI (2013) teleseismic **mb**, **mB_BB**, **Ms_20** and **Ms_BB** |
-| **Structured XML Bulletins** | Automatic events are saved as detailed QuakeML / XML with revision history (initial, revised, final, withdrawn) and `<qn:cmt>` moment-tensor blocks |
-| **Log Rotation & OTA Updates** | Daily + 10 MB rotating file logs (14-day / 30-file retention with panic & frontend error capture), NTP clock sync, 5 UI locales (zh-TW / zh-CN / en / ja / ko), and background signed OTA updates |
+| Live data | SeedLink (4.0 with servers that offer it, otherwise 3.x), FDSN, Winston Wave Server, Earthworm WaveServerV. Several sources can be connected at once |
+| Past data | From FDSN, Winston or Earthworm sources, up to 6 hours at a time; a station without data is asked for at the other enabled FDSN sources |
+| Earthquake catalogue | USGS: the last 7 days in the Taiwan region from M 3.0, refreshed every 5 minutes |
+| Waveform files | MiniSEED 2/3, SAC (binary and text), SEG-Y, Seismic Unix, ObsPy SLIST / TSPAIR, JMA strong-motion CSV, NIED K-NET / KiK-net CSV, CWA / GDMS / TSMIP text, plain CSV / TSV / numeric text |
+| Instrument responses | SEED RESP, SeisComP XML, StationXML; responses from FDSN sources are downloaded automatically |
 
----
+### Waveforms
 
-## Download & Installation
+- Each row shows the waveform, its spectra, a spectrogram or particle motion; all rows can be switched at once.
+- Drag a box on a waveform to zoom in; `Backspace` returns to the previous time range.
+- Butterworth band-pass, high-pass and low-pass filters (order 1–20). Past data and files can also be filtered in both directions, which adds no phase delay.
+- Seven spectrogram colormaps, Swarm's classic one among them. The dB range is automatic or manual, for all channels or for one.
+- Helicorder: hours of one channel, line by line. Double-click a time to open it in a review desk.
 
-Download prebuilt installers from [GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases):
+### Picking and location
 
-| OS | Architecture | Installer |
+- Auto-picking uses the PhaseNet neural network. At stations 1000 km or more from the epicentre it searches around the predicted P time.
+- Location uses iterative least squares in the manner of HYPO71, and reports the errors, the azimuthal gap and a quality from A to D.
+- Velocity models and travel-time tables for Taiwan (1-D and the 3-D TW-PS-H14), Japan (JMA2001, JMA2020), the USA, Italy and India, and IASP91 and AK135 for the whole Earth.
+- "Add global stations" adds up to 30 global broadband stations to a distant earthquake, locates it again and computes the teleseismic magnitudes.
+
+### Magnitudes
+
+| Group | Magnitudes |
+| :--- | :--- |
+| Local | ML (Shin 1993), ML\* (Guan 2020), Md (coda duration), Mj (Japan Meteorological Agency, Tsuboi 1954) |
+| Initial P displacement | Mpd |
+| Moment | Mw (S-wave spectra), Mw\* (regional moment tensor inversion in Taiwan), Mww (W phase, with the focal mechanism) |
+| Teleseismic | mb, mB_BB, Ms_20, Ms_BB (IASPEI 2013), Mwp, Mwpd |
+
+`≥` marks a saturated magnitude: the true one may be larger. A magnitude that may be inaccurate says why. ML and ML\* are calibrated in Taiwan and Mj in Japan; elsewhere they are for reference only. The methods and their limits are in [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md).
+
+### Intensity
+
+- The map's "Intensity" mode shows each station's intensity over the time range on screen, up to 30 minutes.
+- Scales: Taiwan's CWA 2020 and the scale before 2020, Japan's JMA intensity and long-period ground motion classes, the USGS MMI, and China's CSIS.
+- "Ground-motion & intensity analysis" of one channel adds PGA, PGV, the Fourier spectrum, response spectra and the H/V spectral ratio.
+
+### Auto monitor and notifications
+
+- By default it analyses the last 5 minutes every 30 seconds, and sooner when several stations shake at the same time. An event is revised as data arrive, and in the end is final or withdrawn.
+- A new earthquake plays a sound and brings the window to the front. From a magnitude you set (3.0 by default) it also sends a system notification and shows an alert in the window.
+- It can post to up to 5 Discord webhooks, each with its own magnitude threshold, with a picture of the location report. The posts are always in Traditional Chinese.
+- Closing the window keeps the monitor running in the system tray; this can be turned off in Settings.
+
+### Sharing and backup
+
+- The location report, the intensity map and the intensity analysis can be saved as PNG or copied to the clipboard; the first two are 1920×1080 and always in Traditional Chinese.
+- Events export as QuakeML 1.2, HYPO71 or JSON.
+- Settings → Backup writes your settings to one file that another computer can import. Discord webhook URLs are never written to it.
+
+## Keyboard shortcuts
+
+`⌘` on macOS, `Ctrl` on Windows and Linux. Press `?` for the whole list, where you can also change them.
+
+| Key | Action | Window |
 | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`aarch64`) / Intel (`x86_64`) | `.dmg` |
-| **Windows** | `x64` / `ARM64` | `.exe` (NSIS) |
-| **Linux** | `x64` / `ARM64` | `.deb` |
+| `⌘G` | Go to a time | both |
+| `⌘S` | Save the current event | both |
+| `⌘,` | Settings | both |
+| `←` `→` / `=` `-` | Pan / zoom the waveforms | both |
+| `W` `.` `G` `O` | Waveform, spectra, spectrogram, particle motion | both |
+| `F` | Filter on or off | both |
+| `End` | Back to live | live window |
+| `P` `S` | Mark P or S at the pointer | review desk |
+| `C` `D` `N` | First motion up, down, unknown | review desk |
+| `0`–`4` | Weight of the pick (0 is best) | review desk |
+| `⌘N` | New event | review desk |
+| `⌘Z` / `⇧⌘Z` | Undo / redo | review desk |
 
-> [!TIP]
-> Built-in **OTA updates** download and verify new snapshots in the background. Restart from the top bar or **Settings → About & updates**, or let it apply automatically on next launch.
+## Where files are
 
----
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
+| What | Where |
 | :--- | :--- |
-| `⌘G` / `Ctrl+G` | Jump to time |
-| `⌘S` / `Ctrl+S` | Save current event |
-| `⌘N` / `Ctrl+N` | New event |
-| `⌘Z` / `⇧⌘Z` | Undo / Redo |
-| `⌘,` / `Ctrl+,` | Open Settings |
-| `?` | Show all shortcuts |
-| `←` / `→`, `=` / `-` | Pan / Zoom waveforms |
-| `End` | Jump back to live |
-| `W` / `.` / `G` / `O` | Switch Wave / Spectra / Spectrogram / Particle motion |
-| `F` | Toggle active filter |
-| `P` / `S` | Pick P / S arrival |
-| `C` / `D` / `N`, `0`–`4` | Set first-motion polarity / pick weight |
+| Saved events (JSON) | `Documents/QuakeNeko/events/` |
+| Automatic events (QuakeML) | `Documents/QuakeNeko/events/auto/` |
+| Logs | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
+| Settings (`quakeneko.db`) | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
 
----
+A new log file starts every day or at 10 MB; logs are kept for 7 days, at most 30 files. Settings → General shows where the event and log folders are, and opens the log folder.
 
-## Data & Log Directories
+## Development
 
-- **Saved & Automatic Event XMLs**: `Documents/QuakeNeko/events/` (`events/auto/` for auto monitor; override with `QN_EVENTS_DIR`)
-- **Rotating Log Directory** (one-click open in the **Log** tab or **Settings → General**; override with `QN_LOG_DIR`):
-  - macOS: `~/Library/Logs/tw.exptech.quakeneko.desktop/`
-  - Windows: `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`
-  - Linux: `$XDG_DATA_HOME/tw.exptech.quakeneko.desktop/logs/`
-- **CMT Green's Function Store**: bundled in the application resources (override with `QN_GF_STORE`)
-
----
-
-## Development & Building
-
-### Prerequisites
-- **Rust** `1.95+` (Edition 2024)
-- **Bun** `1.2+`
-- On Linux: WebKitGTK & GTK3 development packages (see [.github/workflows/ci.yml](.github/workflows/ci.yml))
-
-### Commands
+QuakeNeko is written in Rust (`crates/`), Tauri 2 and React (`apps/desktop/`). You need [mise](https://mise.jdx.dev/), which installs the Rust and Bun versions named in `mise.toml`; Linux also needs some system packages.
 
 ```bash
-# Run desktop app in dev mode
+mise install
 cd apps/desktop
 bun install
 bun run tauri dev
-
-# Frontend checks (lint, typecheck, unit tests, production build)
-bun run lint
-bun run typecheck
-bun run test
-bun run build
-
-# Rust workspace checks & tests (from repo root)
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 ```
 
----
-
-## Repository Layout
-
-```text
-QuakeNeko/
-├── apps/desktop/        # Tauri 2 desktop shell (src-tauri) & React + WebGL2 frontend (src)
-├── assets/              # auto-picker ONNX model, Taiwan velocity models, regional GF store (GFS2)
-├── crates/
-│   ├── qn-core/         # Core seismological types (Trace, Pick, Event, CMT, Spherical geo)
-│   ├── qn-dsp/          # DSP (Butterworth, FFT, response removal, Wood-Anderson)
-│   ├── qn-mseed/        # MiniSEED 2/3 parser
-│   ├── qn-net/          # SeedLink, FDSN (StationXML / Dataselect / Event), SNTP
-│   ├── qn-picker/       # deep-learning (ONNX) automatic phase picker
-│   ├── qn-velocity/     # 1-D & 3-D (TW-PS-H14) travel-time engine
-│   ├── qn-locate/       # Grid associator & HYPO71 / Geiger locator
-│   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB calculators
-│   ├── qn-pipeline/     # Batch & real-time monitor pipeline, QuakeML / XML reports
-│   └── qn-engine/       # Async desktop engine, trace cache, multi-format I/O, binary frames
-└── docs/                # Architecture & design documentation
-```
-
----
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) covers the setup, tests, environment variables and releases; [docs/README.md](docs/README.md) lists the other documents.
 
 ## License
 
-Licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE)**.
+Released under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE). The sources and licences of the velocity models, travel-time tables and fonts are in [assets/README.md](assets/README.md).

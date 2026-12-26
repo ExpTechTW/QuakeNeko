@@ -4,7 +4,7 @@
 
 # QuakeNeko
 
-**실시간 지진 파형 조회, 스펙트로그램 분석, 자동 위상 피킹, 진원 결정, CMT 모멘트 텐서 역산을 지원하는 크로스 플랫폼 데스크톱 애플리케이션.**
+**지진 파형을 실시간으로 보고, 도달 시각을 피킹하고, 진원을 결정하고, 규모와 진도를 계산하는 데스크톱 프로그램. macOS, Windows, Linux 지원.**
 
 [繁體中文](README.md) • [English](README.en.md) • [日本語](README.ja.md) • **한국어**
 
@@ -12,131 +12,144 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/ExpTechTW/QuakeNeko/ci.yml?branch=main&label=CI)](https://github.com/ExpTechTW/QuakeNeko/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 
-[다운로드 및 변경 내역](https://github.com/ExpTechTW/QuakeNeko/releases) • [시스템 아키텍처](docs/ARCHITECTURE.md) • [설계 문서](docs/DESIGN.md) • [Commit 가이드](commit.md)
+[다운로드 및 변경 내역](https://github.com/ExpTechTW/QuakeNeko/releases) • [문서](docs/README.md) • [Commit 가이드](commit.md)
 
 </div>
 
 ---
 
-## QuakeNeko 소개
-
-**QuakeNeko**는 [ExpTech Studio](https://exptech.dev/)에서 개발한 오픈소스 지진 분석 데스크톱 소프트웨어로, **Rust + Tauri 2 + React + WebGL2**로 구축되었습니다.
-
-필터링, FFT, 신경망 위상 피킹, 3D 주시 기반 진원 결정, 규모 계산, CMT(Centroid Moment Tensor) 역산 등 모든 연산은 네이티브 Rust 엔진(`qn-engine`)에서 실행되며, 프런트엔드는 60 FPS GPU 렌더링과 반응성 높은 상호작용에 집중합니다. 실시간 지진 감시, 이력 이벤트 분석, 오프라인 다중 형식 파형 분석에 적합합니다.
-
----
-
-## 주요 기능
-
-| 영역 | 설명 |
-| :--- | :--- |
-| **세 가지 독립 창 모드** | **실시간 모드**(SeedLink 스트리밍 + 백그라운드 자동 감시), **파일 모드**(오프라인 파형 파일 분석 전용 창), **이력 모드**(지정 구간의 FDSN 이력 파형 조회 및 분석)를 동시에 실행 가능 |
-| **다중 형식 파형 가져오기** | MiniSEED 2/3, SAC Binary / Alpha, SEG-Y / SU, ObsPy SLIST / TSPAIR, CWA / GDMS / TSMIP TXT, 일반 CSV / TSV 지원 |
-| **60 FPS WebGL2 시각화** | 개별 또는 전체 채널에 대해 **파형 (`W`) / 스펙트럼 (`S`) / 스펙트로그램 (`G`) / 입자 운동 (`O`)** 전환, 전체 채널 / 수직 Z 원클릭 전환, 영위상 Butterworth 필터 지원 |
-| **스펙트로그램 색상표 및 dB 범위** | 7종 색상표(Inferno, **Swarm 클래식 Jet**, Viridis, Magma, Plasma, Turbo, 그레이스케일)와 실시간 GPU 자동/수동 dB 범위 슬라이더 및 수치 입력 |
-| **자동 감시 및 진원 결정** | 딥러닝(ONNX) 자동 피커와 STA/LTA 트리거로 5분 창을 30초 주기로 스캔 및 갱신. 대만 3-D `TW-PS-H14` 및 1-D 속도 모델, `gdms-eq` 도달 원, 인터랙티브 지도, 헬리코더 지원 |
-| **전체 `gdms-eq` 규모 및 CMT** | **ML**(Shin 1993), **ML\***(Guan 2020), **Mw**(Brune ω² S파 스펙트럼), **Mw\***(대만 지역 그린 함수 내장 CMT 역산 + SVG 단층면해 비치볼), **Mpd**(P파 초기 변위), **Md**(지속시간 규모), **Mj**(일본 기상청 변위 규모, Tsuboi 1954), IASPEI(2013) 원거리 규모 **mb**, **mB_BB**, **Ms_20**, **Ms_BB** |
-| **상세 XML 보고서** | 자동 이벤트를 초보·수정·확정·철회 이력과 `<qn:cmt>` 모멘트 텐서를 포함한 QuakeML / XML로 자동 저장하며, 개별 삭제 및 폴더 열기 지원 |
-| **로그 로테이션 및 OTA 업데이트** | 매일 또는 10 MB마다 자동 로그 로테이션(14일 / 최대 30개 파일 보관, panic 및 프런트엔드 오류 기록), NTP 시각 동기화, 5개 언어 UI(번체 중국어 / 간체 중국어 / 영어 / 일본어 / 한국어), 서명 검증 백그라운드 OTA 업데이트 |
-
----
+QuakeNeko는 [ExpTech Studio](https://exptech.dev/)가 개발하는 오픈소스 지진 분석 프로그램입니다. 관측소의 실시간 데이터를 받아 지진을 자동으로 찾아 알려 줍니다. 과거 파형을 가져오거나 가지고 있는 파일을 열어 직접 피킹하고, 진원을 결정하고, 규모와 진도를 계산할 수도 있습니다. 화면 언어는 번체 중국어, 간체 중국어, 영어, 일본어, 한국어입니다.
 
 ## 다운로드 및 설치
 
-[GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases)에서 운영체제에 맞는 설치 파일을 다운로드하세요.
+[GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases)에서 설치 파일을 받으세요.
 
 | 운영체제 | 아키텍처 | 설치 파일 |
 | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`aarch64`) / Intel (`x86_64`) | `.dmg` |
-| **Windows** | `x64` / `ARM64` | `.exe` (NSIS) |
-| **Linux** | `x64` / `ARM64` | `.deb` |
+| macOS | Apple Silicon, Intel | `.dmg` |
+| Windows | x64, ARM64 | `.exe` |
+| Linux(Debian, Ubuntu 계열) | x64, ARM64 | `.deb` |
 
-> [!TIP]
-> 내장 **OTA 자동 업데이트**가 백그라운드에서 새 버전을 자동 다운로드하고 서명을 검증합니다. 상단 표시줄이나 **설정 → 정보 및 업데이트**에서 즉시 재시작하여 적용하거나, 다음 실행 시 자동 설치할 수 있습니다.
+버전은 두 종류입니다. `26w50a` 같은 이름은 **스냅샷**(시험판)으로, 새 기능이나 수정이 있을 때마다 배포됩니다. `v26.1` 같은 이름은 **정식 버전**입니다. 각 종류는 같은 종류의 버전으로만 업데이트됩니다.
 
----
+프로그램은 10분마다 업데이트를 확인하고, 백그라운드에서 내려받아 서명을 검증합니다. 상단 표시줄이나 "설정 → 정보 및 업데이트"의 "다시 시작하여 업데이트"를 누르면 바로 설치되고, 누르지 않으면 다음에 시작할 때 설치됩니다.
 
-## 주요 단축키
+## 시작하기
 
-| 단축키 | 기능 |
+1. 프로그램을 시작하면 기본 제공되는 두 데이터 소스(EarthScope와 ExpTech Studio)에 연결하고, 대만 관측소의 최근 10분 파형을 표시하며, 자동 감시를 시작합니다.
+2. 상단 표시줄의 "검토 창 열기"를 눌러 다른 창을 엽니다. 왼쪽 "데이터"에서 관측소와 시각을 골라 과거 파형을 가져오거나, 파형 파일을 창에 끌어다 놓습니다.
+3. "자동 피킹"을 누르거나, 도달 시각에 포인터를 두고 `P` 또는 `S`를 누릅니다. 관측소 3곳 이상에서 피킹이 4개 이상 있으면 진원을 결정할 수 있습니다. 마지막 변경 후 5초가 지나면 진원 결정과 규모 계산이 자동으로 실행됩니다.
+4. `⌘S`(`Ctrl+S`)로 저장합니다. 검토 창을 닫을 때는 확인을 묻지 않으며, 저장하지 않은 내용은 사라집니다.
+
+## 두 종류의 창
+
+| 창 | 용도 |
 | :--- | :--- |
-| `⌘G` / `Ctrl+G` | 지정 시각으로 이동 |
-| `⌘S` / `Ctrl+S` | 현재 이벤트 저장 |
-| `⌘N` / `Ctrl+N` | 새 이벤트 |
-| `⌘Z` / `⇧⌘Z` | 실행 취소 / 다시 실행 |
-| `⌘,` / `Ctrl+,` | 설정 열기 |
-| `?` | 전체 단축키 목록 보기 |
-| `←` / `→`, `=` / `-` | 파형 이동 / 확대·축소 |
-| `End` | 실시간으로 돌아가기 |
-| `W` / `.` / `G` / `O` | 파형 / 스펙트럼 / 스펙트로그램 / 입자 운동 전환 |
-| `F` | 필터 켜기 / 끄기 |
-| `P` / `S` | P파 / S파 도달 피킹 |
-| `C` / `D` / `N`, `0`–`4` | 초동 극성 / 피킹 가중치 설정 |
+| **실시간 창** | 실시간 파형, 자동 감시, 지진 알림. 피킹과 이벤트는 보기만 할 수 있고 편집할 수 없습니다 |
+| **검토 창**(여러 개 열 수 있음) | 과거 파형이나 파일을 불러와 피킹, 진원 결정, 규모 계산, 저장을 합니다. 실시간 감시에는 영향을 주지 않습니다 |
 
----
+알림이나 자동 이벤트에서 "검토"를 누르면 그 이벤트를 검토 창에서 열고 파형을 가져옵니다. 목록의 지진은 파형만 가져오므로 피킹과 진원 결정은 직접 해야 합니다. 헬리코더, 채널별 진도 분석, 실행 로그는 각각 별도의 창에서 열립니다.
 
-## 데이터 및 로그 경로
+## 기능
 
-- **이벤트 및 자동 감시 XML**: `Documents/QuakeNeko/events/` (자동 감시는 `events/auto/`, `QN_EVENTS_DIR` 환경 변수로 재정의 가능)
-- **로테이션 로그 폴더** (**로그** 탭 또는 **설정 → 일반**에서 원클릭으로 열기, `QN_LOG_DIR` 환경 변수로 재정의 가능):
-  - macOS: `~/Library/Logs/tw.exptech.quakeneko.desktop/`
-  - Windows: `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`
-  - Linux: `$XDG_DATA_HOME/tw.exptech.quakeneko.desktop/logs/`
-- **CMT 그린 함수 저장소**: 앱 리소스에 기본 내장 (`QN_GF_STORE`로 사용자 지정 `GFS1` 또는 `GFS2` `.bin.zst` 파일 지정 가능)
+### 데이터 소스
 
----
+| 종류 | 지원 |
+| :--- | :--- |
+| 실시간 데이터 | SeedLink(서버가 지원하면 4.0, 아니면 3.x), FDSN, Winston Wave Server, Earthworm WaveServerV. 여러 소스에 동시에 연결할 수 있습니다 |
+| 과거 데이터 | FDSN, Winston, Earthworm 소스에서 한 번에 최대 6시간까지 가져옵니다. 데이터가 없는 관측소는 사용 중인 다른 FDSN 소스에 다시 요청합니다 |
+| 지진 목록 | USGS의 최근 7일간 대만 지역 M 3.0 이상 지진. 5분마다 갱신 |
+| 파형 파일 | MiniSEED 2/3, SAC(이진 및 텍스트), SEG-Y, Seismic Unix, ObsPy SLIST / TSPAIR, 일본 기상청(JMA) 강진 CSV, NIED K-NET / KiK-net CSV, CWA / GDMS / TSMIP 텍스트, 일반 CSV / TSV / 숫자 텍스트 |
+| 기기 응답 | SEED RESP, SeisComP XML, StationXML. FDSN 소스의 응답은 자동으로 내려받습니다 |
 
-## 개발 및 빌드
+### 파형
 
-### 요구 사항
-- **Rust** `1.95+` (Edition 2024)
-- **Bun** `1.2+`
-- Linux 빌드 시 WebKitGTK / GTK3 개발 패키지 필요 ([.github/workflows/ci.yml](.github/workflows/ci.yml) 참조)
+- 행마다 파형, 스펙트럼, 스펙트로그램, 입자 운동을 바꿔 볼 수 있고, 모든 행을 한 번에 바꿀 수도 있습니다.
+- 파형 위에서 끌어 영역을 지정하면 확대됩니다. `Backspace`로 이전 시간 범위로 돌아갑니다.
+- Butterworth 대역 통과, 고역 통과, 저역 통과 필터(1~20차). 과거 데이터와 파일에는 위상 지연이 없는 양방향 필터도 쓸 수 있습니다.
+- 스펙트로그램 색상표는 Swarm의 고전 색상표를 포함해 7종입니다. dB 범위는 자동 또는 수동이며 채널별로도 설정할 수 있습니다.
+- 헬리코더: 한 채널의 몇 시간 분량 파형을 여러 줄로 표시합니다. 두 번 클릭하면 그 시간대를 검토 창에서 엽니다.
 
-### 명령어
+### 피킹과 진원 결정
+
+- 자동 피킹은 PhaseNet 신경망을 사용합니다. 진앙에서 1000 km 이상 떨어진 관측소에서는 예측한 P파 시각 주변을 찾습니다.
+- 진원 결정은 HYPO71 방식의 반복 최소제곱법으로 하며, 오차, 방위각 공백, A~D 품질을 표시합니다.
+- 속도 모델과 주시표: 대만(1D와 3D TW-PS-H14), 일본(JMA2001, JMA2020), 미국, 이탈리아, 인도, 그리고 전 지구용 IASP91과 AK135.
+- "전 지구 관측소 추가"는 먼 지진에 전 지구 광대역 관측소를 최대 30곳 더하고, 진원을 다시 결정해 원거리 규모를 계산합니다.
+
+### 규모
+
+| 분류 | 규모 |
+| :--- | :--- |
+| 국지 규모 | ML(Shin 1993), ML\*(Guan 2020), Md(코다 지속 시간), Mj(일본 기상청, Tsuboi 1954) |
+| P파 초기 변위 | Mpd |
+| 모멘트 규모 | Mw(S파 스펙트럼), Mw\*(대만 지역 모멘트 텐서 역산), Mww(W 위상, 단층면해 포함) |
+| 원거리 규모 | mb, mB_BB, Ms_20, Ms_BB(IASPEI 2013), Mwp, Mwpd |
+
+포화된 규모에는 `≥`가 붙으며 실제 규모는 더 클 수 있습니다. 부정확할 수 있는 규모에는 이유를 표시합니다. ML과 ML\*는 대만, Mj는 일본 자료로 보정되어 다른 지역에서는 참고용입니다. 계산 방법과 한계는 [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md)에 있습니다.
+
+### 진도
+
+- 지도의 "진도" 모드는 화면의 시간 범위(최대 30분)에서 각 관측소의 진도를 보여 줍니다.
+- 등급: 대만 CWA 2020과 2020년 이전 기준, 일본 JMA 진도와 장주기 지진동 계급, 미국 USGS MMI, 중국 CSIS.
+- 채널별 "지반운동 및 진도 분석"에서는 PGA, PGV, 푸리에 스펙트럼, 응답 스펙트럼, H/V 스펙트럼 비도 볼 수 있습니다.
+
+### 자동 감시와 알림
+
+- 기본값으로 30초마다 최근 5분의 데이터를 분석하고, 여러 관측소가 동시에 흔들리면 더 일찍 분석합니다. 이벤트는 새 데이터에 따라 갱신되다가 마지막에 확정되거나 철회됩니다.
+- 새 지진의 진원이 결정되면 소리를 내고 창을 맨 앞으로 가져옵니다. 설정한 규모(기본 3.0) 이상이면 시스템 알림을 보내고 창 안에 지진 알림도 표시합니다.
+- Discord webhook 최대 5개에 게시할 수 있습니다. webhook마다 규모 기준을 따로 정하며, 진원 보고서 이미지가 함께 올라갑니다. 게시물은 항상 번체 중국어입니다.
+- 창을 닫아도 시스템 트레이에서 감시를 계속합니다. 설정에서 끌 수 있습니다.
+
+### 공유와 백업
+
+- 진원 보고서, 진도 분포도, 진도 분석을 PNG로 저장하거나 클립보드에 복사할 수 있습니다. 앞의 두 가지는 1920×1080이며 글자는 항상 번체 중국어입니다.
+- 이벤트는 QuakeML 1.2, HYPO71, JSON으로 내보낼 수 있습니다.
+- "설정 → 백업"은 설정을 파일 하나로 내보내며, 다른 컴퓨터에서 가져올 수 있습니다. Discord webhook URL은 파일에 들어가지 않습니다.
+
+## 단축키
+
+macOS에서는 `⌘`, Windows와 Linux에서는 `Ctrl`을 사용합니다. `?`를 누르면 전체 목록을 보고 바꿀 수 있습니다.
+
+| 키 | 기능 | 창 |
+| :--- | :--- | :--- |
+| `⌘G` | 지정한 시각으로 이동 | 모두 |
+| `⌘S` | 현재 이벤트 저장 | 모두 |
+| `⌘,` | 설정 | 모두 |
+| `←` `→` / `=` `-` | 파형 이동 / 확대·축소 | 모두 |
+| `W` `.` `G` `O` | 파형, 스펙트럼, 스펙트로그램, 입자 운동 | 모두 |
+| `F` | 필터 켜기·끄기 | 모두 |
+| `End` | 실시간으로 돌아가기 | 실시간 창 |
+| `P` `S` | 포인터 위치에 P파, S파 표시 | 검토 창 |
+| `C` `D` `N` | 초동 위, 아래, 불명 | 검토 창 |
+| `0`–`4` | 피킹 가중치(0이 가장 좋음) | 검토 창 |
+| `⌘N` | 새 이벤트 | 검토 창 |
+| `⌘Z` / `⇧⌘Z` | 실행 취소 / 다시 실행 | 검토 창 |
+
+## 파일 위치
+
+| 내용 | 위치 |
+| :--- | :--- |
+| 저장한 이벤트(JSON) | `문서(Documents)/QuakeNeko/events/` |
+| 자동 이벤트(QuakeML) | `문서(Documents)/QuakeNeko/events/auto/` |
+| 로그 | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
+| 설정(`quakeneko.db`) | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
+
+로그는 매일 또는 10 MB마다 새 파일로 바뀌며, 7일 동안 최대 30개를 보관합니다. "설정 → 일반"에서 이벤트와 로그 폴더의 위치를 확인하고 로그 폴더를 열 수 있습니다.
+
+## 개발
+
+QuakeNeko는 Rust(`crates/`), Tauri 2와 React(`apps/desktop/`)로 작성되었습니다. [mise](https://mise.jdx.dev/)가 필요하며, `mise.toml`에 지정된 버전의 Rust와 Bun을 설치해 줍니다. Linux에서는 시스템 패키지도 필요합니다.
 
 ```bash
-# 데스크톱 개발 모드 실행
+mise install
 cd apps/desktop
 bun install
 bun run tauri dev
-
-# 프런트엔드 검사 (Lint / 타입 검사 / 단위 테스트 / 프로덕션 빌드)
-bun run lint
-bun run typecheck
-bun run test
-bun run build
-
-# Rust 워크스페이스 검사 및 테스트 (저장소 루트)
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 ```
 
----
-
-## 저장소 구조
-
-```text
-QuakeNeko/
-├── apps/desktop/        # Tauri 2 데스크톱 셸 (src-tauri) 및 React + WebGL2 프런트엔드 (src)
-├── assets/              # 자동 피커 ONNX 모델, 대만 속도 모델, 지역 그린 함수 저장소 (GFS2)
-├── crates/
-│   ├── qn-core/         # 공용 지진학 타입 (Trace, Pick, Event, CMT, 구면 기하)
-│   ├── qn-dsp/          # 신호 처리 (Butterworth, FFT, 기기 응답 제거, Wood-Anderson)
-│   ├── qn-mseed/        # MiniSEED 2/3 파서
-│   ├── qn-net/          # SeedLink, FDSN (StationXML / Dataselect / Event), SNTP
-│   ├── qn-picker/       # 딥러닝 (ONNX) 자동 위상 피커
-│   ├── qn-velocity/     # 1-D 및 3-D (TW-PS-H14) 주시표 엔진
-│   ├── qn-locate/       # 격자 연관 분석 및 HYPO71 / Geiger 진원 결정기
-│   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB 계산기
-│   ├── qn-pipeline/     # 배치 및 실시간 자동 감시 파이프라인, QuakeML / XML 보고서
-│   └── qn-engine/       # 비동기 데스크톱 엔진, 파형 캐시, 다중 형식 입출력, 바이너리 프레임
-└── docs/                # 아키텍처 및 설계 문서
-```
-
----
+환경 준비, 테스트, 환경 변수, 배포는 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)에, 다른 문서의 목록은 [docs/README.md](docs/README.md)에 있습니다(모두 영어).
 
 ## 라이선스
 
-이 프로젝트는 **[GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE)** 라이선스로 배포됩니다.
+[GNU Affero General Public License v3.0(AGPL-3.0-only)](LICENSE)로 배포됩니다. 속도 모델, 주시표, 글꼴의 출처와 라이선스는 [assets/README.md](assets/README.md)에 있습니다.

@@ -2,7 +2,7 @@
 
 **一個 commit 只處理一件可以獨立說明、驗證與回退的事。** QuakeNeko 包含 Rust 地震分析核心（`crates/`）與 Tauri 2 + React 桌面介面（`apps/desktop/`）；提交前不只要確認能建置，也要確認測試與實際行為正確。
 
-> 訊息格式由 `tool/check/commits.sh` 機械強制執行 —— 那支腳本才是規格，本文件是它的說明。`.githooks/commit-msg` 在寫訊息時就擋，`.githooks/pre-push` 在推之前再走一次整個 range，CI 的 `gates` job 是最後一道。啟用 hook：
+> 訊息格式由 `tool/check/commits.sh` 機械強制執行 —— 那支腳本才是規格，本文件是它的說明。`.githooks/commit-msg` 在寫訊息時就擋（rebase、merge、cherry-pick、revert 進行中不檢查），`.githooks/pre-push` 在推之前再走一次整個 range，CI 的 `gates` job 是最後一道。啟用 hook：
 >
 > ```sh
 > git config core.hooksPath .githooks
@@ -70,12 +70,13 @@ fix(monitor): recover from transient FDSN backfill errors
 
 ### scope
 
-scope 選填，使用小寫。常用範圍：
+scope 選填，只能用小寫英文字母、數字與 `.`、`_`、`-`。腳本不限定名稱，常用範圍：
 
-- 波形與視覺化：`wave`、`spectro`、`helicorder`、`xy`、`map`、`filter`
-- 地震分析與自動化：`picker`、`locate`、`magnitude`、`velocity`、`monitor`、`event`、`catalog`、`xml`
-- 介面與系統：`ui`、`shell`、`settings`、`window`、`mseed`
-- 基礎設施：`core`、`engine`、`dsp`、`net`、`pipeline`、`desktop`、`release`、`deps`
+- 波形與視覺化：`wave`、`spectro`、`helicorder`、`xy`、`map`、`analysis`、`report`
+- 地震分析與自動化：`picker`、`locate`、`magnitude`、`intensity`、`velocity`、`monitor`、`event`、`catalog`、`qc`
+- 介面與系統：`desktop`、`ui`、`shell`、`settings`、`i18n`、`notify`、`updater`
+- 資料與來源：`mseed`、`net`、`sources`、`stations`、`history`、`store`
+- 基礎設施：`core`、`engine`、`dsp`、`pipeline`、`e2e`、`release`
 
 ### 英文摘要
 
@@ -95,7 +96,7 @@ scope 選填，使用小寫。常用範圍：
 | `Optimization` | 效能或體驗最佳化 |
 | `Fix` | 錯誤修正 |
 
-使用者可見的 commit（`feat`、`fix`、`perf`）至少要有一組 `zh-Hant` 與 `en-US`，且兩個語言在每個分類的條目數必須一致。
+使用者可見的 commit（`feat`、`fix`、`perf`）至少要有一組 `zh-Hant` 與 `en-US`，且兩個語言在每個分類的條目數必須一致。另外可以加上 `zh-Hans`、`zh-Hant-HK`、`ja-JP`、`ko-KR`，寫了的分類條目數也要與 `zh-Hant` 相同；其他語言代碼會被擋下。
 
 `tool/release/notes.sh` 會原文提取這些條目組成 GitHub Release 更新日誌，`tool/release/discord.py` 會將繁體中文部分發佈到 Discord。條目請寫使用者讀得懂的結果，而非內部實作細節。
 
@@ -132,7 +133,7 @@ scope 選填，使用小寫。常用範圍：
 | `code` | 單調遞增的建置序號 | `126000070` | `126000071` |
 
 - 發布版 tag 為 `v<yy>.<n>`（例：`v26.1`、`v26.1.1`），由人手動推 tag，Release workflow 會建立 draft release 待人工確認後發佈。
-- 快照 tag 為裸的 `<yy>w<week><letter>`（例：`26w50a`），推上 `main` 且有使用者可見更新日誌時自動建置並發佈為 pre-release。
+- 快照 tag 為裸的 `<yy>w<week><letter>`（例：`26w50a`），推上 `main` 且上一個 tag 之後有更新日誌條目時，自動建置並發佈為 pre-release；手動執行 Release workflow 時，沒有更新日誌條目也會發佈，但已發佈過快照的 commit 會略過。
 - 週次以 **Asia/Taipei** 時區的 ISO 週計算。
 
 ```sh
@@ -149,8 +150,12 @@ tool/release/version.sh --write   # 寫入 Cargo.toml / package.json / tauri.con
 
 ```sh
 tool/check/ci.sh           # 完整 CI 檢查（前端 lint/typecheck/test/build + Rust fmt/clippy/test）
-tool/check/ci.sh --fast    # 快速編譯與格式檢查（略過 Rust 測試）
+tool/check/ci.sh --fast    # 同上，但略過 Rust 測試
 ```
+
+`QN_PREPUSH_FAST=1 git push` 讓 pre-push 改跑 `--fast`。
+
+CI 另外要求 PR 分支已 rebase 到目標分支且沒有 merge commit，用 actionlint 檢查 workflow，並編譯六個桌面目標（macOS、Linux、Windows 各有 x86_64 與 aarch64）。
 
 如需分開執行：
 
@@ -173,5 +178,5 @@ tool/check/ci.sh --frontend
 ## 禁止
 
 - `Co-Authored-By:` / `Signed-off-by:` 中出現工具、agent 或模型名稱（claude、copilot、cursor、gpt、codex、gemini、`[bot]`…）。
-- `Generated with`、機器人 emoji 或宣傳文字。
+- `Generated with`、機器人 emoji、`claude.com` 或 `openai.com` 連結等宣傳文字。
 - `fix: update`、`feat: stuff` 等無法判斷行為的摘要。

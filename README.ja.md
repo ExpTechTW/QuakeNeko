@@ -4,7 +4,7 @@
 
 # QuakeNeko
 
-**リアルタイム地震波形表示・スペクトログラム解析・自動検測・震源決定・CMT モーメントテンソル解析を行うクロスプラットフォームデスクトップアプリ。**
+**地震波形をリアルタイムで表示し、検測、震源決定、マグニチュードと震度の計算を行うデスクトップソフトウェア。macOS、Windows、Linux に対応。**
 
 [繁體中文](README.md) • [English](README.en.md) • **日本語** • [한국어](README.ko.md)
 
@@ -12,131 +12,144 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/ExpTechTW/QuakeNeko/ci.yml?branch=main&label=CI)](https://github.com/ExpTechTW/QuakeNeko/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 
-[ダウンロード・更新履歴](https://github.com/ExpTechTW/QuakeNeko/releases) • [アーキテクチャ](docs/ARCHITECTURE.md) • [設計ドキュメント](docs/DESIGN.md) • [Commit 規約](commit.md)
+[ダウンロード・更新履歴](https://github.com/ExpTechTW/QuakeNeko/releases) • [ドキュメント](docs/README.md) • [Commit 規約](commit.md)
 
 </div>
 
 ---
 
-## QuakeNeko とは
-
-**QuakeNeko** は [ExpTech Studio](https://exptech.dev/) が開発するオープンソースの地震解析デスクトップソフトウェアです。**Rust + Tauri 2 + React + WebGL2** で構築されています。
-
-フィルタ処理・FFT・ニューラルネット位相検測・3 次元走時震源決定・マグニチュード算出・CMT 解析といった重い計算はすべてネイティブ Rust エンジン（`qn-engine`）側で実行し、フロントエンドは 60 FPS の GPU 描画と軽快な操作性に専念しています。
-
----
-
-## 主な機能
-
-| 分野 | 内容 |
-| :--- | :--- |
-| **3 つの独立ウィンドウモード** | **リアルタイムモード**（SeedLink ストリーミング＋バックグラウンド自動監視）、**ファイルモード**（オフライン波形ファイル解析）、**履歴モード**（日時指定で FDSN サーバーから過去波形を取得・解析）を同時に利用可能 |
-| **多様な波形フォーマット対応** | MiniSEED 2/3、SAC Binary / Alpha、SEG-Y / SU、ObsPy SLIST / TSPAIR、CWA / GDMS / TSMIP TXT、汎用 CSV / TSV |
-| **60 FPS WebGL2 描画** | **波形 (`W`) / スペクトル (`S`) / スペクトログラム (`G`) / 粒子運動 (`O`)** を単一・選択・全チャンネル単位で切替可能、全成分／上下動 Z のワンクリック切替、ゼロ位相 Butterworth フィルタ |
-| **カラーマップ＆dB 範囲調整** | 7 種類の配色（Inferno、**Swarm クラシック Jet**、Viridis、Magma、Plasma、Turbo、グレースケール）と GPU リアルタイム dB 上下限調整（自動／手動スライダー＆数値入力） |
-| **自動監視・震源決定** | 深層学習 (ONNX) 自動検測＋STA/LTA トリガーにより 5 分窓を 30 秒周期で自動解析・更新。台湾 3-D `TW-PS-H14` / 1-D 速度構造モデル、`gdms-eq` 到達円、インタラクティブ地図、連続記録図（ヘリコーダー）に対応 |
-| **`gdms-eq` 全マグニチュード＆CMT** | **ML**（Shin 1993）、**ML\***（Guan 2020）、**Mw**（Brune ω² S 波スペクトル）、**Mw\***（台湾地域グリーン関数同梱による CMT 解析＋SVG 発震機構解ビーチボール）、**Mpd**（P 波初期変位）、**Md**（継続時間マグニチュード）、**Mj**（気象庁変位マグニチュード、坪井 1954）、IASPEI（2013）遠地マグニチュード **mb**、**mB_BB**、**Ms_20**、**Ms_BB** |
-| **詳細な XML 出力** | 自動イベントを初報・改訂報・最終報・取消報と `<qn:cmt>` 情報を含む QuakeML / XML で自動保存 |
-| **ログローテーション＆OTA 更新** | 毎日または 10 MB ごとの自動ログローテーション（14 日／最大 30 ファイル保持、panic・フロントエンドエラー記録）、NTP 時刻同期、5 言語 UI（繁中 / 簡中 / 英語 / 日本語 / 韓国語）、署名検証付きバックグラウンド OTA 更新 |
-
----
+QuakeNeko は [ExpTech Studio](https://exptech.dev/) が開発するオープンソースの地震解析ソフトウェアです。観測点のデータをリアルタイムで受信し、地震を自動で見つけて通知します。過去の波形の取得や手元のファイルの読み込みもでき、検測、震源決定、マグニチュードと震度の計算を自分で行えます。画面の言語は繁体字中国語、簡体字中国語、英語、日本語、韓国語です。
 
 ## ダウンロードとインストール
 
-[GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases) から各 OS 向けインストーラーを入手できます：
+[GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases) から入手できます。
 
 | OS | アーキテクチャ | インストーラー |
 | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`aarch64`) / Intel (`x86_64`) | `.dmg` |
-| **Windows** | `x64` / `ARM64` | `.exe`（NSIS） |
-| **Linux** | `x64` / `ARM64` | `.deb` |
+| macOS | Apple Silicon、Intel | `.dmg` |
+| Windows | x64、ARM64 | `.exe` |
+| Linux（Debian、Ubuntu 系） | x64、ARM64 | `.deb` |
 
-> [!TIP]
-> 内蔵の **OTA 自動更新** により、新バージョンはバックグラウンドで自動ダウンロード・署名検証され、次回起動時またはヘッダー／「設定 → 情報と更新」ボタンから即座に適用できます。
+バージョンは 2 種類あります。`26w50a` のような名前は**スナップショット版**（プレリリース）で、新機能や修正があるたびに公開されます。`v26.1` のような名前は**正式版**です。どちらも同じ種類のバージョンにだけ更新されます。
 
----
+更新は 10 分ごとに確認し、バックグラウンドでダウンロードして署名を検証します。上部バーまたは「設定 → バージョン・更新」の「再起動して更新」を押すとすぐに、押さなければ次回の起動時にインストールされます。
 
-## 主なショートカットキー
+## 使い始める
 
-| キー | 動作 |
+1. 起動すると、内蔵の 2 つのデータソース（EarthScope と ExpTech Studio）に接続し、台湾の観測点の直近 10 分間の波形を表示して、自動監視を始めます。
+2. 上部バーの「レビューデスクを開く」で別のウィンドウを開きます。左側の「データ」で観測点と時刻を選んで過去の波形を取得するか、波形ファイルをウィンドウにドロップします。
+3. 「自動ピック」を押すか、到達時刻にポインタを合わせて `P` または `S` を押します。3 観測点以上、4 個以上のピックがあれば震源を決定できます。最後の変更から 5 秒後に震源決定とマグニチュードの計算が自動で行われます。
+4. `⌘S`（`Ctrl+S`）で保存します。レビューデスクを閉じるときに確認は出ず、保存していない内容は失われます。
+
+## 2 種類のウィンドウ
+
+| ウィンドウ | 用途 |
 | :--- | :--- |
-| `⌘G` / `Ctrl+G` | 指定時刻へ移動 |
-| `⌘S` / `Ctrl+S` | 現在のイベントを保存 |
-| `⌘N` / `Ctrl+N` | 新規イベント作成 |
-| `⌘Z` / `⇧⌘Z` | 元に戻す / やり直し |
-| `⌘,` / `Ctrl+,` | 設定を開く |
-| `?` | ショートカット一覧を表示 |
-| `←` / `→`、`=` / `-` | 波形のスクロール / 拡大縮小 |
-| `End` | リアルタイム表示へ戻る |
-| `W` / `.` / `G` / `O` | 波形 / スペクトル / スペクトログラム / 粒子運動を切替 |
-| `F` | フィルタのオン／オフ |
-| `P` / `S` | P 波 / S 波の検測 |
-| `C` / `D` / `N`、`0`–`4` | 初動極性 / 検測重みの設定 |
+| **リアルタイムウィンドウ** | リアルタイム波形、自動監視、地震アラート。ピックとイベントは閲覧のみで、編集はできません |
+| **レビューデスク**（複数開けます） | 過去の波形やファイルを読み込み、検測、震源決定、マグニチュード計算、保存を行います。リアルタイム監視には影響しません |
 
----
+アラートや自動イベントの「レビュー」を押すと、そのイベントをレビューデスクで開いて波形を取得します。カタログ地震では波形だけを取得するので、ピックと震源決定は自分で行います。ヘリコーダ、チャンネルごとの震度解析、実行ログはそれぞれ専用のウィンドウで開きます。
 
-## データ・ログ保存先
+## 機能
 
-- **イベント・自動監視 XML**：`Documents/QuakeNeko/events/`（自動監視は `events/auto/`、環境変数 `QN_EVENTS_DIR` で変更可能）
-- **ログフォルダ**（左パネル「ログ」タブまたは「設定 → 一般」からワンクリックで開けます。環境変数 `QN_LOG_DIR` で変更可能）：
-  - macOS：`~/Library/Logs/tw.exptech.quakeneko.desktop/`
-  - Windows：`%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`
-  - Linux：`$XDG_DATA_HOME/tw.exptech.quakeneko.desktop/logs/`
-- **CMT グリーン関数ストア**：アプリリソースに同梱（環境変数 `QN_GF_STORE` で独自 `GFS1`／`GFS2` ファイルを指定可能）
+### データソース
 
----
+| 種類 | 対応 |
+| :--- | :--- |
+| リアルタイム | SeedLink（サーバーが対応していれば 4.0、それ以外は 3.x）、FDSN、Winston Wave Server、Earthworm WaveServerV。複数のソースに同時に接続できます |
+| 過去のデータ | FDSN、Winston、Earthworm のソースから取得（1 回に最大 6 時間）。データのない観測点は、有効になっている他の FDSN ソースに問い合わせます |
+| 地震カタログ | USGS の台湾周辺、過去 7 日間、M 3.0 以上の地震。5 分ごとに更新 |
+| 波形ファイル | MiniSEED 2/3、SAC（バイナリ・テキスト）、SEG-Y、Seismic Unix、ObsPy SLIST / TSPAIR、気象庁（JMA）強震 CSV、防災科研 K-NET / KiK-net CSV、CWA / GDMS / TSMIP テキスト、一般的な CSV / TSV / 数値テキスト |
+| 計器応答 | SEED RESP、SeisComP XML、StationXML。FDSN ソースの応答は自動でダウンロードします |
 
-## 開発とビルド
+### 波形
 
-### 必要環境
-- **Rust** `1.95+`（Edition 2024）
-- **Bun** `1.2+`
-- Linux 環境では WebKitGTK / GTK3 開発パッケージが必要です（[.github/workflows/ci.yml](.github/workflows/ci.yml) を参照）
+- 行ごとに波形、スペクトル、スペクトログラム、粒子軌跡を切り替えられます。全行の一括切り替えもできます。
+- 波形上をドラッグして囲むと拡大します。`Backspace` で前の時間範囲に戻ります。
+- Butterworth フィルタ（帯域通過、高域通過、低域通過、1〜20 次）。過去のデータとファイルには、位相遅れのない双方向フィルタも使えます。
+- スペクトログラムの配色は Swarm のクラシック配色を含む 7 種類。dB 範囲は自動または手動で、チャンネルごとにも設定できます。
+- ヘリコーダ：1 チャンネルの数時間分の波形を複数行で表示します。ダブルクリックすると、その時間帯をレビューデスクで開きます。
 
-### 実行コマンド
+### 検測と震源決定
+
+- 自動ピックにはニューラルネットワーク PhaseNet を使います。震央から 1000 km 以上離れた観測点では、予測した P 波の時刻の付近を探します。
+- 震源決定は HYPO71 方式の反復最小二乗法で行い、誤差、方位角ギャップ、A〜D の品質を示します。
+- 速度モデルと走時表：台湾（1 次元と 3 次元の TW-PS-H14）、日本（JMA2001、JMA2020）、米国、イタリア、インド、および全球の IASP91 と AK135。
+- 「全球観測点を追加」は、遠い地震に全球の広帯域観測点を最大 30 点加え、震源を決め直して遠地マグニチュードを計算します。
+
+### マグニチュード
+
+| 分類 | マグニチュード |
+| :--- | :--- |
+| ローカル | ML（Shin 1993）、ML\*（Guan 2020）、Md（コーダ継続時間）、Mj（気象庁、坪井 1954） |
+| P 波初動部の変位 | Mpd |
+| モーメント | Mw（S 波スペクトル）、Mw\*（台湾の地域モーメントテンソル解析）、Mww（W フェーズ、発震機構解つき） |
+| 遠地 | mb、mB_BB、Ms_20、Ms_BB（IASPEI 2013）、Mwp、Mwpd |
+
+飽和したマグニチュードには `≥` が付き、実際の値はさらに大きい可能性があります。不正確な可能性がある値には理由を表示します。ML と ML\* は台湾、Mj は日本のデータで較正されているため、他の地域では参考値です。計算方法と限界は [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md) にあります。
+
+### 震度
+
+- 地図の「震度」モードは、表示中の時間範囲（最長 30 分）における各観測点の震度を示します。
+- 階級：台湾 CWA 2020 と 2020 年以前の旧基準、気象庁震度と長周期地震動階級、米国 USGS MMI、中国 CSIS 烈度。
+- チャンネルごとの「地震動・震度解析」では、PGA、PGV、フーリエスペクトル、応答スペクトル、H/V スペクトル比も確認できます。
+
+### 自動監視と通知
+
+- 既定では 30 秒ごとに直近 5 分間のデータを解析し、複数の観測点が同時に揺れたときは早めに解析します。イベントは新しいデータで更新され、最後に確定または取消になります。
+- 新しい地震の震源が決まると、音を鳴らしてウィンドウを前面に出します。設定した規模（既定 3.0）以上では、システム通知とウィンドウ内のアラートも表示します。
+- Discord の webhook に最大 5 件まで投稿できます。規模のしきい値は webhook ごとに設定でき、震源レポートの画像が付きます。投稿は常に繁体字中国語です。
+- ウィンドウを閉じてもシステムトレイで監視を続けます。設定でオフにできます。
+
+### 共有とバックアップ
+
+- 震源レポート、震度分布図、震度解析は PNG で保存またはクリップボードにコピーできます。前の 2 つは 1920×1080 で、文字は常に繁体字中国語です。
+- イベントは QuakeML 1.2、HYPO71、JSON で書き出せます。
+- 「設定 → バックアップ」で設定を 1 つのファイルに書き出し、別のコンピューターで読み込めます。Discord の webhook URL はファイルに含まれません。
+
+## キーボードショートカット
+
+macOS では `⌘`、Windows と Linux では `Ctrl` を使います。`?` を押すと全一覧が開き、変更もできます。
+
+| キー | 動作 | ウィンドウ |
+| :--- | :--- | :--- |
+| `⌘G` | 指定した時刻へ移動 | 両方 |
+| `⌘S` | 現在のイベントを保存 | 両方 |
+| `⌘,` | 設定 | 両方 |
+| `←` `→` / `=` `-` | 波形の移動 / 拡大・縮小 | 両方 |
+| `W` `.` `G` `O` | 波形、スペクトル、スペクトログラム、粒子軌跡 | 両方 |
+| `F` | フィルタのオン・オフ | 両方 |
+| `End` | リアルタイムに戻る | リアルタイム |
+| `P` `S` | ポインタの位置に P 波、S 波を記録 | レビューデスク |
+| `C` `D` `N` | 初動の上、下、不明 | レビューデスク |
+| `0`–`4` | ピックの重み（0 が最良） | レビューデスク |
+| `⌘N` | 新しいイベント | レビューデスク |
+| `⌘Z` / `⇧⌘Z` | 元に戻す / やり直す | レビューデスク |
+
+## ファイルの保存場所
+
+| 内容 | 場所 |
+| :--- | :--- |
+| 保存したイベント（JSON） | `書類（Documents）/QuakeNeko/events/` |
+| 自動イベント（QuakeML） | `書類（Documents）/QuakeNeko/events/auto/` |
+| ログ | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
+| 設定（`quakeneko.db`） | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
+
+ログは毎日、または 10 MB ごとに新しいファイルになり、7 日間、最大 30 ファイルを保持します。「設定 → 一般」でイベントとログのフォルダの場所を確認でき、ログフォルダを開けます。
+
+## 開発
+
+QuakeNeko は Rust（`crates/`）、Tauri 2 と React（`apps/desktop/`）で書かれています。[mise](https://mise.jdx.dev/) が必要で、`mise.toml` に書かれたバージョンの Rust と Bun がインストールされます。Linux ではシステムパッケージも必要です。
 
 ```bash
-# デスクトップ開発モードを起動
+mise install
 cd apps/desktop
 bun install
 bun run tauri dev
-
-# フロントエンド検証（Lint / 型チェック / テスト / ビルド）
-bun run lint
-bun run typecheck
-bun run test
-bun run build
-
-# Rust ワークスペース検証（リポジトリルート）
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 ```
 
----
-
-## リポジトリ構成
-
-```text
-QuakeNeko/
-├── apps/desktop/        # Tauri 2 デスクトップシェル（src-tauri）と React + WebGL2 UI（src）
-├── assets/              # 自動検測 ONNX モデル、台湾速度構造モデル、地域グリーン関数（GFS2）
-├── crates/
-│   ├── qn-core/         # 共通地震学データ型（Trace, Pick, Event, CMT, 球面幾何）
-│   ├── qn-dsp/          # 信号処理（Butterworth, FFT, 計器特性除去, Wood-Anderson）
-│   ├── qn-mseed/        # MiniSEED 2/3 パーサー
-│   ├── qn-net/          # SeedLink、FDSN（StationXML / Dataselect / Event）、SNTP
-│   ├── qn-picker/       # 深層学習 (ONNX) 自動検測器
-│   ├── qn-velocity/     # 1 次元・3 次元（TW-PS-H14）走時計算エンジン
-│   ├── qn-locate/       # グリッド関連付け・HYPO71 / Geiger 震源決定
-│   ├── qn-magnitude/    # ML, ML*, Mw, CMT Mw*, Mpd, Md, Mj, mb, mB_BB, Ms_20, Ms_BB 計算
-│   ├── qn-pipeline/     # バッチ＆リアルタイム監視パイプライン、QuakeML / XML 出力
-│   └── qn-engine/       # 非同期エンジン、波形キャッシュ、多形式入出力、バイナリフレーム
-└── docs/                # アーキテクチャ・設計ドキュメント
-```
-
----
+環境の準備、テスト、環境変数、リリースについては [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)、その他のドキュメントは [docs/README.md](docs/README.md) を参照してください（いずれも英語）。
 
 ## ライセンス
 
-本プロジェクトは **[GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE)** の下で公開されています。
+[GNU Affero General Public License v3.0（AGPL-3.0-only）](LICENSE) の下で公開しています。速度モデル、走時表、フォントの出典とライセンスは [assets/README.md](assets/README.md) にあります。
