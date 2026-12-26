@@ -250,7 +250,7 @@ export function pick(
   }
 }
 
-/** A located origin at 23.95N 121.60E, 14.6 km, quality B. */
+/** A located origin at 23.95°N 121.60°E, 14.6 km, quality B. */
 export function origin(
   extra: Partial<NonNullable<EventView["origin"]>> = {}
 ): NonNullable<EventView["origin"]> {

@@ -101,7 +101,7 @@ test("the event summary shows magnitude, origin and quality, or —", async ({
   })
   await expect(summary).toHaveText("—")
   await pushEvent(page, { revision: 2, origin: origin() })
-  await expect(summary).toHaveText("23.95N 121.60E 14.6 km · B")
+  await expect(summary).toHaveText("23.95°N 121.60°E 14.6 km · B")
   await pushEvent(page, {
     revision: 3,
     origin: origin(),
@@ -123,7 +123,7 @@ test("the event summary shows magnitude, origin and quality, or —", async ({
       },
     ],
   })
-  await expect(summary).toHaveText("ML 4.6 · 23.95N 121.60E 14.6 km · B")
+  await expect(summary).toHaveText("ML 4.6 · 23.95°N 121.60°E 14.6 km · B")
   await pushEvent(page, { revision: 4 })
   await expect(summary).toHaveText("—")
 })
