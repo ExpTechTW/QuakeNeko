@@ -1,14 +1,14 @@
-//! Subscriptions kept in the settings store (docs/STATE.md P10).
+//! Subscriptions kept in the settings store (docs/STATE.md, "Subscriptions").
 //!
 //! The live engine starts its pins (`extra_subscribed`) from
 //! `subscriptions.pinned` once, when it starts. Its `subscribe` pins the
 //! channels and its `unsubscribe` unpins them, and discovery and the
 //! configured stream lists leave the `unpinned` channels out, so a stream
-//! turned off by hand stays off after a reconnect or a restart (D8).
+//! turned off by hand stays off after a reconnect or a restart.
 //!
 //! An offline engine (a manual window), or one showing loaded files, never
 //! reads or writes the section: removing a station there edits the loaded
-//! dataset only (D9).
+//! dataset only.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -31,8 +31,8 @@ impl Actor {
     }
 
     /// Add the stored pins to the running subscriptions. Once per engine,
-    /// when it starts: a page that loads again sends nothing (docs/STATE.md
-    /// D7).
+    /// when it starts: a page that loads again sends nothing (docs/STATE.md,
+    /// "Startup").
     pub(super) fn run_pins_startup(&mut self) {
         let Some(shared) = self.cfg.shared.clone() else {
             return;

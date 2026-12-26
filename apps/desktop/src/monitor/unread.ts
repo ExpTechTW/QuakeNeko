@@ -1,10 +1,10 @@
 import type { AutoEventItem } from "@/engine/client.ts"
 
 /**
- * Unread automatic events (docs/DESIGN.md, 事件 tab, 自動): the revision of
- * each event as it was when the 事件 tab was last viewed. A row is unread when
- * it arrived since (unknown id) or changed since (a higher revision). A
- * withdrawn event is never unread: the monitor does not notify it.
+ * Unread automatic events (docs/DESIGN.md, "事件 column"): the revision of each
+ * event as it was when the 自動 group was last viewed. A row is unread when it
+ * arrived since (unknown id) or changed since (a higher revision). A withdrawn
+ * event is never unread: the monitor does not notify it.
  */
 export type AutoSeen = Readonly<Record<string, number>>
 

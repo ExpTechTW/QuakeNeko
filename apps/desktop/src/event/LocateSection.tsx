@@ -506,7 +506,8 @@ export function LocateDetailsCard({
   showDetails?: boolean
   showSolver?: boolean
 }) {
-  // The engine keeps them for every window (docs/STATE.md P12).
+  // The engine keeps them for every window (docs/STATE.md,
+  // "Settings sections").
   const { model, station_terms: stationTerms } = useSection("locate")
   const models = useVelocityModels()
   const prefs = usePrefsActions()

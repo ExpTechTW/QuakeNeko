@@ -79,7 +79,8 @@ interface HardwareAccelerationStatus {
 
 /**
  * The stored preference and what the process started with. The Settings
- * toggle writes `general.hardware_acceleration` itself (docs/STATE.md P18).
+ * toggle writes `general.hardware_acceleration` itself (docs/STATE.md,
+ * "Settings sections").
  */
 export async function getHardwareAcceleration(): Promise<HardwareAccelerationStatus | null> {
   if (!isTauri()) {

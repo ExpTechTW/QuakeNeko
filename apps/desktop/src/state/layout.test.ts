@@ -118,7 +118,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe("the main window's layout (docs/STATE.md P18)", () => {
+describe("the main window's layout", () => {
   it("reads a section field by field and writes it in snake_case", () => {
     expect(layoutFromSection(null)).toEqual(defaultLayout())
     expect(layoutFromSection([1, 2])).toEqual(defaultLayout())
@@ -385,7 +385,7 @@ function numberedSetup() {
   }
 }
 
-describe("the main window loads an imported layout again (docs/STATE.md P20)", () => {
+describe("the main window loads an imported layout again", () => {
   it("knows the revision of each view", () => {
     expect(workspaceRevision(view(3))).toBe(0)
     expect(

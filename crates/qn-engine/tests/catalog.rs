@@ -489,7 +489,7 @@ fn load_catalog_event_unknown_id_leaves_the_event() {
     run.eng.shutdown();
 }
 
-/// D21: a manual window's engine does not fetch the catalogue; the window
+/// A manual window's engine does not fetch the catalogue; the window
 /// shows the live one. Loading one of its events there takes the item from
 /// the live engine's catalogue, through the shared state.
 #[test]

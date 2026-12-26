@@ -13,7 +13,7 @@ use tauri::{Manager, WebviewWindow};
 const GENERAL: &str = "general";
 
 /// Whether closing the main window hides it to the system tray instead of
-/// exiting: `general.run_in_background` (docs/STATE.md P17). The windowed
+/// exiting: `general.run_in_background` (docs/STATE.md, "The shell hub"). The windowed
 /// app starts from the stored value and follows every change of it
 /// ([`Self::follow`]); the check modes, which have no tray, leave it off.
 /// A clone shares the flag.
@@ -54,7 +54,7 @@ impl BackgroundState {
 /// Calls `apply` with the stored `general` section now, on this thread, and
 /// after each change of it from then on, on the `qn-<area>` thread:
 /// `set{general}` from any window, an import, or another process on the same
-/// store (docs/STATE.md 3.5). A store that cannot be read is logged as
+/// store (docs/STATE.md, "The shell hub"). A store that cannot be read is logged as
 /// `area` failing to read `what`, and skipped. The thread holds `shared`
 /// weakly and ends with the store.
 pub(crate) fn follow_general(

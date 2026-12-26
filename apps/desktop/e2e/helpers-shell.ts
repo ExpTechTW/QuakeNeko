@@ -423,8 +423,9 @@ export function eventGroup(page: Page, group: EventGroup) {
 }
 
 /**
- * Shows `group` in the live window's 事件 column (docs/UI_REDESIGN.md 3.1):
- * one column with a segmented filter instead of tabs and folded sections.
+ * Shows `group` in the live window's 事件 column (docs/DESIGN.md,
+ * "事件 column"): one column with a segmented filter instead of tabs and folded
+ * sections.
  */
 export async function showEventGroup(
   page: Page,

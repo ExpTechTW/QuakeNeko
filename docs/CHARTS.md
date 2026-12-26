@@ -1,24 +1,31 @@
 # Chart style
 
-One standard for every data graphic QuakeNeko draws: the wave pane
-(waveforms, spectrogram, spectra, particle motion, helicorder), the
-analysis window and its share image, the location report image (Rust,
-`qn-report`), the maps, and the small event-pane graphics. A chart that
-breaks a rule here is a bug.
+One standard for every data graphic QuakeNeko draws: the wave pane (waveforms, spectrogram, spectra,
+particle motion), the helicorder, the analysis window and its share picture, the location and
+intensity pictures (Rust, `qn-report`), the maps, and the small graphics of the event panel. A chart
+that breaks a rule here is a bug.
+
+Code cites the sections by number. Do not renumber them. File paths without a root are relative to
+`apps/desktop/src/`.
 
 ## 1. One source of colour and type
 
-- **Colours come from tokens in `apps/desktop/src/index.css`** (both themes),
-  read in code through `lib/tokens.ts`. No hex in chart code except the
-  domain scales listed in 1.3. The Rust report mirrors the same token values
-  in one table at the top of `render.rs` (light and dark), with a comment
-  naming the CSS token each one copies.
-- **Fonts:** `--font-sans` for text, `--font-mono` for tick labels and
-  numbers that align. Canvas code builds fonts with `canvasFont()` /
-  `uiFontPx()` (`lib/uiFont.ts`); no private font stacks. The share image
-  uses the same stacks at its own fixed pixel sizes.
+- **Colours** are the tokens in `index.css`, one value per theme, read in code through
+  `lib/tokens.ts`. Two files hold other colours: `lib/intensityScale.ts` (section 1.3) and
+  `map/style.ts` (the basemap). `lib/hexColors.test.ts` fails on a hex colour in any `.tsx` file.
+- **The Rust pictures** copy the values into one table, `TOKENS` in
+  `crates/qn-report/src/render.rs`, with a row `(name, dark, light)` per token. A name that starts
+  with `map.` copies `map/style.ts`; `report.` is the picture's own.
+- **Fonts on the page:** `--font-sans` for text, `--font-mono` for tick labels and numbers that
+  align. Canvas code uses `fontStack()`, `canvasFont()` and `uiFontPx()` from `lib/uiFont.ts` and no
+  font stack of its own. The analysis share picture uses the same stacks at fixed pixel sizes. The
+  Rust pictures use the font files in [`assets/fonts`](../assets/fonts/README.md).
 
-### 1.1 Chart tokens (add to both themes)
+### 1.1 Chart tokens
+
+Change a row together with `index.css`: nothing compares the two. The test
+`the_palette_copies_the_css_tokens` in `crates/qn-report/src/render.rs` reads this table for a token
+that is missing in `index.css`, so keep the form of the rows.
 
 | Token | Dark | Light | Use |
 |---|---|---|---|
@@ -30,105 +37,129 @@ breaks a rule here is a bug.
 | `--trace-alt` | `#8fb3d4` | `#3d5f7d` | alternate helicorder lines |
 | `--chart-model` | `#e879f9` | `#a21caf` | synthetic waveform (CMT fit) |
 
-The three components pass the palette validator all-pairs on `--panel` and
-on white (CVD ΔE ≥ 8.2, normal-vision ΔE ≥ 15.1). A horizontal resultant or
-any "total" drawn with the components is `--foreground` at 2 px, never a
-fourth hue. `--chart-model` belongs to the "model prediction" family with
-the theoretical phase colours and never appears on the same plot as them.
-Reference curves such as the Peterson NLNM/NHNM noise models follow the
-reference-line style (2.7), not a hue: the free hues are all taken by fixed
-meanings, and candidates near `--accent` failed the validator.
+- `lib/contrast.test.ts` keeps the three components at least 30° apart in hue, and every colour here
+  that draws data at 3:1 or more on `--panel` and `--background`.
+- A horizontal resultant or any "total" drawn with the components is `--foreground` at 2 px, never a
+  fourth hue.
+- `--chart-model` is a model prediction, like the theoretical phase colours. It never appears on the
+  same plot as them.
+- Reference curves such as the Peterson noise models (NLNM, NHNM) are reference lines (2.7), not a
+  hue. Every free hue already has a meaning.
 
-### 1.2 Fixed meanings (never reuse a meaning's colour for something else)
+### 1.2 Fixed meanings
+
+A colour that has a meaning here is used for nothing else.
 
 | Meaning | Token |
 |---|---|
-| Waveform | `--trace` (helicorder alternates `--trace` / `--trace-alt`) |
-| Picked P / S | `--phase-p` / `--phase-s`, solid, letter label |
-| Theoretical P / S | `--phase-p-pred` / `--phase-s-pred`, dashed, label `~P` / `~S` |
-| Current selection / focus | `--accent` (only that; not peaks, not data) |
-| Health or quality status | `--ok` / `--warn` / `--danger`, always with an icon, shape or word |
-| Missing / no data | `--dim` hatch or hollow mark, labelled; never drawn as "good" |
+| Waveform | `--trace` (the helicorder alternates `--trace` and `--trace-alt`) |
+| Picked P, S | `--phase-p`, `--phase-s`, solid, with a letter |
+| Theoretical P, S | `--phase-p-pred`, `--phase-s-pred`, dashed, labelled `~P`, `~S` |
+| Current selection, focus | `--accent`; never a peak, never data |
+| Health or quality | `--ok`, `--warn`, `--danger`, always with an icon, a shape or a word |
+| Missing, no data | `--dim` hatch or a hollow mark, labelled; never drawn as "good" |
 
-Phase colours fail colour-blind separation on their own (P–S ΔE 3.7 deutan),
-so a phase mark is never identified by colour alone: the letter label is
-mandatory and theoretical marks are always dashed.
+The phase colours alone do not separate P from S for a colour-blind reader. A phase mark therefore
+always has its letter, and a theoretical one is always dashed.
 
-### 1.3 Domain scales (hex allowed, in `lib/intensityScale.ts` only)
+### 1.3 Domain scales
 
-CWA / CWA-old / JMA / MMI / LPGM class colours are official and stay as
-published. On any surface where a class colour is below 3:1 (e.g. CWA 0
-`#202020` on dark, pale MMI levels on light), draw the mark with a 1.5 px
-ring in `--foreground` at 60 % so it is still visible; never drop the class.
-Spectrogram colormaps keep the user's choice; the default is inferno.
+The class colours of CWA, CWA before 2020, JMA, MMI, CSIS and LPGM stay as published. They are in
+`lib/intensityScale.ts`, the only place where the page writes them as hex.
+
+A class colour can be below 3:1 on its surface, for example CWA 0 (`#202020`) on dark or the pale MMI
+levels on light. `scaleNeedsRing` finds these, and the mark gets a ring of 1.5 px in `--foreground`
+at 60% (`SCALE_RING`). The class is never left out.
+
+The colours of a spectrogram are the user's choice; inferno is the default.
 
 ## 2. Anatomy every chart has
 
-1. **Title** (what it is) and a **metadata line** under it in
-   `--muted-foreground`: station · channel(s) · filter · window · and the
-   event (origin time, M, Δ) when one is selected. Show what was actually
-   used; leave out unknown items, never print "undefined".
-2. **Axis titles with units**, e.g. `Acceleration (gal)`, `Frequency (Hz)`,
-   `Period (s)`, `Time (UTC+8)`. Units: counts, nm/s, cm/s², gal, cm/s,
-   cm, Hz, s, dB with its reference (`dB re 1 count²/Hz`,
-   `dB re 1 (m/s²)²/Hz`). All titles and units are i18n (4 locales).
-3. **Ticks**
-   - Linear: nice steps (1, 2, 5 × 10ⁿ), 4–7 ticks, one decimal count per
-     axis, from `lib/significant.ts` rules.
-   - Log: a tick per decade, plus 2 and 5 when there is room; labels
-     `0.01 … 1000` written out, `10⁻⁴` style outside that range; minor
-     gridlines at 2–9 in `--chart-grid` at half opacity.
-   - Time: round steps (0.1/0.2/0.5/1/2/5/10/15/30 s, 1/2/5/10/15/30 min,
-     1/2/3/6/12 h). Labels `HH:MM:SS` (fractions only when the step is below
-     1 s). The zone (`UTC+8` / `UTC`, from the app setting) is written once
-     at the end of the axis; the date once, at the first tick or where the
-     axis crosses midnight.
-   - Every set of tick labels goes through one collision filter
-     (`keptTickLabels` in `wave/interact.ts`, or its Rust twin); no ad-hoc
-     hacks.
-4. **Grid**: 1 px solid `--chart-grid`; zero line 1 px `--chart-axis`.
-   Never dashed.
-5. **Legend** whenever two or more series share a plot: one row above the
-   plot area (outside the data), line key 14 × 2 px + label in text colour.
-   Never inside the plot over data. One series: no legend, the title names it.
-6. **Peaks and key values**: a marker (r = 4, 2 px surface-colour ring)
-   with a label `PGA 123.4 gal · 12:34:56.78` placed inside the plot away from
-   the edges. Label the extreme or the value the chart is about, not every
-   point.
-7. **Reference lines** (thresholds, f₀, D5–95 bounds, class boundaries):
-   1.5 px dashed (6 on / 4 off) in `--muted-foreground`, ending in a label
-   with name and value.
-8. **One y scale per plot.** Class bands on a PGA/PGV plot are reference
-   regions on the same scale: boundary lines plus a small class chip at the
-   right edge inside the plot, band fill ≤ 8 % opacity, no band for class 0.
+### 2.1 Title and metadata
+
+The title says what the chart is. A line under it in `--muted-foreground` says what was used: station
+· channels · filter · window, and the event (origin time, magnitude, distance) when one is open. An
+item that is unknown is left out; "undefined" is never printed.
+
+### 2.2 Axis titles with units
+
+For example `Acceleration (gal)`, `Frequency (Hz)`, `Period (s)`, `Time (UTC+8)`. The units are
+counts, nm/s, cm/s², gal, cm/s, cm, Hz, s, and dB with its reference (`dB re 1 count²/Hz`,
+`dB re 1 (m/s²)²/Hz`). On the page, titles and units are in all
+five locales; the Rust pictures are in Traditional Chinese only.
+
+### 2.3 Ticks
+
+The rules are in `lib/chartAxis.ts`. The wave pane's time ticks come from
+`crates/qn-engine/src/time_axis.rs`.
+
+- **Linear:** steps of 1, 2 or 5 × 10ⁿ, at most 7 ticks, and the same number of decimals on the whole
+  axis.
+- **Logarithmic:** a tick per decade, plus 2 and 5 where there is room, and every multiple when the
+  axis would otherwise have fewer than two. Labels are written out from `0.01` to `1000` and as
+  `10⁻⁴` outside. The other multiples are gridlines at half opacity.
+- **Time:** round steps of 0.1, 0.2, 0.5, 1, 2, 5, 10, 15 or 30 s, 1, 2, 5, 10, 15 or 30 min, and 1,
+  2, 3, 6 or 12 h; the wave pane also has shorter and longer ones. Labels are `HH:MM:SS`, with a
+  decimal only for steps below 1 s. The zone (`UTC+8`, `UTC`) is written once, at the end of the axis.
+  The date is written at the first tick and where the axis crosses midnight.
+- **Collisions:** every set of labels goes through one filter, `keptTickLabels` in
+  `wave/interact.ts`, or `kept_tick_labels` in `render.rs`. A label that would touch the one before it
+  is left out.
+
+### 2.4 Grid
+
+1 px solid `--chart-grid`; the zero line is 1 px `--chart-axis`. A grid is never dashed.
+
+### 2.5 Legend
+
+Two or more series on one plot need a legend: one row above the plot, never over the data, with a
+line key of 14 × 2 px and the label in the text colour. A single series is named by the title.
+
+### 2.6 Peaks and key values
+
+A marker (radius 4 px, with a 2 px ring in the surface colour) and a label such as
+`PGA 123.4 gal · 12:34:56.78`, inside the plot and clear of its edges. Label the extreme, or the value
+the chart is about, not every point.
+
+### 2.7 Reference lines
+
+Thresholds, f₀, D5–95 bounds and class boundaries are 1.5 px dashed (6 on, 4 off) in
+`--muted-foreground`, and end in a label with name and value.
+
+### 2.8 One y scale per plot
+
+Class bands on a PGA or PGV plot are regions on the same scale: a boundary line, a small class chip at
+the right edge inside the plot, and a fill of at most 8% opacity. Class 0 has no band.
 
 ## 3. Marks
 
-- Lines 1.5 px (waveforms may stay 1 px at high density); a highlighted
-  total 2 px.
-- Markers ≥ 8 px with a 2 px ring in the surface colour.
-- Area fills at ~10 % opacity.
-- Text never takes a series colour; identity comes from the swatch or line
-  key beside it.
+- Lines are 1.5 px, a highlighted total 2 px. Waveforms may be 1 px where they are dense.
+- Markers are at least 8 px wide, with a 2 px ring in the surface colour.
+- Area fills are at about 10% opacity.
+- Text never takes the colour of a series. The swatch or line key beside it tells which one it is.
 
 ## 4. Numbers
 
-- Significant digits via `lib/significant.ts` (`formatSignificant`); values
-  always with their unit.
-- Times of day `HH:MM:SS.ss` in the app's zone; durations in s.
-- Distances km (one decimal under 100 km), angles in whole degrees.
+- Significant digits come from `lib/significant.ts` (`formatSignificant`). A value always has its
+  unit.
+- The time of a peak is `HH:MM:SS.ss` in the display zone. Durations are in s.
+- Distances are in km, with one decimal under 100 km and whole above. Angles are whole degrees.
 
-## 5. Interaction (screen charts)
+## 5. Interaction
 
-- Line and area charts: crosshair plus a readout of x and every series' y
-  with units; bars and dots: a per-mark tooltip. Keyboard focus shows the
-  same.
-- Static images (share PNG, report PNG) have no hover: their axes, labels and
-  tables carry every value the screen chart shows.
+- The wave rows, spectrograms, spectra and particle-motion rows follow the pointer. The status bar
+  shows the values under it with their units, and for a spectrum also the reference curves at that
+  frequency.
+- Marks on the map have a tooltip each.
+- A new chart on the page has a readout too: a crosshair with x and the value of every series for
+  lines, a tooltip per mark for bars and dots, and the same on keyboard focus.
+- Exceptions: the charts of the analysis window and the waveform fit have no readout yet, and pictures
+  (PNG) cannot have one. Their axes, labels and tables must carry every value a reader needs.
 
 ## 6. Checks before a chart change is done
 
-- Render it in both themes and look at it (screenshot, or a test that writes
-  a PNG): no label collisions, nothing clipped, axes fully inside the frame.
-- Any new categorical set goes through the palette validator for both
-  surfaces (`--surface` = the chart's real background).
+- Render it in both themes and look at it, with a screenshot or a test that writes a PNG: no labels
+  collide, nothing is clipped, the axes are fully inside the frame.
+- Check a new set of colours on the chart's real background in both themes: 3:1 or more for marks,
+  and distinct for colour-blind readers. Add it to `lib/contrast.test.ts`, which checks the contrast.
+  The repository has no tool for colour blindness.

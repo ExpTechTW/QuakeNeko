@@ -89,7 +89,8 @@ const LEVEL_STYLES: Record<
     dot: "bg-warn",
   },
   // Info and below are neutral: only errors and warnings carry a status
-  // colour (docs/UI_REDESIGN.md section 4); the level's code says the rest.
+  // colour (docs/DESIGN.md, "Status and channel health"); the level's code says
+  // the rest.
   info: {
     short: "INF",
     badge: "border-foreground/30 bg-foreground/5 text-foreground font-medium",

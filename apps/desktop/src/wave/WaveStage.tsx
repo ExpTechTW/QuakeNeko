@@ -217,7 +217,8 @@ export function WaveStage({
   const selection = useWorkspace((state) => state.selection)
   const armed = useWorkspace((state) => state.armed)
   const selectedPick = useWorkspace((state) => state.selectedPick)
-  // The engine's settings, the same in every window (docs/STATE.md P12).
+  // The engine's settings, the same in every window (docs/STATE.md,
+  // "Settings sections").
   const prefs = usePrefsActions()
   const {
     pick_display: pickDisplay,

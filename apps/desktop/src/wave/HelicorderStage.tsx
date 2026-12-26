@@ -105,9 +105,9 @@ function useTicker(active: boolean, ms: number): void {
 }
 
 /**
- * 連續記錄圖 (docs/DESIGN.md, "Top pane"). Reads and writes `workspace.heli`;
- * a click or drag on the lines moves the wave pane's window, which is drawn
- * back here as an accent band.
+ * 連續記錄圖 (docs/DESIGN.md, "Helicorder window"). Reads and writes
+ * `workspace.heli`; a click or drag on the lines moves the wave pane's window,
+ * which is drawn back here as an accent band.
  */
 export const HelicorderStage = memo(function HelicorderStage({
   toolbarStart = null,
@@ -115,9 +115,9 @@ export const HelicorderStage = memo(function HelicorderStage({
   standalone = false,
   viewportId = HELICORDER_ID,
 }: {
-  /** The top pane's tab switch, drawn at the toolbar's left. */
+  /** The window's name, drawn at the toolbar's left. */
   toolbarStart?: ReactNode
-  /** The top pane's collapse control, drawn at the toolbar's right. */
+  /** Buttons for the chosen time, drawn at the toolbar's right. */
   toolbarEnd?: ReactNode
   /** True when mounted in the dedicated Helicorder window (no paired WavePane). */
   standalone?: boolean
@@ -131,7 +131,8 @@ export const HelicorderStage = memo(function HelicorderStage({
   const now = useEngineNow()
   const { offsetSeconds } = useTimeZone()
   const heli = useWorkspace((state) => state.heli)
-  // The engine's settings, the same in every window (docs/STATE.md P12).
+  // The engine's settings, the same in every window (docs/STATE.md,
+  // "Settings sections").
   const display = useSection("display")
   const { channelSpectroDb, channelSpectroWindowS } = useChannelPrefs()
   const rows = useWorkspace((state) => state.rows)

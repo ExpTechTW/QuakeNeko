@@ -3,10 +3,10 @@
 //! startup, plus the runtime status for Settings.
 //!
 //! The preference is `general.hardware_acceleration` in the settings store
-//! (docs/STATE.md P17, docs/SETTINGS_FORMAT.md 4.1). **Before launch** the
+//! (docs/STATE.md, "The store", docs/SETTINGS_FORMAT.md 4.1). **Before launch** the
 //! store is not open yet, and opening it there would start its threads
 //! before the single-instance check: [`init_startup`] reads the field with
-//! `qn_store::peek` (read-only, no migrations; docs/STATE.md 3.3), and a
+//! `qn_store::peek` (read-only, no migrations; docs/STATE.md, "The store"), and a
 //! store that does not hold it yet boots with it on. Settings changes it
 //! with `set{general}` like any other field, so it reaches every window as a
 //! `config` notice and applies at the next launch.

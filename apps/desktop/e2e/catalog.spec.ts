@@ -32,12 +32,12 @@ import {
 
 // The catalogue (目錄) and the saved events (已存 / 已儲存). In the live
 // window they are groups of the right column's one 事件 column, chosen with
-// its segmented filter `自動 n │ 目錄 n │ 已存 n` (docs/UI_REDESIGN.md 3.1);
-// in the manual window they are the 定位 tab's sections, folded until
-// opened. Opening either never asks first: the workspace keeps the current
-// event, unsaved edits and all. In the live window a catalogue row loads the
-// earthquake; in the manual window it sets the 歷史 source's time and opens
-// its station picker instead.
+// its segmented filter `自動 n │ 目錄 n │ 已存 n` (docs/DESIGN.md,
+// "事件 column"); in the manual window they are the 定位 tab's sections, folded
+// until opened. Opening either never asks first: the workspace keeps the
+// current event, unsaved edits and all. In the live window a catalogue row
+// loads the earthquake; in the manual window it sets the 歷史 source's time and
+// opens its station picker instead.
 
 const shots = `${SHOTS}/shots-events-v2`
 

@@ -55,10 +55,10 @@ pub(crate) async fn inspect_channel(
     blocking(move || shell.inspect_channel(nslc, t0, t1)).await?
 }
 
-// The response epochs live in the settings store (P15). Every write marks
+// The response epochs live in the settings store. Every write marks
 // the `response_epochs` table; the `qn-shared` thread then publishes the
 // `responses` notice into every window and sends `RefreshResponses` to every
-// engine (docs/STATE.md R5, D18), so these commands notify nobody. The
+// engine (docs/STATE.md, "Responses"), so these commands notify nobody. The
 // temporary epochs, kept in memory until QuakeNeko quits, are a second store
 // that thread hears the same way. Every command answers the summary of both
 // ([`SharedState::responses_summary`]).

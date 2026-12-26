@@ -46,7 +46,8 @@ export function StationMenuItems({
   const engine = useEngine()
   const rows = useWorkspace((state) => state.rows)
   // A manual window's engine holds a loaded dataset: removing a station
-  // edits that dataset, never the live subscriptions (docs/STATE.md D9).
+  // edits that dataset, never the live subscriptions (docs/STATE.md,
+  // "Subscriptions").
   const manual = useAppMode() === "manual"
   const hasSources = useSessionSelector((state) => state.sources.length > 0)
   const isLive = !manual && hasSources
@@ -82,7 +83,8 @@ export function StationMenuItems({
   const multiInstrumentAtStation = !instrument && allInstruments.length > 1
 
   // The window's own engine: the live one unpins the channels in the
-  // settings (docs/STATE.md P10), a manual one drops them from its dataset.
+  // settings (docs/STATE.md, "Subscriptions"), a manual one drops them from its
+  // dataset.
   const removeFromWorkspace = (nslcs: string[], shownToDrop: string[]) => {
     void engine
       .unsubscribeChannels(nslcs)

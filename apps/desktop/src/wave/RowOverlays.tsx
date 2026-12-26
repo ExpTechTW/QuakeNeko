@@ -511,11 +511,11 @@ function SpectroAxis({
 }
 
 /**
- * One pick marker (docs/DESIGN.md, "Workspace", Display): the current
- * event's in its phase colour, another event's at 45% opacity with the event
- * number (`P·2`), an unassociated one as a grey dashed line (`P?`). The label
- * is filled on the channel the pick was made on, outlined on the station's
- * other rows. The hovered pick is thicker; the selected one has a ring.
+ * One pick marker (docs/DESIGN.md, "Phase colours"): the current event's in its
+ * phase colour, another event's at 45% opacity with the event number (`P·2`),
+ * an unassociated one as a grey dashed line (`P?`). The label is filled on the
+ * channel the pick was made on, outlined on the station's other rows. The
+ * hovered pick is thicker; the selected one has a ring.
  *
  * The live monitor's picks (`monitor`) are drawn the same way; they carry
  * `data-auto-pick`, `data-auto-pick-id` and `data-associated` instead of

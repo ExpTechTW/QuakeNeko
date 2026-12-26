@@ -53,7 +53,7 @@ describe("sources config", () => {
     ])
   })
 
-  it("lists only enabled sources with an archive, as the engine does (C1)", () => {
+  it("lists only enabled sources with an archive, as the engine does", () => {
     const base = DEFAULT_TAIWAN_SOURCE
     const list: DataSourceConfig[] = [
       { ...DEFAULT_EXPTECH_SOURCE, enabled: false },

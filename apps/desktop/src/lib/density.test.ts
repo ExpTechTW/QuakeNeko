@@ -10,7 +10,7 @@ import {
   type Density,
 } from "./density.ts"
 
-/** docs/UI_REDESIGN.md section 5, in CSS px. */
+/** docs/DESIGN.md, "Density", in CSS px. */
 const TABLE: Record<Density, Record<string, number>> = {
   compact: {
     "--ui-font-lg": 13,

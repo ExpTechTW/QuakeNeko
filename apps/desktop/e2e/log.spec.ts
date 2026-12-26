@@ -304,7 +304,8 @@ test("the snapshot and Clear replace what was streamed before them, also entries
   page,
 }) => {
   // The window's language is the engine's `general.locale`; before (or
-  // without) a view it draws with the boot cache (docs/STATE.md P18).
+  // without) a view it draws with the boot cache (docs/STATE.md,
+  // "The first frame").
   await page.addInitScript(() =>
     localStorage.setItem(
       "qn.boot.v1",

@@ -8,11 +8,10 @@ import { expect, it } from "vitest"
  * Colours in components come from the page's tokens (`src/index.css`, the
  * Tailwind classes bound to them, `var(--token)`, or `src/lib/tokens.ts` for
  * canvas and map paint), never a `#rrggbb` / `#rgb` copy
- * (docs/UI_REDESIGN.md phase 9). This guard reads every `.tsx` under `src/`
- * as a syntax tree, so comments are free, and fails on a hex colour in any
- * string, template or JSX text outside the constants below. Intensity
- * scale colours live in `src/lib/intensityScale.ts`, the one palette every
- * view draws from.
+ * (docs/DESIGN.md, "Tokens"). This guard reads every `.tsx` under `src/` as a
+ * syntax tree, so comments are free, and fails on a hex colour in any string,
+ * template or JSX text outside the constants below. Intensity scale colours
+ * live in `src/lib/intensityScale.ts`, the one palette every view draws from.
  */
 
 const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))

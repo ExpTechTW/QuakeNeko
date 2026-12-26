@@ -6,7 +6,7 @@ import type {
 import { pickStations } from "@/state/review.ts"
 
 /**
- * The monitor wall's alert banner (docs/UI_REDESIGN.md 3.1, docs/DESIGN.md
+ * The monitor wall's alert banner (docs/DESIGN.md, "Wave pane" and
  * "Auto monitor", Notification): each `monitor_alert` waits in a queue until
  * the user dismisses or reviews it. The banner shows the newest one and how
  * many more wait; dismissing it shows the next. Nothing here decides that an

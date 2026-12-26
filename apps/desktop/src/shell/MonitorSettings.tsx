@@ -95,7 +95,7 @@ function draftOf(
  * threshold, sound, and under 進階 the cycle, the association window and the
  * excluded stations. Text fields apply on Enter, on leaving the field and
  * when the dialog closes, and only when every field is valid; an invalid one
- * says why under it, with the engine's ranges (docs/STATE.md R6). A field
+ * says why under it, with the engine's ranges (docs/STATE.md, "Rules"). A field
  * not edited here follows the stored settings, so a change from another
  * window is shown and never sent back stale.
  */

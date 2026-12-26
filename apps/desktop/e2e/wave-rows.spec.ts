@@ -114,8 +114,8 @@ const ORDERED = [
   "TW.YULB..BHZ",
 ]
 
-// Phase 6y (docs/UI_REDESIGN.md 3.1): a live row whose data stopped, older
-// than the monitor's live grace window (180 s), says so at its right end.
+// docs/DESIGN.md, "Wave pane": a live row whose data stopped, older than the
+// monitor's live grace window (180 s), says so at its right end.
 test("a live row whose data stopped says for how long at its right end; ordinary latency and the manual window do not", async ({
   page,
 }) => {
@@ -662,7 +662,7 @@ test("the toolbar legend shows in both windows, whether or not anything is picke
   page,
 }) => {
   // Wide enough for the legend on the toolbar line: it is the first group to
-  // wait in ⋯ when the line is short (docs/UI_REDESIGN.md 3.1). The live
+  // wait in ⋯ when the line is short (docs/DESIGN.md, "Wave pane"). The live
   // window draws the monitor's picks without a workspace event, so the
   // legend does not wait for one.
   await openWave(page, { width: 1920, height: 1080 })
@@ -985,8 +985,8 @@ async function rowHeight(page: Page, nslc = "TW.NACB..BHZ"): Promise<number> {
 }
 
 // The row height is the engine's `display.row_height_px`, the same in every
-// window (docs/STATE.md P12): each change is a command, and the rows draw
-// what the engine sends back.
+// window (docs/STATE.md, "Settings sections"): each change is a command, and
+// the rows draw what the engine sends back.
 test("the row height is a setting the engine keeps: ±, a row-edge drag and Auto", async ({
   page,
 }) => {
@@ -1054,7 +1054,8 @@ test("the row height is a setting the engine keeps: ±, a row-edge drag and Auto
 
 // The pick tools are the manual window's (79ac7c9); the live window shows
 // 即時 where the manual one fits the file's range. The toolbar is one line
-// (docs/UI_REDESIGN.md 3.1): what does not fit waits in ⋯, in the same order.
+// (docs/DESIGN.md, "Wave pane"): what does not fit waits in ⋯, in the same
+// order.
 test("the toolbar reads left to right as designed", async ({ page }) => {
   const head = [
     "[data-pan=back]",
@@ -1203,7 +1204,7 @@ for (const item of [
     const label = item.preset ?? "0.25–12.5 Hz"
     await expect(trigger).toHaveAttribute("title", new RegExp(label))
     // Still one line: the filter keeps its place on it, before ⋯, and what
-    // no longer fits waits in ⋯ (docs/UI_REDESIGN.md 3.1).
+    // no longer fits waits in ⋯ (docs/DESIGN.md, "Wave pane").
     const bar = await page.locator("[data-wave-toolbar]").boundingBox()
     expect(bar?.height).toBe(30)
     expect(await toolbarMoved(page)).not.toContain("filter")

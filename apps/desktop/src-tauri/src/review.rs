@@ -1,5 +1,5 @@
-//! The review hand-off (docs/UI_REDESIGN.md 3.2): the event a manual window,
-//! the review desk, is asked to review, and the window that gets it.
+//! The review hand-off (docs/DESIGN.md, "Review hand-off"): the event a manual
+//! window, the review desk, is asked to review, and the window that gets it.
 //!
 //! `open_manual_window{event}` names the event; an open review desk without
 //! unsaved changes is focused and handed it (a `review` notice to that window

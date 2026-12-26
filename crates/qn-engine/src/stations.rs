@@ -1,4 +1,4 @@
-//! The station registry (docs/STATE.md R3, P14): what the engines of one
+//! The station registry (docs/STATE.md, "Station metadata"): what the engines of one
 //! process have learned about stations, and the rules that build station
 //! metadata from it, the global station catalogue, the bundled GDMS list and
 //! the response database.
@@ -6,7 +6,7 @@
 //! The desktop shell builds one [`StationRegistry`] inside
 //! [`crate::SharedState`]. The live engine and every manual engine read and
 //! write that one, so coordinates or responses one engine learns reach the
-//! others (D20). An engine without shared state keeps a private registry.
+//! others. An engine without shared state keeps a private registry.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -334,8 +334,8 @@ pub(crate) fn fill_from_global_catalog(stations: &mut [Station]) -> bool {
 /// before. An engine keeps it beside its stations so that, when the response
 /// store changes, it can take exactly those values out again and fill from
 /// the store as it is now, and so that it never hands them to the shared
-/// registry, where they would outlive a deleted response (docs/STATE.md
-/// D18).
+/// registry, where they would outlive a deleted response (docs/STATE.md,
+/// "Responses").
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ResponseFills(Vec<ResponseFill>);
 
@@ -1492,7 +1492,7 @@ mod tests {
         }
     }
 
-    /// D18: what the response store filled can be taken out exactly, and
+    /// What the response store filled can be taken out exactly, and
     /// filled again from the store as it is now; values of other origins
     /// stay.
     #[test]

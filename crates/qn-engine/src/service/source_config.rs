@@ -1,4 +1,4 @@
-//! Sources driven by the settings store (docs/STATE.md P9): the startup
+//! Sources driven by the settings store (docs/STATE.md, "Connecting sources"): the startup
 //! step, Apply, and connecting or disconnecting one configured source.
 //!
 //! The configured list lives in [`crate::config::ConfigStore`]; the engine
@@ -33,7 +33,7 @@ impl Actor {
         if !startup.is_empty() {
             self.connect_sources(startup, false);
             // Pinned channels the pins step already loaded: queued for the
-            // discovery under way, or routed now (docs/STATE.md P10).
+            // discovery under way, or routed now (docs/STATE.md, "Subscriptions").
             self.route_pins();
         }
         self.record_applied(&shared, &view.sources);
@@ -144,7 +144,7 @@ impl Actor {
     }
 
     /// What connecting `id` uses: its applied form when it was applied
-    /// enabled (edits since then wait for Apply, docs/STATE.md D4), else its
+    /// enabled (edits since then wait for Apply, docs/STATE.md, "Connecting sources"), else its
     /// configured form. `None` unless `id` is configured and enabled.
     fn connection_config(
         &self,

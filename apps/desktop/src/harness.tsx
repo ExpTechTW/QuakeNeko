@@ -97,9 +97,9 @@ if (engine instanceof MockEngine) {
       JSON.parse(kept) as Parameters<MockEngine["restoreStore"]>[0]
     )
   } else {
-    // The page draws with the store's `general` (docs/STATE.md P18): the
-    // URL's theme and language over the defaults. The harness's own setup
-    // is not something the page sent.
+    // The page draws with the store's `general` (docs/STATE.md,
+    // "Settings sections"): the URL's theme and language over the defaults. The
+    // harness's own setup is not something the page sent.
     void engine.config({
       type: "set",
       section: "general",

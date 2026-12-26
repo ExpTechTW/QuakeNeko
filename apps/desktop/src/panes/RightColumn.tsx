@@ -30,7 +30,7 @@ const WIDTH = { ...RIGHT_WIDTH, edge: "left" } as const
  * workspace's `rightWidthPx`), folded to a 28 px icon rail. Neither window's
  * column has tabs.
  *
- * The monitor wall's is the 事件 column (docs/UI_REDESIGN.md 3.1): the
+ * The monitor wall's is the 事件 column (docs/DESIGN.md, "事件 column"): the
  * segmented filter `自動 n │ 目錄 n │ 已存 n` on top, the chosen group's list
  * (a group's failure on the filter's or the list's header, with 重試), and
  * the open event's summary card at the bottom. Only the user changes the

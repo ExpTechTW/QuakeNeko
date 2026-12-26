@@ -35,7 +35,7 @@ function clean(value: number): number {
 
 /**
  * How many ticks fit along `lengthPx` with `spacingPx` between them: at least
- * 2, at most 7 (the 4–7 of section 2.3 when there is room).
+ * 2, at most 7 (section 2.3).
  */
 export function maxTicksFor(lengthPx: number, spacingPx: number): number {
   if (!(lengthPx > 0) || !(spacingPx > 0)) {

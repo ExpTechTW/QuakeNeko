@@ -66,7 +66,7 @@ export function AnalysisWindow({
   initialT0: number | null
   initialT1: number | null
 }) {
-  // The engine's `general`: a language chosen in any window shows here too (X3).
+  // The engine's `general`: a language chosen in any window shows here too.
   const { locale } = useGeneral()
   const t = useCallback((key: string) => translate(locale, key), [locale])
   const { offsetSeconds } = useTimeZone()
@@ -96,7 +96,7 @@ export function AnalysisWindow({
 
   // The window's notices come through the webview's hub, which keeps the
   // settings mirror current: the responses summary is read from it, so an
-  // import or delete in any window shows here (docs/STATE.md D18).
+  // import or delete in any window shows here (docs/STATE.md, "Responses").
   const respSummary = useResponsesSummary(engine)
   useEffect(() => {
     const hub = noticeHub(engine)

@@ -643,7 +643,8 @@ test("other events' picks are faded with their number, unassociated ones dashed 
   await page.keyboard.press("a")
   await page.waitForTimeout(150)
   expect(await sent(page, ...EDITS)).toEqual([])
-  // The engine keeps the choice for every window (docs/STATE.md P12).
+  // The engine keeps the choice for every window (docs/STATE.md,
+  // "Settings sections").
   await expect
     .poll(async () => (await storedSettings(page)).display.pick_display)
     .toBe("current")
@@ -701,10 +702,10 @@ test("arrivals are dashed in their phase's hue at 60% (dark), labelled ~P / ~S e
   }
 })
 
-// docs/UI_REDESIGN.md section 4 and section 2 decision 7: S is purple in
-// both themes, red is the danger token only, and a theoretical arrival has
-// its own colour (teal P, pink S), at 60% in the dark theme and 70% in the
-// light one (3:1 on the plot, ARRIVAL_OPACITY).
+// docs/DESIGN.md, "Phase colours": S is purple in both themes, red is the
+// danger token only, and a theoretical arrival has its own colour (teal P, pink
+// S), at 60% in the dark theme and 70% in the light one (3:1 on the plot,
+// ARRIVAL_OPACITY).
 for (const theme of ["dark", "light"] as const) {
   const ink =
     theme === "dark"

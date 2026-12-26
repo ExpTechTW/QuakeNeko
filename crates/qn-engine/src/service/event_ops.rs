@@ -323,7 +323,7 @@ impl Actor {
     }
 
     /// A manual engine does not fetch the catalogue: the item comes from
-    /// the live engine's, through the shared state (docs/STATE.md D21).
+    /// the live engine's, through the shared state (docs/STATE.md, "The earthquake catalogue").
     pub(super) fn load_catalog_event(&mut self, id: String) {
         let own = self
             .catalog

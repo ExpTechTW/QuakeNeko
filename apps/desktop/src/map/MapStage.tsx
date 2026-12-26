@@ -202,9 +202,9 @@ function hitAt(map: MaplibreMap, point: PointLike): Hit | null {
 }
 
 /**
- * 地圖 (docs/DESIGN.md, "Top pane"): ExpTech basemap with the stations (filled
- * when they have a wave row), the catalogue and the current event. Reads the
- * workspace and session through hooks.
+ * 地圖 (docs/DESIGN.md, "Left panel"): ExpTech basemap with the stations
+ * (filled when they have a wave row), the catalogue and the current event.
+ * Reads the workspace and session through hooks.
  */
 export function MapStage({ visible }: { visible: boolean }) {
   const { t } = useLocale()
@@ -230,7 +230,7 @@ export function MapStage({ visible }: { visible: boolean }) {
       : Number.NaN
   })
   // The engine's `map` and `general` sections, the same in every window
-  // (docs/STATE.md P18).
+  // (docs/STATE.md, "Settings sections").
   const settings = useSection("map")
   const prefs = usePrefsActions()
   const rows = useWorkspace((state) => state.rows)

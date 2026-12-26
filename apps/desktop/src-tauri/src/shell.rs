@@ -21,7 +21,7 @@ use crate::notice::{
 pub(crate) struct Shell {
     pub(crate) engine: EngineHandle,
     /// The process's one store, settings and NTP clock, shared by every shell
-    /// (docs/STATE.md 3.2). Manual windows read the same clock as `main`.
+    /// (docs/STATE.md, "Shared state"). Manual windows read the same clock as `main`.
     pub(crate) shared: Arc<SharedState>,
     /// Each page's frame channel.
     pub(crate) frames: Mutex<Pages>,
@@ -57,7 +57,7 @@ pub(crate) struct Shell {
     pub(crate) subscribe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Whether the engine runs its startup steps (docs/STATE.md P9–P11) and so
+/// Whether the engine runs its startup steps (docs/STATE.md, "Startup") and so
 /// connects the saved sources: only the desktop app's live engine does, at
 /// once from the store's values. Manual windows are offline, the smoke
 /// check stays offline, and the other headless checks connect their own
@@ -68,7 +68,7 @@ fn startup_steps(mode: Mode) -> bool {
 
 impl Shell {
     /// Start one engine on the shared clock. Every shell of the process gets
-    /// the same `shared` (docs/STATE.md D14: manual windows used to run on
+    /// the same `shared` (docs/STATE.md, "The clock": manual windows used to run on
     /// the system clock).
     pub(crate) fn start(
         mode: Mode,

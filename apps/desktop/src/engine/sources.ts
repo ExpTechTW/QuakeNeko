@@ -2,7 +2,7 @@
  * Multi-source waveform definitions (SeedLink, FDSN Web Services, Winston
  * Wave Server, Earthworm WaveServerV): the types, the presets and the
  * helpers that edit a draft. The engine owns the configured list
- * (`ConfigView.sources`, docs/STATE.md P9).
+ * (`ConfigView.sources`, docs/STATE.md, "Connecting sources").
  */
 
 export type SourceProtocol = "seedlink" | "fdsn" | "winston" | "earthworm"
@@ -294,9 +294,9 @@ export function reorderEnabledSources<T extends DataSourceConfig>(
 
 /**
  * The archives History lists, as the engine derives `ConfigView.history_sources`
- * (`sources::history_sources`, decision C1 in docs/STATE.md). The page reads
- * the engine's list; the mock engines use this copy. Enabled sources only:
- * FDSN, Winston and Earthworm sources as themselves, and SeedLink sources
+ * (`sources::history_sources`; docs/STATE.md, "History sources"). The page
+ * reads the engine's list; the mock engines use this copy. Enabled sources
+ * only: FDSN, Winston and Earthworm sources as themselves, and SeedLink sources
  * with FDSN on and a paired URL as `<id>-fdsn`. With nothing to list, the
  * built-in EarthScope source's FDSN.
  */

@@ -4,10 +4,10 @@ import { join } from "node:path"
 import { expect, it } from "vitest"
 
 /**
- * The page keeps its settings in the engine's store (docs/STATE.md 3.6).
- * Web storage holds one cache, `qn.boot.v1`, and nothing else. Every file
- * that touches `localStorage` or `sessionStorage`, and every storage key
- * in the source (a `qn.*` string literal), must be on this list.
+ * The page keeps its settings in the engine's store (docs/STATE.md,
+ * "The first frame"). Web storage holds one cache, `qn.boot.v1`, and nothing
+ * else. Every file that touches `localStorage` or `sessionStorage`, and every
+ * storage key in the source (a `qn.*` string literal), must be on this list.
  */
 const ALLOWED: { path: string; keys: RegExp; why: string }[] = [
   {

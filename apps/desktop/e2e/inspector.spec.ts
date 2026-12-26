@@ -22,15 +22,15 @@ import {
 import { assertShellLayout } from "./helpers-shell.ts"
 
 /**
- * The review inspector (src/panes/EventPane.tsx, docs/UI_REDESIGN.md 3.2):
- * the manual window's right column, four numbered sections in a fixed order
- * (1 摘要, 2 規模, 3 挑選, 4 定位) and the event lists under them, with no
- * tabs; one column that scrolls, at every window width
+ * The review inspector (src/panes/EventPane.tsx, docs/DESIGN.md,
+ * "Event panel"): the manual window's right column, four numbered sections in a
+ * fixed order (1 摘要, 2 規模, 3 挑選, 4 定位) and the event lists under them,
+ * with no tabs; one column that scrolls, at every window width
  * (src/panes/reviewLayout.ts).
  * The folds are the user's (`eventPanel.open`): no pick, location or job
  * result changes them, and neither unfolds the column. The one switch is
  * the user's own: starting 自動挑選 shows 地圖 on the left and 4 定位 in the
- * inspector (docs/UI_REDESIGN.md, decision 7).
+ * inspector (docs/DESIGN.md, "自動挑選 changes the layout").
  */
 
 const shots = shotsDir("shots-inspector")

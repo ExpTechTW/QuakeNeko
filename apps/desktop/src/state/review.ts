@@ -12,8 +12,8 @@ import { noticeHub } from "./hub.ts"
 import type { OpenAction } from "./workspace.ts"
 
 /**
- * The review hand-off (docs/UI_REDESIGN.md 3.2): any event reaches the
- * review desk (the manual window) in one action, `reviewEvent`. The shell
+ * The review hand-off (docs/DESIGN.md, "Review hand-off"): any event reaches
+ * the review desk (the manual window) in one action, `reviewEvent`. The shell
  * focuses an open review desk without unsaved changes and hands it the
  * reference, or opens one with it (src-tauri/src/review.rs). The desk then
  * loads the event's data scope through the History query

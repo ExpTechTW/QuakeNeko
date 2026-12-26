@@ -65,7 +65,7 @@
     --radius-2xl: 3px;
     --radius-3xl: 3px;
     --radius-4xl: 3px;
-    /* Semantic type sizes (docs/UI_REDESIGN.md section 4): text-ui-lg,
+    /* Semantic type sizes (docs/DESIGN.md, "Text"): text-ui-lg,
        text-ui, text-ui-sm, text-micro. Each follows the density. */
     --text-ui-lg: var(--ui-font-lg);
     --text-ui: var(--ui-font);
@@ -73,7 +73,7 @@
     --text-micro: var(--ui-font-micro);
 }
 
-/* Density (docs/UI_REDESIGN.md section 5): the type scale and the layout
+/* Density (docs/DESIGN.md, "Density"): the type scale and the layout
    sizes. Compact, the sizes before density modes, is the default; the
    root's data-density (display.density, set by ThemeProvider) picks the
    others. Code that needs a number reads these through src/lib/density.ts.
@@ -255,9 +255,9 @@
     box-shadow: inset 0 -1px 0 var(--accent);
     }
   /*
-   * Focus ring (docs/UI_REDESIGN.md section 4): whatever keyboard focus lands
-   * on gets a 2 px outline, 1 px out, in --ring. A utility such as
-   * outline-none beats this layer; those controls add FOCUS_RING
+   * Focus ring (docs/DESIGN.md, "Focus"): whatever keyboard focus lands on gets
+   * a 2 px outline, 1 px out, in --ring. A utility such as outline-none beats
+   * this layer; those controls add FOCUS_RING
    * (src/components/ui/focus-ring.ts), the same ring as utilities.
    */
   :focus-visible {

@@ -35,8 +35,8 @@ import { eventSummary, hasOpenedEvent } from "./eventSummary.ts"
 import { useOpenInManual } from "./useOpenInManual.ts"
 
 /**
- * The bottom of the live window's 事件 column (docs/UI_REDESIGN.md 3.1): the
- * summary card of the open event, or a hint when none is open. The slot is
+ * The bottom of the live window's 事件 column (docs/DESIGN.md, "事件 column"):
+ * the summary card of the open event, or a hint when none is open. The slot is
  * always there, so the column never rearranges itself; `details` (▸ 詳情)
  * stays as the user left it from one event to the next.
  */

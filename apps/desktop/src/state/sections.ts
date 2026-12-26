@@ -21,7 +21,7 @@ import type {
 
 /**
  * The one place that converts section documents between the page's
- * camelCase shapes and the store's snake_case ones (docs/STATE.md F5,
+ * camelCase shapes and the store's snake_case ones (docs/STATE.md, "Rules",
  * docs/SETTINGS_FORMAT.md section 4). Only field names change: values are
  * not checked, and data keys (NSLCs, binding ids, event ids) stay as they
  * are. A field that is missing on one side is missing on the other, and an

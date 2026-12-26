@@ -21,19 +21,19 @@ import {
 
 /**
  * The main window's layout: the `workspace` section of the engine's store
- * (docs/STATE.md 3.6, P18). The window draws its first frame from the boot
- * cache, loads the section once the engine's first view came, and then
- * saves each change with `set{workspace}`, 1 s after the last one. Other
+ * (docs/STATE.md, "The main window's layout"). The window draws its first frame
+ * from the boot cache, loads the section once the engine's first view came, and
+ * then saves each change with `set{workspace}`, 1 s after the last one. Other
  * windows never persist.
  *
- * A settings import can replace the section (docs/STATE.md P20), and no
- * `config` notice carries it. The window then loads it again, dropping a
- * change still waiting to be saved, so that save cannot put the old layout
- * back: when a view shows a `workspace` revision newer than the window's
- * own (an import from any window), and when an import from this webview
- * says it wrote the section (`holdLayoutForImport`). A save already on its
- * way when another window imports carries the revision it was made on
- * (`base_revision`): the engine refuses it, and the window loads again.
+ * A settings import can replace the section (docs/STATE.md,
+ * "The main window's layout"), and no `config` notice carries it. The window
+ * then loads it again, dropping a change still waiting to be saved, so that
+ * save cannot put the old layout back: when a view shows a `workspace` revision
+ * newer than the window's own (an import from any window), and when an import
+ * from this webview says it wrote the section (`holdLayoutForImport`). A save
+ * already on its way when another window imports carries the revision it was
+ * made on (`base_revision`): the engine refuses it, and the window loads again.
  */
 
 /** How long the main window waits after a change before it saves the layout. */
@@ -69,14 +69,14 @@ interface ImportHook {
 const importHooks = new Set<ImportHook>()
 
 /**
- * Brackets a settings import in this webview (docs/STATE.md P20): the main
- * window's layout saves nothing until the returned function is called, so
- * a change still waiting for its debounce cannot overwrite what the import
- * writes. Call it once the import is over: with `true` when the import
- * wrote `workspace`, the waiting change is dropped and the store's layout
- * loaded; with `false`, the change is saved as usual. In a webview without
- * the main window's layout (a file window) it does nothing; that window
- * relies on the `workspace` revision of the next view.
+ * Brackets a settings import in this webview (docs/STATE.md,
+ * "The main window's layout"): the main window's layout saves nothing until the
+ * returned function is called, so a change still waiting for its debounce
+ * cannot overwrite what the import writes. Call it once the import is over:
+ * with `true` when the import wrote `workspace`, the waiting change is dropped
+ * and the store's layout loaded; with `false`, the change is saved as usual. In
+ * a webview without the main window's layout (a file window) it does nothing;
+ * that window relies on the `workspace` revision of the next view.
  */
 export function holdLayoutForImport(): (imported: boolean) => void {
   const hooks = [...importHooks]

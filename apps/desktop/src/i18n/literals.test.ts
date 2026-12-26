@@ -5,8 +5,8 @@ import { parseSync } from "vite"
 import { expect, it } from "vitest"
 
 /**
- * User-visible text lives in `src/i18n/locales/*.json` (docs/UI_REDESIGN.md
- * phase 8). This guard reads every page source (tests excluded) as a syntax
+ * User-visible text lives in `src/i18n/locales/*.json` (docs/DESIGN.md,
+ * "Text"). This guard reads every page source (tests excluded) as a syntax
  * tree, so comments are free, and fails on:
  *
  * - CJK text (Han, kana, Hangul, CJK and full-width punctuation) in any

@@ -756,7 +756,7 @@ describe("the map legend", () => {
   })
 })
 
-describe("the layout the workspace section keeps (docs/STATE.md P18)", () => {
+describe("the layout the workspace section keeps", () => {
   it("the dead top slice, the map and the shell prefs are gone from the state", () => {
     const state = defaultWorkspace()
     expect(Object.keys(state)).not.toContain("top")

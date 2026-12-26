@@ -802,9 +802,9 @@ test("a gridline is one box per major tick down each run of time rows", async ({
   }
 })
 
-// Live redraws (frontend audit R1). The plot is placed from its left edge
-// snapped to a whole device pixel, so a live window draws only when that
-// pixel steps or an input changes, and nothing while the page is hidden.
+// Live redraws. The plot is placed from its left edge snapped to a whole device
+// pixel, so a live window draws only when that pixel steps or an input changes,
+// and nothing while the page is hidden.
 
 /** Counts clears of the wave plot's canvas, WebGL2 or the Canvas 2D fallback. */
 async function countPlotClears(page: Page) {

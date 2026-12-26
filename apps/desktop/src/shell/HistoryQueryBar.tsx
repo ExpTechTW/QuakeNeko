@@ -156,9 +156,9 @@ export function HistoryQueryBar({
   const events = useEventActions()
   const now = useEngineNow()
   const history = useSessionSelector((state) => state.history)
-  // The engine lists the archives (decision C1) and keeps the selection and
-  // picker mode app-wide (decision C2, the `stations` section). A fetch
-  // names archives by id; the engine resolves them and the fallbacks.
+  // The engine lists the archives and keeps the selection and
+  // picker mode app-wide (the `stations` section). A fetch names archives by
+  // id; the engine resolves them and the fallbacks.
   const historySources = useHistorySources()
   const stations = useSection("stations")
   // The selection is the engine's once its first view came.

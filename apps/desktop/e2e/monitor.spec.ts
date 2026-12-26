@@ -46,8 +46,8 @@ import { storedLayout } from "./helpers-prefs.ts"
 // wave pane. The mock engine records the monitor commands the page sends
 // and stores the settings, as the shell does; it also runs the engine's own
 // startup from the stored settings (configure, then start with autostart),
-// which the page does not send (docs/STATE.md P11). Every other notice is
-// pushed here.
+// which the page does not send (docs/STATE.md, "Startup"). Every other notice
+// is pushed here.
 
 const shots = `${SHOTS}/monitor-ui`
 
@@ -744,7 +744,7 @@ test("the 自動 list: newest first, status chips, unread dots and the filter's 
   await expect(badge).toHaveCount(0)
 
   // The seen revisions persist with the workspace, in the engine's store
-  // (docs/STATE.md P18), 1 s after the last change.
+  // (docs/STATE.md, "The main window's layout"), 1 s after the last change.
   await expect
     .poll(async () => (await storedLayout(page))?.auto_seen)
     .toMatchObject({ "qn-a": 4, "qn-e": 1, "qn-f": 1 })
@@ -794,10 +794,10 @@ async function panels(page: Page) {
   })
 }
 
-// Nothing reorganises itself (docs/DESIGN.md, principle 5; UI redesign phase
-// 5): starting or stopping the monitor leaves the left tab, the right
-// column's group and both folds as the user left them. Each layout below is
-// one the monitor's old layout patch would have changed.
+// Nothing reorganises itself (docs/DESIGN.md, principle 5): starting or
+// stopping the monitor leaves the left tab, the right column's group and both
+// folds as the user left them. Each layout below is one the monitor's old
+// layout patch would have changed.
 test("starting and stopping the monitor moves no panel", async ({ page }) => {
   await openShell(page, { locale: "zh-TW" })
   const control = page.locator("[data-monitor-control]")

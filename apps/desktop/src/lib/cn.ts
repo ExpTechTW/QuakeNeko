@@ -2,8 +2,8 @@ import { createCn } from "cn/config"
 
 /**
  * The semantic type sizes of `src/index.css` (`--text-ui-lg`, `--text-ui`,
- * `--text-ui-sm`, `--text-micro`, docs/UI_REDESIGN.md section 4), as the
- * class suffixes they give.
+ * `--text-ui-sm`, `--text-micro`, docs/DESIGN.md, "Text"), as the class
+ * suffixes they give.
  */
 export const UI_TEXT_SIZES = ["ui-lg", "ui", "ui-sm", "micro"] as const
 

@@ -20,12 +20,13 @@ import {
 // samples, and every station loaded from another source, is reported next to
 // "歷史波形 · N 頻道", with station → source → reason in a popover.
 //
-// The engine owns the history choices (docs/STATE.md P13): it lists the
-// archives (decision C1), keeps the station selection and picker mode for
-// every manual window (decision C2, the `stations` section), and resolves
-// the endpoints and fallbacks of a fetch, which names archives by id.
+// The engine owns the history choices (docs/STATE.md, "History sources"): it
+// lists the archives, keeps the station selection and picker mode for
+// every manual window (the `stations` section), and resolves the endpoints and
+// fallbacks of a fetch, which names archives by id.
 
-// The built-ins as the engine's store keeps them (docs/STATE.md P9).
+// The built-ins as the engine's store keeps them (docs/STATE.md,
+// "Settings sections").
 const [DEFAULT_TAIWAN_SOURCE, DEFAULT_EXPTECH_SOURCE] = BUILTIN_SOURCES.map(
   ({ streams: _streams, ...source }): DataSourceConfig => source
 ) as [DataSourceConfig, DataSourceConfig]
@@ -187,7 +188,7 @@ test("a fetch names each archive by source id; the engine resolves the rest", as
   await expect(page.locator("[data-history-stations-popover]")).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(page.locator("[data-history-stations-popover]")).toBeHidden()
-  // D12: the key of the disabled source is not counted.
+  // The key of the disabled source is not counted.
   await expect(page.locator("[data-history-stations-trigger]")).toHaveText(
     "測站 · 2 站"
   )
@@ -300,7 +301,7 @@ test("the station selection and picker mode are the engine's, for every manual w
   const trigger = page.locator("[data-history-stations-trigger]")
   await expect(popover).toHaveAttribute("data-picker-mode", "list")
 
-  // C1 (D11): the disabled ExpTech source is not listed.
+  // The disabled ExpTech source is not listed.
   await expect(popover.locator("[data-history-source-group]")).toHaveCount(2)
   expect(
     await popover
@@ -335,7 +336,7 @@ test("the station selection and picker mode are the engine's, for every manual w
     })
   await expect(trigger).toHaveText("測站 · 2 站")
 
-  // C2: a change from another manual window shows here at once.
+  // A change from another manual window shows here at once.
   await page.evaluate(() =>
     (window.__QN_ENGINE as MockEngine).config({
       type: "set",
@@ -600,7 +601,7 @@ test("a start time being typed is not overwritten when the window moves; leaving
   await trigger.click()
   const popover = page.locator("[data-history-time-popover]")
   await expect(popover).toBeVisible()
-  // One 24 h ISO field (TimeField, phase 7a), in the display zone.
+  // One 24 h ISO field (TimeField), in the display zone.
   const input = popover.locator("[data-time-input]")
   await expect(input).toHaveValue(
     `${taipeiDate(loaded)} ${taipeiClock(loaded)}`

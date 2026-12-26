@@ -24,9 +24,9 @@ import {
   storeSettings,
 } from "./helpers-prefs.ts"
 
-// docs/DESIGN.md, "Wave pane" and ARCHITECTURE.md "Channel view types": the
-// spectrogram replaces the trace in its row, capped at Nyquist, auto dB
-// range, frequency ticks, edge to edge, and reads out Hz and dB.
+// docs/DESIGN.md, "Wave pane": the spectrogram replaces the trace in its row,
+// capped at Nyquist, auto dB range, frequency ticks, edge to edge, and reads
+// out Hz and dB.
 
 // One column per second over a 40 s fixed window starting at 0, which is the
 // window the harness opens with `&fixed&span=40`.
@@ -334,7 +334,7 @@ test("S over a spectrogram row places S; the view keys act on the selection, els
   page,
 }) => {
   // Wide enough for W S G O on the review desk's toolbar line (at 1280 px
-  // they wait in ⋯, docs/UI_REDESIGN.md 3.1).
+  // they wait in ⋯, docs/DESIGN.md, "Wave pane").
   await openSpectro(page, { manual: true, width: 1920, height: 1080 })
   const box = await plotBox(page)
   const x = Math.round(box.x + box.width * 0.3)
@@ -390,7 +390,7 @@ async function windowsSent(page: Page): Promise<Record<string, number | null>> {
 
 // The spectrogram window, dB range and per-channel overrides are the
 // engine's `display` and `channel_prefs` settings: the same in every window
-// (docs/STATE.md P12, decision C6). The store keys a channel with an empty
+// (docs/STATE.md, "Settings sections"). The store keys a channel with an empty
 // location `NET.STA.--.CHA`; the page's rows key it `NET.STA..CHA`.
 test("spectrogram settings are the engine's: a stored override reaches its row, and each change is a command", async ({
   page,
@@ -492,7 +492,8 @@ test("Settings → 顯示 writes the palette and startup span to the engine, and
     ],
   })
   await openWave(page)
-  // The startup span arrives with the engine's view (docs/STATE.md P12).
+  // The startup span arrives with the engine's view (docs/STATE.md,
+  // "Settings sections").
   await expect
     .poll(() => shownWindow(page))
     .toEqual({ kind: "live", span_s: 1800 })

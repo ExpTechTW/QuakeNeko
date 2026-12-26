@@ -102,7 +102,7 @@ function NtpServer() {
           onClick={() => {
             setInvalid(false)
             // The engine stores it (null: the built-in server) and points the
-            // one clock at it, from any window (docs/STATE.md P11).
+            // one clock at it, from any window (docs/STATE.md, "The clock").
             config
               .set("time", { ntp_server: trimmed === "" ? null : trimmed })
               .then(() => {

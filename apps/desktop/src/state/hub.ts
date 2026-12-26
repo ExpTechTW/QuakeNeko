@@ -5,7 +5,7 @@ type NoticeListener = (notice: EngineNotice) => void
 
 /**
  * The notice kinds the engine keeps for a page that subscribes late, in the
- * order it replays them (`retained_notices`, src-tauri/src/notice.rs).
+ * order it replays them (`RETAINED`, src-tauri/src/notice.rs).
  */
 export const RETAINED_NOTICES = [
   "config",
@@ -30,8 +30,8 @@ const RETAINED: ReadonlySet<string> = new Set(RETAINED_NOTICES)
 
 /**
  * The webview's one `subscribeEvents` call, fanned out to listeners
- * (docs/STATE.md 3.6). A second subscription from the same webview would
- * replace the first in the shell (D26), so everything that needs notices
+ * (docs/STATE.md, "The mirror"). A second subscription from the same webview
+ * would replace the first in the shell, so everything that needs notices
  * listens here instead.
  *
  * A listener added before `start` gets what the engine sends when the page

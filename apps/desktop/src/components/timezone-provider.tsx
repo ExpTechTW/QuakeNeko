@@ -20,9 +20,9 @@ export function offsetSeconds(zone: TimeZone): number {
 
 /**
  * The display timezone of every time label: `general.timezone` from the
- * engine's store, the same in every window (docs/STATE.md P18), or the boot
- * cache's until the store's view arrives. `setZone` stores it for every
- * window; it does nothing in a window without an engine.
+ * engine's store, the same in every window (docs/STATE.md, "The first frame"),
+ * or the boot cache's until the store's view arrives. `setZone` stores it for
+ * every window; it does nothing in a window without an engine.
  */
 export function useTimeZone(): TimeZoneState {
   const zone = useGeneral().timezone

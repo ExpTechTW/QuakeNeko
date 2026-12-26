@@ -163,8 +163,7 @@ impl Default for OuterJudge {
 /// TW data a sparse network's first location can be 10 km off, which puts
 /// a clear P at 180–190 km 2.4–2.6 s from its prediction there: outside
 /// 1.5 + 0.03·28 s = 2.34 s it was never offered to the event, and the
-/// location never came back to it (docs/ASSOCIATION.md, "Clear picks left
-/// out of their event").
+/// location never came back to it (docs/ASSOCIATION.md, "Pick windows").
 pub const ASSOC_TOL_FRAC: f64 = 0.045;
 
 /// The lowest probability the picker emits with its default settings (the

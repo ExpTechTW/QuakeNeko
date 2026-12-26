@@ -85,7 +85,7 @@ pub(crate) async fn open_log_window(
     Ok(())
 }
 
-/// Opens a manual window, the review desk (docs/UI_REDESIGN.md 3.2).
+/// Opens a manual window, the review desk (docs/DESIGN.md, "Manual window").
 ///
 /// With `event` (a [`EventRef`]), an open review desk without unsaved
 /// changes is focused and handed the reference (a `review` notice to that

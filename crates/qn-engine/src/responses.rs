@@ -7,7 +7,7 @@
 //!
 //! Every epoch retains its exact `[start, end]` validity window keyed by
 //! `(net, sta, loc, cha, start_ms)`, in the store's `response_epochs` table
-//! ([`ResponseStore`], P15). Importing files or directories upserts, so
+//! ([`ResponseStore`]). Importing files or directories upserts, so
 //! duplicate epochs (even from different filenames or formats) are cleanly
 //! overwritten while distinct historical time ranges are preserved.
 //!

@@ -1,10 +1,7 @@
--- qn-store table layout, user_version 2 (docs/STATE.md, sections 3.3 and P15).
+-- qn-store table layout, user_version 2 (docs/STATE.md, "The store").
 --
--- The instrument response epochs move into the store. The columns are those
--- of the old `<app_data_dir>/responses.db` (qn-engine `responses.rs`), plus
--- `origin`, so a one-time `INSERT ... SELECT` from that file fits unchanged.
--- qn-engine's `responses` module is the only writer: `ResponseStore`, the
--- `responses` archive codec and the one-time migration of the old file.
+-- The instrument response epochs. qn-engine's `responses` module is the only
+-- writer: `ResponseStore` and the `responses` archive codec.
 
 CREATE TABLE response_epochs (
     net         TEXT NOT NULL,

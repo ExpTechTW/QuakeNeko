@@ -82,13 +82,14 @@ use crate::models::ResolvedModel;
 use crate::stations::{StationIndex, receiver_id};
 use crate::workflow::{AutoLocateConfig, Judgement, associate_and_judge};
 
-/// The monitor's settings. The defaults are the design's: a 15 s cycle, a
-/// 240 s association window, a 10 min pick pool, and the default grouping,
-/// picking and location settings, as the desk's auto-pick has them — a
-/// vertical-only station is picked too (`group.vertical_only`, its P only:
-/// PhaseNet sees Z on all three channels and gives no S) — except that no
-/// coverage of a fixed window is asked (`group.min_coverage` 0: the live
-/// store's extent is the window).
+/// The monitor's settings. The defaults here are a 15 s cycle, a 240 s
+/// association window and a 10 min pick pool; the app's are 30 s, 300 s and 10
+/// min (`MonitorSettings::default` and `monitor_config` in qn-engine). Both
+/// take the default grouping, picking and location settings, as the desk's
+/// auto-pick has them — a vertical-only station is picked too
+/// (`group.vertical_only`, its P only: PhaseNet sees Z on all three channels
+/// and gives no S) — except that no coverage of a fixed window is asked
+/// (`group.min_coverage` 0: the live store's extent is the window).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {

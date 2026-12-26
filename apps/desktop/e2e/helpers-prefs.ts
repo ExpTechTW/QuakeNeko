@@ -10,11 +10,11 @@ import type {
 
 /**
  * The `locate`, `display` and `channel_prefs` settings belong to the
- * engine's store (docs/STATE.md P12): every window reads them from it and
- * changes them with `config_command`. The harness runs `MockEngine`, whose
- * in-memory store starts empty on every page load, while the app's store
- * outlives its windows: `storeSettings` writes what another window (or an
- * earlier session) left there.
+ * engine's store (docs/STATE.md, "Settings sections"): every window reads them
+ * from it and changes them with `config_command`. The harness runs
+ * `MockEngine`, whose in-memory store starts empty on every page load, while
+ * the app's store outlives its windows: `storeSettings` writes what another
+ * window (or an earlier session) left there.
  */
 
 /** The settings as the engine's store holds them. */
@@ -86,8 +86,8 @@ export async function keepStoreAcrossReloads(page: Page): Promise<void> {
 
 /**
  * The main window's layout as the engine's store holds it: the `workspace`
- * section in snake_case (docs/STATE.md P18), or null before anything was
- * stored.
+ * section in snake_case (docs/STATE.md, "Settings sections"), or null before
+ * anything was stored.
  */
 export async function storedLayout(
   page: Page

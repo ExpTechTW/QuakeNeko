@@ -303,7 +303,7 @@ impl Actor {
     /// Puts fetched `traces` in the store as offline data over `span`, the
     /// whole offline span from now on, and `fetched_stations` in the shared
     /// registry, then rebuilds the stations. What the fetch learned reaches
-    /// every engine (docs/STATE.md D20); what they learned fills the rest.
+    /// every engine (docs/STATE.md, "Station metadata"); what they learned fills the rest.
     /// `merged` (the data held stays): the stations already loaded go in
     /// without what the response store filled, which is filled again for
     /// the whole span. A history fetch and 加入全球測站 both end here.

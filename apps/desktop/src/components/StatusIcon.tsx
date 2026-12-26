@@ -19,8 +19,8 @@ const ICON: Record<StatusLevel, LucideIcon> = {
 
 /**
  * A status level's icon in its token, so a status is never told by colour
- * alone (docs/UI_REDESIGN.md section 4). Decorative: the words beside it or
- * the parent's label say the same.
+ * alone (docs/DESIGN.md, "Status and channel health"). Decorative: the words
+ * beside it or the parent's label say the same.
  */
 export function StatusIcon({
   level,

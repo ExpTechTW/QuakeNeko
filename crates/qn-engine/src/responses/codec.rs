@@ -1,5 +1,5 @@
 //! The `responses` section of the settings archive (docs/SETTINGS_FORMAT.md
-//! 4.14, docs/STATE.md R8): table-backed export, preview and import over
+//! 4.14, docs/STATE.md, "Responses"): table-backed export, preview and import over
 //! `response_epochs`, with the `origin` rule.
 //!
 //! - **Export** writes the `user` epochs, and the `fdsn` ones only with

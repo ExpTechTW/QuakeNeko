@@ -33,7 +33,7 @@ import {
 import { seedStore, storeSettings } from "./helpers-prefs.ts"
 import { assertWaveLayout, openWave } from "./helpers-wave.ts"
 
-// Density modes (docs/UI_REDESIGN.md section 5): `display.density` is
+// Density modes (docs/DESIGN.md, "Density"): `display.density` is
 // `data-density` on the root of every window, and CSS variables size the
 // type, the controls, the toolbar and tab bars, list rows, the wave label
 // column and the wave row minimum. Every density fits at both sizes and in
@@ -41,7 +41,7 @@ import { assertWaveLayout, openWave } from "./helpers-wave.ts"
 
 const shots = `${SHOTS}/shots-density`
 
-/** docs/UI_REDESIGN.md section 5, CSS px. */
+/** docs/DESIGN.md, "Density", in CSS px. */
 const SIZES_OF: Record<
   Density,
   {
@@ -708,9 +708,9 @@ test("a window on spacious never draws a compact frame", async ({ page }) => {
   ).toBe(SIZES_OF.spacious.toolbar)
 })
 
-// Phase 9a put the channel state's reason on the label's second line. At
-// compact the label column is 112 px: the reason comes first and is never
-// cut short by the rate; the line's tooltip says the rest.
+// The label's second line gives the channel state's reason. At compact the
+// label column is 112 px: the reason comes first and is never cut short by the
+// rate; the line's tooltip says the rest.
 for (const locale of ["en", "ja"] as const) {
   test(`a row's reason reads whole at compact (${locale})`, async ({
     page,

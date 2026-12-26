@@ -6,12 +6,12 @@ import { ReviewDeskEffects } from "./ReviewDesk.tsx"
 
 /**
  * The one shell of the live window (the monitor wall) and the manual window
- * (the review desk), so the two read as one app (docs/UI_REDESIGN.md 3):
- * the top bar, three columns (left tabs, wave pane, right column) and the
- * status bar. Below 900 × 440 px only the wave pane shows
- * (`useCompactViewport`). The panels change only when the user changes
- * them. `children` (modals, global keys, effects) come last, after the
- * panes, so their effects run after the panes' ones.
+ * (the review desk), so the two read as one app (docs/DESIGN.md, "Layout"): the
+ * top bar, three columns (left tabs, wave pane, right column) and the status
+ * bar. Below 900 × 440 px only the wave pane shows (`useCompactViewport`). The
+ * panels change only when the user changes them. `children` (modals, global
+ * keys, effects) come last, after the panes, so their effects run after the
+ * panes' ones.
  */
 export function AppShell({
   topBar,

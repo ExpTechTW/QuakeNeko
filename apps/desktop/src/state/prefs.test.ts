@@ -216,7 +216,7 @@ describe("patches", () => {
   })
 })
 
-describe("general and map (docs/STATE.md P18)", () => {
+describe("general and map", () => {
   it("patches hold only what changes", () => {
     const view = defaultConfigView()
     expect(generalPatch(view.general, { theme: "dark" })).toBeNull()

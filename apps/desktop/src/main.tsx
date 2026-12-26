@@ -90,9 +90,9 @@ const modeParam =
 
 if (modeParam === "log") {
   // The log window draws nothing of the engine's but its `general`: its
-  // theme and language follow a change made in any window (docs/STATE.md
-  // P18), starting from the boot cache. It has no engine: the shell sends
-  // it the live shell's notices.
+  // theme and language follow a change made in any window (docs/STATE.md,
+  // "The first frame"), starting from the boot cache. It has no engine: the
+  // shell sends it the live shell's notices.
   const hub = noticeHub(new TauriEngine())
   attachConfigMirror(hub)
   void hub.start().catch((error: unknown) => {

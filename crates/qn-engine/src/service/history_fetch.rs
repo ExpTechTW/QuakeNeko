@@ -385,7 +385,7 @@ fn fetch_history_waveforms(
 /// `0.5 * (t0 + t1)`, caches all multi-stage epochs there as `fdsn` rows
 /// (never replacing a stored epoch), and returns parsed `Station` PAZ
 /// metadata. The write names the `response_epochs` table, so every window and
-/// engine hears of it (docs/STATE.md D18).
+/// engine hears of it (docs/STATE.md, "Responses").
 pub(super) fn fetch_and_cache_fdsn_responses(
     target_idx: usize,
     client: &FdsnClient,

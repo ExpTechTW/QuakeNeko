@@ -9,8 +9,8 @@ import { componentLetter, depthKm, markDepth, stationCode } from "./format.ts"
 import { magnitudeWarnings } from "./panel.ts"
 
 /**
- * Pure models of the event panel's 0 事件清單 (docs/DESIGN.md, "Workspace",
- * Display): one row per workspace event, and the unassociated picks table.
+ * Pure models of the event panel's 事件清單 (docs/DESIGN.md, "Event panel"):
+ * one row per workspace event, and the unassociated picks table.
  */
 
 /** A row's chips, in the order they are drawn. */

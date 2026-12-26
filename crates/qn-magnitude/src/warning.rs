@@ -9,8 +9,8 @@
 //!    2012), of the event's reported magnitude (its headline before these
 //!    warnings), else of the Mw itself: the window cannot hold the whole
 //!    source pulse.
-//! 2. **Moment magnitudes disagree** (Mw, Mw*, Mwp, Mwpd): one lies at least
-//!    [`MOMENT_MISMATCH`] from the median of at least
+//! 2. **Moment magnitudes disagree** (Mw, Mw*, Mwp, Mwpd, Mww): one lies at
+//!    least [`MOMENT_MISMATCH`] from the median of at least
 //!    [`MOMENT_MIN_OTHERS`] other moment magnitudes of the event that are
 //!    not lower bounds, or at least [`BELOW_LOWER_BOUND`] below another
 //!    scale's lower bound.

@@ -1,7 +1,7 @@
 /**
- * The status levels (docs/UI_REDESIGN.md section 4): `ok`, `warn`, `danger`
- * and neutral `none`. Each has one token, and is never shown by colour
- * alone: always with its icon (✓ ⚠ ✕ –, `StatusIcon`) or its words.
+ * The status levels (docs/DESIGN.md, "Status and channel health"): `ok`,
+ * `warn`, `danger` and neutral `none`. Each has one token, and is never shown
+ * by colour alone: always with its icon (✓ ⚠ ✕ –, `StatusIcon`) or its words.
  */
 export type StatusLevel = "ok" | "warn" | "danger" | "none"
 

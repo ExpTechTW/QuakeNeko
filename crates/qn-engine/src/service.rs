@@ -326,7 +326,7 @@ struct Actor {
     sources: Vec<ActiveSource>,
     /// The configured list as the last startup or Apply connected it. A
     /// source connected by hand later uses its form here, so edits that wait
-    /// for Apply do not reach the connection (docs/STATE.md D4).
+    /// for Apply do not reach the connection (docs/STATE.md, "Connecting sources").
     applied_sources: Vec<DataSourceConfig>,
     /// Statuses of sources disconnected one by one, phase `disconnected`,
     /// listed after the running ones until the source runs again.
@@ -342,7 +342,7 @@ struct Actor {
     /// preserved across SeedLink discovery and source reconnects until
     /// explicitly removed via `EngineCommand::Unsubscribe`. The live engine
     /// starts them from the stored `subscriptions.pinned` and keeps that
-    /// section in step (docs/STATE.md P10).
+    /// section in step (docs/STATE.md, "Subscriptions").
     extra_subscribed: Vec<Nslc>,
     /// Full catalog of data streams discovered via `INFO STREAMS` across
     /// connected SeedLink servers, searchable on demand without subscribing all.
@@ -370,13 +370,13 @@ struct Actor {
     stations: Vec<Station>,
     /// What the response store filled into [`Self::stations`]: taken out
     /// again before the stations reach the shared registry, and when the
-    /// store changes (docs/STATE.md D18).
+    /// store changes (docs/STATE.md, "Responses").
     response_fills: ResponseFills,
     /// The stations every engine of the process learned with finite
-    /// coordinates (docs/STATE.md R3): [`crate::SharedState::stations`], or a
+    /// coordinates (docs/STATE.md, "Station metadata"): [`crate::SharedState::stations`], or a
     /// private registry without shared state. It keeps coordinates across a
     /// source switch to a relay whose FDSN omits them, and carries them
-    /// between the live engine and the manual ones (D20).
+    /// between the live engine and the manual ones.
     station_registry: StationRegistry,
     /// [`StationRegistry::revision`] when this engine last looked.
     station_revision: u64,
@@ -394,7 +394,7 @@ struct Actor {
     tables: Option<ModelRegistry>,
     /// Where [`Self::tables`] opens its service: the process's one
     /// [`crate::SharedState::tables`], so every engine shares each station's
-    /// build (docs/STATE.md D24), or a private one without shared state.
+    /// build (docs/STATE.md, "Travel-time tables"), or a private one without shared state.
     table_registry: TableRegistry,
     phasenet: Option<Arc<PhaseNet>>,
     catalog: CatalogState,
@@ -548,7 +548,7 @@ impl Actor {
         }
         if self.runs_startup_steps() {
             // From the store's values, before any command: the pins first,
-            // so the source startup routes them (docs/STATE.md P9–P11).
+            // so the source startup routes them (docs/STATE.md, "Startup").
             self.run_pins_startup();
             self.run_source_startup();
             self.run_monitor_startup();

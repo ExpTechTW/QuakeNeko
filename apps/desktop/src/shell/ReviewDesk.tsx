@@ -39,7 +39,7 @@ import {
 import { progressPercent } from "./job.ts"
 
 /**
- * The review desk's own parts (docs/UI_REDESIGN.md 3.2): its hand-off
+ * The review desk's own parts (docs/DESIGN.md, "Manual window"): its hand-off
  * effects, its role and data scope chips, and its undo, redo and save.
  */
 

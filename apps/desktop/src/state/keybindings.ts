@@ -469,7 +469,8 @@ export function formatBinding(
 }
 
 // ---------------------------------------------------------------------------
-// The `keybindings` section of the engine's store (docs/STATE.md P18)
+// The `keybindings` section of the engine's store (docs/STATE.md,
+// "Settings sections")
 
 function isValidCombo(value: unknown): value is KeyCombo {
   if (!value || typeof value !== "object") {

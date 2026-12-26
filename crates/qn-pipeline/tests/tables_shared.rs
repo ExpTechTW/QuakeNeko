@@ -1,5 +1,5 @@
-//! One 3-D table service shared by several registries (docs/STATE.md P16,
-//! D24): a station's tables are built once for all of them, whoever asks
+//! One 3-D table service shared by several registries (docs/STATE.md,
+//! "Travel-time tables"): a station's tables are built once for all of them, whoever asks
 //! while a build is queued or running waits on it, a failed build counts as
 //! failed everywhere and can be retried, and a registry that goes away takes
 //! only its own stations off the queue. Synthetic velocity grids and a small

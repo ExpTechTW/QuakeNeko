@@ -1,10 +1,10 @@
 //! The response epochs as a typed view over the settings store
-//! (docs/STATE.md 3.3, P15).
+//! (docs/STATE.md, "Responses").
 //!
 //! - Writes go through [`Store::write`] and mark the `response_epochs`
 //!   table, so the store's change notice reaches every window (the
 //!   `responses` notice) and every engine (`RefreshResponses`), whichever
-//!   window or engine wrote (D18).
+//!   window or engine wrote.
 //! - Lookups go through the store's reader pool, so engines never wait for
 //!   a writer.
 //! - Each row carries its `origin`: `user` for an imported file, `fdsn` for
@@ -867,7 +867,7 @@ fn slot() -> &'static RwLock<Installed> {
 /// Makes `responses` the saved store the free functions below use. The
 /// desktop shell installs [`crate::SharedState::responses`] once at setup
 /// ([`crate::SharedState::install_responses`]), so every engine of the
-/// process looks up and caches into the one table (docs/STATE.md 3.2).
+/// process looks up and caches into the one table (docs/STATE.md, "Responses").
 /// Installing again replaces it and uninstalls the temporary store, which
 /// belonged with the previous one: install that again after this.
 pub fn install_responses(responses: ResponseStore) {

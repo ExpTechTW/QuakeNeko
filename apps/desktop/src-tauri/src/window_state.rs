@@ -1,7 +1,7 @@
 //! Remembers window position, size, and maximized state across restarts.
 //!
 //! Kept in the settings store's `window` section (docs/SETTINGS_FORMAT.md
-//! 4.13, docs/STATE.md P17), which this module is the only writer of: the
+//! 4.13, docs/STATE.md, "Settings sections"), which this module is the only writer of: the
 //! same file in dev and bundled builds, never exported by default. Restores
 //! before the main window is shown so there is no startup jump, and
 //! validates against currently connected monitors so unplugging an external

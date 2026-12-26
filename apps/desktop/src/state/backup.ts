@@ -18,7 +18,7 @@ import type { SpectroPalette } from "@/wave/spectro.ts"
 import { holdLayoutForImport } from "./layout.ts"
 
 /**
- * The Backup tab's side of `backup_command` (docs/STATE.md 3.5, P20): thin
+ * The Backup tab's side of `backup_command` (docs/STATE.md, "Backup"): thin
  * wrappers around the five commands, and the pure rules the page follows
  * for its ticks, its plan and its messages.
  */

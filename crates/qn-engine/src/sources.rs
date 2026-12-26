@@ -439,7 +439,7 @@ fn paired_fdsn_identity(s: &DataSourceConfig) -> (String, String) {
     (format!("{}-fdsn", s.id), format!("{} (FDSN)", s.name))
 }
 
-/// The archives the history picker lists (decision C1 in docs/STATE.md):
+/// The archives the history picker lists (docs/STATE.md, "History sources"):
 /// the enabled sources with a usable archive. FDSN, Winston and Earthworm
 /// sources are listed as themselves, and SeedLink sources with FDSN on
 /// (`use_fdsn`) and a paired URL as their paired FDSN. Duplicates of
@@ -883,7 +883,7 @@ mod tests {
         assert_eq!(history[1].filter, "TW.*.*.BHZ");
     }
 
-    // Decision C1 (docs/STATE.md D11): only enabled sources with a usable
+    // docs/STATE.md, "History sources": only enabled sources with a usable
     // archive are listed.
     #[test]
     fn history_sources_leave_out_disabled_and_fdsn_off_sources() {
@@ -1315,7 +1315,7 @@ mod tests {
                 "src-geofon-gfz-2kq-1-fdsn",
             ]
         );
-        // The picker leaves out the disabled GeoNet source (decision C1).
+        // The picker leaves out the disabled GeoNet source.
         assert_eq!(
             history_sources(&parsed)
                 .iter()

@@ -1,10 +1,10 @@
-//! The monitor startup driven by the settings store (docs/STATE.md P11).
+//! The monitor startup driven by the settings store (docs/STATE.md, "Startup").
 //!
 //! The monitor's settings live in the store's `monitor` section. The desktop
 //! shell validates and stores each `monitor_configure` before it forwards it
 //! here, so the engine only reads the section: once, when it starts. It
 //! configures the monitor with the stored settings and starts it when
-//! `autostart` is set. A page that loads again sends nothing (D7).
+//! `autostart` is set. A page that loads again sends nothing.
 
 use super::Actor;
 

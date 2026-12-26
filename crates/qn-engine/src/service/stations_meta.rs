@@ -1,6 +1,6 @@
 //! Station metadata: station lists, coordinates and instrument responses.
 //! What an engine learns goes into the shared [`crate::stations::StationRegistry`]
-//! (docs/STATE.md R3), and what the others learned comes back from it.
+//! (docs/STATE.md, "Station metadata"), and what the others learned comes back from it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -103,7 +103,7 @@ impl Actor {
         // `clear_missing` used to drop every sensitivity of an offline
         // engine without poles and zeros, those of the file headers and of
         // FDSN too. Now exactly what the store filled is taken out, every
-        // time, so a deleted or replaced epoch leaves (D18).
+        // time, so a deleted or replaced epoch leaves.
         let _ = clear_missing;
         if self.offline_mode {
             let fills = std::mem::take(&mut self.response_fills);
@@ -124,7 +124,7 @@ impl Actor {
 
     /// Keep this engine's located stations in the shared registry, so they
     /// outlive a source switch and reach the other engines.
-    /// What the response store filled stays out of the registry (D18).
+    /// What the response store filled stays out of the registry.
     pub(super) fn remember_known_stations(&mut self) {
         let stations = self.response_fills.stripped(&self.stations);
         self.station_registry.record(&stations);
@@ -154,7 +154,7 @@ impl Actor {
 
     /// On the tick: when the shared registry changed since the last look
     /// (this engine or another learned a station), fill what this engine's
-    /// stations lack (docs/STATE.md D20).
+    /// stations lack (docs/STATE.md, "Station metadata").
     pub(super) fn follow_station_registry(&mut self) {
         let revision = self.station_registry.revision();
         if revision == self.station_revision {
@@ -164,7 +164,7 @@ impl Actor {
         self.fill_known_stations();
     }
 
-    /// The global station catalogue has loaded (docs/STATE.md D19). A
+    /// The global station catalogue has loaded (docs/STATE.md, "Station metadata"). A
     /// streaming engine rebuilds its stations; one showing loaded files or a
     /// history window fills its dataset's stations in place, and keeps them.
     pub(super) fn apply_global_catalog(&mut self) {

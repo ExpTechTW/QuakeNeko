@@ -213,7 +213,7 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>) {
 pub(crate) const RETAINED: [&str; 16] = [
     // The settings view, published into every shell by the `qn-shared` thread.
     "config",
-    // The summary of the response epochs in the store (P15), likewise.
+    // The summary of the response epochs in the store, likewise.
     "responses",
     // Stats replace it as the last notice.
     "status",
@@ -345,7 +345,7 @@ fn responses_revision(notice: &Value) -> Option<u64> {
 
 /// The `responses` notice: the summary of the response epochs in the store,
 /// with the temporary epochs' counts, at `revision`: the sum of both stores'
-/// revisions, which grows with a write to either (docs/STATE.md 3.5, P15).
+/// revisions, which grows with a write to either (docs/STATE.md, "Notices").
 pub(crate) fn responses_notice(summary: &ResponseInventorySummary, revision: u64) -> Value {
     json!({ "type": "responses", "summary": summary, "revision": revision })
 }
@@ -370,7 +370,7 @@ pub(crate) fn publish_responses(shells: &[Arc<Shell>]) {
     }
 }
 
-/// The response epochs changed (docs/STATE.md R5, D18): every window gets
+/// The response epochs changed (docs/STATE.md, "Responses"): every window gets
 /// the new summary, and every engine fills its stations from the store
 /// again, dropping what a deleted or replaced epoch had filled.
 pub(crate) fn responses_changed(shells: &[Arc<Shell>]) {
@@ -383,7 +383,7 @@ pub(crate) fn responses_changed(shells: &[Arc<Shell>]) {
 }
 
 /// The `config` notice: the settings view every window mirrors
-/// (docs/STATE.md 3.5).
+/// (docs/STATE.md, "Notices").
 pub(crate) fn config_notice(view: &ConfigView) -> Value {
     json!({ "type": "config", "config": view })
 }
@@ -420,7 +420,7 @@ pub(crate) fn changes_time(change: &StoreChange) -> bool {
     change.sections.iter().any(|section| section == "time")
 }
 
-/// The `qn-shared` thread (docs/STATE.md 3.2). It publishes the settings
+/// The `qn-shared` thread (docs/STATE.md, "The shell hub"). It publishes the settings
 /// view and the responses summary into every shell `targets` lists now,
 /// retained for pages that subscribe later, and again after each change of
 /// the settings or of the response table, saved or temporary
@@ -428,7 +428,7 @@ pub(crate) fn changes_time(change: &StoreChange) -> bool {
 /// it publishes go out in the order it read them. A change of
 /// `time.ntp_server`, from `set{time}` in any window or a restored backup,
 /// also points the shared clock at the new server first
-/// (docs/STATE.md D3, D15). `targets` holds its shells weakly and returns
+/// (docs/STATE.md, "The clock"). `targets` holds its shells weakly and returns
 /// `None` once their owner is gone; the thread then ends, as it does when
 /// the store closes.
 pub(crate) fn spawn_shared_forwarder<F>(shared: &SharedState, targets: F)
@@ -522,8 +522,8 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
         .expect("spawn frame forwarder");
 }
 
-/// Notice kinds the live engine owns for the whole app (docs/STATE.md 3.2,
-/// D21): the earthquake catalogue, and the data sources' connection status,
+/// Notice kinds the live engine owns for the whole app (docs/STATE.md,
+/// "Notices"): the earthquake catalogue, and the data sources' connection status,
 /// which a manual window's Settings → 資料來源 shows and edits.
 pub(crate) const LIVE_OWNED: [&str; 3] = ["catalog", "sources", "status"];
 

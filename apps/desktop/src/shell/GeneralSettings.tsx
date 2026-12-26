@@ -26,7 +26,8 @@ export function GeneralSettingsSection({
   const { t, locale, setLocale } = useLocale()
   const { theme, setTheme } = useTheme()
   // The shell follows `run_in_background` at once and reads
-  // `hardware_acceleration` at the next launch (docs/STATE.md P17, P18).
+  // `hardware_acceleration` at the next launch (docs/STATE.md,
+  // "Settings sections").
   const general = useGeneral()
   const prefs = usePrefsActions()
   const engine = useEngine()

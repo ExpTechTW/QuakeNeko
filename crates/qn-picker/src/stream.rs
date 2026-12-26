@@ -1,5 +1,5 @@
 //! Live PhaseNet picking whose picks do not depend on how often it runs
-//! (docs/ASSOCIATION.md, "Picks feeding the associator", decision 1).
+//! (docs/ASSOCIATION.md, "Live picking on a fixed grid").
 //!
 //! [`PhaseNet::pick_stream`] is called on every monitor cycle with the
 //! instrument's live data. Its windows lie on an absolute grid: window `k`

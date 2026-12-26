@@ -77,8 +77,9 @@ const HEALTH_MARK: Record<HealthLevel, { icon: LucideIcon; tone: string }> = {
  * no props, so a parent re-render (the side-panel resize) skips it.
  *
  * The live window also subscribes from the server (search matches and the
- * station browser); the engine pins what it subscribes (docs/STATE.md P10).
- * A manual window shows a loaded dataset and has no server to subscribe from.
+ * station browser); the engine pins what it subscribes (docs/STATE.md,
+ * "Subscriptions"). A manual window shows a loaded dataset and has no server to
+ * subscribe from.
  *
  * The live window marks each station's health (src/shell/stationHealth.ts)
  * and sums it up on top, `✓ n ⚠ n ✕ n` (and `– n` for stations without

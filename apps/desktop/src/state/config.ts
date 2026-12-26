@@ -32,7 +32,7 @@ interface AggregateStatus {
   detail: string
 }
 
-/** What the mirror holds (docs/STATE.md 3.6). */
+/** What the mirror holds (docs/STATE.md, "The mirror"). */
 export interface ConfigState {
   /** False until the engine's first view; `view` holds the defaults until then. */
   ready: boolean
@@ -42,7 +42,7 @@ export interface ConfigState {
   statuses: SourceStatusView[]
   /** The latest `status` notice. */
   status: AggregateStatus | null
-  /** The latest `responses` notice; null before the first (P15). */
+  /** The latest `responses` notice; null before the first. */
   responses: ResponsesState | null
 }
 
@@ -119,7 +119,10 @@ export function mergeView(
     : prev
 }
 
-/** The first-paint cache (docs/STATE.md 3.6). A cache, never an owner. */
+/**
+ * The first-paint cache (docs/STATE.md, "The first frame"). A cache, never an
+ * owner.
+ */
 export const BOOT_CACHE_KEY = "qn.boot.v1"
 
 /** The part of `general` the cache keeps: what the first frame draws with. */
@@ -274,7 +277,10 @@ export class ConfigMirror {
   }
   private readonly listeners = new Set<() => void>()
   private readonly storage: () => KeyValueStore | null
-  /** The boot cache as this webview found it at startup (docs/STATE.md 3.6). */
+  /**
+   * The boot cache as this webview found it at startup (docs/STATE.md,
+   * "The first frame").
+   */
   readonly boot: BootCache | null
   /**
    * `general` until the engine's first view: the cached locale, timezone
@@ -426,8 +432,8 @@ export function useSection<K extends ViewSection>(
 
 /**
  * The `general` the page draws with: the engine's once its first view came,
- * the boot cache's until then (docs/STATE.md 3.6). The engine's view wins
- * whatever the cache held.
+ * the boot cache's until then (docs/STATE.md, "The first frame"). The engine's
+ * view wins whatever the cache held.
  */
 export function generalOf(
   state: ConfigState,
@@ -444,10 +450,10 @@ export function useGeneral(
 }
 
 /**
- * The density the page lays out in (docs/UI_REDESIGN.md section 5): the
- * engine's `display.density` once its first view came, the boot cache's
- * until then, so a window opened on standard or spacious never draws a
- * compact first frame. The engine's view wins whatever the cache held.
+ * The density the page lays out in (docs/DESIGN.md, "Density"): the engine's
+ * `display.density` once its first view came, the boot cache's until then, so a
+ * window opened on standard or spacious never draws a compact first frame. The
+ * engine's view wins whatever the cache held.
  */
 export function densityOfState(state: ConfigState, boot: Density): Density {
   return state.ready ? state.view.display.density : boot
@@ -464,9 +470,9 @@ export function useDisplayDensity(
 }
 
 /**
- * The summary of the response epochs in the store (docs/STATE.md 3.6,
- * P15): the latest `responses` notice, which every window gets after each
- * import, download, delete or clear anywhere. Until the first one comes,
+ * The summary of the response epochs in the store (docs/STATE.md,
+ * "The mirror"): the latest `responses` notice, which every window gets after
+ * each import, download, delete or clear anywhere. Until the first one comes,
  * what `engine` answers. Null while neither has arrived.
  */
 export function useResponsesSummary(
@@ -502,7 +508,7 @@ export function useVelocityModels(
   return useConfig((view) => view.velocity_models, mirror)
 }
 
-/** The sources History can query, derived by the engine (decision C1). */
+/** The sources History can query, derived by the engine. */
 export function useHistorySources(
   mirror: ConfigMirror = configMirror
 ): HistorySourceOption[] {

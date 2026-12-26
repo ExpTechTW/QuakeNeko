@@ -74,7 +74,7 @@
 //! payload back, for a frame that has to stand alone (a replay to a page that
 //! subscribes later, a recording). `kept` is omitted when false.
 //!
-//! The TypeScript decoder will use the same `tests/fixtures/frame_v1.bin`.
+//! The TypeScript decoder is tested on the same `tests/fixtures/frame_v1.bin`.
 
 use std::collections::{HashMap, VecDeque};
 

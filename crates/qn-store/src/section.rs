@@ -175,9 +175,9 @@ pub struct SectionPreview {
 /// `S` is what [`SectionCodec::summary`] describes a section's data with.
 /// The crate only passes it through to the preview; the app picks the type.
 ///
-/// Object-safe, so the archive code can take `&[&dyn SectionCodec<S>]`. (The
-/// sketch in docs/STATE.md uses associated consts for the name and schema;
-/// those would make the trait unusable as `dyn`, so they are methods here.)
+/// Object-safe, so the archive code can take `&[&dyn SectionCodec<S>]`. The
+/// name and the schema are methods, not associated consts: those would make
+/// the trait unusable as `dyn`.
 pub trait SectionCodec<S>: Send + Sync {
     /// The stable section name (docs/SETTINGS_FORMAT.md, section 4).
     fn name(&self) -> &'static str;

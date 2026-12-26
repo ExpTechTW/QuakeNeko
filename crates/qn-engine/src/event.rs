@@ -61,7 +61,7 @@ pub enum SourceKind {
 
 /// The event an event was opened from for review, kept through edits,
 /// saves and reopening its file. A saved event writes it, so the live
-/// window marks that automatic event reviewed (docs/UI_REDESIGN.md 3.2).
+/// window marks that automatic event reviewed (docs/DESIGN.md, "事件 column").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSource {
     pub kind: SourceKind,

@@ -12,7 +12,8 @@ import { MENU_ITEM, MENU_POPUP, MENU_POSITIONER } from "./menu.ts"
 /**
  * LED, source name(s) and link state; the menu controls each enabled source
  * individually and opens source settings. It reads the engine's configured
- * sources and their statuses, and sends source commands (docs/STATE.md P9).
+ * sources and their statuses, and sends source commands (docs/STATE.md,
+ * "Connecting sources").
  */
 export function SourceControl() {
   const { t } = useLocale()

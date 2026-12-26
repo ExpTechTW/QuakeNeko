@@ -24,8 +24,8 @@ use crate::shell::Shell;
 pub(crate) const LOG_WINDOW: &str = "log";
 
 /// Manages the live streaming shell (`main` window) alongside any number of
-/// independent offline MiniSEED file-mode windows (`file-*`), so real-time
-/// monitoring stays running in the background while analyzing files.
+/// independent offline manual windows (`manual-<n>`), so real-time monitoring
+/// stays running in the background while analyzing files.
 pub(crate) struct ShellHub {
     /// This hub, for the shells it lists ([`Shell::hub`]).
     me: Weak<ShellHub>,
@@ -33,7 +33,7 @@ pub(crate) struct ShellHub {
     /// The store, settings and clock every shell shares: the live shell's.
     pub(crate) shared: Arc<SharedState>,
     /// The settings file a backup preview read, kept for `apply` under its
-    /// token (docs/STATE.md 3.5): one at a time, for ten minutes.
+    /// token (docs/STATE.md, "Backup"): one at a time, for ten minutes.
     pub(crate) backups: BackupTokens,
     files: Mutex<HashMap<String, Arc<Shell>>>,
     /// The window whose engine each child window uses: `main` or
@@ -53,7 +53,7 @@ impl ShellHub {
     /// Starts the `qn-shared` thread, which publishes the settings view and
     /// the responses summary into every shell, now and after each change,
     /// and sends `RefreshResponses` to every engine when the response epochs
-    /// change (docs/STATE.md R5, D18).
+    /// change (docs/STATE.md, "Responses").
     pub(crate) fn new(
         live: Arc<Shell>,
         data_dir: Option<PathBuf>,
@@ -100,7 +100,7 @@ impl ShellHub {
     }
 
     /// The global station catalogue has loaded: every engine fills its
-    /// stations from it, the manual ones included (docs/STATE.md D19).
+    /// stations from it, the manual ones included (docs/STATE.md, "Station metadata").
     pub(crate) fn global_catalog_ready(&self) {
         for shell in self.shells() {
             let _ = shell.send(EngineCommand::ApplyGlobalCatalog);
@@ -184,7 +184,7 @@ impl ShellHub {
 
     /// The live shell, for a command from window `caller` that changes
     /// app-wide state: the auto monitor. It reaches the live engine whichever
-    /// window sends it (STATE.md D1-D3); a manual window's engine is offline.
+    /// window sends it (docs/STATE.md, "The shell hub"); a manual window's engine is offline.
     /// `caller` must still be a known window. Sources and the NTP server are
     /// settings, which `config_command` sends to the live engine.
     fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
@@ -208,8 +208,8 @@ impl ShellHub {
 
     /// The shell an event command from window `caller` goes to: the
     /// window's own, except a catalogue refresh, which goes to the live
-    /// engine, the owner of the catalogue every window shows (docs/STATE.md
-    /// D21).
+    /// engine, the owner of the catalogue every window shows
+    /// (docs/STATE.md, "The earthquake catalogue").
     pub(crate) fn event_shell_for(
         &self,
         caller: &str,
@@ -232,7 +232,7 @@ impl ShellHub {
     /// ([`crate::notice::sends_config`]), and the main window learns from
     /// the view's `section_revisions.workspace` that its layout was
     /// replaced, so it loads it again instead of saving the old one over it
-    /// (docs/STATE.md P20).
+    /// (docs/STATE.md, "The main window's layout").
     pub(crate) fn backup(
         &self,
         caller: &str,
@@ -542,8 +542,8 @@ mod tests {
             .map_or(Value::Null, |notice| notice["monitor"][field].clone())
     }
 
-    /// The monitor's commands from a manual window reach the live engine
-    /// (D2). The source and NTP commands are settings now, and their own
+    /// The monitor's commands from a manual window reach the live
+    /// engine. The source and NTP commands are settings now, and their own
     /// tests send them from a manual window too
     /// (`source_commands_from_any_window_reach_the_live_engine`,
     /// `set_time_from_a_file_window_changes_the_shared_clock`).
@@ -646,7 +646,7 @@ mod tests {
         });
 
         // From the file window: validated, stored in its normal form, sent
-        // to every window, and applied by the live monitor (D2).
+        // to every window, and applied by the live monitor.
         let settings = MonitorSettings {
             notify_magnitude: 4.5,
             autostart: false,
@@ -673,7 +673,7 @@ mod tests {
         });
 
         // Out of range or a bad station code: refused with the reason;
-        // nothing is stored and no engine gets it (D16).
+        // nothing is stored and no engine gets it.
         let refused = [
             MonitorSettings {
                 step_s: 0.0,
@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(ntp_json(&hub.live)["server"], json!(first.addr));
 
         // `set{time}` from the file window: stored trimmed, sent to every
-        // window, and the one clock switches (D3).
+        // window, and the one clock switches.
         let view = run(
             &hub.live,
             &from,
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(ntp_json(&manual)["server"], json!(second.addr));
 
         // `set{time}` from the main window points the clock at the host
-        // too (D15).
+        // too.
         run(
             &hub.live,
             "main",
@@ -1056,14 +1056,14 @@ mod tests {
         let hub = ShellHub::new(live, None, None);
         let (from, manual) = hub.create_manual_shell().expect("manual starts");
 
-        // D14: the manual engine reads the shared NTP clock, not the system one.
+        // The manual engine reads the shared NTP clock, not the system one.
         assert_eq!(ntp_json(&manual)["server"], json!(first.addr));
         wait_for("the shared clock to sync", || {
             ntp_json(&manual)["synced"] == json!(true)
         });
         assert_eq!(ntp_json(&manual), ntp_json(&hub.live));
 
-        // D3, display: a server set from the manual window shows in both.
+        // Display: a server set from the manual window shows in both.
         run(
             &hub.live,
             &from,
@@ -1084,7 +1084,7 @@ mod tests {
 
     /// The log window has no engine: its page subscribes to the live
     /// shell, gets the retained settings view at once and each change after,
-    /// so its theme and language follow `general` (docs/STATE.md 3.6).
+    /// so its theme and language follow `general` (docs/STATE.md, "The shell hub").
     #[test]
     fn the_log_window_follows_the_live_shell() {
         let hub = smoke_hub();
@@ -1149,10 +1149,9 @@ mod tests {
         hub.shutdown_all();
     }
 
-    /// P13 (C2, D12): the history selection is app-wide. A manual window
-    /// sets it and every window gets it; removing a source drops its keys
-    /// everywhere, and a fetch that still names the source is refused
-    /// before it reaches an engine.
+    /// The history selection is app-wide. A manual window sets it and every
+    /// window gets it; removing a source drops its keys everywhere, and a fetch
+    /// that still names the source is refused before it reaches an engine.
     #[test]
     fn removed_source_prunes_selection() {
         let hub = smoke_hub();
@@ -1414,7 +1413,7 @@ mod tests {
         (url, seen)
     }
 
-    /// D17: analysing data in a manual window asked that window's engine
+    /// Analysing data in a manual window asked that window's engine
     /// for its FDSN endpoints, and a manual engine runs no sources, so a
     /// missing response was never fetched. The endpoints now come from the
     /// configured sources, in priority order, for any window.
@@ -1494,7 +1493,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// D21: a manual engine does not fetch the catalogue, so its window
+    /// A manual engine does not fetch the catalogue, so its window
     /// showed "loading" until a refresh fetched a second copy. The live
     /// shell's `catalog` notices now reach every manual window, at once when
     /// it opens and after each change, and a refresh from a manual window
@@ -1561,7 +1560,7 @@ mod tests {
 
     /// Every engine lists the same events folder, so a listing from any of
     /// them goes to every shell: a save in a manual window updates the main
-    /// window's list (docs/STATE.md 3.2), retained for a page that opens it
+    /// window's list (docs/STATE.md, "Notices"), retained for a page that opens it
     /// later.
     #[test]
     fn a_save_in_a_manual_window_updates_every_saved_events_list() {
@@ -1615,7 +1614,7 @@ mod tests {
 
     /// The live engine's `sources` and `status` reach every manual window,
     /// one open before they change and one opened after, at once: its
-    /// Settings → 資料來源 shows the live connection (docs/STATE.md 3.2).
+    /// Settings → 資料來源 shows the live connection (docs/STATE.md, "Notices").
     #[test]
     fn live_source_status_reaches_file_windows() {
         let live = Arc::new(shell_with(Mode::Normal, None));
@@ -1694,7 +1693,7 @@ mod tests {
             .map(|st| st["lat"].clone())
     }
 
-    /// D19: the global catalogue's readiness reached the live engine only.
+    /// The global catalogue's readiness reached the live engine only.
     /// It now goes to every shell, and a manual window's stations fill in.
     /// The only test of this binary that installs a global catalogue.
     #[test]
@@ -1754,10 +1753,10 @@ mod tests {
         })
     }
 
-    /// D18: an import, a download, a delete or a clear, from any window or
+    /// An import, a download, a delete or a clear, from any window or
     /// engine, reaches every window as a `responses` notice (retained, for
     /// a page that subscribes later and a window opened later) and every
-    /// engine as `RefreshResponses`. Before P15 only the analysis window
+    /// engine as `RefreshResponses`. Before, only the analysis window
     /// that imported saw the new summary, and a download reached no one.
     #[test]
     fn responses_notice_reaches_every_window() {

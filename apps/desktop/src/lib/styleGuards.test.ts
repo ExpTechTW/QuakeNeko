@@ -7,9 +7,9 @@ import { describe, expect, it } from "vitest"
 import { UI_FONT_FALLBACK_PX, UI_FONT_VARIABLE } from "./uiFont.ts"
 
 /**
- * Type and keyboard guards (docs/UI_REDESIGN.md phase 9). Every page source
- * under `src/` (tests excluded) is read as a syntax tree, so comments are
- * free:
+ * Type and keyboard guards (docs/DESIGN.md, "Text" and "Focus"). Every page
+ * source under `src/` (tests excluded) is read as a syntax tree, so comments
+ * are free:
  *
  * - text is sized by the semantic classes (`text-ui-lg`, `text-ui`,
  *   `text-ui-sm`, `text-micro`), never `text-[Npx]`;

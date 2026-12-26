@@ -302,9 +302,10 @@ const heliSpectroWindow = (page: Page) =>
     return spec?.kind === "spectrogram" ? (spec.spectro_window_s ?? null) : null
   })
 
-// D22: the helicorder window kept its own copy of the prefs, so a channel's
+// The helicorder window kept its own copy of the prefs, so a channel's
 // spectrogram window set in the main window never reached it. Both now read
-// the engine's `display` and `channel_prefs` (docs/STATE.md P12).
+// the engine's `display` and `channel_prefs` (docs/STATE.md,
+// "Settings sections").
 test("the helicorder spectrogram uses the engine's channel and global windows, and follows a change from another window", async ({
   page,
 }) => {

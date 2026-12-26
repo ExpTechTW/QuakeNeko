@@ -11,8 +11,8 @@ import { magnitudeWarnings, stationCount } from "@/event/panel.ts"
 import { latLonText, magnitudeBadge, statusChip } from "@/monitor/format.ts"
 
 /**
- * The live window's 事件 column (docs/UI_REDESIGN.md 3.1): the groups of its
- * segmented filter, their counts and failures, and the summary of the event
+ * The live window's 事件 column (docs/DESIGN.md, "事件 column"): the groups of
+ * its segmented filter, their counts and failures, and the summary of the event
  * the column has open. Every value comes from the engine's notices.
  */
 

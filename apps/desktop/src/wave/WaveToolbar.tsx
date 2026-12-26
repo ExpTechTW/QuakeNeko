@@ -77,14 +77,13 @@ const LINE_ORDER: readonly ToolbarGroupId[] = [
 type Panel = "spectro" | "channels"
 
 /**
- * The wave pane toolbar (docs/DESIGN.md, "Wave pane"; docs/UI_REDESIGN.md
- * 3.1): one line in both windows. Time, live or fit, view, filter, the
- * spectrogram's dB, P S and 自動挑選 (review desk), display and rows, the
- * legend, then the overflow `⋯`. What does not fit moves into `⋯` from the
- * least essential end (`TOOLBAR_PRIORITY` in `./toolbarFit.ts`); the time
- * group, 自動挑選 and `⋯` always stay. Keys act through the pane
- * (`src/panes/WavePane.tsx`), whether their control is on the line or in
- * `⋯`.
+ * The wave pane toolbar (docs/DESIGN.md, "Wave pane"): one line in both
+ * windows. Time, live or fit, view, filter, the spectrogram's dB, P S and
+ * 自動挑選 (review desk), display and rows, the legend, then the overflow `⋯`.
+ * What does not fit moves into `⋯` from the least essential end
+ * (`TOOLBAR_PRIORITY` in `./toolbarFit.ts`); the time group, 自動挑選 and `⋯`
+ * always stay. Keys act through the pane (`src/panes/WavePane.tsx`), whether
+ * their control is on the line or in `⋯`.
  *
  * It takes no props and reads only the slices it shows, so the pane redrawing
  * for each event push leaves it be.

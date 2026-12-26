@@ -93,12 +93,12 @@ pub struct EngineConfig {
     /// location measures the magnitudes (it would supersede a run started
     /// before it), so they wait past it. 7 s in the product.
     pub magnitude_relocate_settle: Duration,
-    /// The process's one store, settings and clock (docs/STATE.md 3.2). The
+    /// The process's one store, settings and clock (docs/STATE.md, "Shared state"). The
     /// desktop shell gives every engine the same one. `None` in engine tests
     /// that do not need it.
     pub shared: Option<Arc<SharedState>>,
     /// Run the startup steps once, when the engine starts, from the values
-    /// in `shared`'s settings store (docs/STATE.md P9–P11):
+    /// in `shared`'s settings store (docs/STATE.md, "Startup"):
     /// - the pins step: the stored `subscriptions.pinned` join the running
     ///   subscriptions;
     /// - the source startup: connect the configured startup sources (enabled
@@ -168,13 +168,13 @@ pub enum EngineCommand {
     RefreshSourceFdsn(String),
     /// Re-apply baseline coordinates and names once the local global station
     /// catalogue finishes loading. The desktop shell sends it to every engine
-    /// (docs/STATE.md D19): a streaming engine rebuilds its stations, one
+    /// (docs/STATE.md, "Station metadata"): a streaming engine rebuilds its stations, one
     /// showing loaded files or a history window fills its dataset's stations.
     ApplyGlobalCatalog,
     Disconnect,
     /// Connect every enabled source of the settings store (`shared`), with a
     /// fresh `INFO STREAMS`, and record them as applied, so `needs_apply`
-    /// clears (the "Apply" of Settings → Sources, docs/STATE.md P9).
+    /// clears (the "Apply" of Settings → Sources, docs/STATE.md, "Connecting sources").
     ApplySources,
     /// Add one configured, enabled source to the running set. A source that
     /// was applied connects as applied; one added since, as configured. The
@@ -380,7 +380,7 @@ pub enum EngineCommand {
     /// Fill the stations from the response store again after epochs were
     /// imported, downloaded, deleted or cleared: what the store filled
     /// before is taken out first, so a deleted or replaced epoch leaves
-    /// (docs/STATE.md D18). A review desk then measures the current event's
+    /// (docs/STATE.md, "Responses"). A review desk then measures the current event's
     /// magnitudes again when it has an origin (`service::magnitude_due`).
     /// The desktop shell sends it to every engine on each change of the
     /// store's `response_epochs` table, temporary epochs included.

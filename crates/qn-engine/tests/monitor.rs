@@ -10,7 +10,7 @@
 //! - restore at startup, a new window applied live, and `open_auto_event`
 //!   in the live engine and, from the stored file, in a manual one;
 //! - the startup from the settings store: configure, then start with
-//!   `autostart`, once per engine (docs/STATE.md P11).
+//!   `autostart`, once per engine (docs/STATE.md, "Startup").
 
 mod common;
 
@@ -1619,10 +1619,10 @@ fn exact<T: std::fmt::Debug>(value: &T) -> String {
     format!("{value:?}")
 }
 
-/// The review desk's engine (docs/UI_REDESIGN.md 3.2): a manual engine is
-/// offline and runs no monitor, so it opens an automatic event from the
-/// file the live engine wrote, picks, origin and magnitude, as a new review:
-/// unsaved and clean; saving writes a normal saved event. A missing or
+/// The review desk's engine (docs/DESIGN.md, "Review hand-off"): a manual
+/// engine is offline and runs no monitor, so it opens an automatic event from
+/// the file the live engine wrote, picks, origin and magnitude, as a new
+/// review: unsaved and clean; saving writes a normal saved event. A missing or
 /// broken file says so and leaves the workspace as it was.
 #[test]
 fn a_manual_engine_opens_a_stored_auto_event_from_its_file() {
@@ -2168,7 +2168,7 @@ fn autostart_from_config() {
     );
 
     // Once per engine: the user stops it, a page that loads again stores the
-    // settings again, and nothing starts it (docs/STATE.md D7).
+    // settings again, and nothing starts it (docs/STATE.md, "Startup").
     eng.send(EngineCommand::MonitorStop).unwrap();
     collect_until(
         &rx,

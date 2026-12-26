@@ -74,7 +74,7 @@ function fakeEngine(reply: (cmd: BackupCommand) => BackupReply) {
   }
 }
 
-describe("the Backup tab's rules (docs/STATE.md P20)", () => {
+describe("the Backup tab's rules", () => {
   it("names a command's error by the code it starts with", () => {
     expect(PROBLEM_CODES).toHaveLength(14)
     expect(backupFailure(new Error('not_an_archive: format is "x"'))).toEqual({

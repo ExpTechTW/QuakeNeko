@@ -18,7 +18,7 @@ use super::subscription_config::drop_unpinned;
 impl Actor {
     /// `Subscribe`: add channels to the running subscription. A live engine
     /// also pins them in the settings, so they come back after a restart
-    /// and discovery no longer leaves them out (docs/STATE.md P10).
+    /// and discovery no longer leaves them out (docs/STATE.md, "Subscriptions").
     pub(super) fn subscribe(&mut self, nslcs: Vec<Nslc>) {
         if nslcs.is_empty() {
             return;
@@ -127,8 +127,8 @@ impl Actor {
 
     /// `Unsubscribe`: drop channels from the running subscription. A live
     /// engine also unpins them in the settings, so discovery leaves them out
-    /// from now on (docs/STATE.md D8). An offline engine only edits its
-    /// loaded dataset and leaves the settings alone (D9).
+    /// from now on (docs/STATE.md, "Subscriptions"). An offline engine only edits its
+    /// loaded dataset and leaves the settings alone.
     pub(super) fn unsubscribe(&mut self, nslcs: &[Nslc]) {
         if nslcs.is_empty() {
             return;

@@ -73,7 +73,8 @@ export function WaveCanvas({
   onWidth: (devicePx: number, cssPx: number) => void
 }) {
   const visible = useDocumentVisible()
-  // The engine's `general` (docs/STATE.md P18), in every window.
+  // The engine's `general` (docs/STATE.md, "Settings sections"), in every
+  // window.
   const hardwareAcceleration = useGeneral().hardware_acceleration
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const plotRef = useRef<PlotRenderer | null>(null)

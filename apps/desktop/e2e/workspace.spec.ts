@@ -564,10 +564,10 @@ test("other events' markers are faded on screen too, not only in the computed st
   expect(faded[2]).toBeLessThan(170)
 })
 
-// docs/UI_REDESIGN.md section 2, decision 7: the monitor wall draws the live
-// monitor's picks by the review desk's rules. A pick of a monitor event is
-// solid in its phase colour, a pick of no event grey and dashed (`S?`); the
-// label is filled on the pick's own channel.
+// docs/DESIGN.md, "Phase colours": the monitor wall draws the live monitor's
+// picks by the review desk's rules. A pick of a monitor event is solid in its
+// phase colour, a pick of no event grey and dashed (`S?`); the label is filled
+// on the pick's own channel.
 test("the monitor wall draws its auto picks as the review desk draws picks: associated solid in the phase colour, unassociated grey dashed", async ({
   page,
 }) => {
@@ -914,7 +914,8 @@ test("the pick menu: items and disabled states for each owner, set_phase, 切換
 test("挑選 ▸ 顯示 目前事件 hides other events' and unassociated picks, and is remembered across a reload", async ({
   page,
 }) => {
-  // The engine keeps the choice for every window (docs/STATE.md P12).
+  // The engine keeps the choice for every window (docs/STATE.md,
+  // "Settings sections").
   await openWorkspace(page, ROWS, false)
   const own = pick(Z, "P", 30)
   const theirs = pick(Z, "P", 50, { event_id: "e2" })

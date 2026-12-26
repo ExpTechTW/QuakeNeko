@@ -1,5 +1,5 @@
 //! The settings sections and `ConfigStore` (docs/SETTINGS_FORMAT.md section 4,
-//! docs/STATE.md P6): the rules of every section, normalisation, the keyed
+//! docs/STATE.md, "Settings sections"): the rules of every section, normalisation, the keyed
 //! merges, built-ins, history pruning, `needs_apply`, `set`,
 //! the fixtures and the archive round trip with the real codecs. Everything
 //! runs on in-memory stores; nothing touches the network.
@@ -1322,7 +1322,7 @@ fn the_settings_v1_all_fixture_round_trips() {
     let p = preview(cs.store(), &codecs(), &file).expect("preview");
     for s in &p.sections {
         if s.section == "responses" {
-            // Until the responses codec exists (P15).
+            // `codecs()` leaves out the responses codec; `backup_codecs()` has it.
             assert!(!s.known);
             assert_eq!(s.problems[0].code, ProblemCode::UnknownSection);
         } else {
@@ -1394,7 +1394,7 @@ fn the_settings_v1_all_fixture_round_trips() {
     assert_eq!(rows(&cs), before);
 }
 
-// ------------------------------------------------- shell sections (P17)
+// ------------------------------------------------- shell sections
 
 fn bounds(x: i32, y: i32, width: u32, height: u32, maximized: bool) -> config::WindowBounds {
     config::WindowBounds {
@@ -1447,7 +1447,7 @@ fn save_windows_keeps_other_labels_and_skips_unchanged_writes() {
     assert!(matches!(refused, Err(ConfigError::NotSettable { .. })));
 }
 
-/// `set{workspace}` with `base_revision` (docs/STATE.md P20).
+/// `set{workspace}` with `base_revision` (docs/STATE.md, "Commands").
 fn set_workspace(cs: &ConfigStore, patch: Value, base: u64) -> Result<ConfigView, ConfigError> {
     cs.apply(cmd(json!({
         "type": "set",
@@ -1464,7 +1464,7 @@ fn cmd(value: Value) -> ConfigCommand {
 /// The reply to `set` is the view of its own commit, never one that also
 /// holds a later write from another thread (a settings import in another
 /// window): the main window takes the reply's `workspace` revision as its
-/// own, and a later one would hide the import from it (docs/STATE.md P20).
+/// own, and a later one would hide the import from it (docs/STATE.md, "Commands").
 ///
 /// The other writer holds the store's only reader while it waits for the
 /// save's commit, then commits too: a reply read after the save's write
@@ -1518,7 +1518,7 @@ fn a_set_reply_is_the_view_of_its_own_commit() {
 /// `set{workspace}` is a compare-and-set on the section's revision: it needs
 /// the revision the window last loaded or saved, and a different stored one
 /// (an import from another window) refuses it with `stale_revision`, writing
-/// nothing (docs/STATE.md P20). Other sections check a base only when given.
+/// nothing (docs/STATE.md, "Commands"). Other sections check a base only when given.
 #[test]
 fn set_workspace_refuses_a_stale_base_revision() {
     let cs = store();
@@ -1588,9 +1588,8 @@ fn set_workspace_refuses_a_stale_base_revision() {
 }
 
 /// The `workspace` section's side column widths (docs/SETTINGS_FORMAT.md
-/// 4.12, UI redesign phase 5): typed with a default, kept through a store
-/// round trip, and refused outside their range; the rest of the section stays
-/// as the app wrote it.
+/// 4.12): typed with a default, kept through a store round trip, and refused
+/// outside their range; the rest of the section stays as the app wrote it.
 #[test]
 fn workspace_widths_default_round_trip_and_range() {
     use config::{

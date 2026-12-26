@@ -673,7 +673,8 @@ function SpectroSettingsManager() {
   const { t } = useLocale()
   const prefs = usePrefsActions()
   const rows = useWorkspace((state) => state.rows)
-  // The engine's settings, the same in every window (docs/STATE.md P12).
+  // The engine's settings, the same in every window (docs/STATE.md,
+  // "Settings sections").
   const {
     spectro_db: spectroDb,
     spectro_window_s: spectroWindowS,

@@ -195,9 +195,9 @@ const listedStations = (page: Page) =>
       nodes.map((node) => node.getAttribute("data-station") ?? "").sort()
     )
 
-// Phase 6y (docs/UI_REDESIGN.md 3.1, 4): the live window marks each
-// station's health, from the wave rows' channel states folded to ✓ ⚠ ✕
-// (and – for no data), and sums it up on top of the tab.
+// docs/DESIGN.md, "Left panel" and "Status and channel health": the live window
+// marks each station's health, from the wave rows' channel states folded to ✓ ⚠
+// ✕ (and – for no data), and sums it up on top of the tab.
 test("the live window sums up station health on top; a count filters the list until clicked again", async ({
   page,
 }) => {
@@ -916,9 +916,9 @@ test("before the station list arrives the tab says why it is empty", async ({
   )
 })
 
-// Subscriptions belong to the engine (docs/STATE.md P10): the live engine
-// pins what the page subscribes and unpins what it unsubscribes; the page
-// keeps no copy, and a manual window never touches them.
+// Subscriptions belong to the engine (docs/STATE.md, "Subscriptions"): the live
+// engine pins what the page subscribes and unpins what it unsubscribes; the
+// page keeps no copy, and a manual window never touches them.
 
 /** The mock engine's settings view, as `config_command{get}` returns it. */
 const settingsView = (page: Page) =>
@@ -961,7 +961,7 @@ test("the stored pins are the engine's: the page does not send them", async ({
     unpinned: [],
   })
   // The engine streams its pins itself: a running source does not make
-  // the page subscribe them (docs/STATE.md D7).
+  // the page subscribe them (docs/STATE.md, "Startup").
   await pushNotice(page, {
     type: "sources",
     sources: [source("src-a", "Source A", "connected", ["TW.NACB..BHZ"])],

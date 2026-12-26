@@ -163,8 +163,8 @@ export function TemporaryResponsesSection({
  * stored channels/epochs, and remove individual or all entries. The one
  * response import in the frontend: the analysis window shows this section in
  * a dialog instead of importing on its own. The summary is the `responses`
- * notice every window gets after a change anywhere (docs/STATE.md P15).
- * `engine` and `t` are props because the analysis window has no
+ * notice every window gets after a change anywhere (docs/STATE.md,
+ * "Responses"). `engine` and `t` are props because the analysis window has no
  * `WorkspaceProvider`.
  */
 export function ResponsesSettingsSection({

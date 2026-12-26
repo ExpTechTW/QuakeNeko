@@ -143,7 +143,7 @@ function useAlertQueue(): AlertQueue {
 }
 
 /**
- * The alert banner on top of the wave pane (docs/UI_REDESIGN.md 3.1): the
+ * The alert banner on top of the wave pane (docs/DESIGN.md, "Wave pane"): the
  * newest waiting alert, `ML 3.4 自動定位 花蓮秀林 深 12 km 03:43:20`, with
  * `+n` for the alerts behind it. 審閱 (or Enter while the banner has focus)
  * hands the event to the review desk and dismisses it; 地圖 shows it on the

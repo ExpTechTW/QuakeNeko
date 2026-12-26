@@ -153,7 +153,7 @@ export async function assertWaveLayout(page: Page) {
 // ----------------------------------------------------------------- toolbar
 
 /**
- * The wave toolbar's overflow menu `⋯`, opened (docs/UI_REDESIGN.md 3.1:
+ * The wave toolbar's overflow menu `⋯`, opened (docs/DESIGN.md, "Wave pane":
  * the toolbar is one line; what does not fit waits there).
  */
 export async function openToolbarMenu(page: Page): Promise<Locator> {

@@ -961,9 +961,7 @@ fn phasenet_time_going_backwards_restarts_on_the_same_grid() {
 /// deliver their data a cycle before the other four. The picks of both
 /// cycles meet in the pool and make one event, and the quiet cycles after
 /// (no new data, nothing picked) never withdraw it; it finalizes once the
-/// waves have passed every online station. (This used to exercise the
-/// sparse-network 1.5 Hz / 0.2 fallback pass over added 1.05 Hz microseism;
-/// the fallback is gone, docs/ASSOCIATION.md decision 2.)
+/// waves have passed every online station.
 #[test]
 fn sparse_network_staggered_arrivals_and_quiet_cycles_keep_event_alive() {
     let tr = fixture_traces();

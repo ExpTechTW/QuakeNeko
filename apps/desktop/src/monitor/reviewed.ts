@@ -1,8 +1,8 @@
 import type { SavedEvent } from "@/engine/client.ts"
 
 /**
- * Reviewed automatic events (docs/UI_REDESIGN.md 3.2): an automatic event is
- * reviewed once the event folder holds a saved event reviewed from it, its
+ * Reviewed automatic events (docs/DESIGN.md, "事件 column"): an automatic event
+ * is reviewed once the event folder holds a saved event reviewed from it, its
  * `source` naming that automatic id. The saved list refreshes in every
  * window after any save, so the live window's 自動 rows follow it.
  */

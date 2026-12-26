@@ -76,7 +76,8 @@ function LiveTopBar() {
       problems={<ProblemCount />}
       actions={
         // The monitor wall's primary action: solid accent, one step larger
-        // than the other top-bar controls (docs/UI_REDESIGN.md decision 11).
+        // than the other top-bar controls (docs/DESIGN.md,
+        // "Decisions to keep").
         <Button
           data-ui="control"
           data-open-manual-window

@@ -2366,7 +2366,7 @@ TW|NACB||BHZ|24.1738|121.5947|130|0|0|-90|STS-2|1.0E9|0.02|m/s|20.0|2020-01-01T0
     eng.shutdown();
 }
 
-/// A history fetch names its archives (docs/STATE.md P13): one without a
+/// A history fetch names its archives (docs/STATE.md, "History sources"): one without a
 /// target, or whose targets ask for no channel, is refused at once, and
 /// nothing is fetched from a default archive.
 #[test]
@@ -2518,10 +2518,9 @@ fn ask(source_id: &str, channels: &[&Nslc]) -> qn_engine::HistorySourceRequest {
     }
 }
 
-/// P13 (D11, D13): a history fetch names archives by source id. Their
-/// endpoints, protocols, filters and the fallbacks come from one read of
-/// the configured sources; disabled, FDSN-off and removed sources are
-/// refused.
+/// A history fetch names archives by source id. Their endpoints, protocols,
+/// filters and the fallbacks come from one read of the configured sources;
+/// disabled, FDSN-off and removed sources are refused.
 #[test]
 fn history_targets_resolve_from_config() {
     use qn_engine::plan_history_fetch;
@@ -2574,7 +2573,11 @@ fn history_targets_resolve_from_config() {
         .into_iter()
         .map(|h| h.id)
         .collect();
-    assert_eq!(ids, ["paired-fdsn", "wws"], "decision C1");
+    assert_eq!(
+        ids,
+        ["paired-fdsn", "wws"],
+        "enabled sources with an archive"
+    );
 
     // Disabled, FDSN-off, removed, and the disabled built-in: refused.
     for id in ["off", "sl-only-fdsn", "gone", "earthscope-tw-fdsn"] {
@@ -2630,7 +2633,7 @@ fn history_targets_resolve_from_config() {
         .collect();
     assert_eq!(fallbacks, [("paired-fdsn", archive.url.as_str())]);
 
-    // An edit reaches targets and fallbacks together (D13).
+    // An edit reaches targets and fallbacks together.
     upsert(&shared, paired(&moved.url));
     let sources = shared.config.view().expect("view").sources;
     let plan = plan_history_fetch(&sources, vec![ask("paired-fdsn", &[&nacb])]).expect("plan");
@@ -2657,7 +2660,7 @@ fn history_targets_resolve_from_config() {
     eng.shutdown();
 }
 
-/// P13: the fallbacks are every enabled FDSN source in configured order,
+/// The fallbacks are every enabled FDSN source in configured order,
 /// the station's own source included; the fetch never asks that one again.
 /// A SeedLink source's paired FDSN has the same id in both lists.
 #[test]
@@ -3133,7 +3136,7 @@ fn startup_runs_once_per_engine() {
         == 1));
 
     // A page that loads again edits the settings: nothing connects or
-    // reconnects (docs/STATE.md D7).
+    // reconnects (docs/STATE.md, "Startup").
     upsert(
         &shared,
         configured_seedlink("later", &later.addr, &a, true, true),
@@ -3414,7 +3417,7 @@ fn unsubscribed_discovered_stream_stays_off_after_reconnect() {
 
     // Apply asks the server again (the mock answers INFO once, so a fresh
     // server stands in for the same one): the filter finds YULB again, and
-    // the engine leaves it out (docs/STATE.md D8).
+    // the engine leaves it out (docs/STATE.md, "Subscriptions").
     let again = pin_server();
     upsert(
         &shared,
@@ -3558,8 +3561,8 @@ fn manual_engine_unsubscribe_leaves_config() {
     .unwrap();
     wait_subscribed(&eng, &[bhz.clone(), bhn.clone()], "the loaded file");
 
-    // "Remove" in the manual window edits the dataset only (docs/STATE.md
-    // D9): the live pin of the same channel stays, nothing is unpinned.
+    // "Remove" in the manual window edits the dataset only (docs/STATE.md,
+    // "Subscriptions"): the live pin of the same channel stays, nothing is unpinned.
     eng.send(EngineCommand::Unsubscribe(vec![bhz.clone()]))
         .unwrap();
     wait_subscribed(&eng, std::slice::from_ref(&bhn), "after remove");
@@ -3577,7 +3580,7 @@ fn manual_engine_unsubscribe_leaves_config() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ------------------------------------------- one station registry (P14)
+// ------------------------------------------- one station registry
 
 /// An FDSN station service that knows `XQ.<sta>` for each station of
 /// `known` named in the query, at `(lat, lon)`, with an HHZ sensitivity of
@@ -3671,7 +3674,7 @@ fn station_where(
     found.expect("found")
 }
 
-/// D20: a manual window's engine used to get one copy of the live
+/// A manual window's engine used to get one copy of the live
 /// engine's stations when it loaded data. Both now read and write the one
 /// registry in the shared state: what the live engine learned before the
 /// load fills the dataset at once, and what it learns later reaches the
@@ -3756,7 +3759,7 @@ fn manual_engine_sees_coordinates_learned_by_live_engine() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// D24: the live and manual engines each opened a table cache of their own
+/// The live and manual engines each opened a table cache of their own
 /// on the same `tt-cache` directory, so both could build the same station's
 /// 3-D tables at once, writing one `.tmp` file. Every engine now builds
 /// through the shared state's one table service: two windows showing the
@@ -3830,7 +3833,7 @@ fn two_engines_queue_a_station_table_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// D19: the global catalogue used to reach the live engine only, and an
+/// The global catalogue used to reach the live engine only, and an
 /// offline engine asked to rebuild would have dropped its dataset's
 /// stations. The desktop shell now sends `ApplyGlobalCatalog` to every
 /// engine: the streaming one rebuilds, the manual one fills its dataset's

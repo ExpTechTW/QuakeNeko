@@ -1,5 +1,5 @@
 /**
- * Which wave toolbar groups fit on its one line (docs/UI_REDESIGN.md 3.1).
+ * Which wave toolbar groups fit on its one line (docs/DESIGN.md, "Wave pane").
  *
  * The line reads, in both windows: time (◀ ▶ − span + ⟲), live or fit, view,
  * filter, the spectrogram's dB control, P S (review desk only), 自動挑選

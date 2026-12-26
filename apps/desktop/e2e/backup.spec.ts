@@ -8,10 +8,10 @@ import type {
 import { modal, openShell, viewportRows, leftTab } from "./helpers-shell.ts"
 import { storeSettings, storedLayout, storedSettings } from "./helpers-prefs.ts"
 
-// Settings → Backup (docs/STATE.md P20): export the settings to an archive,
-// and import one after a preview. The MockEngine keeps archives in memory
-// under `mock://` paths: its save dialog picks a new path, its open dialog
-// the one a test sets (`backupOpenPath`).
+// Settings → Backup (docs/STATE.md, "Backup"): export the settings to an
+// archive, and import one after a preview. The MockEngine keeps archives in
+// memory under `mock://` paths: its save dialog picks a new path, its open
+// dialog the one a test sets (`backupOpenPath`).
 
 /** What the export sends with the default ticks: every section but `window` and `responses`. */
 const DEFAULT_EXPORT = [
@@ -444,7 +444,7 @@ test("a layout save on its way when another window imports is refused, and the w
   const events = page.locator("[data-event-panel]")
   await expect(events).toHaveAttribute("data-panel-collapsed", "false")
   // The next layout save reaches the engine just after another window's
-  // import of the layout committed (docs/STATE.md P20).
+  // import of the layout committed (docs/STATE.md, "The main window's layout").
   await page.evaluate(() => {
     const engine = window.__QN_ENGINE as MockEngine
     const send = engine.config.bind(engine)

@@ -121,7 +121,7 @@ function createdText(created: string, offsetSeconds: number): string {
 }
 
 /**
- * Settings → Backup (docs/STATE.md P20): export the settings to a
+ * Settings → Backup (docs/STATE.md, "Backup"): export the settings to a
  * `.json.gz` archive, and import one after a preview. The page keeps only
  * drafts: the export's ticks and the preview's choices. Everything else is
  * the engine's reply; the page is busy while it waits for one, with no

@@ -56,7 +56,7 @@ pub struct MlConfig {
     pub min_stations: usize,
     /// The ML scale (Shin 1993).
     pub scale: MlScale,
-    /// A second scale reported alongside (gdms-eq's ML*, e.g. Guan 2020); none by default.
+    /// A second scale reported alongside as gdms-eq's ML* (Guan 2020); `None` reports no ML*.
     pub star_scale: Option<MlScale>,
     /// Cosine bands `[f1, f2, f3, f4]` Hz the Wood-Anderson peak is measured
     /// in, tried in order until one gives `min_snr` (gdms-eq `preFilts`).

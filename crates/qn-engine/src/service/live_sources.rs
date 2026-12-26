@@ -122,7 +122,7 @@ impl Actor {
         let mut sl_ready_hosts: Vec<String> = Vec::new();
         let mut desired_hosts: BTreeSet<String> = BTreeSet::new();
         let mut fetch_stations_for: Vec<usize> = Vec::new();
-        // Configured streams the user turned off stay off (docs/STATE.md D8).
+        // Configured streams the user turned off stay off (docs/STATE.md, "Subscriptions").
         let unpinned = self.unpinned_channels();
 
         for (idx, cfg) in enabled.into_iter().enumerate() {

@@ -19,7 +19,7 @@ import {
 } from "./helpers-wave.ts"
 
 /**
- * The wave toolbar is one line in both windows (docs/UI_REDESIGN.md 3.1):
+ * The wave toolbar is one line in both windows (docs/DESIGN.md, "Wave pane"):
  * what does not fit moves into `⋯` from the least essential end, where each
  * moved control is a menu entry with the same action, state, accessible name
  * and selector. Keys work wherever their control is. 自動挑選, the review

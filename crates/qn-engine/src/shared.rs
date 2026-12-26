@@ -1,5 +1,5 @@
 //! The app-wide singletons every engine of one process shares
-//! (docs/STATE.md 3.2): the settings store, its typed [`ConfigStore`], the
+//! (docs/STATE.md, "Shared state"): the settings store, its typed [`ConfigStore`], the
 //! response epochs in it, the station registry, the 3-D travel-time table
 //! services, and the one NTP clock.
 //!
@@ -58,13 +58,13 @@ impl ClockSpec {
 }
 
 /// The store, the settings over it, the station registry, and the one clock
-/// (docs/STATE.md 3.2).
+/// (docs/STATE.md, "Shared state").
 pub struct SharedState {
     /// `quakeneko.db`, or an in-memory store in the check modes and tests.
     pub store: Store,
     /// Typed, validated sections over [`Self::store`]; the only settings writer.
     pub config: ConfigStore,
-    /// The instrument response epochs in [`Self::store`] (P15). The desktop
+    /// The instrument response epochs in [`Self::store`]. The desktop
     /// shell installs it for the engine's free lookup functions
     /// ([`Self::install_responses`]).
     pub responses: ResponseStore,
@@ -73,15 +73,15 @@ pub struct SharedState {
     /// touches [`Self::store`]. Every engine and window of the process
     /// shares it; lookups prefer it at the same channel match.
     pub temporary_responses: ResponseStore,
-    /// The station metadata every engine reads and writes (docs/STATE.md R3).
+    /// The station metadata every engine reads and writes (docs/STATE.md, "Station metadata").
     pub stations: StationRegistry,
     /// The 3-D travel-time table services every engine builds through
-    /// (docs/STATE.md P16): a station's tables are queued and built once
+    /// (docs/STATE.md, "Travel-time tables"): a station's tables are queued and built once
     /// per process.
     pub tables: TableRegistry,
     /// The live engine's latest earthquake catalogue items. The live engine
     /// owns the catalogue; a manual engine loads a catalogue event from here
-    /// (docs/STATE.md D21).
+    /// (docs/STATE.md, "The earthquake catalogue").
     catalog: Mutex<Vec<CatalogItem>>,
     clock: Arc<NetClock>,
     /// The sync thread of [`Self::clock`]; `None` for the system clock.
@@ -203,7 +203,7 @@ impl SharedState {
     /// Point the clock at the stored `time.ntp_server` (the built-in server
     /// when it is `null`) when it differs from the value the clock last
     /// followed: `set{time}` from any window, or a restored backup
-    /// (docs/STATE.md 3.2, P11). A change of something else, or the same
+    /// (docs/STATE.md, "The clock"). A change of something else, or the same
     /// value written again, leaves the clock alone, so a clock started on a
     /// test override keeps it until the setting really changes. Returns true
     /// when the clock was pointed at a new server.
@@ -238,8 +238,8 @@ impl SharedState {
 /// while it builds, so one per process.
 const TABLE_BATCH: usize = 1;
 
-/// The 3-D travel-time table services of one process (docs/STATE.md P16,
-/// D24): one [`TableService`] for each velocity directory, cache directory
+/// The 3-D travel-time table services of one process (docs/STATE.md,
+/// "Travel-time tables"): one [`TableService`] for each velocity directory, cache directory
 /// and set of build parameters, opened by the first engine that needs it.
 /// Every engine asking for the same one shares its builds and its tables,
 /// so the live engine and the manual ones never build a station twice nor

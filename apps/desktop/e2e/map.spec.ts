@@ -40,12 +40,12 @@ import {
 import { assertLayout } from "./overlap.ts"
 
 /**
- * 地圖 (docs/DESIGN.md, "Top pane"; now the left panel's 地圖 tab, its
- * default tab, kept mounted behind 頻道): base, fits, toggles, station dots and
- * their clicks and menu, catalogue circles (load at once, loaded ring), the
- * workspace events (current in accent, `#n` labels, click selects), the
- * origin star, its ERH circle and the reference circle. ExpTech tiles are
- * answered with empty bodies (`blockExternal`).
+ * 地圖, the left panel's default tab (docs/DESIGN.md, "Left panel"), kept
+ * mounted behind 頻道: base, fits, toggles, station dots and their clicks and
+ * menu, catalogue circles (load at once, loaded ring), the workspace events
+ * (current in accent, `#n` labels, click selects), the origin star, its ERH
+ * circle and the reference circle. ExpTech tiles are answered with empty bodies
+ * (`blockExternal`).
  */
 
 const BIG = { width: 1600, height: 1000 }
@@ -451,7 +451,8 @@ async function closeUp(page: Page) {
 test("the base is one segmented control in the toolbar, bound to the store and remembered", async ({
   page,
 }) => {
-  // The map toggles are the engine's `map` section (docs/STATE.md P18).
+  // The map toggles are the engine's `map` section (docs/STATE.md,
+  // "Settings sections").
   await keepStoreAcrossReloads(page)
   await openMap(page)
   const pressed = page.locator("[data-base][aria-pressed=true]")

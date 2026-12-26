@@ -48,9 +48,9 @@ import {
 } from "./helpers-prefs.ts"
 import { openWave, zoneText } from "./helpers-wave.ts"
 
-// The v2 workbench (docs/DESIGN.md "Layout", "Top bar", "Keyboard",
-// "Frontend state"): layout at every size, theme and language; the top bar;
-// global keys; panels; the persisted workspace.
+// The main window (docs/DESIGN.md "Layout", "Top bar", "Keyboard", "Frontend
+// state"): layout at every size, theme and language; the top bar; global keys;
+// panels; the persisted workspace.
 //
 // Since 65dd7b0 / 79ac7c9 / 3f67185 the main window has three columns and no
 // top pane: the left panel holds 頻道 · 地圖 (it opens on 地圖), the right
@@ -527,7 +527,7 @@ test("the top bar holds the role chip, the source, the review-desk button, the l
   await openShell(page, { locale: "zh-TW" })
   const header = page.locator("header")
   await expect(header).toContainText("QuakeNeko")
-  // The role chip says which window this is (phase 7b).
+  // The role chip says which window this is.
   await expect(header.locator("[data-role-chip=live]")).toHaveText("即時")
   // DESIGN.md sizes: top bar 36 px, status bar 22 px, pane toolbars 30 px.
   // The wave toolbar is at least 30 px: it wraps onto a second line when
@@ -542,14 +542,14 @@ test("the top bar holds the role chip, the source, the review-desk button, the l
   await expect(page.locator("[data-source]")).toHaveText("EarthScope")
   await expect(page.locator("[data-source-state]")).toHaveText("已連線")
   // 開啟審閱台 is the monitor wall's primary action, solid accent
-  // (docs/UI_REDESIGN.md decision 11).
+  // (docs/DESIGN.md, "Decisions to keep").
   const openDesk = header.locator("[data-open-manual-window]")
   await expect(openDesk).toHaveText("開啟審閱台")
   expect(
     await openDesk.evaluate((node) => getComputedStyle(node).backgroundColor)
   ).toBe(await accentColor(page))
-  // The time field (⌘G) is in both windows (phase 7a), and ? opens the
-  // shortcuts in Settings: no ⌨ button (79ac7c9).
+  // The time field (⌘G) is in both windows, and ? opens the shortcuts in
+  // Settings: no ⌨ button (79ac7c9).
   await expect(header.locator("[data-time-field]")).toHaveAttribute(
     "title",
     /^跳到時間 \((⌘|Ctrl\+)G\)$/
@@ -586,7 +586,8 @@ test("the source control shows the link state, the error in danger, and its menu
     page.evaluate(
       () => (window.__QN_ENGINE as MockEngine | undefined)?.connected ?? null
     )
-  // The menu sends source commands to the engine (docs/STATE.md P9).
+  // The menu sends source commands to the engine (docs/STATE.md,
+  // "Connecting sources").
   const lastSourceCommand = () =>
     page.evaluate(
       () =>
@@ -682,8 +683,7 @@ test("the source control shows the link state, the error in danger, and its menu
 test("⌘G opens the manual window's time field; a stamp, a clock time on the shown day and the range jumps move the waves", async ({
   page,
 }) => {
-  // One 24 h ISO text field (TimeField, phase 7a) replaced the native date
-  // and time inputs; it reads `-10m` and `now` again.
+  // One 24 h ISO text field (TimeField); it also reads `-10m` and `now`.
   await openManual(page)
   const field = page.locator("[data-time-field]")
   const picker = page.locator("[data-time-picker]")
@@ -847,9 +847,9 @@ test("an entry the time field cannot read shows an inline error tied to the fiel
 test("⌘G in the live window: a time leaves live follow and shows that time; now goes back to live", async ({
   page,
 }) => {
-  // The live window had no time field (79ac7c9); phase 7a gives it the
-  // same 跳到時間 ⌘G as the manual window. A time moves the waves to a
-  // fixed window of the live span, as the helicorder's click does.
+  // The live window has the same 跳到時間 ⌘G as the manual window. A time moves
+  // the waves to a fixed window of the live span, as the helicorder's click
+  // does.
   await openShell(page)
   const picker = page.locator("[data-time-picker]")
   const input = picker.locator("[data-time-input]")
@@ -1232,7 +1232,7 @@ test("⌘, and ⚙ open Settings on 一般, one modal at a time", async ({
   await expect(pane).toHaveAttribute("data-settings-pane", "shortcuts")
 })
 
-// UI redesign phase 5: the channel details dialog is the store's one modal
+// docs/DESIGN.md, "Modals": the channel details dialog is the store's one modal
 // (`workspace.modal`), like Settings, so neither opens over the other.
 test("channel details cannot open over Settings, nor Settings over channel details", async ({
   page,
@@ -1292,9 +1292,10 @@ test("channel details cannot open over Settings, nor Settings over channel detai
   await expect(dialogs).toHaveCount(1)
 })
 
-// docs/STATE.md P18: the overrides are the engine's `keybindings` section.
-// A recorded key is one set{keybindings}; a change made in another window
-// (or an earlier session) applies at once, without a storage event.
+// docs/STATE.md, "Settings sections": the overrides are the engine's
+// `keybindings` section. A recorded key is one set{keybindings}; a change made
+// in another window (or an earlier session) applies at once, without a storage
+// event.
 test("a recorded shortcut is stored in the engine, and one from another window applies at once", async ({
   page,
 }) => {
@@ -1585,8 +1586,9 @@ test("the wave pane is the active pane and shows the accent bar", async ({
 test("the workspace persists across a reload in the engine's store", async ({
   page,
 }) => {
-  // docs/STATE.md P18: the main window saves its layout with
-  // set{workspace}, 1 s after the last change, and loads it from the store.
+  // docs/STATE.md, "The main window's layout": the main window saves its layout
+  // with set{workspace}, 1 s after the last change, and loads it from the
+  // store.
   await keepStoreAcrossReloads(page)
   await openShell(page)
   await pushStations(page, STATIONS)
@@ -1673,9 +1675,9 @@ async function dragEdge(page: Page, splitter: Locator, dx: number) {
   await page.mouse.up()
 }
 
-// UI redesign phase 5: the side column widths are part of the main window's
-// layout (`left_width_px`, `right_width_px`, docs/SETTINGS_FORMAT.md 4.12),
-// saved like the rest of it and drawn again after a reload.
+// docs/DESIGN.md, "Layout": the side column widths are part of the main
+// window's layout (`left_width_px`, `right_width_px`, docs/SETTINGS_FORMAT.md
+// 4.12), saved like the rest of it and drawn again after a reload.
 test("the side column widths persist across a reload in the engine's store", async ({
   page,
 }) => {

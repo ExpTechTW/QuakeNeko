@@ -659,7 +659,7 @@ export function ServerStationsModal({
         toUnsubscribe.push(...st.channels)
       }
       // The live engine keeps both in the settings: unsubscribed streams
-      // stay off, subscribed ones stay pinned (docs/STATE.md P10).
+      // stay off, subscribed ones stay pinned (docs/STATE.md, "Subscriptions").
       if (toUnsubscribe.length > 0) {
         await engine.unsubscribeChannels(toUnsubscribe)
         actions.removeRows(toUnsubscribe)

@@ -1,4 +1,4 @@
-//! The settings sections and their one writer (docs/STATE.md 3.2 and R2;
+//! The settings sections and their one writer (docs/STATE.md, "Settings sections" and "Rules";
 //! shapes and rules in docs/SETTINGS_FORMAT.md, section 4).
 //!
 //! - Every section is a typed struct implementing [`ConfigSection`]; its
@@ -9,8 +9,8 @@
 //!   `apply(ConfigCommand)`, `record_applied`, `pin` / `unpin`.
 //!
 //! The desktop shell holds the one `ConfigStore` in [`crate::SharedState`]
-//! (P7). The `responses` section belongs to `responses.rs` (P15);
-//! [`backup_codecs`] adds its codec for settings archives (P19).
+//! (docs/STATE.md, "Shared state"). The `responses` section belongs to
+//! `responses.rs`; [`backup_codecs`] adds its codec for settings archives.
 //!
 //! Rules every section follows:
 //! - a missing field takes its default; unknown fields are ignored and kept
@@ -1533,10 +1533,10 @@ pub enum PickDisplay {
 }
 
 /// `display.density`: how much the interface fits on a screen
-/// (docs/UI_REDESIGN.md section 5). The page sets it as `data-density` on
-/// the root of every window; CSS variables give the type scale, control,
-/// toolbar and list row heights, the wave label column and the wave row
-/// minimum. Compact by default: the sizes of builds before the option.
+/// (docs/DESIGN.md, "Density"). The page sets it as `data-density` on the root
+/// of every window; CSS variables give the type scale, control, toolbar and
+/// list row heights, the wave label column and the wave row minimum. Compact by
+/// default: the sizes of builds before the option.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Density {
@@ -2159,7 +2159,7 @@ pub fn codecs() -> Vec<&'static dyn SectionCodec<SectionSummary>> {
     ]
 }
 
-/// The backup's codec registry (docs/STATE.md P19): every section of
+/// The backup's codec registry (docs/STATE.md, "Backup"): every section of
 /// [`codecs`], then `responses` ([`crate::responses::RESPONSES_CODEC`]), in
 /// import order. Settings archives are written and read with this list.
 pub fn backup_codecs() -> Vec<&'static dyn SectionCodec<SectionSummary>> {
@@ -2237,7 +2237,7 @@ impl Default for ConfigLimits {
     }
 }
 
-/// What every window sees of the settings (docs/STATE.md 3.5, `config`).
+/// What every window sees of the settings (docs/STATE.md, "Notices", `config`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ConfigView {
     /// `meta.revision`; mirrors drop older views.
@@ -2283,7 +2283,7 @@ pub enum ViewPart {
     Workspace,
 }
 
-/// `config_command{cmd}` (docs/STATE.md 3.5).
+/// `config_command{cmd}` (docs/STATE.md, "Commands").
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConfigCommand {
@@ -2298,7 +2298,7 @@ pub enum ConfigCommand {
     /// stored revision refuses the command with
     /// [`ConfigError::StaleRevision`]. `workspace` needs it, so the main
     /// window's save never lands on a layout an import replaced
-    /// (docs/STATE.md P20).
+    /// (docs/STATE.md, "Commands").
     Set {
         section: String,
         patch: Map<String, Value>,
@@ -2335,7 +2335,7 @@ pub enum ConfigCommand {
         id: String,
         before: Option<String>,
     },
-    /// Runtime commands, handled by the live engine (P9).
+    /// Runtime commands, handled by the live engine.
     SourcesApply,
     SourceConnect {
         id: String,
@@ -2373,7 +2373,7 @@ where
 pub const STALE_REVISION: &str = "stale_revision";
 
 /// Sections whose `set` needs `base_revision`: the main window's layout,
-/// which an import from another window may replace (docs/STATE.md P20).
+/// which an import from another window may replace (docs/STATE.md, "Commands").
 const CHECKED_SECTIONS: &[&str] = &["workspace"];
 
 /// Why a settings command changed nothing.
@@ -2699,7 +2699,7 @@ impl ConfigStore {
     }
 
     /// The `general` section alone: the desktop shell reads
-    /// `run_in_background` and `hardware_acceleration` from it (P17).
+    /// `run_in_background` and `hardware_acceleration` from it.
     pub fn general(&self) -> Result<GeneralSettings, StoreError> {
         self.section()
     }
@@ -2715,14 +2715,14 @@ impl ConfigStore {
     }
 
     /// The `window` section: the window geometry the desktop shell restores
-    /// (format 4.13, P17). It is left out of the view.
+    /// (format 4.13). It is left out of the view.
     pub fn window(&self) -> Result<WindowSettings, StoreError> {
         self.section()
     }
 
     /// Store the geometry of each window in `windows`, keeping the stored
     /// geometry of every other label. The desktop shell is the only writer
-    /// of `window` (P17). Nothing is written when each label already holds
+    /// of `window`. Nothing is written when each label already holds
     /// its bounds; returns whether it wrote.
     pub fn save_windows(
         &self,

@@ -185,7 +185,7 @@ test("⚠ n in both top bars counts the unread problems, sits before the actions
   await expect(top).toHaveClass(/text-danger/)
   // Its name says the count and what it is.
   await expect(top).toHaveAccessibleName("2 個未讀問題；點一下開啟紀錄")
-  // docs/UI_REDESIGN.md 3: between 跳到時間 ⌘G and ▤, before the actions.
+  // docs/DESIGN.md, "Top bar": between 跳到時間 ⌘G and ▤, before the actions.
   const box = async (selector: string) => {
     const found = await header.locator(selector).boundingBox()
     if (!found) {

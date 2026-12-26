@@ -162,8 +162,7 @@ for (const theme of ["dark", "light"] as const) {
     const frame = fixture("spectro-30m.bin")
     const { now, t0, t1 } = header(frame)
     // A file loaded over the frame's window puts the manual window's wave
-    // pane on it (the 跳到時間 field, in both windows since phase 7a, keeps
-    // the span, which is not the frame's).
+    // pane on it (the 跳到時間 field keeps the span, which is not the frame's).
     await openWave(page, {
       theme,
       manual: { t0, t1, channels: ["TW.NACB..BHZ"] },

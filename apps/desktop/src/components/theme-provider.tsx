@@ -87,12 +87,12 @@ export function useDensity(): Density {
 
 /**
  * Puts the theme class on the document: `general.theme` from the engine's
- * store, shared by every window (docs/STATE.md P18), or the boot cache's
- * until the store's view arrives. `system` follows the OS while it is set.
- * Beside it, `data-density`: `display.density`, the same in every window
- * (docs/UI_REDESIGN.md section 5), likewise from the boot cache until the
- * store's view arrives, and set in a layout effect so the first frame is
- * already laid out in it.
+ * store, shared by every window (docs/STATE.md, "The first frame"), or the boot
+ * cache's until the store's view arrives. `system` follows the OS while it is
+ * set. Beside it, `data-density`: `display.density`, the same in every window
+ * (docs/DESIGN.md, "Density"), likewise from the boot cache until the store's
+ * view arrives, and set in a layout effect so the first frame is already laid
+ * out in it.
  */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const resolvedTheme = useResolvedTheme()

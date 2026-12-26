@@ -8,8 +8,8 @@ import type {
 /**
  * The auto monitor's settings form (docs/DESIGN.md, "Auto monitor"). The
  * engine owns the settings (`ConfigView.monitor`) and the ranges
- * (`ConfigView.limits.monitor`, docs/STATE.md R6); these validators check a
- * typed value against those ranges so the form can say why before anything
+ * (`ConfigView.limits.monitor`, docs/STATE.md, "Rules"); these validators check
+ * a typed value against those ranges so the form can say why before anything
  * is sent. The shell checks again and stores only what passes.
  */
 

@@ -28,12 +28,12 @@ import { fromSection, type ChannelPrefsPrefs } from "./sections.ts"
 import { clampSpan } from "./workspace.ts"
 
 /**
- * The `locate`, `display` and `channel_prefs` sections (docs/STATE.md P12,
- * decision C6), and `general` and `map` (P18), which the engine keeps for
- * every window. Readers take the sections with `useSection` (`general` with
- * `useGeneral`); writers send `set` and `channel_prefs_set` through
- * `prefsActions`, normalised as the page always normalised them, and every
- * window draws what the engine sends back.
+ * The `locate`, `display` and `channel_prefs` sections, and
+ * `general` and `map` (docs/STATE.md, "Settings sections"), which the engine
+ * keeps for every window. Readers take the sections with `useSection`
+ * (`general` with `useGeneral`); writers send `set` and `channel_prefs_set`
+ * through `prefsActions`, normalised as the page always normalised them, and
+ * every window draws what the engine sends back.
  */
 
 type LocateSettings = ConfigView["locate"]

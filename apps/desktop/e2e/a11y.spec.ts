@@ -10,9 +10,9 @@ import { kinds, openWave } from "./helpers-wave.ts"
 // its panel. Segmented controls are `Segmented` (components/ui/segmented.tsx):
 // toggle buttons with `aria-pressed`, arrow keys between them, Space or Enter
 // to press one. Every top-bar control is a Tab stop in WebKit, in order.
-// Keyboard focus draws one ring everywhere (UI_REDESIGN.md section 4): a
-// 2 px outline, 1 px out, in `--ring` (components/ui/focus-ring.ts and the
-// base layer of src/index.css).
+// Keyboard focus draws one ring everywhere (docs/DESIGN.md, "Focus"): a 2 px
+// outline, 1 px out, in `--ring` (components/ui/focus-ring.ts and the base
+// layer of src/index.css).
 
 /**
  * Where focus is: `inside` the selector, on one of the trap's focus guards
@@ -406,9 +406,9 @@ test("Tab reaches every top-bar control of the review desk in order; the 歷史 
     timeout: 15_000,
   })
 
-  // The top bar (phase 7b): role chip (no stop), the data scope chip, ⌘G,
-  // ⟲ ⟳, 儲存, then the log and Settings. The history query and the file
-  // import moved to the left panel's 資料 tab.
+  // The top bar: role chip (no stop), the data scope chip, ⌘G, ⟲ ⟳, 儲存, then
+  // the log and Settings. The history query and the file import are in the left
+  // panel's 資料 tab.
   const stops = await markTopBarStops(page)
   expect(stops).toEqual([
     "data-scope-chip",

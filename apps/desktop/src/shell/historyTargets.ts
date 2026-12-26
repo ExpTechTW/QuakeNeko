@@ -20,7 +20,7 @@ export function historyKeySource(key: string): string {
 /**
  * The selected keys whose source History lists. Keys of a disabled source
  * stay selected for when it is enabled again, but are neither counted nor
- * fetched (docs/STATE.md D12).
+ * fetched (docs/STATE.md, "History sources").
  */
 export function listedHistoryKeys(
   sources: readonly HistorySourceOption[],

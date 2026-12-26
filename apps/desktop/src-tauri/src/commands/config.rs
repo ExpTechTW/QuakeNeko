@@ -1,4 +1,4 @@
-//! `config_command{cmd}` (docs/STATE.md 3.5): reads and writes the settings
+//! `config_command{cmd}` (docs/STATE.md, "Commands"): reads and writes the settings
 //! store, and runs the source commands on the live engine. The reply is the
 //! new view; every window, the caller included, also gets it as a `config`
 //! notice from the `qn-shared` thread.
@@ -24,8 +24,8 @@ pub(crate) const MAIN_WINDOW: &str = "main";
 /// - `set{workspace}` is accepted only from the main window, so the
 ///   workspace has one writer.
 /// - The runtime source commands go to the live engine, whichever window
-///   sends them (docs/STATE.md D1, P9). They do not change the settings,
-///   except `sources_apply`, which records the applied sources.
+///   sends them (docs/STATE.md, "The shell hub" and "Connecting sources"). They do not change the
+///   settings, except `sources_apply`, which records the applied sources.
 /// - `discord_test{index}` or `discord_test{url}` posts a Discord test
 ///   message from the live engine and waits for Discord's answer: the
 ///   error is the text for the user (the URL masked).

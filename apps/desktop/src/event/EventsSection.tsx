@@ -203,8 +203,8 @@ export function UnassociatedTray({
   // inspector's 3 挑選 is there, empty, before any pick arrives. Then only
   // the user's toggle moves it; a later `defaultOpen` (a pick landing in the
   // table, or the table emptying) does not, since nothing reorganises itself
-  // while the user works (docs/UI_REDESIGN.md, phase 5). Another current
-  // event drops it and takes the default again.
+  // while the user works (docs/DESIGN.md, principle 5). Another current event
+  // drops it and takes the default again.
   const [held, setHeld] = useState<{ id: string; open: boolean } | null>(null)
   const current = held?.id === event.current_id ? held : null
   const locked = event.pending !== null

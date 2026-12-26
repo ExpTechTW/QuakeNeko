@@ -4,11 +4,10 @@ import { expect, test } from "@playwright/test"
 
 import { blockExternal, leftTab, topTab } from "../helpers-shell.ts"
 
-// Walks the v2 workbench against the real engine (QN_REAL: the URL of a
-// desktop bridge streaming live EarthScope data) and saves a screenshot per
-// step. It asserts little on purpose: the screenshots are what a person
-// reads. ExpTech map tiles stay blocked, so the map shows its overlays on an
-// empty basemap.
+// Walks the main window against the real engine (QN_REAL: the URL of a desktop
+// bridge streaming live EarthScope data) and saves a screenshot per step. It
+// asserts little on purpose: the screenshots are what a person reads. ExpTech
+// map tiles stay blocked, so the map shows its overlays on an empty basemap.
 const shots = process.env.QN_SHOTS_DIR ?? "test-results/shots/audit"
 
 test("walk through every pane on real data", async ({ page }) => {

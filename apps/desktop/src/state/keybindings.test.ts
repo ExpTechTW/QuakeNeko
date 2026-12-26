@@ -119,7 +119,7 @@ describe("custom overrides & conflict detection", () => {
   })
 })
 
-describe("the keybindings section (docs/STATE.md P18)", () => {
+describe("the keybindings section", () => {
   it("reads the stored section and keeps its object until it changes", () => {
     const section = {
       overrides: {

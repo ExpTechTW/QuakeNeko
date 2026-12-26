@@ -1,165 +1,236 @@
-# QuakeNeko desktop: Tauri + Rust core + React
+# Architecture
 
-Audience: anyone implementing or reviewing QuakeNeko. This replaced the egui app
-(`crates/quakeneko`, `crates/qn-waveview`, `crates/qn-map`), which has been removed.
+How QuakeNeko is built up, and how data moves through it. Start here if you are new to the code.
+
+QuakeNeko is a desktop app with three parts:
+
+- the **engine**, a set of Rust crates that receive, store, process and locate;
+- the **shell**, a thin Tauri 2 program (`apps/desktop/src-tauri`) that owns the windows and passes
+  messages between the engine and the pages;
+- the **page**, a React app (`apps/desktop/src`) that runs in the webview of each window.
 
 ## The rule
 
-**The frontend only displays.** All data, time, signal processing, picking inference,
-location and magnitude logic lives in Rust. React sends intents and viewport geometry;
-Rust returns render-ready data. TypeScript never decides what data exists, what is
-missing, or what time it is.
+**The page only displays.** Data, time, signal processing, picking, location and magnitudes live in
+Rust. The page sends what the user wants and the size of its plots, and draws what Rust returns. It
+never decides what data exists, what is missing, or what time it is.
 
-## Layout
+The rule has a reason. When two places work out the same thing they disagree sooner or later, and in
+this program that means a trace drawn at the wrong time or a gap shown where there is data.
 
+A second rule follows from the first: the product shows recorded data only. It has no demo mode and
+no synthetic source.
+
+## Crates
+
+The libraries under `crates/` form layers. A crate depends only on those above it in this table.
+
+| Crate | What it does | Uses |
+|---|---|---|
+| `qn-core` | shared types (channel, trace, buffer, station, pick, origin, event), geometry, time, the `TravelTimeModel` trait | – |
+| `qn-store` | the settings database: sections, migrations, change notices, archives | – |
+| `qn-mseed` | reads and writes miniSEED 2 and 3 | core |
+| `qn-dsp` | filters, spectra, response removal, simulated seismographs, intensity measures | core |
+| `qn-velocity` | travel times: layered models, 3-D tables, global tables, the travel-time catalogue | core |
+| `qn-locate` | earthquake location by Geiger's method, with errors and quality | core |
+| `qn-report` | draws the report pictures (PNG) without a GUI | core |
+| `qn-net` | SeedLink, FDSN, Winston and Earthworm, Syngine and NTP clients | core, mseed |
+| `qn-magnitude` | all magnitude types, the regional moment tensor, the W phase | core, dsp |
+| `qn-picker` | PhaseNet, the guided picker for distant earthquakes, polarity | core, dsp |
+| `qn-pipeline` | puts these together: grouping, picking, association, location, magnitudes, the auto monitor, event files | core, dsp, magnitude, velocity, locate, picker |
+| `qn-engine` | the application: sources, buffers, drawing data, events, settings, notifications | all of the above |
+| `quakeneko-desktop` | the shell | core, net, engine |
+
+`qn-engine` knows nothing of Tauri or of any window, so its tests run without a GUI. Every crate
+below it is a plain library: a call takes data and returns a result. Only the network clients, the
+settings store and the builder of the 3-D travel-time tables start threads that outlive a call.
+
+The travel-time models are data, not code. `assets/traveltime/catalog.toml` lists each one with its
+file, its region and what it is used for, and `qn_velocity::catalog` loads them all the same way.
+Its [README](../assets/traveltime/README.md) says how to add one.
+
+## From the network to a pixel
+
+```text
+server ──► qn-net client thread ──► engine thread ──► shell thread ──► page
+           decodes miniSEED         ChannelStore      qn-frames        frame decoder
+                                    viewport          held frame       FrameStore
+                                    columns, frame    per window       WebGL2
 ```
-crates/qn-core, qn-mseed, qn-net, qn-dsp, qn-magnitude,
-       qn-velocity, qn-locate, qn-picker, qn-pipeline     existing, tested; reuse as they are
-crates/qn-store/         the settings store: one SQLite database, sections, archives
-crates/qn-engine/        NEW: the app core. No GUI or Tauri dependency.
-apps/desktop/            Vite + React + TypeScript + Tailwind + shadcn, built with Bun
-apps/desktop/src-tauri/  thin Tauri 2 shell: commands and event forwarding, no logic
-```
 
-## Data: one store per channel
+1. **Discovery.** For each SeedLink source the engine asks the server for its stream list
+   (`INFO STREAMS`) and picks the channels that match the source's filter. The list is cached in the
+   settings database for 6 hours, or 5 minutes for a server with at most 500 streams.
+2. **Streaming.** `qn_net::seedlink` speaks SeedLink 4.0 and falls back to 3.x. There is one
+   connection per server (`host:port`), which carries the channels of all sources on that server,
+   because servers limit the connections they accept from one address. A new connection resumes each
+   station after its last packet. Winston, Earthworm and FDSN sources cannot push, so the engine
+   polls them.
+3. **Storing.** A packet arrives at the engine thread as a `Trace` and goes into the
+   [`ChannelStore`](#data-store-and-coverage). Only the samples that were new are passed on to the
+   viewports, the helicorders and the auto monitor.
+4. **Asking for what is missing.** Every 200 ms the engine compares what the windows show with what
+   it holds, and requests the holes from the archives. The replies go into the same store.
+5. **Drawing data.** A *viewport* is what one plot shows: its rows, time span, filter and width in
+   pixels. For each viewport that changed, the engine reduces the samples to one minimum and maximum
+   per pixel column and packs all rows into one binary frame.
+6. **Delivery.** The shell sends the frame, unchanged, to the page that draws the viewport. It keeps
+   the latest frame, so a page that opens later has something to draw at once.
+7. **Drawing.** The page decodes the frame (`src/engine/frame.ts`), keeps it outside React
+   (`src/state/frames.ts`), and draws it with WebGL2 (`src/wave`), or with Canvas 2D where WebGL2 is
+   not available.
 
-The egui app kept separate live and archive buffers. "What is missing" looked at both,
-while drawing used one, so data could be held but never drawn, and nothing would fetch
-it. `qn-engine` makes that impossible by construction:
+Everything that is not a waveform reaches the page as a *notice*, a JSON message with a type. See
+[STATE.md, "Notices"](STATE.md#notices).
 
-- **One `ChannelStore` per NSLC.** Live packets, backfill and archive fetches all go into
-  the same `TraceBuffer`. There is no second buffer.
-- **A coverage ledger per channel** records intervals the buffer does not hold:
-  `Requested { id }`, `Empty { checked_at }`, `Failed { retry_at }`.
-  Held is derived from the buffer and never stored separately. It runs on across a clock
-  tear (a seam under one sample interval, `qn_core::STITCH_TOLERANCE_SAMPLES`): only
-  missing samples split it.
-- **One invariant, tested directly:** an interval reported as held is exactly what the
-  envelope query draws.
-- **`Empty` expires.** The archive lags real time, so an empty answer for the last few
-  minutes is rechecked soon. Older empties last for the session.
-- **Eviction never touches a visible interval.** Non-visible data is evicted oldest-first
-  against a global byte budget.
-- **One fetch scheduler** is the only code that issues FDSN requests. Each tick it reads
-  every visible `(channel, window)`, from all viewports and the helicorder, subtracts
-  held and ledger intervals, and issues requests for the holes in 10-minute chunks with
-  bounded concurrency. Failures back off and retry. Nothing is requested past now.
-- The scheduler reports per-channel state for the visible window, and the frontend
-  draws exactly that: held, loading, no data, failed.
+## From a pick to a magnitude
 
-## State: one owner per fact
+There are three ways to an event, and they share the code in `qn-pipeline`.
 
-Every setting has one owner, in Rust; windows only mirror it (docs/STATE.md section 3).
+| | By hand | Auto-pick | Auto monitor |
+|---|---|---|---|
+| Runs in | a manual window | a manual window | the live engine |
+| Started by | a pick placed, moved or changed | the user | every 30 s (a setting), or sooner when stations trigger |
+| Picks from | the user | PhaseNet, over the chosen time span | PhaseNet, on the live data |
+| Thread | `qn-analysis` | `qn-analysis` | `qn-monitor` |
+| Result | the current event | new and updated events in the workspace | automatic events, files, alerts, Discord |
 
-- **The store** (`crates/qn-store`): one SQLite database, `<app_data_dir>/quakeneko.db`,
-  in WAL mode. Settings are one JSON document per section (docs/SETTINGS_FORMAT.md
-  section 4); the instrument responses and the `INFO STREAMS` cache are tables in the same
-  file. One writer, a pool of readers, and a change feed after every commit.
-- **No backward compatibility**: builds before the store are not imported; settings start
-  from defaults (decision of 2026-12-16).
-- **`SharedState`** (`qn_engine::shared`): built once at startup and handed to every
-  engine, live and manual. It holds the store, `ConfigStore` (typed, validated sections:
-  the only settings writer), the response store, the station registry, the 3-D table
-  registry, the live catalogue and the one NTP clock, which follows `time.ntp_server`.
-- **The shell hub** (`src-tauri/src/hub.rs`): one live engine and one engine per file
-  window. Settings, source, subscription and monitor commands from any window go to the
-  live engine or to `ConfigStore`; event and viewport commands stay with the window's own
-  engine. Each store change becomes a `config` (or `responses`) notice for every window.
-- **The page** (`apps/desktop/src/state`): one notice hub per webview (the only
-  `subscribeEvents` call), a config mirror read with `useSection`, and writes as
-  `config_command`. `localStorage` keeps only the `qn.boot.v1` first-paint cache; a guard
-  test enforces it.
-- **Startup.** The live engine runs its startup steps from the store's values before it
-  takes any command: it joins the `subscriptions` pins, connects `sources` and starts the
-  `monitor`.
-- **Backup** (`backup_command`, Settings → 備份): `inventory` lists the sections; `export`
-  writes the chosen ones to a gzip JSON archive (docs/SETTINGS_FORMAT.md); `preview` reads
-  an archive and returns per-section diffs under a token held in the hub (one at a time,
-  10 min); `apply` imports the chosen sections in one transaction, validated again, and
-  the change notices update every window; `discard` drops the token (a repeat is not an
-  error). With no `path` the shell shows the native file dialog.
+**By hand.** The page sends `event_command` for each edit. The engine's `EventSession` owns the picks
+and events and the undo history. It applies the edit, marks the origin as stale and sends the new
+state as an `event` notice. When the picks, the model or the station terms have not changed for 5 s,
+the page asks for a location. The engine locates and measures on the analysis thread and sends the
+result as another `event` notice.
+
+**Automatically.** Channels are grouped into one three-component instrument per station. PhaseNet
+picks each one. The association searches for a source that explains a set of picks, locates it, and
+accepts it when a likelihood ratio favours an earthquake over chance. Magnitudes follow.
+[ASSOCIATION.md](ASSOCIATION.md) describes this step.
+
+**The monitor's wake-up.** An STA/LTA detector watches the arriving packets and starts a monitor
+cycle early when at least two stations trigger within 30 s. It makes no picks.
+
+**Magnitudes have no button.** A manual window measures them again when something they read changes:
+the origin, the picks, the responses or the waveforms (`service/magnitude_due.rs`). This includes the
+W phase inversion, whose Green's functions are fetched from Syngine and kept on disk. The monitor
+measures the events that a cycle created or changed.
+
+**After the event.** It is saved as JSON, exported (`event_ops.rs`), or drawn as a picture by
+`qn-report`. The live monitor also posts its reports to Discord, from a thread of its own, so a slow
+answer delays nothing.
+
+The intensity map works on the same data in another way: for one time window, it calibrates every
+station held and reads its intensity on the chosen scale (`intensity_map.rs`), off the engine thread.
+
+The methods, their sources and their limits are in [SEISMOLOGY.md](SEISMOLOGY.md).
+
+## Threads and windows
+
+One process holds one live engine and one engine per manual window. The other windows have none:
+helicorder and analysis windows use the engine of the window that opened them. The table of windows
+is in [STATE.md, "The shell hub"](STATE.md#the-shell-hub).
+
+**One thread owns the data.** The engine thread (`qn-engine`, in `service.rs`) owns the channel store,
+the viewports, the workspace and the sources. No lock guards them. All other threads send it
+messages, and it must never wait for the network or for a long calculation.
+
+| Thread | How many | Work |
+|---|---|---|
+| `qn-engine` | one per engine | owns the data; a tick every 200 ms |
+| `qn-fetch-<i>` | four per engine | archive requests, stream lists, station metadata, the earthquake catalogue |
+| `qn-analysis` | one per engine | auto-pick, location, magnitudes |
+| `qn-monitor` | one per engine | one cycle of the auto monitor at a time |
+| `seedlink` | one per server | the connection and miniSEED decoding |
+| `qn-intensity`, `qn-report` | as needed | the intensity map; report pictures |
+| `qn-discord` | one, from the first report on | delivery to Discord |
+| `qn-sntp`, `qn-store-watch`, `qn-tt3d` | one per process | the clock; changes of the settings file by another process; 3-D travel-time tables, while any are to be built |
+| `qn-frames` | one per engine, in the shell | frames and notices to the pages |
+| `qn-shared` | one, in the shell | settings changes to all windows |
+
+To add slow work, make it a job for one of these threads and handle its result as a message. A
+calculation that reads waveforms gets a copy of the samples it needs.
+
+## Data store and coverage
+
+`crates/qn-engine/src/store.rs` has one `ChannelStore` per engine and in it one buffer per channel.
+Live packets, archive replies and opened files all go into that buffer. Do not add a second one: when
+live and archive data are kept apart, one can hold samples the other does not know of, and they are
+neither drawn nor fetched.
+
+**Coverage** says, for any span of a channel, what is known about it. The page draws exactly this.
+
+| State | Meaning |
+|---|---|
+| `Held` | the samples are in the buffer |
+| `Loading` | a request is on its way |
+| `Empty` | the archive answered and has nothing |
+| `Failed` | the request failed; it is repeated after a wait |
+| `AwaitingLive` | the last 180 s of a live channel, which may still arrive |
+| `Unknown` | not held, and not asked for |
+
+`Held` is always read from the buffer. A **ledger** beside the buffer records only what the buffer
+cannot say: requests under way, empty answers and failures. So a span that is called held can always
+be drawn, and `coverage_matches_buffer_under_random_operations` tests that.
+
+- **One scheduler.** `ChannelStore::next_requests` is the only code that decides what to fetch for a
+  window. It takes the visible spans of all plots, subtracts what is held or in the ledger, and cuts
+  the rest into 10-minute pieces of at most 8 channels, with 4 requests at a time. A history query,
+  the polling of a source and the monitor's backfill ask for spans of their own.
+- **Empty answers expire near the present.** Archives lag behind, so an empty answer for the last 15
+  minutes is asked again after 60 s.
+- **Failures wait** 5 s, then twice as long each time, up to 5 minutes.
+- **A clock tear is not a gap.** Packets of a digitiser with an inexact clock do not join exactly. A
+  seam under one sample interval (`qn_core::STITCH_TOLERANCE_SAMPLES`) counts as continuous for
+  drawing, filtering and coverage.
+- **Eviction.** Every 30 s, when the store of the live engine holds more than 512 MiB, it drops the
+  oldest samples that neither a plot nor the auto monitor needs. A manual engine drops nothing.
 
 ## Time
 
-One `NetClock` (`qn_net::sntp`, server `time.exptech.com.tw`) is the only source of "now".
-Every frame carries the engine's `now`. The live window ends exactly at `now`, each trace
-stops where its data ends, and no window, tick or cursor readout goes past `now`. The
-frontend may extrapolate from the last frame's `now` with `performance.now()` for smooth
-scrolling only. A test fails on any other wall-clock use in `apps/desktop/src`.
+`qn_core::Epoch` is an `f64` of UTC seconds since 1970, everywhere. The time zone is only used for
+labels.
+
+One clock (`qn_net::NetClock`) is the source of "now" for all engines and windows. It follows an NTP
+server, `time.exptech.com.tw` unless the user sets another, with `time.apple.com` as the fallback, and
+syncs every 10 minutes.
+
+- Every frame carries the engine's `now`. A live window ends at `now`, and no window, tick or cursor
+  goes past it.
+- The page moves the plot between two frames with `performance.now()`, counted from the `now` of the
+  last frame. `src/engine/clock.test.ts` fails when page code uses `Date.now` or `new Date`.
+- Code in the engine takes the time from its `EngineClock`, never from the system. Tests pass a clock
+  that they set by hand.
 
 ## Rendering contract
 
-Waveforms draw with WebGL2 from columns Rust computes:
+- **Columns lie on a fixed grid.** Column `k` covers `[k·dt, (k+1)·dt)` in absolute time, with `dt`
+  from a fixed ladder of steps. When the plot scrolls, columns move and are not computed anew. Any
+  grid that depends on the window makes the trace flicker.
+- **The scale holds.** The amplitude range grows at once, and shrinks only after the smaller range has
+  lasted 5 s, and then gradually.
+- **Frames are sent on change only.** A frame is made when the window moved, or when samples or
+  coverage inside it changed. A viewport gets at most 30 frames per second, a helicorder 2.
+- **Frames are binary.** The layout is described at the top of `crates/qn-engine/src/frame.rs`. The
+  Rust encoder and the TypeScript decoder are tested against the same files in
+  `crates/qn-engine/tests/fixtures/`. A new optional JSON field is left out when absent, so that the
+  existing files stay valid; any other change of the layout needs a new version number.
+- **Frames may be partial.** An unchanged helicorder line and the old part of a spectrogram are not
+  sent again. The page completes them from the frame before, so it has to take in every frame, drawn
+  or not. The shell keeps a complete one for pages that open later.
+- **A frame must cost little to receive.** While the page is hidden, frames are stored but no pane is
+  told (`src/state/frames.ts`). Buffers for the GPU only grow (`src/wave/grow.ts`). The page reports a
+  drawn frame (`frame_drawn`) at most once a second. Without these a webview grew to 2.2 GB.
+- **Ticks come from Rust**, with their labels. Picks and predicted arrivals are part of the frame.
+- **Colours belong to the page.** A spectrogram is sent as power in dB, and the shader applies the
+  colour map.
 
-- Envelope columns are binned on an **absolute time grid** (`k · dt`, with `dt` snapped to
-  a fixed ladder), so scrolling shifts columns instead of rebinning them. This is what
-  prevents flicker.
-- Auto-scale holds: it grows at once and shrinks only after 5 s, eased.
-- Frames are binary (`tauri::ipc::Channel` raw bytes): a versioned little-endian header
-  plus column arrays. The format is documented in `qn-engine` and pinned by golden bytes
-  on both the Rust and the TypeScript side.
-- Rust pushes a frame for a viewport only when something changed. Between frames the
-  frontend only changes a time-offset uniform.
-- Time-axis ticks and labels are computed in Rust.
-- Spectrogram: Rust sends a power grid; the frontend uploads it as a texture and applies
-  the colormap in the shader. Spectra and particle motion are polylines from Rust.
-- Picks and theoretical arrivals are drawn from data in the frame.
+## Where to read more
 
-## Product requirements
+| Question | Document |
+|---|---|
+| Who owns a setting, and how do I add one? | [STATE.md](STATE.md) |
+| How should it look and behave? | [DESIGN.md](DESIGN.md), [CHARTS.md](CHARTS.md) |
+| Which method computes this number? | [SEISMOLOGY.md](SEISMOLOGY.md), [ASSOCIATION.md](ASSOCIATION.md) |
+| How do I build, test and debug? | [DEVELOPMENT.md](DEVELOPMENT.md) |
 
-These come from the user's review of the egui app. Each one needs a test.
-
-- **Data:** real IRIS/EarthScope data only, no demo or synthetic source in the product.
-  First launch auto-connects `rtserve.earthscope.org:18000`, discovers `TW.*..BH?` and
-  `IU.TATO.00.BH?` via `INFO STREAMS`, with the known station list as fallback. Stations
-  come from `service.earthscope.org`, the catalogue from USGS (Taiwan region, 7 days, M ≥ 3).
-- **No modes (v2).** One current event, always; the wave pane is live or a fixed window
-  and every event action works in both. Navigating never discards work; new event, open
-  and catalogue load confirm when there are unsaved edits. Events save to and open from
-  the event folder. See `docs/DESIGN.md`.
-- **Zoom** is box zoom (left-drag, as in Swarm), the `−`/`+` buttons and keys, and the span
-  presets, with a back history. The wheel never zooms, because it was too hard to
-  control. A pan or zoom never ends past now.
-- **Channel view types**, as in Swarm: wave / spectra / spectrogram / particle motion,
-  per row, from the wave toolbar's `W S G O` control for the selected rows, the row menu,
-  or the keys `W` `.` `G` `O` (also `,` `/` `;`). `S` stays pick-S. The spectrogram
-  replaces the trace in its row, capped at each channel's Nyquist, auto dB range,
-  frequency ticks, edge to edge.
-- **Picking:** `P` and `S` keys at the pointer, one-shot `P`/`S` toolbar buttons, drag to
-  move, polarity / weight / delete keys on the highlighted pick, undo/redo that also
-  restores the origin. A pick edit keeps the location and marks it stale.
-- **Event panel** is always available on the right, with numbered sections (pick and
-  auto-pick, locate with model picker, magnitude) that only the user folds. Disabled
-  buttons say what is missing.
-- **Auto-pick** runs PhaseNet (ETHZ), then associates. Nothing associated means no
-  picks and 「此時段未偵測到地震」. Unreliable locations are flagged. On an event with an
-  origin, stations at least 1000 km away get the guided AIC onset picker round their AK135
-  P (`qn_picker::guided`), as 加入全球測站's stations do, and the event is relocated;
-  the stations still without a P are then picked once more round the new origin, and the
-  event relocated once more when one reads a P.
-- **Location:** 1-D and TW-PS-H14 3-D with background table builds and 1-D fallback.
-- **Helicorder** in the top pane with channel picker, time scroll, filter and whole-span
-  archive fetch. A click moves the wave pane there and the wave window is drawn on it.
-- **Map:** one ExpTech map (MapLibre) in the top pane with Standard / Terrain / Streets
-  as a single exclusive choice, following TREM-Lite and DPIP. Clicking a station toggles
-  its rows; clicking a catalogue earthquake loads it.
-- **UI rules:** a control lives in exactly one visible place, Settings has one entry
-  point, exclusive states are one control backed by one enum, and only one modal is open
-  at a time. A context menu may repeat a toolbar action for the thing under the pointer.
-  Nothing clips or overlaps at 1280 px or wider. Undetermined values show 「—」.
-- **Languages:** zh-TW, zh-CN, en, ja with identical key sets.
-
-## Testing
-
-- **Rust:** `qn-engine` is tested without a GUI, against the in-process mock SeedLink and
-  FDSN servers and the recorded Taiwan fixtures. It must include the
-  live-plus-older-history scenario that broke the egui app, and the real event of
-  2026-11-08 13:50 UTC.
-- **Frontend:** unit tests for frame decoding and stores. Playwright renders the UI
-  against recorded frames, in both themes and at 1280 px and 1920 px, and asserts that
-  nothing overlaps or clips. `QN_BROWSER=webkit` runs it in WebKit, the engine the
-  desktop app uses, with hardware WebGL. Chromium is the default and is much slower.
-- **Real data:** the desktop binary has three check modes. `QN_REALCHECK=<s>` reports
-  the frames drawn from the live feed. `QN_EVENTCHECK=1` runs auto-pick, location and
-  magnitudes on the 2026-11-08 event with the embedded model. `QN_RECORD=1` writes any
-  missing frame fixture in `apps/desktop/e2e/fixtures/`.
+All documents are listed in [README.md](README.md). Within the code, the comment at the top of each
+module says what it does and why.

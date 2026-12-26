@@ -13,7 +13,7 @@ use super::{Actor, error_text, table_view, velocity_dir};
 
 impl Actor {
     /// Opens this engine's table registry over the process's table service
-    /// for its cache directory (docs/STATE.md P16): every engine asking for
+    /// for its cache directory (docs/STATE.md, "Travel-time tables"): every engine asking for
     /// the same tables shares one build of each station.
     fn ensure_tables_registry(&mut self) -> Result<(), qn_pipeline::PipelineError> {
         if self.tables.is_none() {

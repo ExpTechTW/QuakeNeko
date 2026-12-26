@@ -3,7 +3,7 @@ import { useMemo, useSyncExternalStore } from "react"
 import type { DisplaySettings } from "@/engine/client.ts"
 
 /**
- * Density modes (docs/UI_REDESIGN.md section 5): `display.density` from the
+ * Density modes (docs/DESIGN.md, "Density"): `display.density` from the
  * engine's store, put on the root of every window as `data-density` by
  * `ThemeProvider`. `src/index.css` sizes the interface from it with CSS
  * variables: the type scale (`--ui-font-*`), `--control-h`, `--toolbar-h`,

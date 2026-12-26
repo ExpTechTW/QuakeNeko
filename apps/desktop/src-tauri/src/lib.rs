@@ -68,7 +68,7 @@ pub(crate) fn clock_spec(mode: Mode) -> ClockSpec {
     }
 }
 
-/// Where the settings store lives (docs/STATE.md 3.3): `quakeneko.db` in
+/// Where the settings store lives (docs/STATE.md, "The store"): `quakeneko.db` in
 /// the app data directory for the windowed app; `None` (in memory) for the
 /// check modes, which never touch the user's files, and when there is no
 /// app data directory.
@@ -243,7 +243,7 @@ pub fn run() {
                 && let Some(cache_dir) = data_dir.clone()
             {
                 // Every engine fills its stations once the catalogue is in,
-                // the manual windows' too (docs/STATE.md D19).
+                // the manual windows' too (docs/STATE.md, "Station metadata").
                 let hub_for_cat = Arc::downgrade(&hub);
                 let local_seed = [
                     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -74,7 +74,8 @@ pub struct LikelihoodConfig {
     pub tol_p: f64,
     /// S tolerance at zero travel time, s ([`RescanConfig::tol_s`]). Default 2.5.
     pub tol_s: f64,
-    /// Growth of the tolerances per second of travel time ([`RescanConfig::frac`]). Default 0.03.
+    /// Growth of the tolerances per second of travel time ([`RescanConfig::frac`]). Default 0.03;
+    /// automatic location sets 0.045 ([`crate::workflow::ASSOC_TOL_FRAC`]).
     pub tol_frac: f64,
     /// σa of an earthquake's log10 Pd about the prediction. Default 0.35.
     pub sigma_amp: f64,
@@ -283,7 +284,8 @@ impl PickRates {
 }
 
 /// The background pick rates of `picks` over a run of `span_s` seconds
-/// (monitor: the pool's `pool_keep_s`; workbench: the auto-pick window).
+/// (monitor: the time its pool has been filling, at most `pool_keep_s`;
+/// workbench: the auto-pick window).
 pub fn rates(picks: &[Pick], span_s: f64, cfg: &LikelihoodConfig) -> PickRates {
     let mut counts = BTreeMap::new();
     for p in picks {

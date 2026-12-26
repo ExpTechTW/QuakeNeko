@@ -22,10 +22,10 @@ import { openWave } from "./helpers-wave.ts"
 import { assertLayout } from "./overlap.ts"
 
 /**
- * 挑選 (docs/DESIGN.md, "Event panel (right)"): the pick table of the
- * current event, its row click link to the wave pane (centre, select the row
- * and the pick), the polarity / weight / ✕ controls (by pick id), undo and
- * redo, and auto-pick over the rows and window on screen.
+ * 挑選 (docs/DESIGN.md, "Event panel"): the pick table of the current event,
+ * its row click link to the wave pane (centre, select the row and the pick),
+ * the polarity / weight / ✕ controls (by pick id), undo and redo, and auto-pick
+ * over the rows and window on screen.
  *
  * The table is the 事件 tab's 挑選 sub-tab (src/event/PicksSection.tsx) and
  * picks are edited in the manual window only (79ac7c9), whose 自動挑選 sits in

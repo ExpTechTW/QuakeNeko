@@ -13,10 +13,10 @@ import type { DeskScope } from "@/state/review.ts"
 import { historyProgressDisplay } from "./job.ts"
 
 /**
- * The text of the review desk's two top-bar chips (docs/UI_REDESIGN.md
- * 3.2): the role chip `審閱 #1 ML 3.4 ● 未儲存` and the data scope chip
- * `自動事件 qn-a · 8 站 · 03:42:50–03:45:50`. Every part comes from the
- * engine or the window; a part that does not exist is left out.
+ * The text of the review desk's two top-bar chips (docs/DESIGN.md, "Top bar"):
+ * the role chip `審閱 #1 ML 3.4 ● 未儲存` and the data scope chip `自動事件
+ * qn-a · 8 站 · 03:42:50–03:45:50`. Every part comes from the engine or the
+ * window; a part that does not exist is left out.
  */
 
 type Translate = (key: string) => string

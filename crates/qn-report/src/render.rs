@@ -2335,7 +2335,7 @@ struct AxisTick {
     shown: bool,
 }
 
-/// Round time steps (CHARTS.md §2.3) from 0.1 s to 30 min.
+/// Round time steps (CHARTS.md §2.3) from 0.1 s to 2 h.
 const TIME_STEPS_S: [f64; 17] = [
     0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0,
     3600.0, 7200.0,
@@ -4008,8 +4008,8 @@ mod tests {
     }
 
     /// The palette is the app's: each `--` token as `index.css` declares it
-    /// in both themes, or (a chart token not in the stylesheet yet) as
-    /// docs/CHARTS.md §1.1 lists it.
+    /// in both themes, or, for a token this reader misses there (one with a
+    /// comment in front of it), as docs/CHARTS.md §1.1 lists it.
     #[test]
     fn the_palette_copies_the_css_tokens() {
         let css = std::fs::read_to_string(repo_root().join("apps/desktop/src/index.css"))

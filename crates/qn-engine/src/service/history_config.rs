@@ -1,4 +1,4 @@
-//! History requests by source id (docs/STATE.md P13). The page names the
+//! History requests by source id (docs/STATE.md, "History sources"). The page names the
 //! archives it picked stations from; the engine resolves their endpoints,
 //! protocols, filters and the fallback order from one snapshot of the
 //! configured sources, with [`history_sources`] and [`history_fallbacks`].

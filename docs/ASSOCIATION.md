@@ -1,657 +1,380 @@
-# Automatic association: likelihood ratio (IPF / Liu & Yamada style)
+# Automatic association
 
-Audience: anyone changing `qn-pipeline` association, the auto monitor or the
-workbench auto-pick. Applies to both paths: the workbench (`qn-engine` `auto.rs`)
-and the monitor (`qn-pipeline::realtime`).
+How picks become events without a person: in the monitor (`qn_pipeline::realtime`) and in the desk's
+auto-pick (`qn-engine/src/auto.rs`). Both call `associate_and_judge` in `qn-pipeline/src/workflow.rs`. For
+the picker, the locator and the magnitudes themselves see [SEISMOLOGY.md](SEISMOLOGY.md).
 
-## Why
+A grid search proposes hypocentres that several picks agree with. Each proposal is located and then judged
+by a log-likelihood ratio (LLR): is this an earthquake, or did background triggers happen to line up?
+Counting matching picks alone cannot tell, because it sees neither the stations that should have picked
+and did not, nor that a pick on a noisy station means little.
 
-The REAL-style grid counts votes: a candidate scores `Σ prob·(1 − r/2tol)` per
-station and phase, and is accepted when it has enough votes, phases and stations
-and passes the RMS/ERH/ERZ gate. Counting only sees the picks that fit, never the
-stations that should have picked and did not, and it treats a pick on a station that
-triggers every 30 s like a pick on a quiet one. On a sparse network it therefore
-accepts chance alignments. One such false event: 3 stations, 5 phases, 172 km deep,
-next to stations with live data and no arrival.
+The judgement follows Horiuchi et al. (2005, BSSA 95(2)), Liu & Yamada (2014, BSSA 104(3)), Tamaribuchi et al.
+(2014, Zisin 67(2)) and GaMMA (Zhu et al. 2022, JGR 127). The grid is ported from gdms-eq and must stay
+bit-identical to it in gdms-eq's configuration (`tests/assoc_parity.rs`).
 
-The methods we follow decide with a likelihood instead:
-- Horiuchi et al. (2005, BSSA 95(2)): stations that have not triggered constrain the
-  source ("not-yet-arrived").
-- Liu & Yamada (2014, BSSA 104(3)): a likelihood built on amplitudes, to separate
-  concurrent events.
-- Tamaribuchi et al. (2014, Zisin 67(2)), the IPF method used by JMA: it combines P/S
-  times, whether each station triggered, and peak amplitudes.
-- Zhu et al. (2022, JGR 127): GaMMA, association with time and amplitude.
+- [Steps](#steps)
+- [Picks feeding the associator](#picks-feeding-the-associator)
+- [Candidate grid](#candidate-grid)
+- [Model](#model)
+- [Sites](#sites)
+- [Pick windows](#pick-windows)
+- [Calibration](#calibration)
+- [Out-of-network earthquakes](#out-of-network-earthquakes)
+- [Distant earthquakes in the monitor](#distant-earthquakes-in-the-monitor)
+- [Monitor cycle](#monitor-cycle)
+- [Monitor wake-up on STA/LTA](#monitor-wake-up-on-stalta)
+- [Desk auto-pick](#desk-auto-pick)
+- [Output](#output)
+- [Known limits](#known-limits)
 
-## What changes and what stays
+## Steps
 
-- **Stays:** the REAL grid generates candidates. Seeds, nodes, `t0`, candidate order
-  and the `assoc_parity` goldens are unchanged (gdms-eq's configuration, sites off;
-  see "Sites" for co-located stations). Location and rescans stay as they are, but
-  for duplicate equations of one site.
-  One fix to the grid: a node farther than the 1-D table's 900 km from a station
-  (without a 3-D time there) has an infinite time to it, so it neither seeds from
-  nor matches that station. The table used to clamp to its 900 km column, which
-  let a node in Kyushu match Taiwan P picks.
-- **Changes:** whether a located candidate is an earthquake, and which picks are its
-  own, are decided by the log-likelihood ratio (LLR) below. Count-only minima are
-  removed from the gate: `min_p`, `min_sta`, the phase count, and the sparse 3-station
-  / 2-P profile (`AutoLocateConfig::for_network` is gone). What remains is a
-  structural floor (at least 3 stations and 4 phases, at least 2 of them P, counted
-  in sites: co-located stations are one) and the LLR threshold. RMS/ERH/ERZ become terms of the likelihood instead of hard gates;
-  `QualityGate` keeps only `max_rms` = 3 s for diverged solutions (old settings
-  files with count fields still parse).
-- **REAL votes:** the grid's own minima are lowered to the structural floor
-  (`min_p` 2, `min_picks` 4, `min_sta` 3) and every emitted pick votes
-  (`min_prob` = `workflow::picker_vote_floor`, the lower picker threshold, 0.2),
-  so the grid proposes every candidate the
-  likelihood may accept. Its sites are the likelihood's (`site_radius_km` 1 km):
-  co-located stations vote once per phase and count once toward `min_p` and
-  `min_sta`. Candidate generation is otherwise unchanged: `assoc_parity` runs its
-  own fixed configuration (sites off) and stays bit-identical.
-- **Workbench grid:** the workbench (`qn_engine::auto::grid_config`) takes Taiwan's box
-  widened to 1° around the picked stations within `GRID_STATION_REACH_KM` = 300 km
-  of the box's nearest edge; farther stations do not widen it. With no picked station
-  that near (a network elsewhere) the grid is the picked stations' box + 1°. The
-  monitor keeps Taiwan's box. Until 2026-12-15 the workbench took 1° around every
-  picked station: with JP stations up to 2400 km away the box reached 41.8N 143.2E,
-  a prior volume 15 times Taiwan's (an Occam factor about 2.5 nats stricter for every
-  event) for hypocentres where the TW-H14 1-D model does not hold.
-- **Prior support:** the location prior is uniform over the grid box, from the
-  surface to the deepest node, and zero outside (`workflow::inside_prior`). A
-  solution the locator pulls outside (beyond the box edge, below the deepest
-  node, often pinned at the locator's 300 km cap) is not a hypothesis the LLR was
-  computed for and is rejected ("outside the grid"). Chance alignments of glitch
-  picks fitted by a far, poorly constrained source end up there.
+1. The grid proposes the best remaining candidate.
+2. It is located from its grid node.
+3. At every station, for P and for S, the free pick with the most evidence inside the
+   [pick window](#pick-windows) is chosen, if that evidence is positive. The event is located again. This is
+   done twice.
+4. The last location is scored. It is an event when all of these hold:
+   - LLR ≥ τ = 7;
+   - at least 3 sites, 4 phases and 2 P, also after the last choice of picks;
+   - RMS ≤ 3 s (`QualityGate::max_rms`);
+   - the hypocentre lies inside the grid box and above its deepest node.
+5. An accepted event takes its picks, and at each station every free pick between its P window and its S
+   window. Those could otherwise seed a second copy of it.
+
+A rejected candidate's seed is not tried again.
 
 ## Picks feeding the associator
 
-The likelihood can only weigh the picks it is given. A study on real EarthScope TW + IU
-data (132 station-hours, 18 USGS M3.9–5.5 events; scripts under the session scratchpad
-`pickstudy/`) found that the monitor made 64% more picks than a single batch run over
-the same data, and that 22% of its picks sat at the high-pass start-up transient of
-each cut. The sparse fallback (1.5 Hz, threshold 0.2) was the main source of false
-events, and the 0.3 / 0.3 thresholds let continuous noise through: 67% of P picks had
-1–8 Hz SNR < 2, while no catalogue pick did. Resampling, the 1 Hz high-pass and the
-window stacking were not causes.
+The likelihood can only weigh the picks it gets, so the picker is generous: P 0.25, S 0.2, SNR at least 2
+([details](SEISMOLOGY.md#picking)).
 
-Decisions:
-1. **Deterministic monitor picking.** Each instrument's PhaseNet windows lie on an
-   absolute grid: window `k` starts at `k·D`, with `D` = 1501 samples at 100 Hz =
-   15.01 s and length `L` = 3001 samples. Each cycle:
-   - preprocessing (detrend, resample, 1 Hz causal high-pass) starts 20 s before the
-     first window needed, so the filter has settled;
-   - predictions of overlapping windows are averaged per sample, as in batch;
-   - a sample is **committed** once the grid window starting at `floor(t/D)·D` is
-     complete and 3 s of data follow it (for the SNR);
-   - peaks are searched on the stacked curve, and a pick is emitted only when its peak
-     lies in `[commit_from, commit_to)` and its trigger has closed before
-     `commit_to`; otherwise it waits for the next cycle;
-   - then `commit_from = commit_to`. A data gap or time going backwards restarts at the
-     new data, plus 20 s.
-   - the *hole* a restart leaves (the old data's tail, the gap, the new data's
-     pre-roll) is kept and picked as a batch run once its data are in (20 s before
-     and after it in one gap-free run, or 30 s after it for the side next to data
-     that never came). A late packet is picked when it arrives; around a real gap
-     only the model's 2.5 s blinding at each data edge stays unseen. (Added
-     2026-12-20: before, every lost or late packet left 40–60 s never picked, the
-     largest loss of clear arrivals in the replay below.)
+**Why these thresholds.** Public EarthScope records of 11 earthquakes of M 3.7–5.3 near Taiwan and 3 quiet hours
+were replayed through the live chain (test `live_replay` in `qn-engine`, ignored by default because it needs the
+records). A clear arrival is one with SNR ≥ 5 at the predicted time. The first column also lacked the hole picking
+described below.
 
-   Picks then do not depend on the cycle cadence (5 s or 30 s give the same picks), and
-   no pick sits at a cut edge.
-2. **No sparse fallback.** The 1.5 Hz / threshold 0.2 re-pick is removed from the
-   monitor (`realtime` fallback pool) and from the workbench (the service's sparse
-   fallback). The likelihood replaces what it tried to do.
-3. **Thresholds and SNR gate.**
-   - P ≥ 0.25 and S ≥ 0.2 (configurable; P 0.5 / S 0.4 until 2026-12-20, see
-     "Recall-first picking" below).
-   - Every pick must have SNR ≥ 2: the 1–8 Hz peak-amplitude ratio of `[t, t + 3 s]`
-     over `[t − 10 s, t − 0.5 s]`, P on Z, S on the N/E vector sum. The SNR is stored on
-     the pick.
-   - An S within 1 s of a P at the same station: the lower probability one is dropped.
-   - `edge_s` is removed: at 2 s it was inside the 2.5 s blinding and did nothing.
-
-   Expected, from the study: noise picks down about 75%, catalogue P recall 95% → 93%,
-   S recall limited by the model either way.
-4. **Waveform QC.** PhaseNet leaves out an instrument whose vertical the QC finds dead
-   or clipped (`QcIssue::excludes_picks`), in the monitor (each cycle, its stream
-   paused), the desk's auto-pick and the global stations' picks alike. Baseline drift
-   does not exclude: on a short record a near quake's shaking reads as drift (SHUL in
-   the 2026-09-28 M5 fixture over its first 75–90 s), and a drifting sensor's few
-   picks are the likelihood's to reject.
-
-### Recall-first picking (2026-12-20)
-
-Obvious earthquakes went without picks in live mode. A clear arrival on a healthy
-station must be picked; the extra noise picks are the likelihood's and the QC's to
-reject, not a strict picker threshold's. Measured by replaying public EarthScope data
-(7 TW BH, IU.TATO, JP/PS stations; 11 USGS/EMSC M3.7–5.3 events of 2026-10/11 near
-Taiwan, 3 quiet hours of 2026-12) through the live chain as the engine feeds it
-(miniSEED records in arrival order, 30–60 s latency), the desk's auto-pick and
-加入全球測站's PhaseNet pick (`qn_engine` test `live_replay`, `#[ignore]`).
-A clear arrival: 1–8 Hz SNR ≥ 5 at the TW-H14 1-D P (94 P, 46 S). Location error
-against the catalogue.
-
-| | before (P 0.5 / S 0.4, vote 0.4) | after (P 0.25 / S 0.2, holes, QC) |
+| Live replay | P 0.5 / S 0.4 | P 0.25 / S 0.2 |
 |---|---|---|
-| live, clear P picked | 80/94 (85%) | 87/94 (93%) |
-| live, clear S picked | 10/46 | 23/46 |
-| live, clear P in the declared event | 78/94 | 84/94 |
-| live, events declared | 11/11 | 11/11 |
-| live, location error median / mean / max | 5.5 / 12.1 / 39.3 km | 7.6 / 10.5 / 27.5 km |
-| live, lossy feed (1% records lost, 2% late): clear P / declared | 41/94 / 7 of 11 | 82/94 / 11 of 11 |
-| desk, clear P picked / in the event | 83/94 / 79 | 87/94 / 83 |
-| desk, clear S picked | 9/46 | 21/46 |
-| desk, location error median / mean / max | 5.6 / 11.4 / 36.1 km | 5.6 / 8.2 / 18.0 km |
-| global stations under 1000 km (PhaseNet, Z only): clear P / other picks | 79/94 / 7 | 83/94 / 8 |
-| quiet hours, picks per station-hour (live / desk) | 0.95 / 1.05 | 1.82 / 1.85 |
-| quiet hours, events (live / desk) | 0 / 1 | 2 / 2 |
+| clear P picked | 80 of 94 | 87 of 94 |
+| clear S picked | 10 of 46 | 23 of 46 |
+| events declared | 11 of 11 | 11 of 11 |
+| largest location error | 39.3 km | 27.5 km |
+| with 1 % of the records lost and 2 % late: events declared | 7 of 11 | 11 of 11 |
+| quiet hours: picks per station-hour, events | 0.95, 0 | 1.82, 2 |
 
-The quiet hours' events are the same two in live and desk (12-10 18:51 24.63N
-121.92E 57 km M2.8; 12-12 04:39 22.88N 122.27E M2.9, which the desk found before
-too): P and S at 4–5 stations, RMS 0.14 s; no catalogue that could confirm an M2.8 was
-reachable. P 0.2 picked no clear P that 0.25 missed, and SNR ≥ 1.5 none that 2
-missed, while both added noise picks and a third quiet event; S 0.2 against 0.25
-picked 7 more clear S with the same events (one location, us7000twdk, moved
-15 → 22 km on a real TPUB S that the 1-D model puts 1.9 s late). Live locations: 4
-events closer, 3 farther by 2–7 km, 4 unchanged. The cost is unchanged: the
-same windows run (12 ms a cycle for 13 instruments), plus a batch run over each hole.
+No catalogue was at hand that could confirm the two quiet events (M 2.8 and 2.9, P and S at 4–5 stations). P 0.2
+found no further clear P and neither did an SNR of 1.5; both only added noise. S 0.2 found 7 more clear S than 0.25.
 
-### Vertical-only stations in live (2026-12-20)
+The desk's auto-pick gained as well with P 0.25 / S 0.2: 87 instead of 83 of the 94 clear P, 21 instead of 9 of the 46 clear S, and
+a largest location error of 18.0 km instead of 36.1 km.
 
-The monitor took only instruments with three components, so a station that streams
-its vertical alone (or lost its horizontals) gave nothing live, while the desk picked
-it. The monitor now uses the desk's grouping (`GroupConfig`, `vertical_only: true`)
-except `min_coverage 0`: a vertical-only instrument is picked with Z copied to N and
-E, for P only (no S from it, `vertical_only_s` false). Per station the monitor takes
-the instrument with the most horizontals (`monitor_instruments`), and its stream key
-holds the components it has, so a station that gains or loses horizontals starts a
-fresh stream. Replay as above, with the horizontals of half the stations (even
-indices of the sorted codes), then all, dropped:
+**Why the SNR gate.** In a study of 132 station-hours with thresholds of 0.3, 67 % of the P picks had an SNR below 2,
+and no pick of a catalogue event did.
 
-| live | 3-C | half, before | half, after | all, before | all, after |
-|---|---|---|---|---|---|
-| clear P picked | 87/94 | 40/94 | 86/94 | 0/94 | 84/94 |
-| events declared | 11/11 | 9/11 | 11/11 | 0/11 | 11/11 |
-| location error median / max | 7.6 / 27.5 km | 10.7 / 32.5 | 9.8 / 31.8 | – | 9.4 / 29.0 |
-| quiet picks per station-hour | 1.82 | 1.56 (6 stations) | 1.18 | 0 | 0.74 |
-| quiet events | 2 | 0 | 2 (the same two) | 0 | 0 |
+**No second pass.** A sparse network is not picked again at 1.5 Hz with a threshold of 0.2: such a pass was the main
+source of false events.
 
-The desk with the same stations: half 86/94 and 11/11, location 5.9 / 32.8 km; all
-85/94 and 11/11, 7.9 / 40.4 km, no quiet event. Without S the locations are a few km
-worse. The two quiet events had P and S at 4–5 stations; with every station
-vertical-only neither is declared.
+Dead and clipped channels are not picked. Channels with baseline drift are, because near shaking on a short record
+looks like drift.
 
-### Clear picks left out of their event (2026-12-20)
+### Live picking on a fixed grid
 
-After recall-first picking, a few clear P were picked but not in their event (live 3,
-desk 4). Each was traced through the judge (`QN_LIVEPICK_EXPLAIN=1` in the replay):
+`qn-picker/src/stream.rs`. The monitor's PhaseNet windows start at multiples of 15.01 s of absolute time, so the
+picks do not depend on how often a cycle runs, and none sits at the edge of a cut.
 
-1. desk, emsc20261029 TW.YHNB (177 km, P travel 28 s): the pick window. r = +2.38 s
-   at the event's origin, tolP 2.35 s; its time term would have been +0.44.
-2. live and desk, us6000uezb TW.TPUB (189 km): the pick window. r = +2.55 / +2.61 s
-   against 2.34 s; the pick is 0.18 s from the catalogue's 1-D P, the event 12 km off.
-3. desk, emsc20261013 TW.YULB: one P per station. The event holds YULB's P 2.74 s
-   earlier; this pick (+1.33 s, q 0.37) is a second trigger.
-4. live and desk, us7000twdk TW.YULB: one P per station. The event holds YULB's P
-   1.99 s earlier, and this pick is outside the window as well (r +1.95, tolP 1.87).
-5. live, us6000udef JP.YOJ: one P per station. The event holds YOJ's P 1.47 s
-   earlier.
+- Each window is prepared from 20 s before it, which lets the high-pass settle.
+- A sample is final once the window that starts at or before it is complete and 3 s more have arrived. That is
+  18–33 s after the sample.
+- After a gap or late data the stream starts again at the new data. The hole this leaves is picked
+  as soon as its data are there. Without this, every late packet cost 40–60 s of picks.
 
-Cases 3–5 are right: the station's arrival is in the event, through its first
-trigger, and the replay now counts a station's P in the event within 3 s of the 1-D P
-as taken. Cases 1–2 are the window: with gdms-eq's `frac` 0.03 a P window at 28 s of
-travel is 2.34 s, while an event located 10–15 km off plus the 1-D model's error
-moves a 180–190 km station's prediction by 2.5 s. The windows now grow by
-0.045 of the travel time (tolP at 28 s: 2.34 → 2.76 s), so near stations keep tight
-windows; raising `tol_p` to 2 s took the same two picks with the same results. A pick
-the window now offers still has to bring evidence (`choose_pick`: ℓt + ℓa > 0).
+### Vertical-only stations
 
-| not taken (live / desk) | 3-C | half | all |
-|---|---|---|---|
-| before (`frac` 0.03, any second trigger counted) | 3 / 4 | – | – |
-| `frac` 0.03, a station's P within 3 s counted | 1 / 2 | – | – |
-| after (`frac` 0.045) | 0 / 0 | 0 / 0 | 0 / 2 |
+A station with only a vertical is picked for P: Z is copied to N and E, and S is not trusted. The monitor takes each
+station's instrument with the most horizontals. If a station gains or loses horizontals, its stream starts again.
 
-Locations and the quiet hours did not change (live 7.6 / 27.5 km, desk 5.6 / 18.0 km;
-the same 2 quiet events, live LLR 10.6 and 10.0). The two left with every station
-vertical-only are the desk's: JP.YOJ for emsc20261013 is 3.96 s late (tolP 2.74, its
-time term −2.45, rightly left out), and PS.ISG for us7000twdk was in the window at
-the final origin (r +3.73, tolP 3.93) but outside at the location the last rescan ran
-from.
+In the replay above with the horizontals of half the stations removed, 86 of 94 clear P were picked and 11 of 11
+events declared; with all removed, 84 and 11, and the two quiet events were not declared. The locations are a few
+kilometres worse without S.
 
-## Inputs (`Evidence`, built once per association run)
+## Candidate grid
 
-All per station are keyed by `NET.STA`.
+`AssocGrid` in `qn-pipeline/src/assoc.rs`. Each pick votes for a node when it fits the node's origin time; its vote is
+its probability, reduced by the misfit to half at the edge of the tolerance. The best candidate comes first.
 
-- `data_start[s]`, `data_end[s]`, `gaps[s]`: the runs of data of the station's
-  vertical channel (start of the first run, end of the last, and the holes between
-  runs), from the traces in both paths.
-- `noise[s]`: noise level of the Pd measurement on that station, in metres. It is
-  the median, over 3 s windows of the station's vertical channel inside the run's
-  data, of the peak |displacement|, where displacement uses the same processing as
-  `pd.rs` (scalar sensitivity, 0.5 Hz high-pass, integration). Windows within
-  [pick − 1 s, pick + 10 s] of any pick on the station are excluded. None when the
-  station has no sensitivity, and when the median spread (max − min) of the raw
-  counts in a window is below one count: a dead or railed channel (constant counts,
-  JP.JSG at 8388611 in 2026-12) has a noise of ~10⁻³⁰ m and would otherwise make
-  every quake "certain" to be seen there.
-- `pd[pick]`: Pd of each P pick (`pd_one` in `qn-magnitude`, Z component, 3 s window,
-  1 s minimum, never past the station's S pick). None when the station has no
-  sensitivity or less than 1 s of data after the pick.
-- `rate[s][phase]`: background pick rate in picks per second. It is the station's
-  picks of that phase over the run's time span (monitor: the pool over the time it
-  has been filling since its first data, at most `pool_keep_s`, at least one
-  cycle; workbench: the auto-pick window), as `(count + 1) / span`, with a floor of
-  1/1800 s⁻¹. It is what makes a pick on a chattering station weak evidence. A
-  span longer than the pool's real filling time would understate the rates of a
-  monitor that just started.
+| Setting (`AssocConfig`) | Value |
+|---|---|
+| Box | 21.0–26.5° N, 118.5–124.5° E, every 0.1° |
+| Depths | 3, 8, 13, 18, 25, 35, 50, 70, 100, 140, 190, 250 km |
+| Seed | the earliest P, for nodes within 40 s of travel time |
+| Tolerance | P 2 s, S 3 s |
+| Longest travel time | 120 s |
+| Reach of the 1-D table | 900 km (`TABLE_MAX_KM`) |
+| Minimum | 2 P, 4 picks, 3 sites, probability 0.2 |
 
-- `sites`: the co-located stations of the run's station list (see "Sites").
-
-`EvidenceSource` measures all of this once per run from the traces
-(`from_traces`, over each station's runs of data, both paths; the sites from the
-station index) and gives the per-pick evidence of any pick list (`evidence`); with
-no traces (`from_picks`) every picked station counts whenever and only the time
-terms and the Occam factor decide (`with_sites` adds the sites; the pipeline does).
+The minimum is set in `AutoLocateConfig::default`: it is the likelihood's own floor and the picker's lower
+threshold (`picker_vote_floor`), so the grid never hides a candidate from the likelihood. `AssocConfig::default`
+has gdms-eq's higher minima.
 
 ## Model
 
-A candidate is a hypocentre `h = (lat, lon, z, t0)` from the locator and a magnitude
-`M`. Predicted times: `τP[s] = t0 + TP(h, s)`, `τS[s] = t0 + TS(h, s)`, from the same
-travel-time model the locator used. Hypocentral distance: `R[s]`.
+`qn-pipeline/src/likelihood.rs`, settings in `LikelihoodConfig`. The LLR compares "an earthquake at this hypocentre
+with magnitude M" with "these picks are background triggers". It is a sum over the stations plus one Occam factor.
+Logarithms are natural except where written `log10`.
 
-**Station set.** A station counts if `data_start[s] ≤ τP[s] − 5 s`,
-`data_end[s] ≥ τP[s] + 3 s` and no hole of `gaps[s]` overlaps
-`[τP[s] − 5 s, τP[s] + 3 s]`, which means its data covered the moment the P wave
-should have arrived. A station whose P has not arrived yet, or that has no data
-then, contributes nothing: this is Horiuchi's not-yet-arrived rule. A hole
-elsewhere in the record does not matter. (Until 2026-12-15 only one run counted,
-the latest in the monitor and the longest in the workbench: one second missing
-an hour after a quake, in a six-hour workbench window, took the quake's stations
-out with their picks. See "The 2026-12-14 Hualien M4.2" below.)
+**Which stations count.** A station counts when its data cover the time from 5 s before to 3 s after the predicted P.
+A station whose P has not arrived yet says nothing, nor does one with a gap there. Gaps elsewhere do not matter:
+each stretch of data is looked at, not only the longest one. When it was the longest, one missing second after the 2026-12-14
+Hualien M 4.2 made every Taiwan station "not yet arrived", and the LLR fell from 56 to −18.2.
 
-A station farther than `max_r_km` = 900 km (hypocentral) contributes nothing
-either (`NotCounted::OutOfRange`) and takes no pick: that is the reach of the
-association grid's 1-D table (`assoc::TABLE_MAX_KM`), and beyond it neither the
-times nor the detection model mean anything for a local network.
+Beyond 900 km a station neither counts nor gives a pick. The Taiwan network cannot say anything about it, and a
+station that far away can only do harm: for that Hualien earthquake, dead channels in Japan 780 km and more away cost 8.3 in
+silent terms.
 
-**Sites.** One vault is often listed under two network codes (G.INU and PS.INU,
-KG.TJN and PS.TJN, IU.TATO and TW.TATO): its picks are the same arrivals, and each
-copy used to add its own time, amplitude and silence terms and count toward the
-floor and REAL's `min_sta`. Stations within `SITE_RADIUS_KM` = 1 km horizontally
-and `SITE_ELEV_M` = 100 m in elevation of each other (linked transitively,
-whatever their codes; `stations::Sites`, `LikelihoodConfig::site_radius_km` /
-`site_elev_m`, 0 = off) are one site, named by its lowest station id. Each site
-contributes once:
-- per phase, its best associated pick among its counting stations, by probability
-  `q`, then SNR, gives the time term and (P) the amplitude term;
-- one silence term when no station of the site picked the P, with the largest
-  `Pdet` of its counting stations (its most sensitive channel);
-- `M` takes one station magnitude per site, the Occam information one row per site
-  and phase;
-- the structural floor and the rescans' phase count count sites and site phases.
+**What is measured once per run** (`EvidenceSource`):
 
-The site's term is listed under the station of its chosen P pick (else S, else its
-most sensitive station); its other counting stations are `NotCounted::SameSite`.
-Pick ownership stays per station: the event takes both copies' picks (neither can
-seed a ghost event), and the workspace keeps them untouched. Location
-(`locate::observations`, every locate path) drops exact duplicate equations: of
-picks of one site and phase within `DUPLICATE_EQUATION_S` = 0.05 s, one keeps its
-weight (the highest, then the first) and the others get weight 0 (residual reported,
-not used). Sites are found by position only: copies whose metadata differ by more
-than 1 km still count twice, and separate sensors within 1 km (a dense array) count
-once.
+- *Noise*: per station the median, over 3 s windows, of the peak displacement, processed as for Mpd. Windows near
+  picks (−1 to +10 s) are left out. None without a sensitivity, or for a channel that hardly changes.
+- *Pd*: the peak displacement in the 3 s after each P pick; at least 1 s, and never past the S.
+- *Rate*: the station's own picks of that phase per second, `(count + 1) / span`, at least 1 per 1800 s. It
+  makes a pick on a station that triggers all the time weak evidence. The span is the time the monitor has been
+  collecting (at most its pool of 600 s), or the desk's window.
 
-**Magnitude.** `M` is the median of station magnitudes
-`m[s] = Mpd(pd[s], R[s]) = 1.088·log10 pd + 1.673·log10 R + 5.003` over the event's
-P picks that have Pd and `R[s] ≤ amp_max_r_km` = 150 km, the Mpd relation's range
-(`PdConfig::max_r`), one per site. With none, `M` is None, and the amplitude and non-detection
-terms are skipped.
+**Magnitude M**: the median Mpd of the event's P picks within 150 km. Without one, the amplitude and silence
+terms are left out.
 
-**Terms.** The LLR compares "earthquake h" with "the picks are background
-triggers". It is the sum over counting sites (a station alone is its own site) of:
+### Terms
 
-1. *Triggered, time.* For each phase φ with an associated pick at time `t` and
-   PhaseNet probability `q` (manual picks use their weight-derived probability,
-   as `assoc.rs` does):
+1. **Time**, for each pick of probability `q` and residual `r`:
 
-   `ℓt = log( q·f(t − τφ) / rate[s][φ] + (1 − q) )`
+   `ℓt = ln( q · f(r) / rate + 1 − q )`, with `f(r) = (1 − ε) · N(r; 0, σ) + ε / (2 · tol)`
 
-   - `f(r) = (1 − ε)·N(r; 0, σφ) + ε / (2·tolφ)`, with `ε = 0.05`;
-   - `σP = 0.3 + 0.015·TP` s and `σS = 0.5 + 0.025·TS` s, which grow with travel time
-     for model error;
-   - `tolφ = tol + frac·Tφ` is the rescan tolerance (`tol` 1.5 s for P and 2.5 s for S
-     as in gdms-eq, `frac` = `ASSOC_TOL_FRAC` = 0.045, see "Clear picks left out of
-     their event").
-2. *Triggered, amplitude* (P picks with Pd at `R ≤ 150 km`, when `M` is known):
+   ε = 0.05; σ = 0.3 s + 0.015 × travel time for P, 0.5 s + 0.025 × travel time for S. `tol` is the
+   [pick window](#pick-windows); outside it there is no pick.
 
-   `ℓa = log N(log10 pd; log10 Pd_pred(M, R), σa) − log N(log10 pd; log10 noise[s] + 0.3, σn)`
+2. **Amplitude**, for each P with a Pd within 150 km:
 
-   - `Pd_pred` inverts the Mpd relation;
-   - `σa = 0.35`, `σn = 0.3`;
-   - a pick at noise amplitude is evidence for noise, and a pick at the predicted
-     amplitude is evidence for the earthquake.
-3. *Silent* (a counting station within 150 km with no associated P pick, when `M`
-   and `noise[s]` are known; farther stations give `Silent { pdet: None }`, 0):
+   `ℓa = ln N(log10 Pd; log10 Pd_pred, 0.35) − ln N(log10 Pd; log10 noise + 0.3, 0.3)`
 
-   `ℓm = log(1 − Pdet)`, with `Pdet = (1 − pfail)·Φ((log10 Pd_pred(M, R) − log10(k·noise[s])) / σd)`
+   `Pd_pred` is what M gives at that distance. A pick at the level of the noise speaks for noise.
 
-   - `k = 3` (the SNR at which the picker reliably triggers), `σd = 0.35`, `pfail = 0.02`;
-   - a station silent by chance (a broken channel that still sends data) costs at most
-     `log 0.02 ≈ −3.9`;
-   - a quiet near station that should have seen a strong P is what rejects the false
-     event.
-   - S non-detections are not counted.
-4. *Occam factor* (Laplace approximation of the marginal likelihood over the
-   hypocentre), added once.
+3. **Silence**, for each counting station within 150 km without a P:
 
-   The time terms are evaluated at the best-fitting hypocentre. With 4 free
-   parameters, 4–5 arrival times can almost always be fitted, so a good fit of few
-   picks is not evidence by itself. The term subtracts that gain:
+   `ℓm = ln(1 − Pdet)`, with `Pdet = 0.98 · Φ( (log10 Pd_pred − log10(3 · noise)) / 0.35 )`
 
-   `ℓo = ½·log det( Σ ⊘ w wᵀ ) = log( (2π)² · √det Σ / V )`, at most 0
+   A quiet station near the source that saw nothing is what rejects a false event. The factor 0.98 (`p_fail` 0.02)
+   limits the cost of one silent station to `ln 0.02 ≈ −3.9`, because a broken channel can still send data. A missing
+   S is not counted.
 
-   - `Σ = (J ᵀ diag(σφ⁻²) J + diag(w⁻²))⁻¹ + diag(floor²)` over (east, north,
-     depth, origin time): `J` the derivatives of the associated picks' predicted
-     times (one row per station and phase), `σφ` the time terms' own spreads
-     (`likelihood::laplace_information`, `occam_term_info`);
-   - `w` = prior range / `√(2π)` per dimension (ranges: `√area` twice, the depth
-     range from the surface to the deepest grid node, the time span): a Gaussian of
-     the uniform prior's volume, so a direction the picks do not constrain falls back
-     to its prior width and contributes 0;
-   - floors (added as model-error variances): 0.5 km, 0.5 km, 1 km, 0.05 s;
-   - `V` = grid area (km²) × depth range (km) × time span (s). The time span is the
-     association window (the monitor's `window_s`, the workbench's auto-pick
-     window), at most `occam_span_s` = 300 s. The bound on false events below is
-     per span (`e^−τ` per independent window), and τ was calibrated on the
-     monitor's 300 s windows; an uncapped span made a six-hour workbench run
-     `log(21600 / 300) = 4.3` nats stricter, and a monitor with a 3600 s window 2.5
-     stricter, than the calibration, for the same picks and the same rate of false
-     events per hour.
-   - Why not the locator's ERH/ERZ: they scale by the residual scatter (0.1 s floor)
-     and are undetermined with four phases (no covariance), which left exactly the
-     sparse candidates with no penalty; and the full matrix keeps the correlations,
-     so an offshore or deep solution that trades distance against origin time is the
-     thin sheet it is, not the box of its marginals.
-   - Typical values: −7 to −11 for a 4–6 phase alignment far outside the network,
-     −12 to −17 for a 3–4 station solution inside it, −19 to −22 for a well-recorded
-     event (Taiwan box, 300 s span). A grid widened beyond the box is more negative
-     by up to `log(area / Taiwan box)`: about 0.3 for the workbench's grid with
-     KMNB and ISG (117.4–125.2E), 2.5–2.7 for the earlier grid around every picked
-     station (to 41.8N 143.2E with the JP stations).
-   - The locator's ERH/ERZ form (`occam_term`) remains for candidates scored without
-     the information matrix (`Candidate::from_origin`).
+4. **Occam factor**, once and never positive:
 
-   This replaces the earlier soft RMS/ERZ penalty. RMS enters through the time terms.
+   `ℓo = ½ · ln det( Σ ⊘ w wᵀ )`
 
-**Decision.** With the Occam factor, the LLR approximates the log Bayes factor of
-"earthquake" over "background triggers". The candidate is an earthquake when
-`LLR ≥ τ`, the structural floor holds (in sites), the hypocentre lies inside the prior box,
-the rescans kept the floor's phase count and the RMS is ≤ 3 s. The default is
-`τ = 7` (odds of about 1100 : 1, calibrated below). Under noise alone a Bayes
-factor has mean 1, so it exceeds `e^τ` with probability at most `e^−τ` per
-independent window: with the monitor's 300 s windows that bounds false events at
-about 2 a day for τ = 5 and one in four days for τ = 7.
+   Σ is the covariance of position, depth and origin time from the picks' travel-time derivatives and σ, plus floors
+   of 0.5 km, 0.5 km, 1 km and 0.05 s. `w` holds the side of the grid box (twice), its depth range and the time span,
+   each divided by √(2π); a direction that the picks do not constrain has that width and costs nothing. Four
+   unknowns can fit four or five times almost always, so a good fit of few picks is no evidence in itself; this
+   term takes that gain away.
 
-**Pick ownership.** At each station and phase, among the free picks within `tolφ`,
-the event takes the pick with the largest `ℓt (+ ℓa)`, and only if that contribution
-is > 0. A pick with a contribution ≤ 0 is left free. After the picks change, the
-event is relocated and scored again, at most 2 rounds, and the last scoring decides.
-This replaces "the closest free pick" in the rescan and in absorption
-(`rescan_matches`, which now takes the event's own picks and the run's evidence):
-a pick of probability 0.42 0.05 s from the prediction no longer beats a 0.95 pick
-0.35 s off.
+   Typical values: −7 to −11 for 4–6 phases that line up far outside the network, −12 to −17 for 3–4 stations inside it,
+   −19 to −22 for a well recorded event.
 
-**Stations without sensitivity** (ExpTech ET today, global-catalogue-only stations)
-contribute only term 1. They need a response to take part in amplitudes and silence.
+   The time span counts as 300 s at most (`occam_span_s`), however long the window is. τ was calibrated on that length.
+   The locator's ERH and ERZ are not used here: with four phases they are undetermined, and those are the
+   candidates that need the penalty most.
+
+A station without a response gives time terms only.
+
+## Sites
+
+One vault is often listed under two network codes (G.INU and PS.INU, IU.TATO and TW.TATO). Its picks are the same
+arrivals and must not count twice. Stations within 1 km and 100 m of elevation are one *site* (`SITE_RADIUS_KM`,
+`SITE_ELEV_M` in `stations.rs`). A site gives:
+
+- one pick per phase to the terms: the most probable, then the one with the higher SNR;
+- one silence term, if none of its stations picked the P: that of its most sensitive station;
+- one vote per phase in the grid, one station in every minimum, one magnitude in M.
+
+The event still takes the picks of all its stations, and the location uses one of two equal equations.
+
+## Pick windows
+
+A pick may belong to an event when it lies within 1.5 s (P) or 2.5 s (S) plus 0.045 × the travel time of its
+prediction (`RescanConfig`, `ASSOC_TOL_FRAC`).
+
+The 0.045 is more than gdms-eq's 0.03, which stays the default of `RescanConfig`. A sparse network's first location can be
+10–15 km off, which moves the prediction at 180–190 km by about 2.5 s. With 0.03 the window there is 2.34 s and
+two clear P in the replay were never offered to their event. With 0.045 (2.76 s) both were taken, and neither the
+locations nor the quiet hours changed.
+
+A pick inside the window must still bring evidence: `ℓt + ℓa > 0`. So the closest pick does not win automatically
+against a more probable one a little further off.
 
 ## Calibration
 
-Fix `τ`, and check `k` and `σd`, on:
-- the fixtures: the gdms M5 must stay one event with 23 stations; the two synthetic
-  earthquakes must stay two;
-- the realtime M5 replay, the noise and dense-glitch tests;
-- real replays of EarthScope TW + IU data over windows that contain known catalogue
-  earthquakes and quiet hours.
+τ = 7 means odds of about 1100 : 1. Under noise alone the LLR reaches τ in at most a share `e^−τ` of independent
+windows: with windows of 300 s, at most one false event in about four days (for τ = 5, about two a day).
 
-Report the LLR of every accepted and rejected candidate, so that `τ` separates them.
+**Data**: EarthScope records of 11 stations in Taiwan and Japan, with 18 USGS earthquakes of M 3.9–5.5, one
+night and one day without a USGS event. The monitor and the desk ran on the same files.
 
-### Calibration result (2026-12)
+| τ | USGS events found | Other events in their windows (monitor) | Night, day (monitor) |
+|---|---|---|---|
+| 3 | 18 of 18 | 5 | 1, 1 |
+| 5 | 18 of 18 | 4 | 1, 1 |
+| **7** | **18 of 18** | **3** | **1, 1** |
+| 10 | 18 of 18 | 2 | 1, 1 |
 
-Data: EarthScope TW (7 stations) + IU.TATO + JP (YOJ, JOW, JMZ), with StationXML
-sensitivities; 18 USGS M3.9–5.5 events within 90 km (20 min each), a night
-(2026-12-14 18–24 UTC) and a day (2026-12-14 02–08 UTC). The real `Monitor` with the
-app's settings (30 s cycles, 300 s window, 600 s pool) and the workbench path
-(`auto_pick` + `qn_engine::auto::integrate`) over the same files. A USGS event counts as
-detected when an event within 10 s and 50 km is finalized (workbench: created).
-"Created/finalized" counts unique events; the night and day events are not in the
-USGS catalogue (completeness about M4.5 there).
+The desk found the same 18, and one event each in the night and the day.
 
-| τ | pfail | monitor USGS | night created/final | day created/final | other finals in event windows | workbench USGS | workbench night / day |
-|---|---|---|---|---|---|---|---|
-| 3 | 0.02, 0.05 | 18/18 | 1 / 1 | 1 / 1 | 5 | 18/18 | 1 / 2 |
-| 5 | 0.02, 0.05 | 18/18 | 1 / 1 | 1 / 1 | 4 | 18/18 | 1 / 2 |
-| **7** | **0.02**, 0.05 | **18/18** | **1 / 1** | **1 / 1** | **3** | **18/18** | **1 / 2** |
-| 10 | 0.02, 0.05 | 18/18 | 1 / 1 | 1 / 1 | 2 | 18/18 | 1 / 2 |
+- LLR of the USGS events (smallest, median, largest): 16.6, 45.9, 198 when the monitor creates them, 28.0,
+  49.5, 197 when it closes them; 14.2, 52.3, 187 on the desk. They are created 59–90 s after the origin.
+- 7 and not 5: in the test `noise_makes_no_event` chance alignments reach 6.5, and in the real data a candidate of
+  3 stations and M 1.7 had 5.3.
+- 7 and not 10: a real M 2.4 foreshock had 8.1.
+- `p_fail` of 0.02 or 0.05 made no difference.
 
-Before the likelihood: 12/18 (the release before the picker study: 17/18), night 1,
-day 1. pfail changed no outcome (it moves only the silence of near-certain
-stations, `log 0.02` vs `log 0.05`); it stays 0.02.
+This calibration ran with picker thresholds of 0.5 and 0.4. With today's lower ones only the replay under
+[Picks feeding the associator](#picks-feeding-the-associator) was run: 11 of 11 events, and two in the quiet
+hours with LLR 10.6 and 10.0.
 
-LLR at τ = 7, pfail = 0.02 (monitor):
-- the 18 USGS events: 12.4 / 57.0 / 194 (min / median / max) when created, 38.6 /
-  63.1 / 353 when finalized; created 59–90 s after origin (median 60 s) at every τ;
-- other accepted events: night 20:36:48 23.72N 121.44E 4 km M2.6 (16.7), day
-  07:56:32 23.17N 121.65E 24 km M2.8 (14.1 → 17.4), the same two events the
-  previous monitor created; in the event windows aftershocks and foreshocks of the
-  USGS events (8.1, 9.7, 22.1 finalized; 11.6 withdrawn);
-- rejected candidates: 6.0 and 5.3 (3-station, M ≤ 1.7), the rest ≤ 1.9; one at 12.4
-  rejected as outside the grid (a late relocation of us6000udef slipping to
-  20.95N; the event itself was detected);
-- the workbench adds a 25.85N 128.05E M4.2 event off Okinawa (17.2), inside its grid
-  widened to the JP stations (outside the workbench grid since 2026-12-15, see
-  "Sites and the workbench grid").
+**The false event** that the tests rebuild (`screenshot_at` in `qn-pipeline/tests/likelihood.rs`): a vote count had
+accepted 3 stations and 5 phases at 172 km depth, beside stations with live data and no arrival. Scored with this model
+(3 stations, 4 phases that fit) it has an LLR of −3.0 to −3.9: the time terms add up to about +9.5, the Occam factor is
+−12.7.
 
-The screenshot's false event (2026-12-14 23:56:24, 24.33N 122.51E, 172 km) is no
-longer created: the current picker's pool holds two YOJ S picks then. Re-scored with
-the previous picker's picks that fit it (YOJ P, YULB P and S, KMNB S; 3 stations, 4
-phases) and this build's evidence: LLR −3.0 (relocated) to −3.7 (at the screenshot's
-hypocentre) at every cycle; terms YOJ +4.4, YULB +4.2, KMNB +1.5 (S only), silent
-NACB −0.26, SSLB −0.24, TWGB −0.11, YHNB −0.09, Occam −12.7, M 3.5. Rejected at every
-τ in 3–10; at M 3.5 and 172 km the silent stations' Pdet are only 0.1–0.2, so it is
-the Occam factor and the weak S-only station that reject it. Since amplitudes and
-silence count only within 150 km (every station is farther from a 172 km source),
-it has no `M` and no silent terms: LLR −3.0 (relocated) to −3.9, terms YOJ +3.7,
-YULB +4.2, KMNB +1.6, Occam −12.7, still rejected at every cycle.
+## Out-of-network earthquakes
 
-Re-run 2026-12-15 (runs with gaps, 150 km, 900 km, Occam span 300 s, dead
-channels), τ = 7, pfail = 0.02, same data and harness: monitor 18/18, night 1/1, day
-1/1, 3 other finals in the event windows; workbench 18/18, night/day 1/2, the same
-events as above. Created 59–90 s after origin (median 60 s), unchanged. The LLRs
-of real events are lower without the far stations' amplitude terms (monitor
-created 16.6 / 45.9 / 198, finalized 28.0 / 49.5 / 197; workbench 14.2 / 52.3 /
-187); the workbench's night and day events are higher by the capped span (night
-26.0 → 30.3, day 21.7 → 26.0, Okinawa 17.2 → 23.1).
+An earthquake that the network sees from one side has no node in the box. Without a node of its own its P picks were
+fitted at the edge of the box, with an origin time up to 79 s too late. A second grid therefore covers the
+surroundings. It runs after the box, on the picks that are left, and needs the models for that distance
+(`ResolvedModel::far`).
 
-### The 2026-12-14 Hualien M4.2 (workbench, history mode)
+| Grid setting (`OuterConfig`) | Value |
+|---|---|
+| Reach | 1100 km from the nearest station |
+| Spacing | 0.2°, 0.3° from about 670 km, 0.45° from 1000 km (at most 5 % of the distance) |
+| Depths | 10, 35, 70, 120, 200, 300 km |
+| Travel times | the regional 1-D model to 1000 km, AK135 beyond; stations up to 2500 km |
+| Seed | nodes within 150 s of the P |
+| Longest travel time | 330 s |
+| Tolerance | 2 s (P), 3 s (S) + 0.04 × travel time |
+| Minimum | 6 P, 6 sites, 6 picks |
 
-2026-12-14 01:23:50 UTC, 23.720N 121.737E, 36.6 km, ML 4.2 (72 stations). A user ran
-自動挑選 over about 6 h of history on 41 stations (TW/IU/ET from ExpTech, JP/PS/G/HK/KG
-from EarthScope) and got no event. Seven of the 41 lie within 150 km (NACB 64 km to
-TATO 146 km), YOJ 158, ISG 267, KMNB 352, JMJ2 383, JOW 744; the other 25 are
-780–2400 km away. Replayed from EarthScope (36 stations, 22:00–04:00 UTC):
+A candidate is located as the desk locates (`locate_beyond`): in the chosen model where it holds, in other regions' models and
+in AK135. When its nearest station is more than 100 km away its depth is held at the default-depth grid's value, or at
+33 km where that has none ([Depth](SEISMOLOGY.md#depth)). It is scored over the outer grid's volume and must
+also pass `OuterJudge`:
 
-- the TW/IU picks are clean (NACB, YULB, SSLB, YHNB, TWGB, TPUB P at q 0.66–0.92,
-  SNR 12–730, residuals +0.2 to +0.9 s; NACB S; TATO, YOJ, ISG, KMNB, JOW P);
-- with the TW/IU data whole, the earlier build found it too (LLR 56). With one second
-  missing in each TW/IU record at 01:10, the longest run started after the quake:
-  every TW/IU station was "not yet arrived" with its picks in hand, and the
-  candidate (11 stations, 13 phases) scored −18.2. Any hole after the quake does
-  this; it is the likely cause with the user's ExpTech-relayed TW data, which could
-  not be replayed here;
-- on top of that it paid for 25 stations it could not have seen: dead or
-  glitching JP channels 780 km+ away cost −8.3 in silent terms (JSG railed at
-  8388611 counts −3.9, JYT −3.5, JWT −0.9), the six-hour span −4.3.
-
-This build: 69.9 (whole data), 82.1 (with the hole), 76.2 over 2 h (located
-23.731N 121.708E 39.5 km), 47.4 with TW/IU without responses. Without TW/IU data
-(3 P from YOJ, ISG, JOW) no build can find it. The same run finds the 01:00:04
-M3.1 off Hualien (26.5; 17.1 before) and accepts two small events not in USGS or
-EMSC and not checked against CWA/JMA: 23:32:52 23.52N 120.69E 4 km M1.9 (3
-stations, 2 P 3 S, 14.5) and 23:46:43 36.0N 137.8E M2.1 in central Japan (22.6,
-located with the Taiwan 1-D model, two of its four stations co-located: PS.INU
-and G.INU). Both changed with sites and the workbench grid (below).
-
-τ = 7 rather than 5: on the real data it only drops a 3-station M1.7 candidate
-(LLR 5.3), while the synthetic glitch test (`noise_makes_no_event`: 14 stations
-without responses, so time terms only, a glitch per station every 110 s) yields
-chance alignments up to 6.5 that τ = 5 accepts. τ = 10 would also drop the M2.4 foreshock
-of us6000uezb (8.1).
-
-Known limits: stations without a response contribute time terms only; the Occam
-factor depends on the grid area (the workbench's grid, widened to stations within
-300 km of Taiwan's box, is slightly stricter); the prior box's edge also cuts real
-events whose solutions slip just outside it, and the workbench finds nothing beyond
-its grid (central Japan, Okinawa); amplitudes and silence count only within 150 km,
-so a candidate whose stations are all farther (deep or offshore) is judged on its
-times and the Occam factor alone; sites are found by position (see "Sites").
-
-### Sites and the workbench grid (re-run 2026-12-15)
-
-Same data and harnesses, τ = 7, pfail = 0.02, this build (sites at 1 km / 100 m,
-duplicate equations dropped, workbench grid to stations within 300 km):
-
-- monitor: event for event identical (the pickstudy network has no co-located
-  stations and the monitor grid did not change): USGS 18/18, night 1/1, day 1/1, 3
-  other finals;
-- workbench: USGS 18/18 (LLRs up 0–0.8), night/day 1/2 → 1/1: the Okinawa M4.2
-  (25.85N 128.05E) lies outside the grid now that JOW (380 km from the box) no
-  longer widens it; night 30.3 → 31.0, day 26.0 → 27.0;
-- the screenshot false event: unchanged, LLR −3.0 to −3.9 at every cycle;
-- the Hualien M4.2 (36 stations, 3-D model): still found, LLR 69.9 → 72.4 over the
-  6 h, 82.1 → 84.5 with the hole at 01:10, 76.2 → 78.6 over 2 h, 47.4 → 49.8 with
-  TW/IU without responses. All of it is the grid (21–41.8N 117.4–143.2E, 5.7·10⁶ km²
-  → 21–26.5N 117.4–125.2E, 4.9·10⁵ km²; Occam −20.6 → −18.1); sites do not touch
-  it (at the TATO site only IU.TATO has data). The 01:00:04 M3.1: 26.5 → 29.0;
-- 23:32:52 Chiayi M1.9 (3 stations, 2 P 3 S): 14.5 → 16.9, the grid only;
-- 23:46:43 central Japan "M2.1": no longer proposed, it lies outside the workbench
-  grid. Judged on the old grid with sites it scores 22.6 → 17.2: G.INU and PS.INU
-  are one site (3 sites, 3 P 2 S; INU's +6.7 counted once, one Occam row less), M
-  2.1 → 1.9, relocated from 8.1 to 11.8 km with one INU equation. Still above τ: its
-  stations lie 60–100 km away with nothing silent within 150 km, so the dedup alone
-  would not have removed it; the grid does.
-
-## Out-of-network earthquakes (2026-12-20)
-
-The box grid (the station extent plus 1°, or the Taiwan box) cannot hold an earthquake
-the network sees from one side. On the 2026-12-18 Hokkaido M7.1 (us7000u727, 401 km
-from the nearest public Japanese station) PhaseNet picked P at 7–8 stations and the
-associator declared nothing: seeds only reach nodes within 40 s of P, and the tables
-stop at 900 km. Worse, a far earthquake's P were often fitted at the box's edge with a
-late origin time (a ghost 230–680 km off, origin +26…+79 s).
-
-**Grid.** `AssocGrid::add_outer` (`OuterConfig`) adds columns outside the box out to
-1100 km (10°) from the nearest station. The spacing is 0.2°, ×1.5 wherever that stays
-under 5 % of the distance (0.2° to 667 km, 0.3° to 1000 km, 0.45° beyond), so a node is
-never more than about 4 s of P from the source, inside the P window. Depths 10, 35, 70,
-120, 200, 300 km. Times: the regional 1-D model (2 km × 1 km table) to 1000 km
-(`REGIONAL_TT_MAX_KM`, the split the locator uses), AK135 beyond, none past 2500 km.
-Seeds reach nodes within 150 s of P (P at 1100 km is about 140 s); picks count up to
-330 s after the seed. Windows 2 s (P) and 3 s (S) plus 4 % of the travel time: P
-residuals against AK135 at the catalogue hypocentres were −2.5…+2.6 s at 320–1040 km,
-against the regional model up to −4.3 s (mostly a constant shift that the origin time
-takes). The outer grid is searched after the box, over the picks the box's events left.
-The GDMS network (685 stations) gives 65,600 outer nodes beside 41,000 in the box.
-
-**Judge.** An outer candidate is located the way the desk locates an earthquake beyond
-its stations (`locate_beyond`: the chosen model where its validity holds, other
-regions' models, AK135; the regional model within 1000 km, AK135 beyond; the depth held
-at 33 km when the nearest station is over 100 km away; a grid-search start the first
-time, the two rescans refine from the solution). Its picks are chosen and scored in the
-kept model with stations out to 2500 km, over the outer grid's prior (its area, 300 km
-of depth). It is an event only when, besides τ and the floors, `OuterJudge` holds:
-
-| gate | value | data |
+| Gate | Value | Measured |
 |---|---|---|
-| P sites in the event | ≥ 6 | every replay event with ≥ 6 P picked was declared; 5 P gained nothing (below) |
-| residual RMS | ≤ 2.0 s | the catalogue hypocentres fit the events' P with 0.55–1.52 s; declared events 0.21–1.26 s |
-| apparent velocity (plane fit of the first P against the model's at the same stations) | ratio within 1/1.25…1.25 | accepted real events 0.88–1.10; noise and plane waves 0.41, 0.52, 2.2, 35 |
-| likelihood | τ + 3 = 10 | declared real events LLR 13.0–31.3 |
-| epicentre | outside the box, within 1100 km of a station | candidates the locator moves back into the box are the box's |
+| P sites | ≥ 6 | with 5 no further earthquake was found, and one wrong event moved 803 km out |
+| RMS | ≤ 2.0 s | declared events 0.21–1.26 s |
+| Apparent velocity of the P front, over the model's | within a factor of 1.25 | real events 0.88–1.10; noise and plane waves 0.41, 0.52, 2.2, 35 |
+| LLR | ≥ τ + 3 = 10 | declared events 13.0–31.3 |
+| Epicentre | outside the box, within 1100 km | |
 
-When the box accepts a candidate, the outer grid's candidate from the same seed is
-judged as well, and takes its place when it holds at least half of its picks and its
-posterior odds are higher: `LLR_far − LLR_box + ln(V_far / V_box)`. Each LLR's Occam
-factor divides by its own prior volume; with earthquakes as likely per unit volume
-outside the box as in it, the prior odds are the ratio of the volumes and cancel that.
-Without it the Ryukyu M5.1 (us7000tipl) stayed a ghost on the desk (LLR 31.9 against
-the right solution's 31.3). An outer pick set already judged is not judged again until
-an event is accepted. Edge widening on the desk (`associate_widening`) ignores outer
-events. The teleseismic sentinel keeps an event within 600 km of a detection
-(`TeleConfig::same_source_km`): it is that earthquake, located from the same P.
+**When the box accepts a candidate**, the outer grid's candidate from the same seed is judged too. It takes its place
+if it holds at least half of its picks and `LLR_far − LLR_box + ln(V_far / V_box) > 0`. Each Occam factor
+divides by its own volume; the last term removes that advantage of the smaller box. Without it a M 5.1 in the Ryukyus
+stayed a wrong event at the edge of the box.
 
-**Replay**, the 12 out-of-network windows (USGS, M ≥ 4.5, 320–720 km from the nearest
-picked station; Taiwan network, Hokkaido on the Japanese one). "P" counts the P picked
-within 10 s of AK135; an event is the earthquake's when at least half (and 3) of its P
-are; error is the epicentre's from USGS, dt the origin time's.
+**Result**: of 12 earthquakes of M ≥ 4.5 at 320–720 km from the nearest picked station, the 5 with at least 6 P picks were each
+declared once, live and on the desk. The others had too few picks. The epicentres were 13–585 km off live and 39–593 km on
+the desk, with gaps of 249–345°: P from one side gives the direction, not the distance. Two with 5 P became wrong events
+in the box on the desk, 319 and 657 km off. The 11 events inside the network and the quiet hours did not change.
 
-| event | M | nearest | P live / desk | before, live | before, desk | after, live | after, desk |
-|---|---|---|---|---|---|---|---|
-| us6000u4m9 Luzon Strait | 4.7 | 338 km | 7 / 7 | ghost 281 km, +35 s | ghost 281 km, +35 s | 585 km, −69 s | 593 km, −69 s |
-| us7000tuv5 | 4.9 | 456 | 1 / 1 | – | – | – | – |
-| us7000tuqy | 4.6 | 339 | 5 / 5 | – | ghost 319 km | – | ghost 319 km |
-| us6000u1zc | 5.0 | 389 | 7 / 6 | ghost 237 km, +26 s | 141 km, +14 s | **41 km**, +0.3 s | 141 km, +14 s |
-| us7000tth4 | 4.7 | 568 | 2 / 2 | – | – | – | – |
-| us6000tyf0 Luzon | 4.7 | 606 | 7 / 7 | ghost 462 km, +55 s | ghost 419 km, +50 s | **13 km**, +2.6 s | 472 km, −53 s |
-| us7000tipl Ryukyu | 5.1 | 347 | 10 / 10 | ghost 676 km, +79 s | ghost 458 km, +50 s | **28 km**, +0.2 s | **39 km**, +1.1 s |
-| us7000tj4y | 5.0 | 420 | 3 / 5 | – | – | – | – |
-| us6000ufzl | 4.6 | 323 | 3 / 3 | – | – | – | – |
-| us7000th1q | 5.1 | 715 | 4 / 5 | – | ghost 657 km | – | ghost 657 km |
-| us7000tz1n | 5.3 | 644 | 3 / 3 | – | – | – | – |
-| us7000u727 Hokkaido | 7.1 | 401 | 11 / 12 | – | – | **83 km**, −7.9 s | **77 km**, −7.1 s |
+**Cost** for 685 stations with synthetic noise picks: 65,600 nodes beside the box's 41,000, 0.76 s to build once per
+station list, and 237 ms more per association.
 
-Every window with at least 6 P picked now makes one event (5/5 live, 5/5 desk); the
-rest are PhaseNet's recall at that range, and the two 5-P desk ghosts are the box's as
-before. Hokkaido: one event live (7 P 1 S, 43.76N 148.58E, AK135) and on the desk (8 P
-2 S, 43.77N 148.50E). Live locations 13, 28, 41, 83, 585 km off; desk 39, 77, 141, 472,
-593 km. P from one side fix the direction and leave the distance loose: on u4m9 the
-catalogue hypocentre fits the 7 P no better (RMS 1.19 s) than the solution 590 km
-farther out (1.26 s), and on the desk a late S at TW.YHNB drew tyf0 out by 470 km
-(live took ISG's S and was 13 km off). Such events are declared with a large GAP
-(249–345°) rather than located well.
+## Distant earthquakes in the monitor
 
-With 5 P sites (`QN_LIVEPICK_OUTER_MINP=5`) no window gained an event, th1q's desk
-ghost became an outer event 803 km off, and the quiet hours did not change: 6 stays.
+`qn-pipeline/src/realtime/teleseism.rs`, settings `TeleConfig`. P picks of an earthquake further away than the grids reach
+could still line up as a local event. The monitor locates such an earthquake with IASP91 from at least 5 stations
+(residuals within 6 s, RMS ≤ 3 s). While it is active, a local candidate whose picks fit it is rejected and those
+picks are set aside. An event of the associator within 600 km of it is kept: it is that earthquake.
 
-The 11 in-network events and the 3 quiet hours give, live and desk, the same lines with
-the outer search as without it (same events, picks, locations, LLRs; the same 2 quiet
-events). CPU (release, `monitor.step` with PhaseNet; two runs each): in-network and
-quiet windows 7.0 → 8.2 ms per live cycle and 271 → 293 ms per desk window (within the
-runs' spread), out-of-network windows 6.4 → 8.1 ms and 199 → 214 ms. The outer grid's
-build (once per station list live, per auto-pick on the desk) and the association
-alone on GDMS-sized networks (synthetic, 1.8 noise picks per station-hour, no data
-evidence): 60 stations 0.08 s and +12 ms (18 → 30 ms), 150 stations 0.18 s and +2.3 ms (5 → 7 ms),
-300 stations 0.34 s and +38 ms (73 → 111 ms), 685 stations 0.76 s and +237 ms (339 →
-577 ms); the search itself is +50 ms of that at 685 stations, the rest locating the
-outer candidates noise makes.
+This search reads only stations more than 900 km outside the grid, and at least 60 % of their picks must fit. A
+network of Taiwan stations alone does not have it, only the plane-wave test.
 
-## Output
+Each event also gets a plane-wave test. If its P front crosses the network at 9 km/s or more and a plane fits about as
+well as the location, the event is marked `suspect`. It is not removed.
 
-Every event carries `detection`: its LLR, the magnitude estimate `M` and the top 5
-silent counting stations with their `Pdet` (largest first), in the event files
-(`event_json` and the automatic event's QuakeML, `auto_event_xml`; optional)
-and on `qn_engine::WsEvent`. Every judged candidate, accepted or rejected with the
-reason ("LLR", "floor", "RMS", "outside the grid", "rescan below the floor"), is
-logged at debug with its time, place, LLR and Occam part, `M`, stations, phases,
-RMS and top silent stations (`Judgement::summary`; targets `qn_engine::monitor`
-and `qn_engine::auto`), so that a rejection can be explained ("近站未觸發: ISG 0.93,
-NACB 0.88").
+## Monitor cycle
+
+The app runs `MonitorSettings` (`qn-engine/src/monitor.rs`): a cycle every 30 s over the last 300 s. The defaults of
+`MonitorConfig` in the pipeline, 15 s and 240 s, are overridden.
+
+- Picks stay in the pool for 600 s, or for the window if that is longer. The same station and phase within 0.5 s is one
+  pick.
+- At least 4 instruments must have data.
+- On macOS the shell holds a system activity while the monitor runs (`apps/desktop/src-tauri/src/nap.rs`). Without it App
+  Nap slows the cycles down when the window is hidden.
+- Two solutions are the same event when they share half of their picks, or lie within 5 s and 50 km.
+- An event missing in 2 cycles in a row is withdrawn. It becomes final when its origin leaves the window, or when P and S have
+  passed every station that is online, plus 15 s.
 
 ## Monitor wake-up on STA/LTA
 
-A multi-station STA/LTA coincidence on the live packets makes the next cycle due
-early, but not before the data reach the time the monitor's PhaseNet commits the
-trigger's picks (`floor(t/D)·D + 30 s + 3 s`, 18–33 s after the trigger): engine
-time at the packet plus how far that lies past the packet's end. A cycle any
-earlier could not see the picks. The 5 s minimum interval still applies.
+An STA/LTA trigger on the live packets starts the next cycle early, so that an alert does not wait for the
+30 s rhythm. **It only sets the time of a cycle. It makes no picks and is no evidence.** Keep it: STA/LTA picking was
+removed, this was not.
+
+| Setting (`qn-engine/src/monitor.rs`) | Value |
+|---|---|
+| Channel | vertical, 2–10 Hz (2 Hz high-pass at low sampling rates) |
+| Windows | STA 0.5 s, LTA 10 s, on the squared samples |
+| On, off | 3.5, 1.5 |
+| Coincidence | 2 stations within 30 s |
+
+The cycle does not start at once. It waits until the trigger's picks are [final](#live-picking-on-a-fixed-grid), 18–33 s
+after the trigger, because an earlier cycle could not see them. Two cycles are at least 5 s apart, or one step
+if that is shorter.
+
+## Desk auto-pick
+
+`integrate` in `qn-engine/src/auto.rs`, over the window the user chose:
+
+1. **Replace** the automatic picks in the window. A new pick within 0.5 s of a kept one is not added.
+2. **Absorb**: the events in or near the window take the free picks that belong to them, by the rule of
+   [Steps](#steps). An edited event is not relocated; it is marked as having a stale origin.
+3. **Associate** the picks that are left.
+4. **Keep the location** the association gave each new event, in the monitor's model (the 3-D tables once built, else
+   H14 1-D); unreliable solutions are dropped. Events that took picks are located again in that model. Then the
+   magnitudes. The comparison of several models ([Location](SEISMOLOGY.md#location)) runs when the event is next
+   located from the desk.
+
+**The grid** is the Taiwan box, widened to 1° around the picked stations that lie within 300 km of it
+(`GRID_STATION_REACH_KM`). Farther stations do not widen it: a larger volume is a stricter Occam factor for every event. If no
+picked station is that near, the grid is the picked stations' box plus 1°.
+
+If the best node of a solution lies on the edge, the grid widens on that side and the search runs again, at most 3 times
+and at most 5° beyond the first box (`GRID_WIDEN_ROUNDS`, `GRID_WIDEN_CAP_DEG`). The wider search is kept if it
+finds at least as many events.
+
+## Output
+
+An automatic event carries `detection` (`qn_core::Detection`), in the event JSON, in the automatic event's QuakeML and on
+`qn_engine::WsEvent`:
+
+| Field | Meaning |
+|---|---|
+| `llr` | the LLR, with the Occam factor |
+| `magnitude` | M, if there was one |
+| `silent` | up to 5 counting stations without a P: `station` and `pdet`, largest first |
+| `plane_wave` | monitor only, from 4 stations: `apparent_velocity_km_s`, `back_azimuth_deg`, `rms_s`, `n_stations`, `suspect` |
+
+Every judged candidate, accepted or not, is logged at debug level with its place, LLR, Occam factor, M, counts, RMS, silent
+stations and the reason, for example `rejected (LLR)` or `rejected (outside the grid)`. The log targets are
+`qn_engine::monitor` and `qn_engine::auto`.
+
+## Known limits
+
+- Amplitudes and silence count only within 150 km. A deep or offshore candidate whose stations are all farther is judged by
+  its times and the Occam factor alone.
+- The Occam factor depends on the size of the grid, so the desk is slightly stricter than the monitor.
+- An earthquake just outside the box can be lost when its solution slips over the edge and it has fewer than 6 P picks.
+- Sites are found by position only. Two copies of a station whose coordinates differ by more than 1 km count twice; separate
+  sensors within 1 km count once.

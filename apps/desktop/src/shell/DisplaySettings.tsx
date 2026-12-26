@@ -22,7 +22,10 @@ const DENSITY_LABELS: Record<Density, string> = {
   spacious: "settings.density_spacious",
 }
 
-/** Settings → Display: the engine's `display` (docs/STATE.md P12). */
+/**
+ * Settings → Display: the engine's `display` (docs/STATE.md,
+ * "Settings sections").
+ */
 export function DisplaySettingsSection() {
   const { t } = useLocale()
   const density = useDensity()

@@ -139,8 +139,8 @@ async function assertSettingsLayout(page: Page) {
 test("the display zone defaults to UTC+8, and UTC follows through every time shown", async ({
   page,
 }) => {
-  // The zone is the engine's `general.timezone` (docs/STATE.md P18), which
-  // outlives the page.
+  // The zone is the engine's `general.timezone` (docs/STATE.md,
+  // "Settings sections"), which outlives the page.
   await keepStoreAcrossReloads(page)
   await openShell(page)
   await pushEvent(page, {
@@ -367,8 +367,8 @@ test("a manual window's 資料來源 shows the live sources' status and refreshe
   page,
 }) => {
   // The shell mirrors the live engine's `sources` and `status` into every
-  // manual window (docs/STATE.md 3.2); source commands go to the live
-  // engine from any window.
+  // manual window (docs/STATE.md, "The shell hub"); source commands go to the
+  // live engine from any window.
   await blockExternal(page)
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto("/harness.html?mode=manual&theme=dark&locale=en")
@@ -414,8 +414,8 @@ test("a manual window's 資料來源 shows the live sources' status and refreshe
 test("資料來源 shows the engine's sources; each change is a command and Apply clears the highlight", async ({
   page,
 }) => {
-  // docs/STATE.md P9: the engine owns the list. A change is saved at once
-  // and waits for Apply, which the engine computes (needs_apply).
+  // docs/STATE.md, "Connecting sources": the engine owns the list. A change is
+  // saved at once and waits for Apply, which the engine computes (needs_apply).
   await openShell(page)
   await openSettingsTab(page, "sources")
   const pane = modal(page, "settings").locator("[data-sources-settings]")
@@ -547,9 +547,9 @@ test("⚙ opens Settings on 一般: theme, language and the event folder", async
   )
 })
 
-// docs/STATE.md P18: theme, language and both toggles are the engine's
-// `general`. Each click is one set{general} of what changed; a change made in
-// another window applies at once; the next session starts with it (X1, X2).
+// docs/STATE.md, "Settings sections": theme, language and both toggles are the
+// engine's `general`. Each click is one set{general} of what changed; a change
+// made in another window applies at once; the next session starts with it.
 test("一般 writes the engine's general, and follows a change from another window", async ({
   page,
 }) => {
@@ -611,7 +611,7 @@ test("一般 writes the engine's general, and follows a change from another wind
   await expect(gpu).not.toBeChecked()
 })
 
-// docs/UI_REDESIGN.md section 5: 密度 is the engine's `display.density`,
+// docs/DESIGN.md, "Density": 密度 is the engine's `display.density`,
 // `data-density` on the root of every window. Each click is one
 // set{display}; a change made in another window applies at once; the next
 // session starts with it.
@@ -799,9 +799,9 @@ async function responsePicks(
   )
 }
 
-// UI redesign 3.3: instrument responses are their own tab, no longer the end
-// of 一般. 匯入檔案 and 匯入資料夾 pick and import through the engine; the
-// summary and the rows are the `responses` notice (D18, P15).
+// docs/DESIGN.md, "Modals": instrument responses are their own tab, not part of
+// 一般. 匯入檔案 and 匯入資料夾 pick and import through the engine; the summary
+// and the rows are the `responses` notice.
 test("儀器響應 is its own tab: 匯入檔案 and 匯入資料夾 import, 一般 has no responses", async ({
   page,
 }) => {
@@ -849,7 +849,7 @@ test("儀器響應 is its own tab: 匯入檔案 and 匯入資料夾 import, 一�
   await expect(settings.locator("[data-responses-settings]")).toHaveCount(0)
 })
 
-// D18 (P15): the response library shows the `responses` notice, which every
+// The response library shows the `responses` notice, which every
 // window gets after an import, a download, a delete or a clear anywhere. It
 // used to read the summary once and miss an import from an analysis window.
 test("儀器響應 › the response library follows imports from another window, deletes and clears", async ({
@@ -912,7 +912,7 @@ const MISSING_RESPONSE_REPORT = {
   analysis: null,
 }
 
-// UI redesign 3.3, phase 7: the analysis window imports no responses of its
+// docs/DESIGN.md, "Modals": the analysis window imports no responses of its
 // own. 儀器響應 (its toolbar, and the missing-response page) opens Settings'
 // 儀器響應 section in a dialog: the same component, the same import. An
 // import there runs the analysis again.
@@ -1139,10 +1139,10 @@ test("the shortcut sheet lists every binding, grouped by pane", async ({
   )
 })
 
-// UI redesign 3.3: Settings is a large panel, about 960 × 720, at most 94vw
-// wide and 90vh tall: a smaller window shrinks it to those bounds. Its body
-// fills the panel below the title; form tabs stop at a readable width while
-// lists and tables use the pane's full width.
+// docs/DESIGN.md, "Modals": Settings is a large panel, about 960 × 720, at most
+// 94vw wide and 90vh tall: a smaller window shrinks it to those bounds. Its
+// body fills the panel below the title; form tabs stop at a readable width
+// while lists and tables use the pane's full width.
 const PANEL_SIZES = [
   { width: 1280, height: 800 },
   { width: 1920, height: 1080 },

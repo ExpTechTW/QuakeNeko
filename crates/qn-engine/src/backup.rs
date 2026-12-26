@@ -1,4 +1,4 @@
-//! Settings backup: what `backup_command` runs (docs/STATE.md 3.5 and P19;
+//! Settings backup: what `backup_command` runs (docs/STATE.md, "Backup";
 //! the file is docs/SETTINGS_FORMAT.md). Every operation works over
 //! [`backup_codecs`] (the settings sections plus `responses`) and the
 //! `qn-store` archive container.
@@ -45,7 +45,7 @@ use crate::config::{
 use crate::responses::{RESPONSES_SECTION, ResponseOrigin};
 use crate::shared::SharedState;
 
-/// How long a preview's file stays ready for `apply` (docs/STATE.md 3.5).
+/// How long a preview's file stays ready for `apply` (docs/STATE.md, "Backup").
 pub const PREVIEW_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// `backup_command{cmd}`.

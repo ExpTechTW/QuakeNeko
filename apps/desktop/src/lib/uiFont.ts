@@ -4,7 +4,7 @@ import css from "@/index.css?raw"
  * The semantic type sizes for text the page draws itself (canvas labels, a
  * map marker's inline style): the same CSS variables `text-ui-lg`,
  * `text-ui`, `text-ui-sm` and `text-micro` read (`src/index.css`,
- * docs/UI_REDESIGN.md sections 4 and 5), so that text follows the density.
+ * docs/DESIGN.md, "Text" and "Density"), so that text follows the density.
  */
 export type UiFontSize = "lg" | "ui" | "sm" | "micro"
 

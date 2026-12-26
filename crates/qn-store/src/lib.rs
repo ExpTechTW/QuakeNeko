@@ -1,4 +1,4 @@
-//! The QuakeNeko settings store: one SQLite database (docs/STATE.md, section 3.3).
+//! The QuakeNeko settings store: one SQLite database (docs/STATE.md, "The store").
 //!
 //! - **Opening.** [`Store::open`] sets WAL and the other pragmas, migrates the
 //!   table layout by `PRAGMA user_version` from `migrations/*.sql` (after a

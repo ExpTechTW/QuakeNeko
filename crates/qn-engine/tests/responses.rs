@@ -1,5 +1,5 @@
-//! Instrument responses in the settings store (P15): what an FDSN download
-//! writes, and what a change does to every engine (docs/STATE.md D18).
+//! Instrument responses in the settings store: what an FDSN download
+//! writes, and what a change does to every engine (docs/STATE.md, "Responses").
 //!
 //! The engines look responses up through the one installed store (a
 //! process-wide slot, as in the desktop app), so the tests here hold one
@@ -150,7 +150,7 @@ fn response_xml(nslc: &Nslc, gain: f64) -> String {
 
 /// An FDSN history fetch caches the epochs it downloads as `fdsn` rows of
 /// the one store, and that write names the table, which is what the
-/// desktop shell fans out to every window and engine (D18: downloads used
+/// desktop shell fans out to every window and engine (downloads used
 /// to reach no other engine).
 #[test]
 fn an_fdsn_history_fetch_caches_downloaded_epochs_and_marks_the_table() {
@@ -247,9 +247,9 @@ fn bare_station_service() -> MockHttp {
     }))
 }
 
-/// D18: a response imported, replaced or deleted reaches the live engine
+/// A response imported, replaced or deleted reaches the live engine
 /// and a manual one alike on `RefreshResponses` (which the desktop shell
-/// sends to every engine on each change of the table). Before P15 a
+/// sends to every engine on each change of the table). Before, a
 /// streaming engine kept a deleted response, never took a replaced one,
 /// and handed what the store filled to the shared registry, where it
 /// outlived the epoch.

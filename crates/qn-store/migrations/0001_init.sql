@@ -1,11 +1,11 @@
--- qn-store table layout, user_version 1 (docs/STATE.md, section 3.3).
+-- qn-store table layout, user_version 1 (docs/STATE.md, "The store").
 --
 -- Applied once, inside the migration transaction, when `PRAGMA user_version`
 -- is 0. The connection pragmas (WAL, synchronous, foreign keys, busy timeout)
 -- are set in code, because journal_mode cannot change inside a transaction.
 
--- Store bookkeeping: revision, created_by, last_opened_by,
--- legacy_imported.<section>, migrated.<file>.
+-- Store bookkeeping: revision, created_by, last_opened_by, applied_signature
+-- (qn-engine `config.rs`).
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

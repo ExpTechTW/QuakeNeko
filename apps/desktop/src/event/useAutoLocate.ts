@@ -29,8 +29,8 @@ export function useAutoLocate(): void {
   const mode = useAppMode()
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
-  // The engine's `locate` section (docs/STATE.md P12). Until its first
-  // view arrives the window would locate with the defaults (D23).
+  // The engine's `locate` section (docs/STATE.md, "Settings sections"). Until
+  // its first view arrives the window would locate with the defaults.
   const { model, station_terms: stationTerms } = useSection("locate")
   const models = useVelocityModels()
   const ready = useConfigState((state) => state.ready)

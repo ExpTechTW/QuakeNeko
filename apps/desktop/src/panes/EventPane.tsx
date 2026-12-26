@@ -86,8 +86,8 @@ const SECTION_TITLE: Record<ReviewSection, string> = {
 }
 
 /**
- * The review inspector (docs/UI_REDESIGN.md 3.2), the manual window's right
- * column under its header (state chip, `‹ #n ›`, 退出事件, `⋯`, fold):
+ * The review inspector (docs/DESIGN.md, "Event panel"), the manual window's
+ * right column under its header (state chip, `‹ #n ›`, 退出事件, `⋯`, fold):
  *   1 摘要: magnitude, quality, depth, RMS, GAP, P/S counts (the origin card);
  *   2 規模: 加入全球測站, the magnitudes (the engine measures them again
  *     whenever their inputs change), focal mechanism and waveform fit;
@@ -444,7 +444,8 @@ function InspectorSection({
  */
 function LocateBody({ event, t }: { event: EventView; t: Translate }) {
   const events = useEventActions()
-  // The engine keeps them for every window (docs/STATE.md P12).
+  // The engine keeps them for every window (docs/STATE.md,
+  // "Settings sections").
   const { model, station_terms: stationTerms } = useSection("locate")
   const models = useVelocityModels()
   const locked = event.pending !== null

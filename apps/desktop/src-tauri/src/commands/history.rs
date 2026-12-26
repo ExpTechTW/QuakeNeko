@@ -1,6 +1,6 @@
 //! History queries: region probes, global station search and archive fetches.
 //! The page names archives by source id; the engine resolves them from the
-//! settings (docs/STATE.md P13).
+//! settings (docs/STATE.md, "History sources").
 
 use std::sync::Arc;
 use std::time::Duration;

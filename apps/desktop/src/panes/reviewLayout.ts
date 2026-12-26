@@ -1,8 +1,8 @@
 import type { EventSection } from "@/state/workspace.ts"
 
 /**
- * The review inspector (docs/UI_REDESIGN.md 3.2): the manual window's right
- * column, four numbered sections in this order, one under another in one
+ * The review inspector (docs/DESIGN.md, "Event panel"): the manual window's
+ * right column, four numbered sections in this order, one under another in one
  * scrolling column at every window width, no sub-tabs.
  */
 export const REVIEW_SECTIONS = [

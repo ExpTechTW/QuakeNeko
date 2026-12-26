@@ -786,7 +786,7 @@ export function AutoPickButton({ iconOnly = false }: { iconOnly?: boolean }) {
 export function PickDisplayControl({ menu = false }: { menu?: boolean }) {
   const { t } = useLocale()
   const prefs = usePrefsActions()
-  // The engine keeps it for every window (docs/STATE.md P12).
+  // The engine keeps it for every window (docs/STATE.md, "Settings sections").
   const pickDisplay = useConfig((view) => view.display.pick_display)
   const labelOf = (value: "current" | "all") =>
     t(value === "current" ? "wave.picks_current" : "wave.picks_all")

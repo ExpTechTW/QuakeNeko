@@ -5,9 +5,9 @@ import { stationOf } from "@/state/workspace.ts"
 import { HIT_PX, pickLabel } from "./interact.ts"
 
 /**
- * Pick markers on the wave rows (docs/DESIGN.md, "Workspace", Display). A
- * pick belongs to a station: it shows on every row of that station, with its
- * label filled on the channel it was made on.
+ * Pick markers on the wave rows (docs/DESIGN.md, "Phase colours"). A pick
+ * belongs to a station: it shows on every row of that station, with its label
+ * filled on the channel it was made on.
  */
 
 /** Whose pick it is: the current event's, another event's, or no event's. */
@@ -239,8 +239,7 @@ export function phaseColor(phase: string): string {
  * `--phase-s-pred` (pink), hues of their own, apart from the picked
  * `--phase-p` (blue) and `--phase-s` (purple). Drawn dashed at
  * `ARRIVAL_OPACITY` with a `~P` / `~S` label, the same in the monitor wall
- * and the review desk (docs/DESIGN.md, "Phase colours"; docs/UI_REDESIGN.md
- * section 2, decision 7).
+ * and the review desk (docs/DESIGN.md, "Phase colours").
  */
 export function arrivalColor(phase: string): string {
   return phase === "P"

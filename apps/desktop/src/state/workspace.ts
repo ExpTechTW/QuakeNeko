@@ -47,8 +47,8 @@ export interface WaveRow {
 
 /**
  * What runs after the confirm-discard dialog, or at once when it would lose
- * no unsaved edits (docs/DESIGN.md, "Workspace": only removing an event or
- * clearing the workspace discards anything).
+ * no unsaved edits (docs/DESIGN.md, principle 2: only these two ask before they
+ * discard unsaved edits).
  */
 export type ConfirmAction =
   | { kind: "remove_event"; id: string; keep_picks: boolean }
@@ -162,7 +162,7 @@ export interface HeliState {
 
 /**
  * The map's base and layer toggles in the page's camelCase: the engine's
- * `map` section (docs/STATE.md P18).
+ * `map` section (docs/STATE.md, "Settings sections").
  */
 export interface MapState {
   base: MapBase
@@ -1149,10 +1149,10 @@ function clearReveal(state: WorkspaceState, seq: number): WorkspaceState {
 
 /**
  * The review desk's layout once the user starts an automatic pick
- * (docs/UI_REDESIGN.md, decision 7): the left panel unfolded on 地圖, the
- * inspector unfolded with 4 定位 open and scrolled into view; the other
- * sections keep their folds. The user's own action, so a decided exception
- * to "nothing reorganises itself" (docs/DESIGN.md, principle 5).
+ * (docs/DESIGN.md, "自動挑選 changes the layout"): the left panel unfolded on
+ * 地圖, the inspector unfolded with 4 定位 open and scrolled into view; the
+ * other sections keep their folds. The user's own action, so a decided
+ * exception to "nothing reorganises itself" (docs/DESIGN.md, principle 5).
  */
 function showAutoPickLayout(state: WorkspaceState): WorkspaceState {
   const mapped = setLeft(state, { tab: "map", collapsed: false })
@@ -1250,8 +1250,9 @@ export function commandFor(action: ConfirmAction | OpenAction): EventCommand {
 export type KeyValueStore = Pick<Storage, "getItem" | "setItem">
 
 /**
- * The slices of the state that the `workspace` section keeps (docs/STATE.md
- * P18, format 4.12), with the live span. Only the main window persists them.
+ * The slices of the state that the `workspace` section keeps (docs/STATE.md,
+ * "The main window's layout", format 4.12), with the live span. Only the main
+ * window persists them.
  */
 export const LAYOUT_SLICES = [
   "rows",

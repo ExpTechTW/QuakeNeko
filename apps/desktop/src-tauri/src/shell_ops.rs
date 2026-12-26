@@ -131,7 +131,7 @@ impl Shell {
         // In Auto mode, if any present component lacks a local response, try fetching
         // FDSN `level=response` StationXML (off the actor thread) and cache it in
         // SQLite before re-running analysis once. The endpoints are the configured
-        // sources', in priority order, whatever window asks (docs/STATE.md D17: a
+        // sources', in priority order, whatever window asks (docs/STATE.md, "History sources": a
         // manual window's engine runs no sources).
         if calibration == qn_engine::CalibrationMode::Auto && !report.calibrated {
             let missing: Vec<Nslc> = report
@@ -210,7 +210,7 @@ impl Shell {
     }
 
     /// Station metadata comes from the shared station registry, which every
-    /// engine reads and writes (docs/STATE.md R3, D20).
+    /// engine reads and writes (docs/STATE.md, "Station metadata").
     pub(crate) fn load_mseed(&self, paths: Vec<PathBuf>, append: bool) -> Result<usize, String> {
         let count = paths.len();
         self.send(EngineCommand::LoadMseed { paths, append })?;
@@ -235,7 +235,7 @@ impl Shell {
 
     /// A history fetch of archives named by source id. The endpoints,
     /// protocols, filters and fallbacks all come from one read of the
-    /// configured sources (docs/STATE.md P13, D13). Refused when a source
+    /// configured sources (docs/STATE.md, "History sources"). Refused when a source
     /// is not an enabled history source or nothing is selected.
     pub(crate) fn fetch_history(
         &self,

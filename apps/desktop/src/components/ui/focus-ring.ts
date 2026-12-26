@@ -1,9 +1,9 @@
 /**
- * The keyboard focus ring (docs/UI_REDESIGN.md section 4): a 2 px solid
- * outline, 1 px outside the element, in `--ring`, while focus came from the
- * keyboard (`:focus-visible`). `src/index.css` puts the same ring on every
- * element in its base layer; a control that sets `outline-none` (a utility,
- * which beats the base layer) adds `FOCUS_RING` to get it back.
+ * The keyboard focus ring (docs/DESIGN.md, "Focus"): a 2 px solid outline, 1 px
+ * outside the element, in `--ring`, while focus came from the keyboard
+ * (`:focus-visible`). `src/index.css` puts the same ring on every element in
+ * its base layer; a control that sets `outline-none` (a utility, which beats
+ * the base layer) adds `FOCUS_RING` to get it back.
  */
 export const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-solid focus-visible:outline-ring"

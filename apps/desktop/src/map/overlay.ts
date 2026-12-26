@@ -126,7 +126,7 @@ const STATUS_Z: Record<StationStatus, number> = {
 }
 
 /**
- * One dot per station that has coordinates (docs/UI_REDESIGN.md section 4):
+ * One dot per station that has coordinates (docs/DESIGN.md, "Map marks"):
  * filled while it has a wave row, ringed in its health (`health`, the
  * monitor wall's station health; neutral when unknown). `status` orders the
  * dots and colours their codes:
@@ -373,10 +373,9 @@ export interface WorkspaceCollection {
 }
 
 /**
- * Every workspace event that has a position (docs/DESIGN.md, "Workspace",
- * *Display* → *Map*), one circle each sized by magnitude like the catalogue.
- * The other events come first in list order and the current one last, so it
- * is drawn on top.
+ * Every workspace event that has a position (docs/DESIGN.md, "Map marks"), one
+ * circle each sized by magnitude like the catalogue. The other events come
+ * first in list order and the current one last, so it is drawn on top.
  */
 export function workspaceCollection(
   events: WorkspaceEvent[],

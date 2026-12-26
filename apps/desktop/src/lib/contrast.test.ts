@@ -14,9 +14,9 @@ import {
 import { hexRgba, parseThemeTokens, type ThemeName } from "./tokens.ts"
 
 /**
- * WCAG 2.x contrast of the colour tokens (docs/UI_REDESIGN.md section 4),
- * computed from `src/index.css` itself so the values cannot drift: text
- * 4.5:1, UI parts and marks 3:1, in both themes.
+ * WCAG 2.x contrast of the colour tokens (docs/DESIGN.md, "Tokens"), computed
+ * from `src/index.css` itself so the values cannot drift: text 4.5:1, UI parts
+ * and marks 3:1, in both themes.
  */
 
 const SRC_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))

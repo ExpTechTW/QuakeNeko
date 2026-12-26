@@ -106,8 +106,8 @@ it("gives a late listener the latest retained notices, in the engine's order, th
 
   const late: EngineNotice[] = []
   hub.listen((notice) => late.push(notice))
-  // config before status before sources, as `retained_notices` replays them;
-  // the last notice (stats) after them; the alert never.
+  // config before status before sources, as `RETAINED` replays them; the last
+  // notice (stats) after them; the alert never.
   expect(late).toEqual([config(2), status("connected"), sources, stats(11)])
 
   // Then it gets live notices like the others.

@@ -339,9 +339,9 @@ export const CHANNEL_STATUS_ORDER: readonly ChannelHealthStatus[] = [
 ] as const
 
 /**
- * A channel state's status level (docs/UI_REDESIGN.md section 4): `ready` is
- * ok, `anomaly` danger, `no_data` and `vertical_only` (an instrument whose
- * metadata lists no horizontals: nothing is missing) neutral, every other
+ * A channel state's status level (docs/DESIGN.md, "Status and channel health"):
+ * `ready` is ok, `anomaly` danger, `no_data` and `vertical_only` (an instrument
+ * whose metadata lists no horizontals: nothing is missing) neutral, every other
  * state (`teleseismic` among them: a healthy instrument recording a distant
  * earthquake) warn. The monitor wall's station health
  * (`src/shell/stationHealth.ts`) folds its stations the same way.

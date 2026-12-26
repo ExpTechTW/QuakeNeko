@@ -858,9 +858,9 @@ test("a 本次偵測 row selects its event and moves the map's camera, never the
 test("自動挑選 is the review desk's one solid accent action, whatever the event's state", async ({
   page,
 }) => {
-  // 自動挑選 is the review desk's primary action (docs/UI_REDESIGN.md
-  // decision 11): solid accent always, not only as the suggested next step.
-  // Locating and magnitudes run by themselves: the inspector has no solid
+  // 自動挑選 is the review desk's primary action (docs/DESIGN.md,
+  // "Decisions to keep"): solid accent always, not only as the suggested next
+  // step. Locating and magnitudes run by themselves: the inspector has no solid
   // action of its own.
   await openManual(page)
   await expect.poll(() => solidActions(page)).toEqual(["autopick"])
@@ -1027,10 +1027,10 @@ test("locating follows the model and station terms, shows terms for models that 
 })
 
 // The velocity model and station terms are the engine's `locate` settings,
-// which every window shares and which outlive them (docs/STATE.md P12). Only
-// the manual window offers the model (src/panes/EventPane.tsx,
-// `showSolver={isManual}`); a new manual window starts from the stored
-// choice (D23), and auto-location uses the same station terms.
+// which every window shares and which outlive them (docs/STATE.md,
+// "Settings sections"). Only the manual window offers the model
+// (src/panes/EventPane.tsx, `showSolver={isManual}`); a new manual window
+// starts from the stored choice, and auto-location uses the same station terms.
 test("the manual window remembers the velocity model and station terms", async ({
   page,
 }) => {
@@ -1173,7 +1173,7 @@ test("stale banners: 挑選已變更 counts down to the automatic relocation, a 
 
 // The automatic location waits until the picks have stayed unchanged for
 // 5 s (src/event/autoLocate.ts), so quick edits locate once, after the last;
-// 重新定位 locates at once and ends the wait (docs/UI_REDESIGN.md 2.6).
+// 重新定位 locates at once and ends the wait (docs/DESIGN.md, "Relocation").
 test("the first location and a pick edit's relocation come 5 s after the last change, counting down in 4 定位; 重新定位 does not wait", async ({
   page,
 }) => {

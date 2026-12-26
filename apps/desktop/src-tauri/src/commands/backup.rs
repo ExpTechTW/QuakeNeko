@@ -1,4 +1,4 @@
-//! `backup_command{cmd}` (docs/STATE.md 3.5, P19): export the settings to a
+//! `backup_command{cmd}` (docs/STATE.md, "Backup"): export the settings to a
 //! `.json.gz` archive, preview one, and import the chosen sections. The work
 //! is [`qn_engine::backup`]'s; the shell adds the native dialogs for
 //! `path: null` and runs everything on a blocking task. The preview token
@@ -532,8 +532,8 @@ mod tests {
         }
     }
 
-    /// An import of the layout alone still reaches every window (docs/
-    /// STATE.md P20): a commit of only `workspace` sends no `config` notice
+    /// An import of the layout alone still reaches every window
+    /// (docs/STATE.md, "Backup"): a commit of only `workspace` sends no `config` notice
     /// by itself, so the hub sends the view, whose workspace revision tells
     /// the main window to load its layout again.
     #[test]
@@ -574,7 +574,7 @@ mod tests {
 
     /// The main window's save that was on its way while another window
     /// imported the layout is refused, and the imported layout stays
-    /// (docs/STATE.md P20): the save carries the `workspace` revision the
+    /// (docs/STATE.md, "The main window's layout"): the save carries the `workspace` revision the
     /// window last loaded, which the import replaced.
     #[test]
     fn a_layout_save_from_before_an_import_is_refused() {

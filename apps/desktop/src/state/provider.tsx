@@ -174,7 +174,8 @@ export function WorkspaceProvider({
   children: ReactNode
 }) {
   // Every window reads the engine's `locate`, `display` and `channel_prefs`
-  // sections itself (docs/STATE.md P12, D22, D23): no store holds a copy.
+  // sections itself (docs/STATE.md, "Settings sections" and "The mirror"): no
+  // store holds a copy.
   const [store] = useState(() => {
     if (mode === "manual") {
       // The review desk opens on 資料, where its data loads (a history
@@ -195,9 +196,9 @@ export function WorkspaceProvider({
       })
     }
     const base = defaultWorkspace()
-    // The boot cache's layout (docs/STATE.md 3.6), written by the main window
-    // from the engine's replies: the main window's first frame and a new
-    // helicorder window's seed. Null when the cache holds none.
+    // The boot cache's layout (docs/STATE.md, "The first frame"), written by
+    // the main window from the engine's replies: the main window's first frame
+    // and a new helicorder window's seed. Null when the cache holds none.
     const layout = bootLayout(configMirror.boot)
     if (mode === "helicorder") {
       // Its own view, seeded from the main window's; never persisted.
@@ -225,15 +226,15 @@ export function WorkspaceProvider({
   const [frames] = useState(() => new FrameStore())
   const [keys] = useState(() => new KeyRegistry())
   const [sessions] = useState(() => new SessionStore())
-  // The engine's `general` (docs/STATE.md P18): every window shows the
-  // same language and follows a change made in any of them (X3).
+  // The engine's `general` (docs/STATE.md, "Settings sections"): every window
+  // shows the same language and follows a change made in any of them.
   const { locale } = useGeneral()
   // The provider sits above its own EngineContext, so it writes through
   // the `engine` prop rather than `useSetGeneral`.
   const general = useMemo(() => prefsActions(engine), [engine])
   const intent = useRef<OpenAction | null>(null)
   const [load, setLoad] = useState<LoadSignal | null>(null)
-  // The engine owns the monitor's settings (docs/STATE.md P11): every
+  // The engine owns the monitor's settings (docs/STATE.md, "Startup"): every
   // window reads the same stored copy.
   const monitorSettings = useSection("monitor")
   const [alertHandlers] = useState(
@@ -390,9 +391,9 @@ export function WorkspaceProvider({
     })
     const stopConfig = attachConfigMirror(hub)
     // The engine runs its startup steps itself when it starts, from the
-    // store: the saved sources (docs/STATE.md P9), the pins (P10), the NTP
-    // server and the monitor, configured and started when autostart is set
-    // (P11). Once per engine, so a page that loads again sends nothing (D7).
+    // store: the saved sources, the pins, the NTP server and the monitor,
+    // configured and started when autostart is set (docs/STATE.md, "Startup").
+    // Once per engine, so a page that loads again sends nothing.
     void hub.start().catch((error: unknown) => {
       reportToEngine("error", `notices: ${String(error)}`)
     })
@@ -473,8 +474,9 @@ export function WorkspaceProvider({
 
   const eventActions = useMemo<EventActions>(() => {
     // The user starts an automatic pick in this review desk: the desk shows
-    // 地圖 and 4 定位 as the command goes (docs/UI_REDESIGN.md, decision 7).
-    // Only here; the monitor picks inside the engine and sends nothing.
+    // 地圖 and 4 定位 as the command goes (docs/DESIGN.md,
+    // "自動挑選 changes the layout"). Only here; the monitor picks inside the
+    // engine and sends nothing.
     const sending = (cmd: EventCommand) => {
       if (mode === "manual" && cmd.type === "auto_pick") {
         store.actions.showAutoPickLayout()
@@ -506,7 +508,7 @@ export function WorkspaceProvider({
       send,
       run: (action) => {
         if (losesEdits(sessions.getState().event, action)) {
-          // `then` is the field name DESIGN.md gives; it is data, not a promise.
+          // `then` is the action to run after the dialog: data, not a promise.
           // oxlint-disable-next-line unicorn/no-thenable
           store.actions.openModal({ kind: "confirm", then: action })
           return
@@ -565,7 +567,8 @@ export function WorkspaceProvider({
     () => ({
       settings: monitorSettings,
       // Only sends: the shell validates and stores the settings, then every
-      // window gets them back in its `config` notice (docs/STATE.md P11).
+      // window gets them back in its `config` notice (docs/STATE.md,
+      // "Commands").
       setSettings: (next) => {
         if (sameMonitorSettings(monitorSettings, next)) {
           return

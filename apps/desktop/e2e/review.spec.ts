@@ -35,8 +35,8 @@ import {
   xAt,
 } from "./helpers-wave.ts"
 
-// The review hand-off (docs/UI_REDESIGN.md 3.2, src/state/review.ts): the
-// live window hands an event to the review desk (the manual window) in one
+// The review hand-off (docs/DESIGN.md, "Review hand-off"; src/state/review.ts):
+// the live window hands an event to the review desk (the manual window) in one
 // action, `open_manual_window{event}`; the desk loads the event's data
 // scope, origin − 30 s to + 150 s on the stations of its picks, through the
 // History query's fetch. The shell decides between focusing an open desk and

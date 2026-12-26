@@ -62,7 +62,7 @@ export interface GlobalStationEntry {
  * The channels a history fetch asks one archive for, by the id
  * `ConfigView.history_sources` lists it under. The engine resolves the
  * endpoint, protocol, filter and the fallback sources from its settings
- * (docs/STATE.md P13).
+ * (docs/STATE.md, "History sources").
  */
 export interface HistoryFetchTarget {
   source_id: string
@@ -906,14 +906,14 @@ export type EngineNotice =
   | { type: "intensity_progress"; id: number; done: number; total: number }
   /**
    * The app-wide settings, retained: every window gets the latest at
-   * subscribe and again after each change (docs/STATE.md 3.5).
+   * subscribe and again after each change (docs/STATE.md, "Notices").
    */
   | { type: "config"; config: ConfigView }
   /**
    * The summary of the instrument response epochs in the settings store,
    * retained: every window gets the latest at subscribe and again after
    * each import, download, delete or clear in any window or engine
-   * (docs/STATE.md 3.5, P15). `revision` is the store revision it was read
+   * (docs/STATE.md, "Notices"). `revision` is the store revision it was read
    * at; an older one never replaces a newer one.
    */
   | { type: "responses"; summary: ResponseInventorySummary; revision: number }
@@ -1010,8 +1010,8 @@ export interface ConfigSource extends DataSourceConfig {
 }
 
 /**
- * The interface density of every window (format 4.8, docs/UI_REDESIGN.md
- * section 5): `data-density` on the root, sizing text and controls.
+ * The interface density of every window (format 4.8, docs/DESIGN.md,
+ * "Density"): `data-density` on the root, sizing text and controls.
  */
 export type Density = "compact" | "standard" | "spacious"
 
@@ -1076,7 +1076,7 @@ export interface VelocityModelView {
   station_terms: boolean
 }
 
-/** What every window sees of the settings (docs/STATE.md 3.5). */
+/** What every window sees of the settings (docs/STATE.md, "Notices"). */
 export interface ConfigView {
   /** The store's revision; a mirror drops an older view. */
   revision: number
@@ -1123,7 +1123,7 @@ export interface ConfigView {
 
 /**
  * The monitor ranges the engine accepts, `[min, max]` (`MonitorSettings::validate`).
- * The page's validators take them from the view (docs/STATE.md R6).
+ * The page's validators take them from the view (docs/STATE.md, "Rules").
  */
 export interface MonitorLimits {
   step_s: [number, number]
@@ -1136,7 +1136,7 @@ export interface MonitorLimits {
  * caller included, also gets it as a `config` notice. Only the main window
  * may `set` the workspace. The runtime source commands go to the live
  * engine from any window and change no settings, except `sources_apply`,
- * which records what it connected (docs/STATE.md P9).
+ * which records what it connected (docs/STATE.md, "Connecting sources").
  */
 export type ConfigCommand =
   | { type: "get"; include?: "workspace"[] }
@@ -1155,7 +1155,7 @@ export type ConfigCommand =
   /**
    * The main window's layout: a compare-and-set on the `workspace`
    * revision it last loaded or saved, so a save never lands on a layout
-   * an import from another window replaced (docs/STATE.md P20).
+   * an import from another window replaced (docs/STATE.md, "Commands").
    */
   | {
       type: "set"
@@ -1322,7 +1322,7 @@ interface BackupAppliedSection {
 }
 
 /**
- * `backup_command{cmd}` (docs/STATE.md 3.5): settings export, preview and
+ * `backup_command{cmd}` (docs/STATE.md, "Backup"): settings export, preview and
  * import. `path: null` shows the native dialog in the desktop app; the
  * bridge needs a path, and the MockEngine uses `mock://` paths. A preview
  * keeps the file under `token` until `apply` succeeds, `discard` (which
@@ -2010,7 +2010,8 @@ function withBackup(
  * The auto monitor's settings (docs/DESIGN.md, "Auto monitor"). The engine
  * keeps them in the settings store (`ConfigView.monitor`) and applies them
  * at startup; the page sends `monitor_configure` on change, which the shell
- * validates and stores before the live engine gets it (docs/STATE.md P11).
+ * validates and stores before the live engine gets it (docs/STATE.md,
+ * "Commands").
  */
 export interface MonitorSettings {
   /** Seconds between cycles. Default 30. */
@@ -3140,7 +3141,7 @@ export class MockEngine implements EngineClient {
   readonly monitorCommands: MonitorCommand[] = []
   /**
    * What the mock's own monitor startup ran, as the engine does once when
-   * it starts (`runStartupSteps`, docs/STATE.md P11): configure with the
+   * it starts (`runStartupSteps`, docs/STATE.md, "Startup"): configure with the
    * stored settings, then start when `autostart` is set. Not in
    * `monitorCommands`: the page sends none of it.
    */
@@ -3167,8 +3168,8 @@ export class MockEngine implements EngineClient {
   readonly unsubscribeCalls: string[][] = []
   /**
    * Stands in for a manual window's engine: subscribing and unsubscribing
-   * edit its dataset only and leave the settings alone (docs/STATE.md P10).
-   * Otherwise they pin and unpin, as the live engine does.
+   * edit its dataset only and leave the settings alone (docs/STATE.md,
+   * "Subscriptions"). Otherwise they pin and unpin, as the live engine does.
    */
   manual = false
   /** Refuse `set{time}` while set, as for an invalid host. */
@@ -3842,7 +3843,8 @@ export class MockEngine implements EngineClient {
       this.commitConfig(next, written)
       // A commit of only the layout echoes nothing by itself; the shell's
       // hub then sends the view, whose workspace revision tells the main
-      // window to load its layout again (docs/STATE.md P20).
+      // window to load its layout again (docs/STATE.md,
+      // "The main window's layout").
       if (
         written.includes("workspace") &&
         written.every((s) => s === "workspace" || s === "window")
@@ -3865,7 +3867,7 @@ export class MockEngine implements EngineClient {
 
   /**
    * The engine's startup steps, run from the store's values when it starts:
-   * the monitor's (docs/STATE.md P11) and the source startup (P9), which
+   * the monitor's (docs/STATE.md, "Startup") and the source startup, which
    * records the sources as applied. Each runs once; a manual window's
    * engine runs neither.
    */

@@ -5,7 +5,7 @@
 //! orientation from the station's channel at the origin time.
 //!
 //! The W window of a station `Δ` degrees away ends 15 s/° × Δ after its P,
-//! about 25 minutes after the origin at 90°. A fresh event
+//! about 35 minutes after the origin at 90°. A fresh event
 //! ([`measure_wphase`]: some station's window not yet recorded at `now`)
 //! measures from the stations within [`STAGED_MAX_DEG`] first, and says
 //! when the records for the full set will exist ([`WphaseRun::rerun_at`]);

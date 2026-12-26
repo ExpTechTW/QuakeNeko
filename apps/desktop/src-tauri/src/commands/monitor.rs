@@ -1,5 +1,5 @@
 //! `monitor_command{cmd}`: the auto monitor, on the live engine from any
-//! window (docs/STATE.md 3.5, P11).
+//! window (docs/STATE.md, "Commands").
 
 use std::sync::Arc;
 
@@ -11,11 +11,11 @@ use crate::shell::Shell;
 /// command and the bridge.
 ///
 /// `monitor_configure` is validated and stored in the settings' `monitor`
-/// section first (R6), so the store only ever holds settings the engine
+/// section first, so the store only ever holds settings the engine
 /// accepts and every window sees them in its `config` notice. Only then is
 /// the stored form (station codes trimmed, upper-cased, deduplicated) sent
 /// to the engine. A refused one changes nothing and reaches no engine
-/// (docs/STATE.md D16). The other commands go straight to the engine;
+/// (docs/STATE.md, "Commands"). The other commands go straight to the engine;
 /// `monitor_replay` only when `allow_replay` (the bridge and the harness).
 pub(crate) fn run(live: &Shell, cmd: MonitorCommand, allow_replay: bool) -> Result<(), String> {
     let cmd = match cmd {
