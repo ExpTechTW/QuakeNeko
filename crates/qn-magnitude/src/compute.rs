@@ -273,11 +273,12 @@ impl MagnitudeReport {
     /// [`Self::magnitudes`] reports, those with any flag only:
     /// [`MlResult::bound_reason`] for ML and ML* (each on its own value) and
     /// `out_of_region` on a Taiwan scale ([`crate::MlScale::is_taiwan`]) when
-    /// `in_region` is false; [`MwResult::bound_reason`];
+    /// `in_region` is false; [`MwResult::bound_reason`]; Mw* `out_of_region`
+    /// too, its Green's functions being those of a Taiwan crust;
     /// [`PdResult::bound_reason`]; [`MjResult::qualifier`] (its own region,
     /// Japan, and depth); [`TeleResult::qualifier`]. `in_region`: whether
     /// the epicentre lies in the region the Taiwan scales were calibrated
-    /// for.
+    /// and the Green's functions computed for.
     pub fn qualifiers(&self, cfg: &MagnitudeConfig, in_region: bool) -> Vec<MagnitudeQualifier> {
         let taiwan = |scale: Option<crate::MlScale>| scale.is_some_and(|s| s.is_taiwan());
         let ml_cfg = cfg.ml.as_ref();
@@ -297,6 +298,10 @@ impl MagnitudeReport {
                 .as_ref()
                 .filter(|r| r.mw.is_finite())
                 .map(|r| MagnitudeQualifier::new(MagType::Mw, r.bound_reason(), false)),
+            self.cmt
+                .as_ref()
+                .and_then(CmtResult::to_magnitude)
+                .map(|m| MagnitudeQualifier::new(m.mag_type, None, !in_region)),
             self.mpd
                 .as_ref()
                 .filter(|r| r.m.is_finite())

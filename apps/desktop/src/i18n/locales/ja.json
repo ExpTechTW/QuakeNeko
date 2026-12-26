@@ -1178,6 +1178,7 @@
   "event.mag_bound_mwp_saturation": "下限値：P 波変位の積分値は Mwp 7.5 以上で飽和します",
   "event.mag_out_of_region": "震央が台湾の外にあります。ML の式は台湾のデータで校正されているため、ML／ML* は参考値です。",
   "event.mag_out_of_region_mj": "震央が日本の外にあります。Mj（坪井の式）は日本のデータで校正されているため、参考値です。",
+  "event.mag_out_of_region_mw_star": "震央が台湾の外にあります。Mw* のグリーン関数は台湾の地殻で計算しているため、マグニチュードと発震機構は参考値です。",
   "event.mag_deep_source": "震源が 60 km より深いため、浅い地震向けの Mj の式は参考値です。",
   "event.mag_warning_title": "不正確な可能性あり",
   "event.mag_warning_label": "不正確な可能性あり：{reasons}",

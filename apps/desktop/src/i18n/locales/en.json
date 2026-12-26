@@ -1178,6 +1178,7 @@
   "event.mag_bound_mwp_saturation": "Lower bound: the integrated P-wave displacement saturates at Mwp 7.5 and above",
   "event.mag_out_of_region": "The epicentre is outside Taiwan, where the ML formulas are calibrated: treat ML / ML* as indicative only.",
   "event.mag_out_of_region_mj": "The epicentre is outside Japan, where the Mj formula (Tsuboi) is calibrated: treat Mj as indicative only.",
+  "event.mag_out_of_region_mw_star": "The epicentre is outside Taiwan, and Mw* uses Green's functions computed for a Taiwan crust: treat the magnitude and the mechanism as indicative only.",
   "event.mag_deep_source": "The focus is deeper than 60 km: the Mj formula is for shallow events, so treat Mj as indicative only.",
   "event.mag_warning_title": "May be inaccurate",
   "event.mag_warning_label": "May be inaccurate: {reasons}",

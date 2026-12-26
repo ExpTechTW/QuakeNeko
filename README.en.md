@@ -86,7 +86,7 @@ The program looks for an update every 10 minutes, downloads it in the background
 | Moment | Mw (S-wave spectra), Mw\* (regional moment tensor inversion in Taiwan), Mww (W phase, with the focal mechanism) |
 | Teleseismic | mb, mB_BB, Ms_20, Ms_BB (IASPEI 2013), Mwp, Mwpd |
 
-`≥` marks a saturated magnitude: the true one may be larger. A magnitude that may be inaccurate says why. ML and ML\* are calibrated in Taiwan and Mj in Japan; elsewhere they are for reference only. The methods and their limits are in [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md).
+`≥` marks a saturated magnitude: the true one may be larger. A magnitude that may be inaccurate says why. ML and ML\* are calibrated in Taiwan, Mw\* is computed with a Taiwan crust, and Mj is calibrated in Japan; elsewhere they are for reference only, and the app says so. The methods and their limits are in [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md).
 
 ### Intensity
 

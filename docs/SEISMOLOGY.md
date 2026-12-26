@@ -208,7 +208,7 @@ function of the hypocentral distance; the epicentral one only sets the 300 km li
 | ML | `log10 A − log A0`, Shin (1993, TAO 4:155–170) | Wood-Anderson (2800×) peak of N and E, vector sum, mm | ≤ 300 km; other terms below 35 km depth | SNR < 3, fewer than 2 stations. Lower bound from 6.5. Out of region outside 21–26.5° N, 118.5–124.5° E |
 | ML\* | the same readings, Guan, Kuo-Chen & Sun (2020, TAO 31:479) | as ML | as ML | as ML |
 | Mw | Brune ω² fit to S displacement spectra, one corner frequency for all stations; `⅔ (log10 M0 − 9.1)`; raised by 0.278 per unit above 4.9 | N and E, from 0.2 Hz, window at most 20 s | ≤ 150 km hyp. | fewer than 2 stations. Lower bound: see below |
-| Mw\* | regional moment tensor | HH or BH, 3 components | 50–254 km | see [Regional CMT](#regional-cmt) |
+| Mw\* | regional moment tensor | HH or BH, 3 components | 50–254 km | see [Regional CMT](#regional-cmt). Out of region where ML is |
 | Mpd | `1.088 log10 Pd + 1.673 log10 R + 5.003` (Pd in cm); after Wu & Kanamori (2005), coefficients fitted by gdms-eq to CWA's ML | vertical, first 3 s of P, 0.5 Hz high-pass | ≤ 150 km hyp. | no P pick. Lower bound from 6.0 |
 | Md | `1.86 log10 τ − 0.85` (Swarm's coefficients) | vertical, counts; τ until the envelope falls to 2 × the noise | ≤ 300 km | withheld above 4.5, or when at least as many codas outlast their records as were measured |
 | Mj | `log10 A + 1.73 log10 Δ − 0.83` (A in μm), Tsuboi (1954) | N and E on a 5 s, h 0.55 displacement seismograph; not EH or SH | ≤ 2000 km | peak within 5 s of the record's end; record ends less than 5 s after the S; record starts late and its peak is in the first 7 s. Lower bound from 8.0. Flagged outside 24–50° N, 123–155° E or deeper than 60 km |
@@ -247,7 +247,9 @@ signal window. Without both rules an Md 2 earthquake read Mwp 7.0 from noise.
 A magnitude can carry these flags (`qualifier.rs`, `warning.rs`):
 
 - **Lower bound**: the method saturates; the interface writes `≥`.
-- **Out of region** or **too deep**: outside what the formula was fitted for.
+- **Out of region** or **too deep**: outside what the formula was fitted for, or, for Mw\*, outside the
+  crust its Green's functions were computed for. The value is still measured. It matters for the preferred
+  magnitude in one case: an Mj out of its region does not take the place of a lower bound.
 - **Possibly inaccurate**, for one of these reasons:
   - the S window is shorter than the source at more than 25 % of the Mw stations;
   - a moment magnitude differs by 0.3 or more from the median of at least 2 others, or lies 0.2 or
@@ -397,7 +399,8 @@ Response evaluation against ObsPy: [qn-dsp fixtures](../crates/qn-dsp/tests/fixt
 - **A free depth stops at 300 km** (`LocateConfig::max_depth`). Deeper needs a held depth.
 - **ERH and ERZ are too small** where the velocity model is wrong, because they contain only the residuals.
 - **ML is for Taiwan, Mj for Japan.** Elsewhere they are flagged and serve as an indication only.
-- **Mw\* uses a Taiwan crust everywhere.** Outside Taiwan it is computed without a flag.
+- **Mw\* uses a Taiwan crust everywhere.** Outside Taiwan it is computed all the same, and flagged. Its
+  mechanism and depth are then as doubtful as its value.
 - **Large earthquakes** (from about 6.5) need Mww, Mwp or Mwpd, and those need distant stations: add the
   global stations on the desk. The monitor does not measure Mww.
 - **PhaseNet** picks few arrivals from several hundred kilometres outward, and S more rarely than P.

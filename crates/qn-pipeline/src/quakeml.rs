@@ -140,7 +140,8 @@ pub(crate) fn mag_type(t: MagType) -> &'static str {
 }
 
 /// The comment of a flagged magnitude: `lower bound (spectral_saturation)`,
-/// `outside the calibration region`, `deeper than the formula's 60 km`
+/// `outside the calibration region` (Mw\*: `outside the region of its Earth
+/// model`), `deeper than the formula's 60 km`
 /// (Mj), `possibly inaccurate (scatter, few_stations)`, joined by `; `.
 fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
     let mut parts = Vec::new();
@@ -151,7 +152,12 @@ fn qualifier_comment(q: &MagnitudeQualifier) -> Option<String> {
         });
     }
     if q.out_of_region {
-        parts.push("outside the calibration region".to_string());
+        let of = if q.mag_type == MagType::MwStar.to_string() {
+            "region of its Earth model"
+        } else {
+            "calibration region"
+        };
+        parts.push(format!("outside the {of}"));
     }
     if q.deep_source {
         parts.push(format!(

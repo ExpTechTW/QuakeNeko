@@ -254,22 +254,15 @@ export function MagnitudeCard({
           {t("event.mag_warning_note")}
         </p>
       ) : null}
-      {notes.outOfRegion ? (
+      {notes.outOfRegion.map((key) => (
         <p
+          key={key}
           data-magnitude-note="out-of-region"
           className="text-micro leading-snug text-warn"
         >
-          {t("event.mag_out_of_region")}
+          {t(key)}
         </p>
-      ) : null}
-      {notes.mjOutOfRegion ? (
-        <p
-          data-magnitude-note="mj-out-of-region"
-          className="text-micro leading-snug text-warn"
-        >
-          {t("event.mag_out_of_region_mj")}
-        </p>
-      ) : null}
+      ))}
       {notes.deepSource ? (
         <p
           data-magnitude-note="deep-source"
@@ -295,8 +288,8 @@ function noteTitle(magType: string, t: Translate): string | undefined {
 
 /**
  * A magnitude's value cell, two decimals: `≥6.58` for a lower bound, its
- * tooltip saying why; an ML / ML* / Mj outside its calibration region is
- * marked and says so. A value that may be inaccurate has a ⚠ before it
+ * tooltip saying why; an ML / ML* / Mw* / Mj outside its region is marked
+ * and says so. A value that may be inaccurate has a ⚠ before it
  * (the numbers stay aligned), whose tooltip lists the reasons.
  */
 function MagnitudeValue({
@@ -307,7 +300,7 @@ function MagnitudeValue({
   t: Translate
 }) {
   const tip = magnitudeValueTip(magnitude, t)
-  const outOfRegion = magnitudeOutOfRegion(magnitude)
+  const outOfRegion = magnitudeOutOfRegion(magnitude) !== null
   const warnings = magnitudeWarnings(magnitude)
   return (
     <td

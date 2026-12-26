@@ -1178,6 +1178,7 @@
   "event.mag_bound_mwp_saturation": "하한값: 적분 P파 변위는 Mwp 7.5 이상에서 포화됩니다",
   "event.mag_out_of_region": "진앙이 ML 공식이 보정된 대만 영역 밖에 있습니다. ML / ML*는 참고용으로만 사용하세요.",
   "event.mag_out_of_region_mj": "진앙이 Mj 공식(Tsuboi)이 보정된 일본 영역 밖에 있습니다. Mj는 참고용으로만 사용하세요.",
+  "event.mag_out_of_region_mw_star": "진앙이 대만 밖에 있습니다. Mw*의 그린 함수는 대만 지각으로 계산되었으므로 규모와 단층면해는 참고용으로만 사용하세요.",
   "event.mag_deep_source": "진원 깊이가 60 km보다 깊습니다. Mj 공식은 천발 지진용이므로 참고용으로만 사용하세요.",
   "event.mag_warning_title": "부정확할 수 있음",
   "event.mag_warning_label": "부정확할 수 있음: {reasons}",

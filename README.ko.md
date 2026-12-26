@@ -86,7 +86,7 @@ QuakeNeko는 [ExpTech Studio](https://exptech.dev/)가 개발하는 오픈소스
 | 모멘트 규모 | Mw(S파 스펙트럼), Mw\*(대만 지역 모멘트 텐서 역산), Mww(W 위상, 단층면해 포함) |
 | 원거리 규모 | mb, mB_BB, Ms_20, Ms_BB(IASPEI 2013), Mwp, Mwpd |
 
-포화된 규모에는 `≥`가 붙으며 실제 규모는 더 클 수 있습니다. 부정확할 수 있는 규모에는 이유를 표시합니다. ML과 ML\*는 대만, Mj는 일본 자료로 보정되어 다른 지역에서는 참고용입니다. 계산 방법과 한계는 [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md)에 있습니다.
+포화된 규모에는 `≥`가 붙으며 실제 규모는 더 클 수 있습니다. 부정확할 수 있는 규모에는 이유를 표시합니다. ML과 ML\*는 대만, Mj는 일본 자료로 보정되었고 Mw\*는 대만 지각으로 계산되므로 다른 지역에서는 참고용이며, 화면에 그 사실을 표시합니다. 계산 방법과 한계는 [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md)에 있습니다.
 
 ### 진도
 

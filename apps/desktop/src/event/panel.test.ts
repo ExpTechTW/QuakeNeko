@@ -270,18 +270,21 @@ describe("magnitude table", () => {
     expect(magnitudeValueTip(row({}), tw)).toBeNull()
   })
 
-  it("marks ML and ML* outside their calibration region, nothing else", () => {
+  it("marks ML, ML* and Mw* outside Taiwan, nothing without a region", () => {
     expect(
       magnitudeOutOfRegion(row({ mag_type: "ML", out_of_region: true }))
-    ).toBe(true)
+    ).toBe("event.mag_out_of_region")
     expect(
       magnitudeOutOfRegion(row({ mag_type: "ML*", out_of_region: true }))
-    ).toBe(true)
+    ).toBe("event.mag_out_of_region")
+    expect(
+      magnitudeOutOfRegion(row({ mag_type: "Mw*", out_of_region: true }))
+    ).toBe("event.mag_out_of_region_mw_star")
     expect(
       magnitudeOutOfRegion(row({ mag_type: "Mw", out_of_region: true }))
-    ).toBe(false)
-    expect(magnitudeOutOfRegion(row({ mag_type: "ML" }))).toBe(false)
-    expect(magnitudeOutOfRegion({ mag_type: "ML" })).toBe(false)
+    ).toBeNull()
+    expect(magnitudeOutOfRegion(row({ mag_type: "ML" }))).toBeNull()
+    expect(magnitudeOutOfRegion({ mag_type: "ML" })).toBeNull()
     // Both lines when an ML is a lower bound outside its region.
     expect(
       magnitudeValueTip(
@@ -299,11 +302,18 @@ describe("magnitude table", () => {
     expect(
       magnitudeValueTip(row({ mag_type: "ML*", out_of_region: true }), tw)
     ).toBe("震央位於台灣以外，ML 公式以台灣資料校正，ML／ML* 僅供參考。")
+    expect(
+      magnitudeValueTip(row({ mag_type: "Mw*", out_of_region: true }), tw)
+    ).toBe(
+      "震央位於台灣以外，Mw* 的格林函數以台灣地殼計算，規模與機制解僅供參考。"
+    )
   })
 
   it("marks an Mj outside Japan or for a deep focus with its own lines", () => {
     const mj = (extra: Partial<Row>) => row({ mag_type: "Mj", ...extra })
-    expect(magnitudeOutOfRegion(mj({ out_of_region: true }))).toBe(true)
+    expect(magnitudeOutOfRegion(mj({ out_of_region: true }))).toBe(
+      "event.mag_out_of_region_mj"
+    )
     expect(magnitudeDeepSource(mj({ deep_source: true }))).toBe(true)
     expect(magnitudeDeepSource(mj({}))).toBe(false)
     // Only Mj is ever flagged deep.
@@ -335,8 +345,7 @@ describe("magnitude table", () => {
     const none = {
       lowerBound: false,
       warning: false,
-      outOfRegion: false,
-      mjOutOfRegion: false,
+      outOfRegion: [],
       deepSource: false,
     }
     expect(magnitudeNotes([])).toEqual(none)
@@ -344,8 +353,17 @@ describe("magnitude table", () => {
       magnitudeNotes([
         row({ lower_bound: true, bound_reason: "spectral_saturation" }),
         row({ mag_type: "ML", value: 6.1, out_of_region: true }),
+        row({ mag_type: "ML*", value: 6.2, out_of_region: true }),
+        row({ mag_type: "Mw*", value: 6.3, out_of_region: true }),
       ])
-    ).toEqual({ ...none, lowerBound: true, outOfRegion: true })
+    ).toEqual({
+      ...none,
+      lowerBound: true,
+      outOfRegion: [
+        "event.mag_out_of_region",
+        "event.mag_out_of_region_mw_star",
+      ],
+    })
     expect(
       magnitudeNotes([
         row({ value: null, lower_bound: true }),
@@ -359,7 +377,11 @@ describe("magnitude table", () => {
         row({ mag_type: "Mj", value: 4.4, out_of_region: true }),
         row({ mag_type: "Mj", value: 7.5, deep_source: true }),
       ])
-    ).toEqual({ ...none, mjOutOfRegion: true, deepSource: true })
+    ).toEqual({
+      ...none,
+      outOfRegion: ["event.mag_out_of_region_mj"],
+      deepSource: true,
+    })
   })
 
   it("adds the may-be-inaccurate note only when a value shown is flagged", () => {

@@ -24,6 +24,10 @@
 //!   [`MW_CORNER_BAND_FACTOR`] of the floor (the 2026-07-28 Kumamoto Mww
 //!   6.8 read a spectral 5.99, corrected 6.30, from a corner at 0.87 Hz:
 //!   162 MPa).
+//! - **Mw\*** (the regional CMT) does not saturate in its band, but its
+//!   Green's functions are those of a Taiwan crust: outside Taiwan another
+//!   crust shifts the depth, the moment and the mechanism, so it is
+//!   indicative only.
 //! - **Md** is withheld outright instead ([`crate::md::MD_MAX`]).
 //! - **Mj** (5 s displacement seismograph) saturates above about 8
 //!   ([`MJ_LOWER_BOUND`]). Tsuboi's formula is JMA's for shallow events in
@@ -151,8 +155,8 @@ pub struct MagnitudeQualifier {
     /// Why it is a lower bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_reason: Option<BoundReason>,
-    /// ML / ML* on a Taiwan scale for an epicentre outside Taiwan; Mj for
-    /// an epicentre outside Japan.
+    /// ML / ML* on a Taiwan scale and Mw* for an epicentre outside Taiwan;
+    /// Mj for an epicentre outside Japan.
     #[serde(default)]
     pub out_of_region: bool,
     /// Mj for a focus deeper than [`MJ_MAX_DEPTH_KM`]: Tsuboi's formula is
@@ -219,7 +223,8 @@ pub fn mw_lower_bound_value(cfg: &MwConfig) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourcePlace {
     /// The epicentre lies in the region the Taiwan ML scales were
-    /// calibrated for (true when unknown: no note).
+    /// calibrated and Mw*'s Green's functions computed for (true when
+    /// unknown: no note).
     pub in_taiwan: bool,
     /// The hypocentre, for Mj's region and depth (`None`: unknown, no note).
     pub hypocentre: Option<Hypocenter>,
@@ -250,6 +255,7 @@ impl SourcePlace {
 /// scales and Mw correction): ML / ML* at or above [`ML_LOWER_BOUND`], and
 /// out of region on a Taiwan scale outside Taiwan (`place.in_taiwan`); Mpd
 /// at or above [`MPD_LOWER_BOUND`]; Mw at or above [`mw_lower_bound_value`];
+/// Mw* out of region outside Taiwan;
 /// Mj at or above [`MJ_LOWER_BOUND`], with [`SourcePlace::mj_notes`]; the
 /// teleseismic scales by [`TeleScale::bound_reason`]. Other types,
 /// non-finite values and unconfigured magnitudes get no flags.
@@ -307,6 +313,7 @@ pub fn qualify_value(
                 false,
             )
         }
+        MagType::MwStar => (None, !in_region),
         _ => (None, false),
     };
     MagnitudeQualifier::new(mag_type, reason, out_of_region)
@@ -345,7 +352,9 @@ mod tests {
         assert!(!q(MagType::Mw, edge - 1e-9, true).lower_bound);
         let mw = q(MagType::Mw, 6.58, true);
         assert_eq!(mw.bound_reason, Some(BoundReason::SpectralSaturation));
-        assert!(!q(MagType::MwStar, 7.5, false).is_flagged());
+        let cmt = q(MagType::MwStar, 7.5, false);
+        assert!(cmt.out_of_region && !cmt.lower_bound && cmt.mag_type == "Mw*");
+        assert!(!q(MagType::MwStar, 7.5, true).is_flagged());
         assert!(!q(MagType::Md, 6.0, false).is_flagged());
         assert!(!q(MagType::ML, f64::NAN, false).is_flagged());
     }

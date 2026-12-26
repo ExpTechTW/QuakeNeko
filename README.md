@@ -86,7 +86,7 @@ QuakeNeko 是 [ExpTech Studio](https://exptech.dev/) 開發的開源地震分析
 | 地震矩規模 | Mw（S 波頻譜）、Mw\*（台灣的區域矩張量反演）、Mww（W 相位，含震源機制） |
 | 遠震規模 | mb、mB_BB、Ms_20、Ms_BB（IASPEI 2013）、Mwp、Mwpd |
 
-已飽和的規模會標示 `≥`，表示實際可能更大；可能不準的規模會附上原因。ML 與 ML\* 以台灣資料校正，Mj 以日本資料校正，在其他地區僅供參考。計算方法與限制見 [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md)。
+已飽和的規模會標示 `≥`，表示實際可能更大；可能不準的規模會附上原因。ML 與 ML\* 以台灣資料校正，Mw\* 以台灣地殼計算，Mj 以日本資料校正，在其他地區僅供參考，畫面會註明。計算方法與限制見 [docs/SEISMOLOGY.md](docs/SEISMOLOGY.md)。
 
 ### 震度
 

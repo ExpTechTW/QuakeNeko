@@ -234,10 +234,16 @@ export function pickSummary(picks: { nslc: string }[], t: Translate): string {
 type MagnitudeRow = EventView["magnitudes"][number]
 
 /**
- * The scales calibrated on one region's data, the only ones ever out of
- * region: ML / ML* on Taiwan's, Mj on Japan's.
+ * What is said of a type made for one region when the epicentre is outside
+ * it, the only ones ever out of region: ML / ML* are calibrated on Taiwan's
+ * data and Mj on Japan's, Mw* reads the Green's functions of a Taiwan crust.
  */
-const REGIONAL_TYPES: readonly string[] = ["ML", "ML*", "Mj"]
+const OUT_OF_REGION_KEY: Readonly<Record<string, string>> = {
+  ML: "event.mag_out_of_region",
+  "ML*": "event.mag_out_of_region",
+  "Mw*": "event.mag_out_of_region_mw_star",
+  Mj: "event.mag_out_of_region_mj",
+}
 
 /** A lower bound's tooltip by why it is one. */
 const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
@@ -255,13 +261,6 @@ const BOUND_REASON_KEY: Record<MagnitudeBoundReason, string> = {
   mwp_saturation: "event.mag_bound_mwp_saturation",
 }
 
-/** The out-of-region warning for a regional scale: Japan for Mj, else Taiwan. */
-function outOfRegionKey(magType: string): string {
-  return magType === "Mj"
-    ? "event.mag_out_of_region_mj"
-    : "event.mag_out_of_region"
-}
-
 /** A magnitude table value, two decimals: `6.58`, `≥6.58` for a lower bound. */
 export function magnitudeValueText(
   mag: Pick<MagnitudeRow, "value" | "lower_bound">
@@ -272,11 +271,13 @@ export function magnitudeValueText(
     : text
 }
 
-/** An ML / ML* / Mj value whose epicentre is outside the scale's region. */
+/** The text key for a value whose epicentre is outside its type's region, or null. */
 export function magnitudeOutOfRegion(
   mag: Pick<MagnitudeRow, "mag_type" | "out_of_region">
-): boolean {
-  return mag.out_of_region === true && REGIONAL_TYPES.includes(mag.mag_type)
+): string | null {
+  return mag.out_of_region === true
+    ? (OUT_OF_REGION_KEY[mag.mag_type] ?? null)
+    : null
 }
 
 /**
@@ -304,8 +305,9 @@ export function magnitudeValueTip(
         : "event.mag_lower_bound"
     lines.push(t(key))
   }
-  if (magnitudeOutOfRegion(mag)) {
-    lines.push(t(outOfRegionKey(mag.mag_type)))
+  const outOfRegion = magnitudeOutOfRegion(mag)
+  if (outOfRegion !== null) {
+    lines.push(t(outOfRegion))
   }
   if (magnitudeDeepSource(mag)) {
     lines.push(t("event.mag_deep_source"))
@@ -398,26 +400,26 @@ export function magnitudeDeepSource(
 
 /**
  * The notes under the magnitude table: a value shown is a lower bound
- * (`lowerBound`), may be inaccurate (`warning`), an ML / ML* value shown is
- * outside Taiwan (`outOfRegion`), an Mj shown is outside Japan
- * (`mjOutOfRegion`) or for a focus deeper than 60 km (`deepSource`).
+ * (`lowerBound`), may be inaccurate (`warning`), is outside its type's region
+ * (`outOfRegion`, the text keys, each once) or is an Mj for a focus deeper
+ * than 60 km (`deepSource`).
  */
 export function magnitudeNotes(magnitudes: readonly MagnitudeRow[]): {
   lowerBound: boolean
   warning: boolean
-  outOfRegion: boolean
-  mjOutOfRegion: boolean
+  outOfRegion: string[]
   deepSource: boolean
 } {
   const shown = magnitudes.filter(
     (mag) => mag.value !== null && Number.isFinite(mag.value)
   )
-  const outside = shown.filter(magnitudeOutOfRegion)
+  const outside = shown
+    .map(magnitudeOutOfRegion)
+    .filter((key) => key !== null)
   return {
     lowerBound: shown.some((mag) => mag.lower_bound === true),
     warning: shown.some((mag) => magnitudeWarnings(mag).length > 0),
-    outOfRegion: outside.some((mag) => mag.mag_type !== "Mj"),
-    mjOutOfRegion: outside.some((mag) => mag.mag_type === "Mj"),
+    outOfRegion: [...new Set(outside)],
     deepSource: shown.some(magnitudeDeepSource),
   }
 }

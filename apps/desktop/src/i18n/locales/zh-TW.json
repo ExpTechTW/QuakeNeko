@@ -1178,6 +1178,7 @@
   "event.mag_bound_mwp_saturation": "下限值：P 波位移積分在 Mwp 7.5 以上會飽和",
   "event.mag_out_of_region": "震央位於台灣以外，ML 公式以台灣資料校正，ML／ML* 僅供參考。",
   "event.mag_out_of_region_mj": "震央位於日本以外，Mj（坪井公式）以日本資料校正，僅供參考。",
+  "event.mag_out_of_region_mw_star": "震央位於台灣以外，Mw* 的格林函數以台灣地殼計算，規模與機制解僅供參考。",
   "event.mag_deep_source": "震源深度超過 60 km，Mj 公式適用於淺源地震，僅供參考。",
   "event.mag_warning_title": "可能不準確",
   "event.mag_warning_label": "可能不準確：{reasons}",
