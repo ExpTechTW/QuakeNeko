@@ -164,16 +164,22 @@ impl StationRegistry {
             if !at.is_finite() {
                 continue;
             }
-            for ch in st.channels.iter_mut() {
-                if has_response(ch) || !ch.active_at(at) {
+            for nslc in st.nslcs() {
+                let own = st.channel(&nslc, Some(at));
+                if own.is_some_and(ChannelInfo::has_response) {
                     continue;
                 }
-                if let Some(src) = learned.channels.iter().find(|c| {
-                    c.loc == ch.loc && c.cha == ch.cha && has_response(c) && c.active_at(at)
-                }) {
-                    copy_response(ch, src);
-                    changed = true;
+                let Some(src) = learned
+                    .channel(&nslc, Some(at))
+                    .filter(|c| c.has_response())
+                else {
+                    continue;
+                };
+                match st.channels.iter_mut().find(|c| same_epoch(c, src)) {
+                    Some(ch) => copy_response(ch, src),
+                    None => st.channels.push(src.clone()),
                 }
+                changed = true;
             }
         }
         changed
@@ -207,6 +213,9 @@ impl fmt::Debug for StationRegistry {
     }
 }
 
+/// What a response from the station metadata names as its source.
+pub(crate) const METADATA_SOURCE: &str = "FDSN StationXML";
+
 /// Finite latitude and longitude.
 pub(crate) fn is_located(st: &Station) -> bool {
     st.lat.is_finite() && st.lon.is_finite()
@@ -221,9 +230,18 @@ fn has_real_name(st: &Station) -> bool {
     !needs_name(st)
 }
 
-/// A usable sensitivity, or poles and zeros.
-fn has_response(ch: &ChannelInfo) -> bool {
-    ch.paz.is_some() || ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0)
+/// `ch` as an epoch from `start` to `end` with an unknown response: the
+/// place and the direction of the sensor, not its instrument.
+fn without_response(ch: &ChannelInfo, start: Option<Epoch>, end: Option<Epoch>) -> ChannelInfo {
+    ChannelInfo {
+        start,
+        end,
+        sensitivity: None,
+        sensitivity_freq: None,
+        units: ResponseUnits::default(),
+        paz: None,
+        ..ch.clone()
+    }
 }
 
 fn copy_response(to: &mut ChannelInfo, from: &ChannelInfo) {
@@ -231,6 +249,37 @@ fn copy_response(to: &mut ChannelInfo, from: &ChannelInfo) {
     to.sensitivity_freq = from.sensitivity_freq;
     to.units = from.units.clone();
     to.paz.clone_from(&from.paz);
+}
+
+/// Adds to `spans` the dated epochs of the channel `nslc` in the metadata of
+/// `stations` whose response is `usable`, for telling why none is used at
+/// another time. One listed already, as from the response store, is not
+/// repeated.
+pub(crate) fn add_metadata_spans(
+    spans: &mut Vec<crate::responses::ResponseEpochSpan>,
+    stations: &[Station],
+    nslc: &Nslc,
+    usable: impl Fn(&ChannelInfo) -> bool,
+) {
+    let epochs = stations
+        .iter()
+        .filter(|st| nslc.is_station(&st.id))
+        .flat_map(|st| st.epochs(nslc))
+        .filter(|ch| usable(ch));
+    for ch in epochs {
+        let Some(start) = ch.start.filter(|t| t.is_finite()) else {
+            continue;
+        };
+        let end = ch.end.filter(|t| t.is_finite());
+        if !spans.iter().any(|s| s.start == start && s.end == end) {
+            spans.push(crate::responses::ResponseEpochSpan {
+                start,
+                end,
+                source_file: METADATA_SOURCE.into(),
+                format: "StationXML".into(),
+            });
+        }
+    }
 }
 
 /// Merges `incoming` (located) into `existing`; true when it changed.
@@ -253,7 +302,7 @@ fn merge_station(existing: &mut Station, incoming: &Station) -> bool {
         match existing.channels.iter_mut().find(|c| same_epoch(c, ch)) {
             Some(prev) => {
                 let mut next = ch.clone();
-                if !has_response(&next) && has_response(prev) {
+                if !next.has_response() && prev.has_response() {
                     copy_response(&mut next, prev);
                 }
                 if !same_channel(prev, &next) {
@@ -283,7 +332,7 @@ fn same_opt(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
-fn same_epoch(a: &ChannelInfo, b: &ChannelInfo) -> bool {
+pub(crate) fn same_epoch(a: &ChannelInfo, b: &ChannelInfo) -> bool {
     a.loc == b.loc && a.cha == b.cha && same_opt(a.start, b.start) && same_opt(a.end, b.end)
 }
 
@@ -329,11 +378,10 @@ pub(crate) fn fill_from_global_catalog(stations: &mut [Station]) -> bool {
     changed
 }
 
-/// What [`enrich_stations_from_response_db`] wrote into a station list:
-/// for each channel it filled, the values it wrote and what was there
-/// before. An engine keeps it beside its stations so that, when the response
-/// store changes, it can take exactly those values out again and fill from
-/// the store as it is now, and so that it never hands them to the shared
+/// What [`enrich_stations_from_response_db`] wrote into a station list. An
+/// engine keeps it beside its stations so that, when the response store
+/// changes, it can take exactly those values out again and fill from the
+/// store as it is now, and so that it never hands them to the shared
 /// registry, where they would outlive a deleted response (docs/STATE.md,
 /// "Responses").
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -342,29 +390,16 @@ pub(crate) struct ResponseFills(Vec<ResponseFill>);
 #[derive(Clone, Debug, PartialEq)]
 struct ResponseFill {
     id: StationId,
-    loc: String,
-    cha: String,
-    start: Option<Epoch>,
-    end: Option<Epoch>,
-    /// The sensitivity written, if one was, and what the channel held.
-    sensitivity: Option<SensitivityFill>,
-    /// The poles and zeros written (the channel had none).
-    paz: Option<qn_core::Paz>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct SensitivityFill {
-    /// The sensitivity written.
-    filled: f64,
-    sensitivity: Option<f64>,
-    sensitivity_freq: Option<f64>,
-    units: qn_core::ResponseUnits,
+    /// The epoch as filled.
+    channel: ChannelInfo,
+    /// The epoch is one more of its channel; else only its poles and zeros
+    /// were written.
+    added: bool,
 }
 
 impl ResponseFills {
-    /// Puts back what each filled channel of `stations` held before, where
-    /// the channel still holds the value written. Returns true when anything
-    /// was put back.
+    /// Takes out of `stations` what was filled, where it still is as it was
+    /// written. Returns true when anything was taken out.
     pub(crate) fn strip(&self, stations: &mut [Station]) -> bool {
         let mut changed = false;
         let mut by_station: HashMap<&StationId, Vec<&ResponseFill>> = HashMap::new();
@@ -374,24 +409,18 @@ impl ResponseFills {
         for st in stations {
             // Taken out: only the first station of a repeated code is put back.
             for fill in by_station.remove(&st.id).into_iter().flatten() {
-                for ch in st.channels.iter_mut().filter(|c| {
-                    c.loc == fill.loc
-                        && c.cha == fill.cha
-                        && c.start == fill.start
-                        && c.end == fill.end
-                }) {
-                    if let Some(sens) = &fill.sensitivity
-                        && ch.sensitivity == Some(sens.filled)
-                    {
-                        ch.sensitivity = sens.sensitivity;
-                        ch.sensitivity_freq = sens.sensitivity_freq;
-                        ch.units = sens.units.clone();
+                let wrote = &fill.channel;
+                if fill.added {
+                    if let Some(i) = st.channels.iter().rposition(|c| same_channel(c, wrote)) {
+                        st.channels.remove(i);
                         changed = true;
                     }
-                    if fill.paz.is_some() && ch.paz == fill.paz {
-                        ch.paz = None;
-                        changed = true;
-                    }
+                    continue;
+                }
+                let filled = |c: &&mut ChannelInfo| same_epoch(c, wrote) && c.paz == wrote.paz;
+                for ch in st.channels.iter_mut().filter(filled) {
+                    ch.paz = None;
+                    changed = true;
                 }
             }
         }
@@ -411,69 +440,107 @@ impl ResponseFills {
 /// whether its StationXML was fetched just now or before (a channel the
 /// store holds is not fetched again):
 ///
-/// - one without poles and zeros gets those of the epoch
-///   ([`paz_of_epoch`]), as the StationXML would have given them;
-/// - one with neither a usable sensitivity nor poles and zeros also gets
-///   the overall sensitivity, its frequency (1 Hz when the response gives
-///   none) and the ground-motion units its input units name.
+/// - one whose epoch then has a gain but no poles and zeros gets those of
+///   the store ([`paz_of_epoch`]), as the StationXML would have given them;
+/// - one without a response then gets the store's epoch as one more, with
+///   its dates, the overall sensitivity, its frequency (1 Hz when the
+///   response gives none) and the ground-motion units its input units name.
+///   Metadata that ended too early must not keep out the response the user
+///   added; but where they tell of another instrument at another time, only
+///   a stored response of this very channel counts, not that of another
+///   location code.
 ///
 /// Does nothing for a non-finite `epoch_s`. Returns what it filled.
 pub(crate) fn enrich_stations_from_response_db(
     stations: &mut [Station],
     epoch_s: Epoch,
 ) -> ResponseFills {
+    use crate::responses::{ResponseLookup, ResponseMatch, lookup_response_hit};
     let mut fills = ResponseFills::default();
     if !epoch_s.is_finite() {
         return fills;
     }
     for st in stations.iter_mut() {
-        for ch in st.channels.iter_mut() {
-            let has_sens = ch.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0);
-            let has_paz = ch.paz.is_some();
-            if has_paz {
+        for nslc in &st.nslcs() {
+            let own = st.channel(nslc, Some(epoch_s));
+            if own.is_some_and(|c| c.paz.is_some()) {
                 continue;
             }
-            let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
-            let crate::responses::ResponseLookup::Matched(epoch) =
-                crate::responses::lookup_response(&nslc, epoch_s)
-            else {
+            let hit = lookup_response_hit(nslc, epoch_s);
+            let ResponseLookup::Matched(epoch) = hit.lookup else {
                 continue;
             };
-            let mut fill = ResponseFill {
-                id: st.id.clone(),
-                loc: ch.loc.clone(),
-                cha: ch.cha.clone(),
-                start: ch.start,
-                end: ch.end,
-                sensitivity: None,
-                paz: None,
+            let paz = paz_of_epoch(&epoch);
+            if let Some(own) = own.filter(|c| c.has_response()).cloned() {
+                let gain_only = st.channels.iter_mut().find(|c| same_channel(c, &own));
+                if let (Some(ch), Some(paz)) = (gain_only, paz) {
+                    ch.paz = Some(paz);
+                    fills.0.push(ResponseFill {
+                        id: st.id.clone(),
+                        channel: ch.clone(),
+                        added: false,
+                    });
+                }
+                continue;
+            }
+            let dated = |c: &ChannelInfo| c.start.is_some() || c.end.is_some();
+            let of_another_time = !own.is_some_and(dated) && st.epochs(nslc).any(dated);
+            if of_another_time && hit.level != Some(ResponseMatch::Exact) {
+                continue;
+            }
+            let Some(like) = own.or_else(|| st.channel(nslc, None)) else {
+                continue;
             };
+            let start = epoch.start.is_finite().then_some(epoch.start);
+            let mut channel = without_response(like, start, epoch.end);
             let named = ground_motion_units(epoch.input_units());
             let per_si = named.as_ref().map_or(1.0, |(_, per_si)| *per_si);
             let sens = epoch.overall_sensitivity() * per_si;
-            if !has_sens && sens.is_finite() && sens != 0.0 {
-                fill.sensitivity = Some(SensitivityFill {
-                    filled: sens,
-                    sensitivity: ch.sensitivity,
-                    sensitivity_freq: ch.sensitivity_freq,
-                    units: ch.units.clone(),
-                });
-                ch.sensitivity = Some(sens);
-                ch.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
+            if sens.is_finite() && sens != 0.0 {
+                channel.sensitivity = Some(sens);
+                channel.sensitivity_freq = epoch.sensitivity.map(|(_, f)| f).or(Some(1.0));
                 if let Some((units, _)) = named {
-                    ch.units = units;
+                    channel.units = units;
                 }
             }
-            if let Some(paz) = paz_of_epoch(&epoch) {
-                ch.paz = Some(paz.clone());
-                fill.paz = Some(paz);
-            }
-            if fill.sensitivity.is_some() || fill.paz.is_some() {
-                fills.0.push(fill);
+            channel.paz = paz;
+            if channel.has_response() {
+                st.channels.push(channel.clone());
+                fills.0.push(ResponseFill {
+                    id: st.id.clone(),
+                    channel,
+                    added: true,
+                });
             }
         }
     }
     fills
+}
+
+/// `stations` with each channel once, as it was at `at`
+/// ([`Station::channel`]), else in its last epoch: what a page lists.
+pub(crate) fn stations_at(stations: &[Station], at: Epoch) -> Vec<Station> {
+    let listed = |st: &Station, ch: &ChannelInfo| {
+        let nslc = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
+        let then = st
+            .channel(&nslc, Some(at))
+            .or_else(|| st.channel(&nslc, None));
+        then.is_some_and(|c| std::ptr::eq(c, ch))
+    };
+    stations
+        .iter()
+        .map(|st| Station {
+            channels: st
+                .channels
+                .iter()
+                .filter(|c| listed(st, c))
+                .cloned()
+                .collect(),
+            id: st.id.clone(),
+            name: st.name.clone(),
+            ..*st
+        })
+        .collect()
 }
 
 /// The ground motion a response's input units name (SEED or StationXML
@@ -624,10 +691,16 @@ fn gdms_list() -> &'static GdmsList {
 /// entries), the global catalogue, the bundled `GDMSstations.csv`, and
 /// placeholder stations for unknown codes, so every channel renders and is
 /// selectable.
+///
+/// Every channel has an epoch that covers `at` (the middle of the data): of
+/// the hints' epochs that do, the first with a response, else the first.
+/// When none does, the channel's other metadata stand in, without dates and
+/// with an unknown response: another epoch's may be another instrument's.
 pub(crate) fn build_offline_stations(
     channels: &[Nslc],
     rates: &HashMap<Nslc, f64>,
     hints: &[Station],
+    at: Epoch,
 ) -> Vec<Station> {
     let gdms = gdms_list();
     // Each id's hints in their order, so the first hit wins as in a scan.
@@ -643,20 +716,29 @@ pub(crate) fn build_offline_stations(
         let entry = by_sta
             .entry(sid)
             .or_insert_with_key(|sid| offline_station(sid, same_id, gdms));
-        let wanted = |c: &&ChannelInfo| c.loc == nslc.loc && c.cha == nslc.cha;
-        if entry.channels.iter().any(|c| wanted(&c)) {
+        let known = entry.channel(nslc, Some(at));
+        if known.is_some_and(ChannelInfo::has_response) {
             continue;
         }
-        let channel = match same_id.iter().flat_map(|s| &s.channels).find(wanted) {
+        let epochs = || same_id.iter().flat_map(|s| s.epochs(nslc));
+        let covering = || epochs().filter(|c| c.active_at(at));
+        let channel = match covering().find(|c| c.has_response()) {
             Some(hinted) => hinted.clone(),
-            None => ChannelInfo {
-                loc: nslc.loc.clone(),
-                cha: nslc.cha.clone(),
-                rate: rates.get(nslc).copied().unwrap_or(100.0),
-                azimuth: if nslc.cha.ends_with('E') { 90.0 } else { 0.0 },
-                dip: if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 },
-                ..ChannelInfo::default()
-            },
+            None if known.is_some() => continue,
+            None => covering()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| match epochs().last() {
+                    Some(other) => without_response(other, None, None),
+                    None => ChannelInfo {
+                        loc: nslc.loc.clone(),
+                        cha: nslc.cha.clone(),
+                        rate: rates.get(nslc).copied().unwrap_or(100.0),
+                        azimuth: if nslc.cha.ends_with('E') { 90.0 } else { 0.0 },
+                        dip: if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 },
+                        ..ChannelInfo::default()
+                    },
+                }),
         };
         entry.channels.push(channel);
     }
@@ -699,6 +781,7 @@ pub(crate) fn merge_subscribed_stations(
     fetched: Vec<Station>,
     subscribed: &[Nslc],
     fallback_hints: &[Station],
+    at: Epoch,
 ) -> Vec<Station> {
     let mut by_id: BTreeMap<StationId, Station> = BTreeMap::new();
     for st in &fetched {
@@ -706,7 +789,7 @@ pub(crate) fn merge_subscribed_stations(
     }
     let mut hints = fetched;
     hints.extend(fallback_hints.iter().cloned());
-    let synth = build_offline_stations(subscribed, &HashMap::new(), &hints);
+    let synth = build_offline_stations(subscribed, &HashMap::new(), &hints, at);
     for st in synth {
         by_id
             .entry(st.id.clone())
@@ -720,11 +803,7 @@ pub(crate) fn merge_subscribed_stations(
                     existing.name = st.name.clone();
                 }
                 for ch in &st.channels {
-                    if !existing
-                        .channels
-                        .iter()
-                        .any(|c| c.loc == ch.loc && c.cha == ch.cha)
-                    {
+                    if !existing.channels.iter().any(|c| same_epoch(c, ch)) {
                         existing.channels.push(ch.clone());
                     }
                 }
@@ -868,7 +947,7 @@ mod tests {
     /// A channel whose response the store holds reads as it read when its
     /// StationXML was fetched: the channel-level listing (a sensitivity,
     /// no poles and zeros) gets the stored epoch's poles and zeros, a bare
-    /// channel the sensitivity too, and both come out again exactly.
+    /// channel the whole epoch, and both come out again exactly.
     #[test]
     fn a_stored_response_reads_as_a_fetched_one() {
         use crate::responses::{ResponseStore, install_responses};
@@ -898,7 +977,7 @@ mod tests {
         ch.units = qn_core::ResponseUnits::default();
         let before = bare.clone();
         let fills = enrich_stations_from_response_db(&mut bare, at);
-        assert_eq!(bare, fetched);
+        assert_eq!(stations_at(&bare, at), fetched);
         assert!(fills.strip(&mut bare));
         assert_eq!(bare, before);
 
@@ -914,6 +993,82 @@ mod tests {
         );
         assert_eq!(own, kept);
         install_responses(ResponseStore::open_in_memory().unwrap());
+    }
+
+    /// Metadata that ended before the data does not keep the user's
+    /// response out: the store's epoch is added with its dates, and taken
+    /// out again; the epoch of another time is not touched.
+    #[test]
+    fn a_stored_response_covers_what_the_metadata_does_not() {
+        use crate::responses::{ResponseStore, install_responses};
+        let _guard = crate::responses::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        install_responses(ResponseStore::open_in_memory().unwrap());
+        let fetched = qn_net::parse_station_xml(BROADBAND_XML).unwrap();
+        crate::responses::import_stationxml_str(BROADBAND_XML, "IU.xml").unwrap();
+
+        let at = 1_797_600_000.0;
+        let whole = &fetched[0].channels[0];
+        let mut ended = fetched.clone();
+        ended[0].channels[0] = without_response(whole, Some(0.0), Some(1.0));
+        let before = ended.clone();
+        let nslc = fetched[0].nslcs().remove(0);
+        assert_eq!(ended[0].channel(&nslc, Some(at)), None);
+        let fills = enrich_stations_from_response_db(&mut ended, at);
+        assert_eq!(ended[0].channels.len(), 2);
+        assert_eq!(ended[0].channels[0], before[0].channels[0]);
+        let added = ended[0].channel(&nslc, Some(at)).expect("added");
+        assert_eq!(added.paz, whole.paz);
+        assert_eq!(added.start, whole.start);
+        assert_eq!(fills.stripped(&ended), before);
+
+        // Of this very channel only: metadata of location 00 say that
+        // another instrument stood there; the store has 10 alone.
+        install_responses(ResponseStore::open_in_memory().unwrap());
+        let other = BROADBAND_XML.replace("locationCode=\"00\"", "locationCode=\"10\"");
+        crate::responses::import_stationxml_str(&other, "IU.xml").unwrap();
+        let mut undated = before.clone();
+        let place = without_response(whole, None, None);
+        undated[0].channels.push(place);
+        for listed in [before, undated] {
+            let mut filled = listed.clone();
+            let none = enrich_stations_from_response_db(&mut filled, at);
+            assert_eq!((none, filled), (ResponseFills::default(), listed));
+        }
+        install_responses(ResponseStore::open_in_memory().unwrap());
+    }
+
+    /// Of several epochs an offline channel is the one that covers the
+    /// data, with the first response known for that time; when none covers
+    /// it, a channel without dates and with an unknown response.
+    #[test]
+    fn an_offline_channel_is_the_epoch_that_covers_the_data() {
+        let ended = |mut ch: ChannelInfo, end: f64| {
+            ch.end = Some(end);
+            ch
+        };
+        let nslcs = [Nslc::new("XX", "AAA", "00", "HHZ")];
+        let hints = [
+            station(
+                "AAA",
+                24.0,
+                "Alpha",
+                vec![
+                    ended(channel("HHZ", 100.0, Some(1.0)), 200.0),
+                    channel("HHZ", 200.0, None),
+                ],
+            ),
+            station("AAA", 24.0, "", vec![channel("HHZ", 150.0, Some(3.0))]),
+        ];
+        let at = |t| {
+            let built = build_offline_stations(&nslcs, &HashMap::new(), &hints, t);
+            let ch = built[0].channel(&nslcs[0], Some(t)).expect("listed");
+            (ch.start, ch.sensitivity)
+        };
+        assert_eq!(at(150.0), (Some(100.0), Some(1.0)));
+        assert_eq!(at(250.0), (Some(150.0), Some(3.0)));
+        assert_eq!(at(50.0), (None, None));
     }
 
     #[test]
@@ -1056,7 +1211,22 @@ mod tests {
             st.channels[2].sensitivity, None,
             "a retired epoch does not take today's response"
         );
+        let hhe = Nslc::new("XX", "AAA", "00", "HHE");
+        let now = st.channel(&hhe, Some(100.0)).and_then(|c| c.sensitivity);
+        assert_eq!(now, Some(7.0), "the epoch learned stands beside it");
         assert!(!reg.fill_missing(&mut placeholder, 100.0), "nothing left");
+
+        // An entry without dates does not take a dated response: at another
+        // time it would be that of another instrument.
+        let undated = ChannelInfo {
+            start: None,
+            ..channel("HHN", 0.0, None)
+        };
+        let mut streamed = vec![station("AAA", 24.0, "Alpha", vec![undated])];
+        assert!(reg.fill_missing(&mut streamed, 600.0));
+        let hhn = Nslc::new("XX", "AAA", "00", "HHN");
+        let gain = |t| streamed[0].channel(&hhn, Some(t)).unwrap().sensitivity;
+        assert_eq!((gain(400.0), gain(600.0)), (None, Some(3e9)));
 
         // What a station already has is never replaced.
         let mut own = vec![station(
@@ -1105,7 +1275,7 @@ mod tests {
             channels: Vec::new(),
         }];
         let sub = vec![Nslc::new("TW", "NACB", "", "BHZ")];
-        let merged = merge_subscribed_stations(fetched, &sub, &fallback);
+        let merged = merge_subscribed_stations(fetched, &sub, &fallback, 0.0);
         assert_eq!(merged.len(), 1);
         assert!((merged[0].lat - 24.173).abs() < 1e-6);
         assert!((merged[0].lon - 121.595).abs() < 1e-6);
@@ -1141,7 +1311,7 @@ mod tests {
         };
         let rates = HashMap::from([(nslcs[1].clone(), 50.0)]);
         for _ in 0..2 {
-            let stations = build_offline_stations(&nslcs, &rates, std::slice::from_ref(&hint));
+            let stations = build_offline_stations(&nslcs, &rates, std::slice::from_ref(&hint), 0.0);
             let summary: Vec<(String, f64, f64, f64, String)> = stations
                 .iter()
                 .map(|s| (s.id.to_string(), s.lat, s.lon, s.elev_m, s.name.clone()))
@@ -1262,7 +1432,7 @@ mod tests {
             ("XX", "DUP", "HHZ"),
             ("XX", "TWO", "HHZ"),
         ]);
-        let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+        let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints, 0.0);
         assert_eq!(
             offline_summary(&stations),
             [
@@ -1307,7 +1477,7 @@ mod tests {
             ("CWASN", "ANP", "HHZ"),
             ("PB", "B001", "EHZ"),
         ]);
-        let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+        let stations = build_offline_stations(&nslcs, &HashMap::new(), &hints, 0.0);
         assert_eq!(
             offline_summary(&stations),
             [
@@ -1367,13 +1537,13 @@ mod tests {
             r#"XX.ORD 22 121 10 "Ord" [.HHN@100 .HHZ@100 .HHE@100]"#,
             r#"ZZ.NONE NaN NaN 0 "" [.EHZ@100]"#,
         ];
-        let forward = build_offline_stations(&nslcs, &HashMap::new(), &hints);
+        let forward = build_offline_stations(&nslcs, &HashMap::new(), &hints, 0.0);
         assert_eq!(offline_summary(&forward), expected);
         let reversed_hints: Vec<Station> = hints.iter().rev().cloned().collect();
-        let again = build_offline_stations(&nslcs, &HashMap::new(), &reversed_hints);
+        let again = build_offline_stations(&nslcs, &HashMap::new(), &reversed_hints, 0.0);
         assert_eq!(offline_summary(&again), expected);
         let reversed: Vec<Nslc> = nslcs.iter().rev().cloned().collect();
-        let backwards = build_offline_stations(&reversed, &HashMap::new(), &hints);
+        let backwards = build_offline_stations(&reversed, &HashMap::new(), &hints, 0.0);
         assert_eq!(
             offline_summary(&backwards),
             [
@@ -1408,6 +1578,7 @@ mod tests {
             &subscribed(&[("XX", "GLB", "HHZ"), ("CWASN", "BGSB", "HHZ")]),
             &HashMap::new(),
             &unlocated_hint,
+            0.0,
         );
         assert_eq!(
             offline_summary(&baseline),
@@ -1430,7 +1601,7 @@ mod tests {
             Nslc::new("TW", "NACB", "", "BHZ"),
         ];
         let rates = HashMap::from([(nslcs[0].clone(), 20.0), (nslcs[1].clone(), 20.0)]);
-        let stations = build_offline_stations(&nslcs, &rates, &fdsn_hint);
+        let stations = build_offline_stations(&nslcs, &rates, &fdsn_hint, 0.0);
         let jmj = stations
             .iter()
             .find(|s| s.id == StationId::new("JP", "JMJ"))
@@ -1539,10 +1710,18 @@ mod tests {
         };
         let mut stations = original.clone();
         let fills = enrich_stations_from_response_db(&mut stations, at);
-        let hhz = &stations[0].channels[0];
+        let nslc = Nslc::new("XX", "FILL", "00", "HHZ");
+        let hhz = stations[0].channel(&nslc, Some(at)).unwrap();
         assert_eq!(hhz.sensitivity, Some(500.0));
         assert_eq!(hhz.sensitivity_freq, Some(2.0));
         assert_eq!(hhz.units, qn_core::ResponseUnits::Acceleration);
+        // From 2018 on, as the store has it: not for the years before.
+        assert!(
+            !stations[0]
+                .channel(&nslc, Some(1.0e9))
+                .unwrap()
+                .has_response()
+        );
         assert_eq!(stations[0].channels[1].sensitivity, Some(7.0));
         assert_eq!(responses(&fills.stripped(&stations)), responses(&original));
         assert_eq!(
@@ -1559,7 +1738,8 @@ mod tests {
         assert!(fills.strip(&mut stations));
         assert_eq!(responses(&stations), responses(&original));
         let fills = enrich_stations_from_response_db(&mut stations, at);
-        assert_eq!(stations[0].channels[0].sensitivity, Some(800.0));
+        let hhz = stations[0].channel(&nslc, Some(at)).unwrap();
+        assert_eq!(hhz.sensitivity, Some(800.0));
 
         // Deleted: strip, nothing to fill.
         store.clear().unwrap();

@@ -324,6 +324,30 @@ mod tests {
         assert!(ENDS_EARLY.starts_with("record ends"));
     }
 
+    /// A channel is measured with the response in force at the event, never
+    /// with that of an instrument before or after it.
+    #[test]
+    fn a_response_of_another_time_is_not_used() {
+        let mut st = Station::new("TW", "AAA", 24.0, 121.0, 0.0);
+        st.channels.push(ChannelInfo {
+            cha: "HHZ".into(),
+            start: Some(100.0),
+            end: Some(200.0),
+            sensitivity: Some(1e9),
+            ..Default::default()
+        });
+        let used = |t: f64| {
+            let traces = [tr("HHZ", "", t, 100)];
+            let stations = std::slice::from_ref(&st);
+            let groups = group_channels(stations, &traces, t, &[], |_| true);
+            let z = groups[&st.id][0].z.as_ref().unwrap();
+            z.response.is_some()
+        };
+        assert!(used(150.0));
+        assert!(!used(50.0));
+        assert!(!used(200.0));
+    }
+
     #[test]
     fn helpers() {
         assert_eq!(finite_runs(&[1.0, f32::NAN, 2.0, 3.0]), 2);

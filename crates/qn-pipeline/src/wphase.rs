@@ -158,11 +158,7 @@ fn candidates(
             continue;
         };
         let span = required_span(tp, delta);
-        let info = |t: &Trace| {
-            st.channels
-                .iter()
-                .find(|c| c.loc == t.nslc.loc && c.cha == t.nslc.cha && c.active_at(hypo.time))
-        };
+        let info = |t: &Trace| st.channel(&t.nslc, Some(hypo.time));
         let best = records.iter().copied().max_by(|a, b| {
             let paz = |t: &Trace| info(t).is_some_and(|c| c.paz.is_some());
             (paz(a), overlap(a, span))

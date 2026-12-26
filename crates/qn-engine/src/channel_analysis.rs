@@ -10,6 +10,7 @@ use qn_dsp::{
 use serde::{Deserialize, Serialize};
 
 use crate::responses::{ResponseEpochSpan, ResponseLookup, lookup_response_hit};
+use crate::stations::{METADATA_SOURCE, add_metadata_spans};
 use crate::store::ChannelStore;
 
 /// GDMS `calibrate.py` pre-calibrated MiniSEED scale (`10,000 counts = 1 gal`).
@@ -184,16 +185,10 @@ pub(crate) fn extract_continuous(
     Some((adj_start, fs, trimmed))
 }
 
-/// The FDSN poles and zeros of `nslc`.
-fn paz_of<'a>(stations: &'a [Station], nslc: &Nslc) -> Option<&'a Paz> {
-    let st = stations
-        .iter()
-        .find(|s| s.id.net == nslc.net && s.id.sta == nslc.sta)?;
-    let ch = st
-        .channels
-        .iter()
-        .find(|c| c.loc == nslc.loc && c.cha == nslc.cha)?;
-    ch.paz.as_ref()
+/// The poles and zeros the station metadata gives `nslc` at `t`.
+fn paz_of<'a>(stations: &'a [Station], nslc: &Nslc, t: Epoch) -> Option<&'a Paz> {
+    let st = stations.iter().find(|s| nslc.is_station(&s.id))?;
+    st.channel(nslc, Some(t))?.paz.as_ref()
 }
 
 /// The sensitivity (counts per m/s²) of a channel whose samples are
@@ -253,7 +248,7 @@ fn calibrate_component(
         };
         return (raw.iter().map(|&v| v / GDMS_COUNTS_PER_GAL).collect(), info);
     }
-    let paz = paz_of(stations, nslc);
+    let paz = paz_of(stations, nslc, t_mid);
     if let Some(sens_mps2) = paz.and_then(precalibrated_acc_sensitivity) {
         let scale = 100.0 / sens_mps2;
         let info = ComponentCalibrationInfo {
@@ -270,19 +265,23 @@ fn calibrate_component(
         return (raw.iter().map(|&v| v * scale).collect(), info);
     }
     let hit = lookup_response_hit(nslc, t_mid);
-    let fdsn = || paz.map(|paz| RespEpoch::from_paz(nslc, paz, "FDSN StationXML"));
-    let (epoch, status, other_epochs) = match hit.lookup {
+    let fdsn = || paz.map(|paz| RespEpoch::from_paz(nslc, paz, METADATA_SOURCE));
+    let (epoch, status, mut other_epochs) = match hit.lookup {
         ResponseLookup::Matched(epoch) => (Some(epoch), "matched", Vec::new()),
         ResponseLookup::OutOfRange(spans) => (fdsn(), "fdsn_paz", spans),
         ResponseLookup::NotFound => (fdsn(), "fdsn_paz", Vec::new()),
     };
+    if epoch.is_none() {
+        // A gain alone calibrates nothing, so its epoch is not one to name.
+        add_metadata_spans(&mut other_epochs, stations, nslc, |c| c.paz.is_some());
+    }
     let Some(epoch) = epoch else {
         let info = match other_epochs.first() {
             Some(span) => ComponentCalibrationInfo {
                 status: "out_of_range".into(),
                 source_file: span.source_file.clone(),
                 format: span.format.clone(),
-                note: "Response file found, but none covers this waveform timestamp".into(),
+                note: "Response found, but none covers this waveform timestamp".into(),
                 available_epochs: other_epochs,
                 ..blank
             },
@@ -469,10 +468,10 @@ pub(crate) fn station_place(meta: Option<&Station>, sid: &StationId) -> StationP
 
 /// Whether `nslc` can be calibrated to acceleration at `t_mid`, by the same
 /// sources [`calibrate_component`] tries in [`CalibrationMode::Auto`]: FDSN
-/// poles and zeros (a pre-calibrated acceleration header among them) or a
-/// response epoch in force.
+/// poles and zeros in force (a pre-calibrated acceleration header among
+/// them) or a response epoch in force.
 pub(crate) fn has_calibration(stations: &[Station], nslc: &Nslc, t_mid: Epoch) -> bool {
-    paz_of(stations, nslc).is_some()
+    paz_of(stations, nslc, t_mid).is_some()
         || matches!(
             lookup_response_hit(nslc, t_mid).lookup,
             ResponseLookup::Matched(_)
@@ -726,13 +725,55 @@ mod tests {
         };
         let header = listed(&known, Vec::new());
         let fdsn = listed(&known, vec![Complex64::new(-300.0, 0.0)]);
+        // Metadata from 2020 on.
+        let mut later = listed(&other, vec![Complex64::new(-300.0, 0.0)]);
+        later[0].channels[0].start = Some(1_577_836_800.0);
+        // A gain, as a channel-level listing gives it: no poles and zeros.
+        let mut gain_only = later.clone();
+        let ch = &mut gain_only[0].channels[0];
+        ch.sensitivity = Some(1e9);
+        ch.paz = None;
         let raw: Vec<f64> = (0..6000).map(|i| (f64::from(i) * 0.05).sin()).collect();
         let (in_2023, in_2017) = (1_700_000_000.0, 1_500_000_000.0);
         let short = format!("Trace shorter than {MIN_DECONV_DURATION_S:.0} s (1.0 s)");
 
         // (channel, samples, time, mode, stations) → (status, source, other
         // epochs, note)
-        let cases: [(_, _, _, _, &[Station], _); 8] = [
+        let cases: [(_, _, _, _, &[Station], _); 11] = [
+            (
+                &other,
+                6000,
+                in_2023,
+                Auto,
+                &gain_only,
+                (
+                    "missing",
+                    "",
+                    0,
+                    "No matching response found in SQLite store or FDSN",
+                ),
+            ),
+            (
+                &other,
+                6000,
+                in_2023,
+                Auto,
+                &later,
+                ("fdsn_paz", "FDSN StationXML", 0, ""),
+            ),
+            (
+                &other,
+                6000,
+                in_2017,
+                Auto,
+                &later,
+                (
+                    "out_of_range",
+                    "FDSN StationXML",
+                    1,
+                    "Response found, but none covers this waveform timestamp",
+                ),
+            ),
             (
                 &known,
                 6000,
@@ -801,7 +842,7 @@ mod tests {
                     "out_of_range",
                     "saved.xml",
                     1,
-                    "Response file found, but none covers this waveform timestamp",
+                    "Response found, but none covers this waveform timestamp",
                 ),
             ),
             (

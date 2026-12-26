@@ -9,7 +9,7 @@ use crate::sources::{SourceProtocol, normalize_host_key};
 use crate::stations::merge_subscribed_stations;
 
 use super::Actor;
-use super::api::{EngineEvent, LinkPhase};
+use super::api::LinkPhase;
 use super::jobs::DiscoverHostItem;
 use super::stations_meta::{located_stations, station_codes};
 use super::streams::sort_unique;
@@ -158,9 +158,7 @@ impl Actor {
                 self.offline_traces = 0;
             }
             self.coverage_dirty = true;
-            self.emit(EngineEvent::StationsUpdated {
-                stations: self.stations.clone(),
-            });
+            self.emit_stations();
             self.emit_frames();
             return;
         }
@@ -226,7 +224,8 @@ impl Actor {
                 self.station_registry.record(&stations);
                 let source = &mut self.sources[source_idx];
                 let cur = std::mem::take(&mut source.stations);
-                source.stations = merge_subscribed_stations(stations, &source.subscribed, &cur);
+                source.stations =
+                    merge_subscribed_stations(stations, &source.subscribed, &cur, self.clock.now());
                 self.rebuild_stations();
                 self.enrich_missing_station_coords();
             }

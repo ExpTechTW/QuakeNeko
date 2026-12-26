@@ -1,23 +1,23 @@
 //! History waveform and response fetches, run off the actor thread.
 
+use std::cmp::Ordering::Equal;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use qn_core::{Epoch, Nslc, Station, StationId, Trace};
+use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId, Trace};
 use qn_net::{DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClient};
 
 use crate::history::{
     Answer, Answers, HistoryAttempt, HistoryFallbackSource, HistoryReport, Ledger, SourceKey,
 };
 use crate::sources::SourceProtocol;
+use crate::stations::same_epoch;
 
 use super::discovery::{STATION_QUERY_CHANNELS, is_velocity, menu_streams, now_unix_secs};
-use super::history_probe::{
-    HistoryFetchTarget, history_fdsn_queries, keep_latest_station_epochs, scoped_map,
-};
+use super::history_probe::{HistoryFetchTarget, history_fdsn_queries, scoped_map};
 use super::history_progress::HistoryProgressTracker;
 use super::source_test::validate_http_base_url;
 use super::streams::{ask_stations, sort_unique, station_queries_for, taiwan_fallback_streams};
@@ -219,8 +219,7 @@ fn fetch_history_waveforms(
                             failed.extend(batch.into_iter().map(|sid| (sid, err.clone())));
                         }
                     }
-                    let mid = 0.5 * (t0 + t1);
-                    let active = keep_latest_station_epochs(found, mid);
+                    let active = keep_window_epochs(found, t0, t1);
                     for sid in &wildcards {
                         let mut resolved = false;
                         for st in active.iter().filter(|st| st.id == *sid) {
@@ -247,7 +246,7 @@ fn fetch_history_waveforms(
                 let queries = history_fdsn_queries(endpoint, &sf, now);
                 for q in queries {
                     if let Ok(found) = client.stations(&q) {
-                        let active = keep_latest_station_epochs(found, now);
+                        let active = keep_window_epochs(found, t0, t1);
                         for st in &active {
                             for ch in &st.channels {
                                 let n = Nslc::new(&st.id.net, &st.id.sta, &ch.loc, &ch.cha);
@@ -351,12 +350,11 @@ fn fetch_history_waveforms(
                 Ok(all_traces)
             };
             if stations.is_empty() && !list.is_empty() {
-                let now = now_unix_secs() as f64;
                 let mut fetched = Vec::new();
                 ask_stations(&client, &station_queries_for(&list), |_, answer, _| {
                     fetched.extend(answer.unwrap_or_default());
                 });
-                stations = keep_latest_station_epochs(fetched, now);
+                stations = keep_window_epochs(fetched, t0, t1);
             }
             if let Ok(ref fetched_traces) = traces
                 && !fetched_traces.is_empty()
@@ -419,7 +417,6 @@ fn cache_fdsn_responses(
     if missing.is_empty() {
         return Vec::new();
     }
-    let t_mid = 0.5 * (t0 + t1);
 
     // Group missing channels by (net, sta) so StationXML queries stay tight and fast.
     let mut by_sta: BTreeMap<StationId, Vec<&Nslc>> = BTreeMap::new();
@@ -467,7 +464,7 @@ fn cache_fdsn_responses(
                     }
                 }
                 if let Ok(parsed_stas) = qn_net::parse_station_xml(&xml) {
-                    out_stations.extend(keep_latest_station_epochs(parsed_stas, t_mid));
+                    out_stations.extend(keep_window_epochs(parsed_stas, t0, t1));
                 }
             }
             Ok(_) => {}
@@ -535,7 +532,8 @@ pub fn fetch_fdsn_responses_for_channels(
 
 /// Fills in what `existing` lacks from `incoming`, the same station:
 /// coordinates when it has none, the name when empty, the response of a
-/// channel without one, and the channels it does not have.
+/// channel epoch without one, and the epochs it does not have. A response
+/// only goes to its own epoch, or to a channel without dates.
 fn merge_station_into(existing: &mut Station, incoming: Station) {
     if (!existing.lat.is_finite() || !existing.lon.is_finite())
         && incoming.lat.is_finite()
@@ -549,11 +547,7 @@ fn merge_station_into(existing: &mut Station, incoming: Station) {
         existing.name = incoming.name;
     }
     for ch in incoming.channels {
-        match existing
-            .channels
-            .iter_mut()
-            .find(|c| c.loc == ch.loc && c.cha == ch.cha)
-        {
+        match existing.channels.iter_mut().find(|c| same_epoch(c, &ch)) {
             Some(known) => {
                 if known.paz.is_none() && ch.paz.is_some() {
                     known.paz = ch.paz;
@@ -565,6 +559,35 @@ fn merge_station_into(existing: &mut Station, incoming: Station) {
             None => existing.channels.push(ch),
         }
     }
+}
+
+/// Of each channel the epochs that `t0`..`t1` touches, else the last one,
+/// by channel and start. Stations without a channel are left out.
+fn keep_window_epochs(mut stations: Vec<Station>, t0: Epoch, t1: Epoch) -> Vec<Station> {
+    let touches = |ch: &ChannelInfo| {
+        ch.start.is_none_or(|start| start <= t1) && ch.end.is_none_or(|end| end > t0)
+    };
+    for st in &mut stations {
+        let mut by_key: BTreeMap<(String, String), Vec<ChannelInfo>> = BTreeMap::new();
+        for ch in st.channels.drain(..) {
+            by_key
+                .entry((ch.loc.clone(), ch.cha.clone()))
+                .or_default()
+                .push(ch);
+        }
+        for mut epochs in by_key.into_values() {
+            epochs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(Equal));
+            if epochs.iter().any(touches) {
+                epochs.retain(touches);
+            } else {
+                epochs.drain(..epochs.len() - 1);
+            }
+            st.channels.append(&mut epochs);
+        }
+    }
+    stations.retain(|st| !st.channels.is_empty());
+    stations.sort_by(|a, b| a.id.cmp(&b.id));
+    stations
 }
 
 /// Merges each of `incoming` into the station of `target` with its id
@@ -880,6 +903,59 @@ mod tests {
             one,
             station("NACB", 24.0, "Nanao", vec![channel("BHZ", Some(2.0))])
         );
+    }
+
+    /// A response goes to its own epoch only: an older instrument's never
+    /// becomes the newer one's.
+    #[test]
+    fn a_merged_response_stays_with_its_epoch() {
+        let epoch = |start, end, gain| ChannelInfo {
+            start: Some(start),
+            end,
+            ..channel("BHZ", gain)
+        };
+        let mut known = station("NACB", 24.0, "", vec![epoch(200.0, None, None)]);
+        let old = epoch(100.0, Some(200.0), Some(2.0));
+        merge_station_into(&mut known, station("NACB", 24.0, "", vec![old.clone()]));
+        assert_eq!(known.channels, [epoch(200.0, None, None), old.clone()]);
+        let new = epoch(200.0, None, Some(5.0));
+        merge_station_into(&mut known, station("NACB", 24.0, "", vec![new.clone()]));
+        assert_eq!(known.channels, [new.clone(), old.clone()]);
+
+        // Beside an entry without dates, not into it: at any other time the
+        // response stays unknown.
+        let undated = channel("BHZ", None);
+        let mut known = station("NACB", 24.0, "", vec![undated.clone()]);
+        merge_station_into(&mut known, station("NACB", 24.0, "", vec![new.clone()]));
+        assert_eq!(known.channels, [undated, new]);
+        let nslc = known.nslcs().remove(0);
+        let gain = |t| known.channel(&nslc, Some(t)).and_then(|c| c.sensitivity);
+        assert_eq!((gain(150.0), gain(250.0)), (None, Some(5.0)));
+    }
+
+    /// A window over a change of instrument keeps both epochs, one outside
+    /// all of them the last.
+    #[test]
+    fn a_window_keeps_every_epoch_it_touches() {
+        let epoch = |start, end| ChannelInfo {
+            start: Some(start),
+            end,
+            ..channel("BHZ", None)
+        };
+        let all = vec![
+            epoch(200.0, Some(300.0)),
+            epoch(0.0, Some(100.0)),
+            epoch(100.0, Some(200.0)),
+        ];
+        let kept = |t0, t1| -> Vec<f64> {
+            let list = vec![station("NACB", 24.0, "", all.clone())];
+            let kept = keep_window_epochs(list, t0, t1);
+            kept[0].channels.iter().filter_map(|c| c.start).collect()
+        };
+        assert_eq!(kept(150.0, 250.0), [100.0, 200.0]);
+        assert_eq!(kept(100.0, 150.0), [100.0]);
+        assert_eq!(kept(300.0, 400.0), [200.0]);
+        assert!(keep_window_epochs(vec![station("NACB", 24.0, "", vec![])], 0.0, 1.0).is_empty());
     }
 
     #[test]

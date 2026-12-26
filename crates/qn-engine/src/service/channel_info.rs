@@ -3,6 +3,7 @@
 use qn_core::{ChannelInfo, Epoch, Nslc};
 
 use crate::sources::SourceProtocol;
+use crate::stations::add_metadata_spans;
 
 use super::Actor;
 use super::api::{
@@ -66,7 +67,6 @@ impl Actor {
         let now = self.effective_now();
         let sid = nslc.station_id();
         let station = self.stations.iter().find(|s| s.id == sid);
-        let ch_info = station.and_then(|s| s.channel(nslc, Some(now)));
 
         let mut sibling_channels: Vec<String> = self
             .subscribed
@@ -236,7 +236,15 @@ impl Actor {
             .or(mid_window)
             .unwrap_or(now);
 
+        let in_force = station.and_then(|s| s.channel(nslc, Some(ref_epoch)));
+        // The sensor's direction reads from any epoch, its response does not.
+        let ch_info = in_force.or_else(|| station.and_then(|s| s.channel(nslc, None)));
+
         let hit = crate::responses::lookup_response_hit(nslc, ref_epoch);
+        let elsewhen = |mut spans| {
+            add_metadata_spans(&mut spans, &self.stations, nslc, ChannelInfo::has_response);
+            spans
+        };
         let response = match hit.lookup {
             crate::responses::ResponseLookup::Matched(ep) => {
                 let sens = ep.overall_sensitivity();
@@ -273,10 +281,10 @@ impl Actor {
                 }
             }
             crate::responses::ResponseLookup::OutOfRange(spans) => {
-                metadata_response_or(ch_info, "out_of_range", spans)
+                metadata_response_or(in_force, elsewhen(spans))
             }
             crate::responses::ResponseLookup::NotFound => {
-                metadata_response_or(ch_info, "missing", Vec::new())
+                metadata_response_or(in_force, elsewhen(Vec::new()))
             }
         };
 
@@ -385,12 +393,11 @@ fn qc_window(t0: Epoch, t1: Epoch) -> (Epoch, Epoch) {
     }
 }
 
-/// The response of the station metadata `ch` when it has a gain or poles
-/// and zeros; else none, with `status` and the store's epochs at other
-/// times `available_epochs`.
+/// The response of the station metadata `ch` in force when it has a gain or
+/// poles and zeros; else none: `out_of_range` with the epochs known at other
+/// times (`available_epochs`), `missing` without any.
 fn metadata_response_or(
     ch: Option<&ChannelInfo>,
-    status: &str,
     available_epochs: Vec<crate::responses::ResponseEpochSpan>,
 ) -> ChannelResponseDetails {
     match ch {
@@ -400,7 +407,11 @@ fn metadata_response_or(
             response_from_channel_info(ch)
         }
         _ => ChannelResponseDetails {
-            status: status.into(),
+            status: if available_epochs.is_empty() {
+                "missing".into()
+            } else {
+                "out_of_range".into()
+            },
             available_epochs,
             ..ChannelResponseDetails::default()
         },
@@ -808,6 +819,40 @@ mod tests {
         assert!(!response.temporary);
         assert_eq!(response.source_file, "saved.xml");
         assert_eq!(response.sensitivity, Some(100.0));
+    }
+
+    /// Metadata of another time is not the response of these data: the
+    /// details say so and name the dates it covers.
+    #[test]
+    fn channel_details_name_metadata_of_another_time() {
+        let _guard = INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        install_responses(ResponseStore::open_in_memory().unwrap());
+        install_temporary_responses(ResponseStore::open_temporary().unwrap());
+        let (mut actor, _rx) = actor();
+        let mut station = Station::new("QZ", "ENDED", 24.0, 121.0, 0.0);
+        station.channels.push(ChannelInfo {
+            cha: "HHZ".into(),
+            azimuth: 12.0,
+            sensitivity: Some(900.0),
+            start: Some(100.0),
+            end: Some(200.0),
+            ..ChannelInfo::default()
+        });
+        actor.stations = vec![station];
+        let nslc = Nslc::new("QZ", "ENDED", "", "HHZ");
+        let report = actor.inspect_channel_details(&nslc, Some(300.0), Some(400.0));
+        assert_eq!(report.response.status, "out_of_range");
+        assert_eq!(report.response.sensitivity, None);
+        let spans = report.response.available_epochs.iter();
+        let spans: Vec<_> = spans.map(|s| (s.start, s.end)).collect();
+        assert_eq!(spans, [(100.0, Some(200.0))]);
+        // The sensor's direction still shows.
+        assert_eq!(report.azimuth, Some(12.0));
+        let report = actor.inspect_channel_details(&nslc, Some(120.0), Some(150.0));
+        assert_eq!(report.response.status, "matched_metadata");
+        assert_eq!(report.response.sensitivity, Some(900.0));
     }
 
     /// A clock tear (a seam under one sample) splits the buffer but is not a

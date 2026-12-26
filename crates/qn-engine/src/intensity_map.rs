@@ -338,25 +338,26 @@ fn hash_station(station: &Station, instruments: &[InstrumentChannels], hasher: &
     station.lon.to_bits().hash(hasher);
     station.name.hash(hasher);
     for nslc in instruments.iter().flat_map(InstrumentChannels::present) {
-        let channel = station
-            .channels
-            .iter()
-            .find(|c| c.loc == nslc.loc && c.cha == nslc.cha);
-        let Some(paz) = channel.and_then(|c| c.paz.as_ref()) else {
-            0u8.hash(hasher);
-            continue;
-        };
-        1u8.hash(hasher);
-        paz.sensitivity.to_bits().hash(hasher);
-        paz.normalization.to_bits().hash(hasher);
-        paz.zeros.len().hash(hasher);
-        paz.poles.len().hash(hasher);
-        for z in paz.zeros.iter().chain(&paz.poles) {
-            z.re.to_bits().hash(hasher);
-            z.im.to_bits().hash(hasher);
+        nslc.hash(hasher);
+        for channel in station.epochs(nslc) {
+            let Some(paz) = channel.paz.as_ref() else {
+                0u8.hash(hasher);
+                continue;
+            };
+            1u8.hash(hasher);
+            channel.start.map(f64::to_bits).hash(hasher);
+            channel.end.map(f64::to_bits).hash(hasher);
+            paz.sensitivity.to_bits().hash(hasher);
+            paz.normalization.to_bits().hash(hasher);
+            paz.zeros.len().hash(hasher);
+            paz.poles.len().hash(hasher);
+            for z in paz.zeros.iter().chain(&paz.poles) {
+                z.re.to_bits().hash(hasher);
+                z.im.to_bits().hash(hasher);
+            }
+            paz.hertz.hash(hasher);
+            format!("{:?}", paz.input_units).hash(hasher);
         }
-        paz.hertz.hash(hasher);
-        format!("{:?}", paz.input_units).hash(hasher);
     }
 }
 

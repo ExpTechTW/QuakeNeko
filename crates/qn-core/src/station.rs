@@ -123,6 +123,11 @@ impl ChannelInfo {
     pub fn active_at(&self, t: Epoch) -> bool {
         self.start.is_none_or(|s| t >= s) && self.end.is_none_or(|e| t < e)
     }
+
+    /// A usable sensitivity, or poles and zeros.
+    pub fn has_response(&self) -> bool {
+        self.paz.is_some() || self.sensitivity.is_some_and(|v| v.is_finite() && v != 0.0)
+    }
 }
 
 /// A station with its coordinates and channels.
@@ -152,25 +157,28 @@ impl Station {
         self.elev_m / 1000.0
     }
 
-    /// The channel matching `nslc`'s location and channel codes, preferring one active at `t`.
-    pub fn channel(&self, nslc: &Nslc, t: Option<Epoch>) -> Option<&ChannelInfo> {
-        let mut it = self
-            .channels
+    /// Every epoch of the channel with `nslc`'s location and channel codes.
+    pub fn epochs<'a>(&'a self, nslc: &Nslc) -> impl DoubleEndedIterator<Item = &'a ChannelInfo> {
+        self.channels
             .iter()
-            .filter(|c| c.loc == nslc.loc && c.cha == nslc.cha);
-        match t {
-            Some(t) => {
-                let mut last = None;
-                for c in it {
-                    if c.active_at(t) {
-                        return Some(c);
-                    }
-                    last = Some(c);
-                }
-                last
-            }
-            None => it.next_back(),
+            .filter(|c| c.loc == nslc.loc && c.cha == nslc.cha)
+    }
+
+    /// The epoch of the channel `nslc` that covers `t`: none when no epoch
+    /// does, for another instrument may have stood there then. Of several,
+    /// the first with a known response, else the first. Without a time, the
+    /// last epoch.
+    pub fn channel(&self, nslc: &Nslc, t: Option<Epoch>) -> Option<&ChannelInfo> {
+        let mut epochs = self.epochs(nslc);
+        let Some(t) = t else {
+            return epochs.next_back();
+        };
+        let mut covering = epochs.filter(|c| c.active_at(t));
+        let first = covering.next()?;
+        if first.has_response() {
+            return Some(first);
         }
+        covering.find(|c| c.has_response()).or(Some(first))
     }
 
     /// All NSLCs of this station's channels (deduplicated, sorted).
@@ -265,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_lookup_prefers_active_epoch() {
+    fn channel_lookup_takes_only_an_epoch_that_covers_the_time() {
         let mut s = Station::new("TW", "NACB", 24.17, 121.59, 130.0);
         let mk = |start, end, rate| ChannelInfo {
             loc: String::new(),
@@ -277,12 +285,22 @@ mod tests {
         };
         s.channels = vec![
             mk(Some(0.0), Some(100.0), 50.0),
-            mk(Some(100.0), None, 100.0),
+            mk(Some(100.0), Some(200.0), 100.0),
         ];
         let n = Nslc::new("TW", "NACB", "", "HHZ");
         assert_eq!(s.channel(&n, Some(50.0)).unwrap().rate, 50.0);
         assert_eq!(s.channel(&n, Some(150.0)).unwrap().rate, 100.0);
         assert_eq!(s.channel(&n, None).unwrap().rate, 100.0);
+        // Before the first and after the last: no other instrument's.
+        assert!(s.channel(&n, Some(-1.0)).is_none());
+        assert!(s.channel(&n, Some(200.0)).is_none());
+        assert_eq!(s.epochs(&n).count(), 2);
+        // An entry without dates covers every time; a known response wins.
+        s.channels.insert(0, mk(None, None, 1.0));
+        assert_eq!(s.channel(&n, Some(150.0)).unwrap().rate, 1.0);
+        s.channels[2].sensitivity = Some(1e9);
+        assert_eq!(s.channel(&n, Some(150.0)).unwrap().rate, 100.0);
+        assert_eq!(s.channel(&n, Some(50.0)).unwrap().rate, 1.0);
         assert!(
             s.channel(&Nslc::new("TW", "NACB", "", "HHN"), None)
                 .is_none()

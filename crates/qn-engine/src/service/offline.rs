@@ -383,14 +383,12 @@ impl Actor {
         mid: Epoch,
     ) {
         hints.extend(self.station_registry.stations_for(&self.subscribed));
-        self.stations = build_offline_stations(&self.subscribed, rates, &hints);
+        self.stations = build_offline_stations(&self.subscribed, rates, &hints, mid);
         self.response_fills = enrich_stations_from_response_db(&mut self.stations, mid);
         self.stations_pending = false;
         self.coverage_dirty = true;
         self.auto_queue_tables();
-        self.emit(EngineEvent::StationsUpdated {
-            stations: self.stations.clone(),
-        });
+        self.emit_stations();
     }
 
     fn emit_history(&mut self, view: HistoryView) {

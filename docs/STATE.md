@@ -159,6 +159,14 @@ registry's revision moves on, and the other engines take over what they lack at 
 What the response store filled in is removed before a station is recorded. Otherwise a deleted
 response would live on in the registry.
 
+A channel can have several epochs, each with the response of its own instrument. Merging metadata, the
+registry and the response store never write a dated response into an entry of other dates or of none:
+they add the epoch beside it, and `Station::channel` takes the one that covers the time asked for,
+one with a known response first. When no epoch covers the time of the data (the middle of a loaded
+file or history window), the channel gets an entry without dates and with an unknown response, so its
+place and its direction still count. The page gets each channel once, as it was at that time
+(`stations_at`).
+
 When the global station catalogue has loaded, the shell sends `ApplyGlobalCatalog` to every engine.
 
 ### Responses

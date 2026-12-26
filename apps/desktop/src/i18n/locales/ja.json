@@ -9,7 +9,7 @@
   "action.restart": "再起動",
   "action.settings": "設定",
   "analysis.acc": "加速度",
-  "analysis.available_epochs": "DB内の登録期間",
+  "analysis.available_epochs": "利用できる期間",
   "analysis.badge_1comp": "1 成分",
   "analysis.badge_3comp": "3 成分合成",
   "analysis.cal_auto": "自動応答除去（応答DB／FDSN）",

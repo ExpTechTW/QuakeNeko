@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use qn_core::geo::{azimuthal_gap, destination, distance_azimuth};
 use qn_core::traveltime::{Receiver, Source, TravelTimeModel};
 use qn_core::{
-    CmtSolution, CmtWaveformFit, Epoch, FocalPlane, MagType, Magnitude, Phase, ResponseUnits,
+    CmtSolution, CmtWaveformFit, Epoch, FocalPlane, MagType, Magnitude, Nslc, Phase, ResponseUnits,
     StationId, StationMagnitude,
 };
 use qn_dsp::{Band, GroundMotion, Sos, butter, remove_response_band, sosfilt, sosfiltfilt};
@@ -1529,16 +1529,10 @@ fn prepare_instrument(
 
     // Determine horizontal orientation metadata from Station channels.
     let find_info = |cha: &str| {
+        let nslc = Nslc::new(&station.id.net, &station.id.sta, loc, cha);
         station
-            .channels
-            .iter()
-            .find(|c| c.loc == loc && c.cha == cha && c.active_at(origin))
-            .or_else(|| {
-                station
-                    .channels
-                    .iter()
-                    .find(|c| c.loc == loc && c.cha == cha)
-            })
+            .channel(&nslc, Some(origin))
+            .or_else(|| station.channel(&nslc, None))
     };
 
     let ch_z = inst.z.as_ref().and_then(|c| find_info(&c.trace.nslc.cha));

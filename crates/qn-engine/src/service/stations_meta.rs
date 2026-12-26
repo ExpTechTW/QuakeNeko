@@ -10,7 +10,7 @@ use qn_net::{StationQuery, StreamFilter};
 use crate::sources::SourceProtocol;
 use crate::stations::{
     build_offline_stations, enrich_stations_from_response_db, fill_from_global_catalog, is_located,
-    merge_subscribed_stations,
+    merge_subscribed_stations, stations_at,
 };
 use crate::store::VisibleWindow;
 
@@ -81,13 +81,16 @@ impl Actor {
     /// Gives source `idx` its `stations`, each stream of it among them, with
     /// what the shared registry knows of those.
     pub(super) fn merge_source_stations(&mut self, idx: usize, stations: Vec<Station>) {
+        let now = self.clock.now();
         let source = &mut self.sources[idx];
         let known = self.station_registry.stations_for(&source.subscribed);
-        source.stations = merge_subscribed_stations(stations, &source.subscribed, &known);
+        source.stations = merge_subscribed_stations(stations, &source.subscribed, &known, now);
     }
 
-    pub(super) fn refresh_responses(&mut self, clear_missing: bool) {
-        let epoch_s = if self.offline_mode
+    /// The time whose responses the stations are given: the middle of the
+    /// loaded data, else the event's origin, else now.
+    fn response_time(&self) -> Epoch {
+        if self.offline_mode
             && let Some((t0, t1)) = self.offline_span
             && t0.is_finite()
             && t1.is_finite()
@@ -99,7 +102,17 @@ impl Actor {
             origin.hypo.time
         } else {
             self.effective_now()
-        };
+        }
+    }
+
+    /// Sends the page the stations, each channel as it was then.
+    pub(super) fn emit_stations(&mut self) {
+        let stations = stations_at(&self.stations, self.response_time());
+        self.emit(EngineEvent::StationsUpdated { stations });
+    }
+
+    pub(super) fn refresh_responses(&mut self, clear_missing: bool) {
+        let epoch_s = self.response_time();
         // `clear_missing` used to drop every sensitivity of an offline
         // engine without poles and zeros, those of the file headers and of
         // FDSN too. Now exactly what the store filled is taken out, every
@@ -111,9 +124,7 @@ impl Actor {
             self.station_registry
                 .fill_missing(&mut self.stations, epoch_s);
             self.response_fills = enrich_stations_from_response_db(&mut self.stations, epoch_s);
-            self.emit(EngineEvent::StationsUpdated {
-                stations: self.stations.clone(),
-            });
+            self.emit_stations();
         } else {
             // A streaming engine's sources hold only what their services
             // said; the rebuild fills from the store as it is now.
@@ -213,9 +224,7 @@ impl Actor {
             self.magnitudes_changed();
         }
         self.auto_queue_tables();
-        self.emit(EngineEvent::StationsUpdated {
-            stations: self.stations.clone(),
-        });
+        self.emit_stations();
         if self.session.workspace().current().origin.is_some() {
             self.emit_event();
         }
@@ -285,7 +294,7 @@ impl Actor {
         if !missing_vp.is_empty() {
             sort_unique(&mut missing_vp);
             let known = self.station_registry.stations_for(&missing_vp);
-            for st in build_offline_stations(&missing_vp, &HashMap::new(), &known) {
+            for st in build_offline_stations(&missing_vp, &HashMap::new(), &known, now) {
                 if is_located(&st) {
                     by_id.entry(st.id.clone()).or_insert(st);
                 }
@@ -303,7 +312,7 @@ impl Actor {
         self.station_registry.fill_missing(&mut merged, now);
         fill_from_global_catalog(&mut merged);
         self.response_fills = enrich_stations_from_response_db(&mut merged, now);
-        let watchable = watchable_stations(&merged, watched, now);
+        let watchable = stations_at(&watchable_stations(&merged, watched, now), now);
         self.stations = merged;
         self.auto_queue_tables();
         self.emit(EngineEvent::StationsUpdated {

@@ -357,14 +357,12 @@ there.
 ## Response removal
 
 **Where a response comes from.** There are two sources: the station metadata (FDSN StationXML) and the response
-store (files the user added, for this session or saved). The store, Mw\* and Mww use only an epoch that
-covers the time of the data. The other magnitudes fall back to the channel's last epoch when none covers it
-(`Station::channel`), and the metadata fallback of the intensity and the channel analysis takes the first epoch
-without checking the time (`paz_of`). Neither is marked, so check the epochs of a station whose instrument was
-replaced.
+store (files the user added, for this session or saved). Only an epoch that covers the time of the data is used
+(`Station::channel`): another epoch may be another instrument's. When none covers it the channel counts as one
+without a response, and the channel details and the analysis window list the epochs that are known.
 
 - Magnitudes and the association read the station metadata; the store fills in a channel that has no poles
-  and zeros there.
+  and zeros there, and one whose metadata does not cover the time (`enrich_stations_from_response_db`).
 - Intensity, spectra and the channel analysis read the store first. The closest channel match wins, and between
   equal matches one kept for the session comes before a saved one. When the channel itself has none, the store also
   accepts another location code and N and E for 1 and 2. Intensity and the channel analysis fall back to the metadata's poles and zeros.
