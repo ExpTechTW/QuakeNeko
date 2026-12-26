@@ -6,12 +6,14 @@ and `qn_engine::assets::load_report_fonts` loads them.
 
 | file | use | source |
 |---|---|---|
-| `NotoSansCJKtc-Regular-subset.otf` | body text (regular) | Noto Sans CJK TC Regular 2.004, subset (below) |
-| `mplus-2p-bold.ttf` | titles, headline numbers (bold) | M+ 2p Bold |
-| `NotoSansTC-Black-subset.ttf` | bold fallback for CJK | Noto Sans TC Black, subset (below) |
+| `NotoSansCJKtc-Regular-subset.otf` | body text (regular) | Noto Sans CJK TC Regular 2.004, subset (below), 6,325 characters |
+| `mplus-2p-bold.ttf` | titles, headline numbers (bold) | M+ 2p Bold 1.063a, whole, 8,559 characters |
+| `NotoSansTC-Black-subset.ttf` | bold fallback for CJK | Noto Sans TC Black 2.004, subset (below), 8,995 characters |
 
-All are under the SIL Open Font License 1.1 (the notice is in each font's
-`name` table).
+The two Noto fonts are under the SIL Open Font License 1.1. M+ 2p Bold is under
+the M+ Fonts Project's own terms: free to use, copy and distribute, modified or
+not, commercially or not, without warranty. Each notice is in the font's `name`
+table.
 
 The regular subset keeps Big5 level 1 (5,401 common characters), Big5
 symbols, Latin, general punctuation, arrows, mathematical operators, Greek,

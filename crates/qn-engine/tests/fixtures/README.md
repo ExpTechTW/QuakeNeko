@@ -2,8 +2,10 @@
 
 `frame_v1.bin` is a version-1 viewport frame produced by
 `frame::tests::canonical` (`encode_frame` of a two-column row). The Rust
-golden test compares `encode_frame` against these bytes. The TypeScript
-decoder will use the same file.
+golden test (`golden_frame_matches_the_fixture`) compares `encode_frame`
+against these bytes. The page's tests decode the same file
+(`apps/desktop/src/engine/frame.test.ts` and others), and the shell's
+smoke mode (`apps/desktop/src-tauri/src/modes.rs`) sends it.
 
 Regenerate by writing `encode_frame` of `frame::tests::canonical` to this file
 after an intentional layout change. The test compares with `include_bytes!`.
@@ -18,13 +20,12 @@ Regenerate it the same way.
 grid is four columns of two bins from column 10, and the payload is only
 columns 11 and 12 (`patch_k0: 11`, `patch_cols: 2`, `count` 2), from
 `frame::tests::patch_frame` as `golden_patch_frame_matches_the_fixture`
-builds it. It was added on purpose with the patch fields (R10): no older
-fixture changed, because both fields are omitted on a whole grid. The
-TypeScript decoder test reads the same bytes. Regenerate it the same way.
+builds it. Both fields are omitted on a whole grid, so the other two frames do
+not have them. The TypeScript decoder test reads the same bytes. Regenerate it
+the same way.
 
 ## Recorded Taiwan fixtures
 
-Moved here from the removed egui app (`crates/quakeneko/tests/fixtures`).
 Fetched once from EarthScope on 2026-11-08. These are archive records, not
 synthetic samples.
 
@@ -40,3 +41,8 @@ synthetic samples.
 
 `discord/` holds the golden webhook payloads of the Discord notifications
 (initial, update, final, withdrawn); see its README.
+
+## Settings
+
+`settings/` holds two settings archives and `sources/` a configured source
+list; see their READMEs.

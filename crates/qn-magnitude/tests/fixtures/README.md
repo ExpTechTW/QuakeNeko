@@ -66,3 +66,9 @@ Ten `prem_a_10s` Green's functions from IRIS Syngine (30 km, 45°, 2 s) and
 Syngine's own ZNE synthetic of one moment tensor at that distance, for the
 unit tests of `qn_magnitude::wphase`; how they were fetched, with the exact
 requests, is in `wphase/README.md`.
+
+## `isc_parity/` — ISC station magnitudes
+
+Station amplitudes of two events and the mb and Ms_20 the ISC computed from
+them, for `tests/isc_parity.rs`; source, columns and tolerances are in
+`isc_parity/README.md`.

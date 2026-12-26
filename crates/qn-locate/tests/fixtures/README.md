@@ -92,14 +92,15 @@ and misfit as `f64::to_bits` in hex, iterations, starts, and an FNV-1a
 digest over the bits of every `Location` field (all arrivals and the
 covariance included).
 
-The bits depend on how the crates are compiled: the workspace dev profile
-builds qn-core unoptimised and qn-locate at opt-level 2, release optimises
-everything, and the two give different last bits. The file therefore holds
-a `dev` and a `release` section; the test reads the one for its build. Both
-sections were produced by the code before the memo (commit `6aa399c`) on
-macOS aarch64; another platform's libm may need its own regeneration.
+The bits depend on how the crates are compiled, so the file holds a `dev`
+and a `release` section and the test reads the one for its build. With
+qn-core and qn-locate both at opt-level 2 in the dev profile (workspace
+`Cargo.toml`) the two sections are equal; a lower level there changes the
+last bits of `dev`. Both sections were recorded on macOS aarch64; another
+platform's libm may need its own regeneration.
 
-Regenerate a section (only after a deliberate behaviour change) with
+Regenerate a section (only after a deliberate behaviour change, or from
+unchanged code after a change of those opt-levels) with
 
 ```
 QN_UPDATE_GEIGER_SNAPSHOT=1 cargo test -p qn-locate --test locate_bitwise

@@ -355,5 +355,5 @@ larger; they change by at most 0.45 % per 0.5° there beyond the rounding.
 - **India** and southern California's **Hadley-Kanamori** model are flat
   1-D layers (`kind = "layers"`), the published values typed in.
 
-Adding the regional models added about 1.72 MB of compressed data to the
-catalogue (and so to the desktop app, which embeds it).
+The regional models outside Taiwan take about 1.72 MB compressed. The desktop
+app embeds the whole catalogue.

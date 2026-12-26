@@ -85,8 +85,8 @@ Every instrument's segment in gdms-eq's archive is continuous from 17:54:00.
   0.2 km of the catalogue, which was made by an earlier build), `nobh`,
   `static` (static terms + 3-D), `1d_terms` (H14 1-D + static terms) and `1d`.
 - `phases`, `amplitudes`: the `full` run's event: its 129 phases (pick time,
-  probability, residual, used) and 60 station ML readings (instrument, ML,
-  used).
+  probability, residual, used) and 72 station ML readings (instrument, ML,
+  used), 60 of them used.
 - `picks`: every pick the `full` run made at the 23 stations in the 120 s
   (43: the event's 39 P/S, an S at 18:20:14 and four picks of a small
   aftershock at 18:21:33).
@@ -106,7 +106,7 @@ Every instrument's segment in gdms-eq's archive is continuous from 17:54:00.
 | … vs the catalogue (3-D, ~70 stations) | Δh 1.45 km, Δz 6.30 km | < 3 km, < 9 km |
 | … off the grid, vs `Solve` | Δh 0.84 km, Δz 0.26 km | < 1.5 km |
 | Taiwan 1-D (gdms-server crust) + terms vs catalogue | Δh 0.98 km, Δz 5.41 km | < 5 km, < 9 km |
-| 3-D + terms vs `Solve` 3-D (ignored test, builds 23 tables in ~35 s, release) | 0.000 km, 0.000 km (23 P 14 S) | < 0.5 km |
+| 3-D + terms vs `Solve` 3-D (ignored test, builds 23 tables, release) | 0.000 km, 0.000 km (23 P 14 S) | < 0.5 km |
 | … vs the catalogue | Δh 0.30 km, Δz 1.77 km, ML 5.186 | < 2 km, < 3 km, ± 0.2 |
 | ML (23 stations) vs catalogue | 5.206 vs 5.212 | ± 0.2 |
 | station ML vs gdms-eq's on the same instrument | worst 0.066 (nearest stations; their hypocentral distance differs with the 1-D depth) | < 0.1 |
@@ -126,9 +126,9 @@ the whole-hour one needs `QN_GDMS_HOUR=<surface.mseed>:<borehole.mseed>`).
 
 ## `judge_bits.txt` — bit snapshot of the association verdicts (`tests/judge_bits.rs`)
 
-Made on 2026-12-15 by `QN_BLESS=1 cargo test -p qn-pipeline --test
-judge_bits` from the code of commit `6aa399c`, before the speed refactors
-of `likelihood.rs` and `workflow.rs` it pins (32 KB). The scenes are built
+A self-snapshot (32 KB), not a reference answer: it pins `likelihood.rs` and
+`workflow.rs` to the bit, so that a refactor for speed can be shown to change
+nothing. The scenes are built
 in the test itself: `judge.rs`'s three (quiet near stations, a hole after
 the quake, the rescan's two competing picks), the 14-station network plus
 two co-located duplicates with two quakes, missed, late and non-finite
@@ -144,7 +144,15 @@ picks and every station term), per accepted event and its
 `rescan_matches`, and per run the hash of every pick's Pd and probability.
 Every `f64` enters as `to_bits`, so the comparison is exact. The text the
 hashes are of goes to `$CARGO_TARGET_TMPDIR/judge_bits/` on each run.
-Regenerate only for an intended change of the results.
+
+The last bits come from the platform's libm and from the opt-levels of the dev
+profile (workspace `Cargo.toml`), so the file is recorded on Apple Silicon
+macOS and the test runs only there. Regenerate it only for an intended change
+of the results, or from unchanged code after a change of those opt-levels:
+
+```sh
+QN_BLESS=1 cargo test -p qn-pipeline --test judge_bits
+```
 
 ## `qc/` — teleseismic interference vs baseline drift (`src/qc.rs`)
 
@@ -167,10 +175,10 @@ waveforms (about 3 KB).
   PhaseNet, TW-H14 1-D) that reached the pool by 13:07 (two of them before
   the event), with `seen`, the cycle each first reached the pool. The ET
   stations' data were not available, so seven `hypothetical` P picks were
-  added at the stations that did not pick it (the four ET, IU.TATO, TW.YHNB, TW.NACB): IASP91 P from the USGS
-  hypocentre + 3 s (the real Taiwan P were 2.6–3.9 s late) + a fixed
-  offset of −0.7 … +0.8 s, `seen` at the first cycle 35 s after the pick
-  (PhaseNet's commit lag in the replay).
+  added at the stations that did not pick it (the four ET, IU.TATO, TW.YHNB,
+  TW.NACB): IASP91 P from the USGS hypocentre + 3 s (the real Taiwan P were
+  2.6–3.9 s late) + a fixed offset of −0.7 … +0.8 s, `seen` at the first
+  cycle 35 s after the pick (PhaseNet's commit lag in the replay).
 
 With these, the associator accepts a ghost 25.6N 122.3E 229 km at 13:01:30;
 the sentinel detects the teleseism at 12:57:00 from the distant P.
