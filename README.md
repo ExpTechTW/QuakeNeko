@@ -82,7 +82,7 @@
   - macOS：`~/Library/Logs/tw.exptech.quakeneko.desktop/`
   - Windows：`%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`
   - Linux：`$XDG_DATA_HOME/tw.exptech.quakeneko.desktop/logs/`
-- **CMT 格林函數庫**：隨安裝包內建（亦可用 `QN_GF_STORE` 指定自訂 `GFS1` `.bin.zst` 檔案）
+- **CMT 格林函數庫**：隨安裝包內建（亦可用 `QN_GF_STORE` 指定自訂 `GFS1` 或 `GFS2` `.bin.zst` 檔案）
 
 ---
 
@@ -120,7 +120,7 @@ cargo test --workspace
 ```text
 QuakeNeko/
 ├── apps/desktop/        # Tauri 2 桌面端外殼（src-tauri）與 React + WebGL2 前端（src）
-├── assets/              # 自動挑選 ONNX 模型、台灣速度模型與區域格林函數庫（GFS1）
+├── assets/              # 自動挑選 ONNX 模型、台灣速度模型與區域格林函數庫（GFS2）
 ├── crates/
 │   ├── qn-core/         # 共用地震學型別（Trace、Pick、Event、CMT、幾何計算）
 │   ├── qn-dsp/          # 訊號處理（Butterworth、FFT、去儀器響應、Wood-Anderson）

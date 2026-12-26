@@ -82,7 +82,7 @@
   - macOS：`~/Library/Logs/tw.exptech.quakeneko.desktop/`
   - Windows：`%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`
   - Linux：`$XDG_DATA_HOME/tw.exptech.quakeneko.desktop/logs/`
-- **CMT グリーン関数ストア**：アプリリソースに同梱（環境変数 `QN_GF_STORE` で独自 `GFS1` ファイルを指定可能）
+- **CMT グリーン関数ストア**：アプリリソースに同梱（環境変数 `QN_GF_STORE` で独自 `GFS1`／`GFS2` ファイルを指定可能）
 
 ---
 
@@ -120,7 +120,7 @@ cargo test --workspace
 ```text
 QuakeNeko/
 ├── apps/desktop/        # Tauri 2 デスクトップシェル（src-tauri）と React + WebGL2 UI（src）
-├── assets/              # 自動検測 ONNX モデル、台湾速度構造モデル、地域グリーン関数（GFS1）
+├── assets/              # 自動検測 ONNX モデル、台湾速度構造モデル、地域グリーン関数（GFS2）
 ├── crates/
 │   ├── qn-core/         # 共通地震学データ型（Trace, Pick, Event, CMT, 球面幾何）
 │   ├── qn-dsp/          # 信号処理（Butterworth, FFT, 計器特性除去, Wood-Anderson）

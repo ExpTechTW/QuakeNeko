@@ -120,7 +120,7 @@ cargo test --workspace
 ```text
 QuakeNeko/
 ├── apps/desktop/        # Tauri 2 desktop shell (src-tauri) & React + WebGL2 frontend (src)
-├── assets/              # auto-picker ONNX model, Taiwan velocity models, regional GF store (GFS1)
+├── assets/              # auto-picker ONNX model, Taiwan velocity models, regional GF store (GFS2)
 ├── crates/
 │   ├── qn-core/         # Core seismological types (Trace, Pick, Event, CMT, Spherical geo)
 │   ├── qn-dsp/          # DSP (Butterworth, FFT, response removal, Wood-Anderson)

@@ -3,7 +3,7 @@
 //!
 //! Long-period three-component displacement waveforms at regional broadband
 //! stations (`HH` / `BH`) are fitted against band-passed synthetics from a
-//! precomputed Pyrocko `GFS1` Green's-function store (`gf_taiwan_reg.bin.zst`).
+//! precomputed Pyrocko Green's-function store (`gf_taiwan_reg.bin.zst`).
 //! The centroid is grid-searched in depth, horizontal offset, and origin shift,
 //! solving the deviatoric 5-component moment tensor by linear least squares.
 
@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::compute::MagnitudeInput;
 use crate::input::{Instrument3C, cut, finite_runs, group_instruments};
+
+#[path = "gf_compact.rs"]
+mod compact;
 
 /// Moment tensor in North–East–Down (N·m): `[Mnn, Mee, Mdd, Mne, Mnd, Med]`.
 pub type MomentTensor = [f64; 6];
@@ -153,7 +156,7 @@ struct GfTrace {
 impl GfTrace {
     #[inline]
     fn value(&self, i: i32) -> f64 {
-        let k = i - self.itmin;
+        let k = i.saturating_sub(self.itmin);
         if k < 0 {
             f64::from(self.begin)
         } else if (k as usize) >= self.data.len() {
@@ -164,7 +167,9 @@ impl GfTrace {
     }
 }
 
-/// Precomputed Pyrocko `ConfigTypeA` (`elastic10`) Green's-function store (`GFS1`).
+/// Precomputed Pyrocko `ConfigTypeA` (`elastic10`) Green's-function store,
+/// read from the plain form (`GFS1`) or the compact one (`GFS2`,
+/// `gf_compact.rs`).
 #[derive(Clone, Debug)]
 pub struct GfStore {
     pub deltat: f64,
@@ -179,7 +184,7 @@ pub struct GfStore {
 }
 
 impl GfStore {
-    /// Loads a zstd-compressed `GFS1` store from `path`.
+    /// Loads a zstd-compressed store from `path`.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path.as_ref())?;
         let mut decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
@@ -191,61 +196,20 @@ impl GfStore {
 
     fn from_raw_bytes(raw: &[u8]) -> io::Result<Self> {
         let mut cur = LeBytes(raw);
-        if &cur.take::<4>()? != b"GFS1" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a GFS1 Green's-function store",
-            ));
+        match &cur.take::<4>()? {
+            b"GFS1" => {}
+            compact::MAGIC => return compact::read(cur),
+            _ => return Err(invalid("not a Green's-function store")),
         }
-
-        let nd = cur.i32()?;
-        let nr = cur.i32()?;
-        let nc = cur.i32()?;
-        let deltat = cur.f64()?;
-        let depth0_m = cur.f64()?;
-        let ddepth_m = cur.f64()?;
-        let dist0_m = cur.f64()?;
-        let ddist_m = cur.f64()?;
-
-        if nd <= 0
-            || nr <= 0
-            || nc < 10
-            || !deltat.is_finite()
-            || deltat <= 0.0
-            || !ddepth_m.is_finite()
-            || ddepth_m <= 0.0
-            || !ddist_m.is_finite()
-            || ddist_m <= 0.0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid GFS1 header dimensions",
-            ));
-        }
-
-        let n_depth = nd as usize;
-        let n_dist = nr as usize;
-        let n_comp = nc as usize;
-        let total = n_depth
-            .checked_mul(n_dist)
-            .and_then(|v| v.checked_mul(n_comp))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "GFS1 trace count overflow")
-            })?;
-
-        let mut traces = Vec::with_capacity(total);
-        for _ in 0..total {
+        let header = Header::read(&mut cur)?;
+        let mut traces = Vec::new();
+        for _ in 0..header.traces()? {
             let itmin = cur.i32()?;
             let n = cur.i32()?;
-            if n < 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "negative trace length in GFS1 store",
-                ));
-            }
+            let n = usize::try_from(n).map_err(|_| invalid("negative trace length"))?;
             let begin = cur.f32()?;
             let end = cur.f32()?;
-            let data = cur.f32s(n as usize)?;
+            let data = cur.f32s(n)?;
             traces.push(GfTrace {
                 itmin,
                 data,
@@ -253,18 +217,7 @@ impl GfStore {
                 end,
             });
         }
-
-        Ok(Self {
-            deltat,
-            depth0_m,
-            ddepth_m,
-            dist0_m,
-            ddist_m,
-            n_depth,
-            n_dist,
-            n_comp,
-            traces,
-        })
+        Ok(header.store(traces))
     }
 
     #[inline]
@@ -1967,6 +1920,63 @@ pub fn measure_cmt(
 
 // ---------------------------------------------------------------- binary helpers
 
+/// What a store file says before its traces.
+struct Header {
+    /// Numbers of depths, distances and components.
+    n: [i32; 3],
+    /// `deltat`, `depth0_m`, `ddepth_m`, `dist0_m`, `ddist_m`.
+    grid: [f64; 5],
+}
+
+impl Header {
+    /// Reads the header after the magic.
+    fn read(cur: &mut LeBytes) -> io::Result<Self> {
+        let n = [cur.i32()?, cur.i32()?, cur.i32()?];
+        let grid = [cur.f64()?, cur.f64()?, cur.f64()?, cur.f64()?, cur.f64()?];
+        let [deltat, _, ddepth_m, _, ddist_m] = grid;
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        if n[0] <= 0
+            || n[1] <= 0
+            || n[2] < 10
+            || ![deltat, ddepth_m, ddist_m].into_iter().all(positive)
+        {
+            return Err(invalid("invalid store dimensions"));
+        }
+        Ok(Self { n, grid })
+    }
+
+    /// How many traces follow.
+    fn traces(&self) -> io::Result<usize> {
+        self.n
+            .iter()
+            .try_fold(1usize, |total, &n| total.checked_mul(n as usize))
+            .ok_or_else(|| invalid("trace count overflow"))
+    }
+
+    fn store(self, traces: Vec<GfTrace>) -> GfStore {
+        let [deltat, depth0_m, ddepth_m, dist0_m, ddist_m] = self.grid;
+        let [n_depth, n_dist, n_comp] = self.n.map(|n| n as usize);
+        GfStore {
+            deltat,
+            depth0_m,
+            ddepth_m,
+            dist0_m,
+            ddist_m,
+            n_depth,
+            n_dist,
+            n_comp,
+            traces,
+        }
+    }
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Green's-function store: {what}"),
+    )
+}
+
 /// Little-endian reader over an in-memory byte slice; running out of bytes is
 /// `UnexpectedEof`, like `Read::read_exact`.
 struct LeBytes<'a>(&'a [u8]);
@@ -2007,7 +2017,10 @@ impl LeBytes<'_> {
 }
 
 fn truncated() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated GFS1 store")
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "truncated Green's-function store",
+    )
 }
 
 #[cfg(test)]
@@ -2331,11 +2344,7 @@ mod tests {
 
     #[test]
     fn gf_parse_matches_reference_bit_for_bit() {
-        let file = File::open(gf_store_path()).expect("open GF store");
-        let mut decoder =
-            ruzstd::decoding::StreamingDecoder::new(BufReader::new(file)).expect("zstd header");
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).expect("zstd body");
+        let raw = compact::tests::write_plain(shared_store());
         let got = GfStore::from_raw_bytes(&raw).expect("parse");
         let want = reference::gf_from_raw_bytes(&raw).expect("reference parse");
         assert_eq!(
@@ -2460,6 +2469,98 @@ mod tests {
         }
     }
 
+    /// Earthquakes of any depth and mechanism, seen at random stations with
+    /// noise and made with the plain store, inverted with it and with the
+    /// asset: `QN_GF_SOURCE=plain.bin.zst cargo test --release -p qn-magnitude
+    /// --lib -- --ignored --nocapture the_asset_gives`
+    #[test]
+    #[ignore = "needs the plain store, which is not in the repository"]
+    fn the_asset_gives_the_solutions_of_the_plain_store() {
+        let plain = GfStore::load(std::env::var_os("QN_GF_SOURCE").unwrap()).unwrap();
+        let asset = shared_store();
+        let one = |k: u64| {
+            let mut seed = 0x9e37_79b9_7f4a_7c15 ^ (k * 0x1234_5678_9abc);
+            let mut within = |lo: f64, hi: f64| lo + (hi - lo) * (0.5 + lcg(&mut seed));
+            let mag = within(3.6, 6.8);
+            let (band, cfg) = if k % 4 == 3 {
+                (HIGHER_BAND, standard_band_and_config(mag).1)
+            } else {
+                standard_band_and_config(mag)
+            };
+            let (lat, lon, depth_km) = (23.8, 121.4, within(3.0, 90.0));
+            let plane = FocalPlane {
+                strike: within(0.0, 360.0),
+                dip: within(10.0, 90.0),
+                rake: within(-180.0, 180.0),
+            };
+            let mt = double_couple(plane, 10f64.powf(1.5 * mag + 9.1));
+            let id = plain.depth_index(depth_km * 1000.0).unwrap();
+            let sos = sos_band(band, 1.0 / plain.deltat);
+            let n = ((SPAN_BEFORE + SPAN_AFTER) / plain.deltat).round() as usize;
+            let i0 = -(SPAN_BEFORE / plain.deltat).round() as i32;
+            let inputs: Vec<CmtInput> = (0..12)
+                .map(|j| {
+                    let (az, far) = (within(0.0, 360.0), within(5.0, 220.0));
+                    let (slat, slon) = destination(lat, lon, az, far);
+                    let (dist, az, back) = distance_azimuth(lat, lon, slat, slon);
+                    let basis = plain.basis(id, dist * 1000.0, az, back, i0, n).unwrap();
+                    let mut syn = synthetic(&basis, mt);
+                    for s in &mut syn {
+                        sosfiltfilt(&sos, s).unwrap();
+                        let peak = s.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                        let mut noise: Vec<f64> =
+                            s.iter().map(|_| peak * within(-1.0, 1.0)).collect();
+                        sosfiltfilt(&sos, &mut noise).unwrap();
+                        s.iter_mut().zip(noise).for_each(|(v, x)| *v += x);
+                    }
+                    CmtInput {
+                        station: StationId::new("TW", &format!("S{j:02}")),
+                        loc: "10".into(),
+                        lat: slat,
+                        lon: slon,
+                        dist_km: dist,
+                        comp: syn.map(Some),
+                        snr: [50.0; 3],
+                        tp_s: dist.hypot(depth_km) / 6.0,
+                        from_s: 0.0,
+                        len_s: 0.0,
+                    }
+                })
+                .collect();
+            let [a, b] =
+                [&plain, asset].map(|store| invert(store, &inputs, lat, lon, depth_km, band, &cfg));
+            assert_eq!(a.is_some(), b.is_some(), "event {k}");
+            let (a, b) = (a?, b?);
+            let node = (a.lat, a.lon, a.depth_km, a.shift_s, a.quality, a.n_sta)
+                == (b.lat, b.lon, b.depth_km, b.shift_s, b.quality, b.n_sta);
+            let norm = |m: MomentTensor| {
+                let [nn, ee, dd, ne, nd, ed] = m;
+                (nn * nn + ee * ee + dd * dd + 2.0 * (ne * ne + nd * nd + ed * ed)).sqrt()
+            };
+            let tensor = norm(std::array::from_fn(|i| a.mt[i] - b.mt[i])) / norm(a.mt);
+            Some((node, (a.mw - b.mw).abs(), tensor, (a.vr - b.vr).abs(), a.vr))
+        };
+        let all: Vec<_> = (0..400u64).into_par_iter().filter_map(one).collect();
+        let worst = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            [v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1]]
+        };
+        let same = all.iter().filter(|x| x.0).count();
+        println!(
+            "{} solutions, {same} at the same place, time, quality and stations",
+            all.len()
+        );
+        let mw = worst(all.iter().map(|x| x.1).collect());
+        println!("median, 99 %, largest: Mw {mw:.5?}");
+        assert!(all.len() > 300 && same * 100 >= 99 * all.len() && mw[2] < 0.01);
+        println!("tensor {:.5?}", worst(all.iter().map(|x| x.2).collect()));
+        println!(
+            "variance reduction {:.5?}, itself {:.2?}",
+            worst(all.iter().map(|x| x.3).collect()),
+            worst(all.iter().map(|x| x.4).collect())
+        );
+    }
+
     /// `cargo test --release -p qn-magnitude --lib -- --ignored --nocapture cmt_timing`
     #[test]
     #[ignore = "timing only"]
@@ -2529,13 +2630,7 @@ mod tests {
             best[0] * 1e6,
             best[1] * 1e6
         );
-        let raw = {
-            let file = File::open(gf_store_path()).unwrap();
-            let mut d = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file)).unwrap();
-            let mut raw = Vec::new();
-            d.read_to_end(&mut raw).unwrap();
-            raw
-        };
+        let raw = compact::tests::write_plain(shared_store());
         let mut best = [f64::INFINITY; 2];
         for _ in 0..5 {
             let t = Instant::now();

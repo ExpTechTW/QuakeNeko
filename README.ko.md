@@ -82,7 +82,7 @@
   - macOS: `~/Library/Logs/tw.exptech.quakeneko.desktop/`
   - Windows: `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`
   - Linux: `$XDG_DATA_HOME/tw.exptech.quakeneko.desktop/logs/`
-- **CMT 그린 함수 저장소**: 앱 리소스에 기본 내장 (`QN_GF_STORE`로 사용자 지정 `GFS1` `.bin.zst` 파일 지정 가능)
+- **CMT 그린 함수 저장소**: 앱 리소스에 기본 내장 (`QN_GF_STORE`로 사용자 지정 `GFS1` 또는 `GFS2` `.bin.zst` 파일 지정 가능)
 
 ---
 
@@ -120,7 +120,7 @@ cargo test --workspace
 ```text
 QuakeNeko/
 ├── apps/desktop/        # Tauri 2 데스크톱 셸 (src-tauri) 및 React + WebGL2 프런트엔드 (src)
-├── assets/              # 자동 피커 ONNX 모델, 대만 속도 모델, 지역 그린 함수 저장소 (GFS1)
+├── assets/              # 자동 피커 ONNX 모델, 대만 속도 모델, 지역 그린 함수 저장소 (GFS2)
 ├── crates/
 │   ├── qn-core/         # 공용 지진학 타입 (Trace, Pick, Event, CMT, 구면 기하)
 │   ├── qn-dsp/          # 신호 처리 (Butterworth, FFT, 기기 응답 제거, Wood-Anderson)
