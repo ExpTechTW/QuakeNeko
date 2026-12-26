@@ -219,25 +219,20 @@ struct ActiveSource {
     poll_in_flight: bool,
 }
 
-/// SeedLink connections shared by enabled sources on a normalized `host:port`.
+/// The SeedLink connection shared by the enabled sources on a normalized
+/// `host:port`.
 struct HostSeedLink {
     /// Original `host:port` string for dialing and logging.
     host: String,
-    connections: Vec<HostSeedLinkConnection>,
+    handle: Option<SeedLinkHandle>,
     /// Where each station's data stopped, preserved across reconnects.
     resume: HashMap<StationId, ResumePoint>,
-    /// Sorted union of NSLCs requested across the active sockets.
+    /// Sorted union of NSLCs requested on the connection.
     active_streams: Vec<Nslc>,
     /// Already-open SeedLink socket from `INFO STREAMS`, consumed on first start.
     initial_conn: Option<SeedLinkConn>,
     /// Debounced restart deadline set by `subscribe`/`unsubscribe`.
     restart_at: Option<Instant>,
-}
-
-struct HostSeedLinkConnection {
-    handle: Option<SeedLinkHandle>,
-    phase: LinkPhase,
-    detail: String,
 }
 
 impl ActiveSource {
@@ -559,10 +554,10 @@ impl Actor {
             self.run_monitor_startup();
         }
         let mut next_tick = Instant::now();
-        // Each connection's event receiver, kept across wakes so draining them
+        // Each host's event receiver, kept across wakes so draining them
         // reuses one buffer. Emptied right after the drain: a link reaped
         // or restarted below must not stay in it.
-        let mut link_rxs: Vec<(String, usize, Receiver<SeedLinkEvent>)> = Vec::new();
+        let mut link_rxs: Vec<(String, Receiver<SeedLinkEvent>)> = Vec::new();
         while !self.quit {
             while let Ok(msg) = cmd_rx.try_recv() {
                 self.on_msg(msg);
@@ -582,15 +577,13 @@ impl Actor {
             }
             let mut sta_triggered = false;
             for (host_key, host) in &self.host_links {
-                for (index, connection) in host.connections.iter().enumerate() {
-                    if let Some(handle) = &connection.handle {
-                        link_rxs.push((host_key.clone(), index, handle.events.clone()));
-                    }
+                if let Some(handle) = &host.handle {
+                    link_rxs.push((host_key.clone(), handle.events.clone()));
                 }
             }
-            for (host_key, index, rx) in &link_rxs {
+            for (host_key, rx) in &link_rxs {
                 while let Ok(ev) = rx.try_recv() {
-                    if self.on_seedlink_host(host_key, *index, ev) {
+                    if self.on_seedlink_host(host_key, ev) {
                         sta_triggered = true;
                     }
                 }
@@ -599,7 +592,7 @@ impl Actor {
             if sta_triggered {
                 self.pump_monitor();
             }
-            self.reap_host_connections();
+            self.reap_host_links();
             self.flush_due_host_restarts();
             self.follow_depth_phases();
             self.follow_magnitude_inputs();
@@ -626,10 +619,8 @@ impl Actor {
             let _cmd = sel.recv(&cmd_rx);
             let _job = sel.recv(&done_rx);
             let _monitor = sel.recv(&self.monitor_rx);
-            for host in self.host_links.values() {
-                for handle in host.connections.iter().filter_map(|c| c.handle.as_ref()) {
-                    sel.recv(&handle.events);
-                }
+            for handle in self.host_links.values().filter_map(|h| h.handle.as_ref()) {
+                sel.recv(&handle.events);
             }
             let _ = sel.ready_timeout(wait);
         }

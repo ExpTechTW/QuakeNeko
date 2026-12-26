@@ -1,68 +1,23 @@
-//! Multiplexed SeedLink connections and their packets.
+//! The SeedLink connection of each host and its packets.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use qn_core::{Epoch, Nslc, StationId, Trace};
-use qn_net::{SeedLinkConfig, SeedLinkEvent, StreamRequest};
+use qn_net::{SeedLinkConfig, SeedLinkEvent};
 
-use crate::sources::{EXPTECH_SEEDLINK, SourceProtocol, normalize_host_key};
+use crate::sources::{SourceProtocol, normalize_host_key};
 
 use super::api::LinkPhase;
 use super::streams::{group_streams, sort_unique};
-use super::{Actor, HostSeedLink, HostSeedLinkConnection};
-
-// ExpTech closes the connection after 200 commands. Leave room for HELLO, the
-// choice of the protocol (SLPROTO, USERAGENT and two INFO, or BATCH), INFO
-// STREAMS on a reused socket, END and keepalives.
-const EXPTECH_SUBSCRIPTION_BUDGET: usize = 180;
-
-fn connection_requests(
-    streams: Vec<StreamRequest>,
-    budget: usize,
-) -> Result<Vec<Vec<StreamRequest>>, String> {
-    let mut groups = Vec::new();
-    let mut group = Vec::new();
-    let mut remaining = budget;
-    for stream in streams {
-        let cost = stream.selectors.len() + 2; // STATION and DATA (or TIME)
-        if cost > budget {
-            return Err(format!(
-                "SeedLink subscription for {}.{} needs {cost} commands (limit {budget})",
-                stream.net, stream.sta
-            ));
-        }
-        // Each station stays on one socket, so its resume point has one owner.
-        if cost > remaining {
-            groups.push(std::mem::take(&mut group));
-            remaining = budget;
-        }
-        group.push(stream);
-        remaining -= cost;
-    }
-    if !group.is_empty() {
-        groups.push(group);
-    }
-    Ok(groups)
-}
-
-impl HostSeedLink {
-    pub(super) fn has_active_connections(&self) -> bool {
-        self.connections.iter().any(|c| c.handle.is_some())
-    }
-}
+use super::{Actor, HostSeedLink};
 
 impl Actor {
     /// Returns `true` when live STA/LTA triggered.
-    pub(super) fn on_seedlink_host(
-        &mut self,
-        host_key: &str,
-        index: usize,
-        ev: SeedLinkEvent,
-    ) -> bool {
+    pub(super) fn on_seedlink_host(&mut self, host_key: &str, ev: SeedLinkEvent) -> bool {
         match ev {
             SeedLinkEvent::Connected { .. } => {
-                self.set_connection_phase(host_key, index, LinkPhase::Connected, String::new());
+                self.set_host_phase(host_key, LinkPhase::Connected, String::new());
                 false
             }
             SeedLinkEvent::Data(trace) => {
@@ -70,50 +25,24 @@ impl Actor {
                 self.ingest_live(trace, now)
             }
             SeedLinkEvent::Disconnected { reason } => {
-                self.set_connection_phase(host_key, index, LinkPhase::Reconnecting, reason);
+                self.set_host_phase(host_key, LinkPhase::Reconnecting, reason);
                 false
             }
             SeedLinkEvent::Error(message) => {
-                if self.host_links.get(host_key).is_some_and(|host| {
-                    message.starts_with(&host.host)
-                        && host.connections[index].phase != LinkPhase::Connected
-                }) {
-                    self.set_connection_phase(host_key, index, LinkPhase::Error, message.clone());
+                // A failed attempt to connect names the server; other
+                // problems leave the connection as it is.
+                if self
+                    .host_links
+                    .get(host_key)
+                    .is_some_and(|host| message.starts_with(&host.host))
+                {
+                    self.set_host_phase(host_key, LinkPhase::Error, message.clone());
                 }
                 self.problem(message);
                 false
             }
             SeedLinkEvent::Stopped => false,
         }
-    }
-
-    fn set_connection_phase(
-        &mut self,
-        host_key: &str,
-        index: usize,
-        phase: LinkPhase,
-        detail: String,
-    ) {
-        let host = self
-            .host_links
-            .get_mut(host_key)
-            .expect("active SeedLink host");
-        host.connections[index].phase = phase;
-        host.connections[index].detail = detail;
-        // A successful handshake on one socket must not hide a failure on another.
-        let status = host
-            .connections
-            .iter()
-            .min_by_key(|c| match c.phase {
-                LinkPhase::Error => 0,
-                LinkPhase::Reconnecting => 1,
-                LinkPhase::Connecting => 2,
-                LinkPhase::Disconnected => 3,
-                LinkPhase::Connected => 4,
-            })
-            .expect("active SeedLink connection");
-        let (phase, detail) = (status.phase, status.detail.clone());
-        self.set_host_phase(host_key, phase, detail);
     }
 
     fn set_host_phase(&mut self, host_key: &str, phase: LinkPhase, detail: String) {
@@ -161,7 +90,7 @@ impl Actor {
             .entry(host_key.to_string())
             .or_insert_with(|| HostSeedLink {
                 host: host.to_string(),
-                connections: Vec::new(),
+                handle: None,
                 resume: HashMap::new(),
                 active_streams: Vec::new(),
                 initial_conn: None,
@@ -222,7 +151,7 @@ impl Actor {
         }
     }
 
-    /// Reconciles the shared SeedLink connections for `host_key`
+    /// Reconciles the shared SeedLink connection for `host_key`
     /// with the union of all subscribed streams across sources sharing that host.
     pub(super) fn sync_host_link(&mut self, host_key: &str, force: bool) {
         if self.host_has_pending_discover(host_key) {
@@ -246,9 +175,10 @@ impl Actor {
             return;
         }
         if !force
-            && self.host_links.get(host_key).is_some_and(|h| {
-                h.active_streams == union && h.connections.iter().all(|c| c.handle.is_some())
-            })
+            && self
+                .host_links
+                .get(host_key)
+                .is_some_and(|h| h.active_streams == union && h.handle.is_some())
         {
             if let Some(link) = self.host_links.get_mut(host_key) {
                 link.restart_at = None;
@@ -267,41 +197,21 @@ impl Actor {
             self.emit_all_status();
             return;
         }
-        let budget = if host_key == EXPTECH_SEEDLINK {
-            EXPTECH_SUBSCRIPTION_BUDGET
-        } else {
-            usize::MAX
-        };
-        let groups = match connection_requests(group_streams(&union), budget) {
-            Ok(groups) => groups,
-            Err(detail) => {
-                self.set_host_phase(host_key, LinkPhase::Error, detail.clone());
-                self.problem(detail);
-                return;
-            }
-        };
         self.stop_host_link(host_key);
         let link = self.host_links.get_mut(host_key).expect("SeedLink host");
-        let mut initial_conn = link.initial_conn.take();
-        for streams in groups {
-            let mut cfg = SeedLinkConfig::new(&host, streams);
-            for stream in &cfg.streams {
-                let station = StationId::new(&stream.net, &stream.sta);
-                if let Some(&point) = link.resume.get(&station) {
-                    cfg.resume.insert(station, point);
-                }
+        let mut cfg = SeedLinkConfig::new(&host, group_streams(&union));
+        for stream in &cfg.streams {
+            let station = StationId::new(&stream.net, &stream.sta);
+            if let Some(&point) = link.resume.get(&station) {
+                cfg.resume.insert(station, point);
             }
-            cfg.keepalive = self.cfg.seedlink_keepalive;
-            cfg.timeout = self.cfg.seedlink_timeout;
-            cfg.connect_timeout = self.cfg.connect_timeout;
-            cfg.reconnect_min = self.cfg.reconnect_min;
-            cfg.reconnect_max = self.cfg.reconnect_max;
-            link.connections.push(HostSeedLinkConnection {
-                handle: Some(qn_net::spawn_with_conn(cfg, initial_conn.take())),
-                phase: LinkPhase::Connecting,
-                detail: String::new(),
-            });
         }
+        cfg.keepalive = self.cfg.seedlink_keepalive;
+        cfg.timeout = self.cfg.seedlink_timeout;
+        cfg.connect_timeout = self.cfg.connect_timeout;
+        cfg.reconnect_min = self.cfg.reconnect_min;
+        cfg.reconnect_max = self.cfg.reconnect_max;
+        link.handle = Some(qn_net::spawn_with_conn(cfg, link.initial_conn.take()));
         link.active_streams = union;
         link.restart_at = None;
         self.set_host_phase(host_key, LinkPhase::Connecting, String::new());
@@ -313,28 +223,22 @@ impl Actor {
         };
         link.restart_at = None;
         link.active_streams.clear();
-        let connections = std::mem::take(&mut link.connections);
-        for handle in connections.iter().filter_map(|c| c.handle.as_ref()) {
-            handle.stop();
-        }
+        let Some(handle) = link.handle.take() else {
+            return;
+        };
+        handle.stop();
+        // The worker closes the event queue after its final packet. Preserve
+        // those samples and the resume points before replacing the worker.
         let keep_data = !self.host_source_indices(host_key).is_empty();
-        let mut resume = HashMap::new();
-        for handle in connections.into_iter().filter_map(|c| c.handle) {
-            // The worker closes the event queue after its final packet. Preserve
-            // those samples and their resume points before replacing the worker.
-            for event in &handle.events {
-                if keep_data && let SeedLinkEvent::Data(trace) = event {
-                    self.ingest_live(trace, self.clock.now());
-                }
+        for event in &handle.events {
+            if keep_data && let SeedLinkEvent::Data(trace) = event {
+                self.ingest_live(trace, self.clock.now());
             }
-            resume.extend(handle.sequences());
-            handle.join();
         }
-        self.host_links
-            .get_mut(host_key)
-            .expect("SeedLink host")
-            .resume
-            .extend(resume);
+        if let Some(link) = self.host_links.get_mut(host_key) {
+            link.resume.extend(handle.sequences());
+        }
+        handle.join();
     }
 
     pub(super) fn stop_all_links(&mut self) {
@@ -346,26 +250,21 @@ impl Actor {
         self.host_links.clear();
     }
 
-    pub(super) fn reap_host_connections(&mut self) {
+    pub(super) fn reap_host_links(&mut self) {
         let mut finished = Vec::new();
         for (host_key, host) in &mut self.host_links {
-            for (index, connection) in host.connections.iter_mut().enumerate() {
-                if connection.handle.as_ref().is_some_and(|h| h.is_finished())
-                    && let Some(handle) = connection.handle.take()
-                {
-                    host.resume.extend(handle.sequences());
-                    finished.push((host_key.clone(), index, handle));
-                }
+            if let Some(handle) = host.handle.take_if(|h| h.is_finished()) {
+                host.resume.extend(handle.sequences());
+                finished.push((host_key.clone(), handle));
             }
         }
-        for (host_key, index, handle) in finished {
+        for (host_key, handle) in finished {
             while let Ok(event) = handle.events.try_recv() {
-                self.on_seedlink_host(&host_key, index, event);
+                self.on_seedlink_host(&host_key, event);
             }
             handle.join();
-            self.set_connection_phase(
+            self.set_host_phase(
                 &host_key,
-                index,
                 LinkPhase::Error,
                 "SeedLink worker stopped".into(),
             );
@@ -377,8 +276,8 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::service::{ActiveSource, EngineConfig, ManualClock};
-    use crate::sources::exptech_source;
-    use crossbeam_channel::{Receiver, unbounded};
+    use crate::sources::{EXPTECH_SEEDLINK, exptech_source};
+    use crossbeam_channel::unbounded;
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
@@ -408,7 +307,7 @@ mod tests {
         stream.set_nodelay(true).unwrap();
         let mut buf = BufReader::new(stream);
         let mut commands = Vec::new();
-        for _ in 0..200 {
+        loop {
             let mut line = String::new();
             assert_ne!(buf.read_line(&mut line).unwrap(), 0, "incomplete handshake");
             let command = line.trim();
@@ -422,7 +321,6 @@ mod tests {
                 _ => buf.get_mut().write_all(b"OK\r\n").unwrap(),
             }
         }
-        panic!("command limit reached before END");
     }
 
     fn send_packet(stream: &mut TcpStream, nslc: &Nslc, sequence: u32, t0: Epoch) {
@@ -435,14 +333,9 @@ mod tests {
         stream.write_all(&packet).unwrap();
     }
 
-    fn next_event(actor: &mut Actor, index: usize, rx: &Receiver<SeedLinkEvent>) -> SeedLinkEvent {
-        let event = rx.recv_timeout(TEST_TIMEOUT).unwrap();
-        actor.on_seedlink_host(EXPTECH_SEEDLINK, index, event.clone());
-        event
-    }
-
+    /// ExpTech once closed a connection after 200 commands.
     #[test]
-    fn exptech_splits_subscriptions_and_resumes_only_the_dropped_connection() {
+    fn one_connection_carries_every_stream_and_resumes_each_station() {
         let mut streams = Vec::new();
         for station in 0..44 {
             for chan in ["SHE", "SHN", "SHZ", "SNZ"]
@@ -465,38 +358,26 @@ mod tests {
             let (a, b) = (a.clone(), b.clone());
             std::thread::spawn(move || {
                 let mut first = accept(&listener);
-                let mut second = accept(&listener);
-                let first_cmds = handshake(&mut first);
-                let second_cmds = handshake(&mut second);
-                let [(cmds_a, socket_a), (cmds_b, socket_b)] = if first_cmds[1] == "STATION S00 ET"
-                {
-                    [(first_cmds, first), (second_cmds, second)]
-                } else {
-                    [(second_cmds, second), (first_cmds, first)]
-                };
-                let (mut socket_a, mut socket_b) = (socket_a, socket_b);
-                assert_eq!(cmds_a.len(), 182);
-                assert_eq!(cmds_b.len(), 75);
-                assert_eq!(cmds_b[1], "STATION S30 ET");
-                assert_eq!(
-                    cmds_a
-                        .iter()
-                        .chain(&cmds_b)
-                        .filter(|c| c.starts_with("SELECT "))
-                        .count(),
-                    165
-                );
-                send_packet(&mut socket_a, &a, 42, NOW - 2.0);
-                send_packet(&mut socket_b, &b, 100, NOW - 2.0);
+                let mut commands = handshake(&mut first);
+                // HELLO, STATION and DATA of 44 stations, the streams, END.
+                assert_eq!(commands.len(), 1 + 2 * 44 + 165 + 1);
+                send_packet(&mut first, &a, 42, NOW - 2.0);
+                send_packet(&mut first, &b, 100, NOW - 2.0);
                 wait_to_drop.recv_timeout(TEST_TIMEOUT).unwrap();
-                drop(socket_a);
-                send_packet(&mut socket_b, &b, 101, NOW - 1.0);
+                let another = listener.accept().map(|_| ());
+                assert_eq!(another.unwrap_err().kind(), ErrorKind::WouldBlock);
+                drop(first);
 
                 let mut resumed = accept(&listener);
-                let mut expected = cmds_a;
-                expected[6] = "DATA 00002B".into();
-                assert_eq!(handshake(&mut resumed), expected);
+                for (station, data) in [("S00", "DATA 00002B"), ("S30", "DATA 000065")] {
+                    let at = commands
+                        .iter()
+                        .position(|c| c == &format!("STATION {station} ET"));
+                    commands[at.unwrap() + 5] = data.into();
+                }
+                assert_eq!(handshake(&mut resumed), commands);
                 send_packet(&mut resumed, &a, 43, NOW - 1.0);
+                send_packet(&mut resumed, &b, 101, NOW - 1.0);
                 wait_to_finish.recv_timeout(TEST_TIMEOUT).unwrap();
             })
         };
@@ -530,44 +411,33 @@ mod tests {
         actor.ensure_host_link(EXPTECH_SEEDLINK, &address);
         actor.rebuild_subscribed();
         actor.sync_host_link(EXPTECH_SEEDLINK, false);
-        let connections = &actor.host_links[EXPTECH_SEEDLINK].connections;
-        assert_eq!(connections.len(), 2);
-        let a_rx = connections[0].handle.as_ref().unwrap().events.clone();
-        let b_rx = connections[1].handle.as_ref().unwrap().events.clone();
-        for (index, rx) in [(0, &a_rx), (1, &b_rx)] {
-            assert!(matches!(
-                next_event(&mut actor, index, rx),
-                SeedLinkEvent::Connected { .. }
-            ));
-            assert!(matches!(
-                next_event(&mut actor, index, rx),
-                SeedLinkEvent::Data(_)
-            ));
-        }
-        assert_eq!(actor.sources[0].phase, LinkPhase::Connected);
+        let handle = actor.host_links[EXPTECH_SEEDLINK].handle.as_ref();
+        let rx = handle.unwrap().events.clone();
+        let expect = |actor: &mut Actor, want: fn(&SeedLinkEvent) -> bool, phase| {
+            let event = rx.recv_timeout(TEST_TIMEOUT).unwrap();
+            assert!(want(&event), "{event:?}");
+            actor.on_seedlink_host(EXPTECH_SEEDLINK, event);
+            assert_eq!(actor.sources[0].phase, phase);
+        };
+        let connected = |e: &SeedLinkEvent| matches!(e, SeedLinkEvent::Connected { .. });
+        let data = |e: &SeedLinkEvent| matches!(e, SeedLinkEvent::Data(_));
+        let lost = |e: &SeedLinkEvent| matches!(e, SeedLinkEvent::Disconnected { .. });
+        expect(&mut actor, connected, LinkPhase::Connected);
+        expect(&mut actor, data, LinkPhase::Connected);
+        expect(&mut actor, data, LinkPhase::Connected);
         drop_first.send(()).unwrap();
-        assert!(matches!(
-            next_event(&mut actor, 0, &a_rx),
-            SeedLinkEvent::Disconnected { .. }
-        ));
-        assert_eq!(actor.sources[0].phase, LinkPhase::Reconnecting);
-        assert!(matches!(
-            next_event(&mut actor, 1, &b_rx),
-            SeedLinkEvent::Data(_)
-        ));
-        assert!(matches!(
-            next_event(&mut actor, 0, &a_rx),
-            SeedLinkEvent::Connected { .. }
-        ));
-        assert!(matches!(
-            next_event(&mut actor, 0, &a_rx),
-            SeedLinkEvent::Data(_)
-        ));
-        assert_eq!(actor.sources[0].phase, LinkPhase::Connected);
+        expect(&mut actor, lost, LinkPhase::Reconnecting);
+        expect(&mut actor, connected, LinkPhase::Connected);
+        expect(&mut actor, data, LinkPhase::Connected);
+        // The last packet is still in the queue when the connection stops.
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while rx.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        actor.stop_host_link(EXPTECH_SEEDLINK);
         assert_eq!(actor.store.buffer(&a).unwrap().end(), Some(NOW));
         assert_eq!(actor.store.buffer(&b).unwrap().end(), Some(NOW));
 
-        actor.stop_host_link(EXPTECH_SEEDLINK);
         let host = &actor.host_links[EXPTECH_SEEDLINK];
         assert_eq!(host.resume[&a.station_id()].seq, 43);
         assert_eq!(host.resume[&b.station_id()].seq, 101);
