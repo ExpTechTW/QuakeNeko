@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
@@ -82,12 +82,6 @@ pub(crate) fn has_schema(conn: &Connection) -> Result<bool, StoreError> {
     let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
     Ok(n > 0)
 }
-
-/// Bounded attempts to install a verified backup by renaming it over the
-/// target.
-const INSTALL_ATTEMPTS: usize = 5;
-/// Delay between install attempts.
-const INSTALL_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Copy the database to [`backup_path`], atomically.
 ///
