@@ -693,9 +693,10 @@ fn gdms_list() -> &'static GdmsList {
 /// selectable.
 ///
 /// Every channel has an epoch that covers `at` (the middle of the data): of
-/// the hints' epochs that do, the first with a response, else the first.
-/// When none does, the channel's other metadata stand in, without dates and
-/// with an unknown response: another epoch's may be another instrument's.
+/// the hints' epochs that do, the first dated one with a response, else the
+/// first with a response, else the first. When none does, the channel's other
+/// metadata stand in, without dates and with an unknown response: another
+/// epoch's may be another instrument's.
 pub(crate) fn build_offline_stations(
     channels: &[Nslc],
     rates: &HashMap<Nslc, f64>,
@@ -722,13 +723,17 @@ pub(crate) fn build_offline_stations(
         }
         let epochs = || same_id.iter().flat_map(|s| s.epochs(nslc));
         let covering = || epochs().filter(|c| c.active_at(at));
-        let channel = match covering().find(|c| c.has_response()) {
+        let channel = match covering()
+            .find(|c| (c.start.is_some() || c.end.is_some()) && c.has_response())
+            .or_else(|| covering().find(|c| c.has_response()))
+        {
             Some(hinted) => hinted.clone(),
             None if known.is_some() => continue,
-            None => covering()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| match epochs().last() {
+            None => covering().next().cloned().unwrap_or_else(|| {
+                match epochs()
+                    .rfind(|c| c.start.is_some() || c.end.is_some())
+                    .or_else(|| epochs().last())
+                {
                     Some(other) => without_response(other, None, None),
                     None => ChannelInfo {
                         loc: nslc.loc.clone(),
@@ -738,7 +743,8 @@ pub(crate) fn build_offline_stations(
                         dip: if nslc.cha.ends_with('Z') { -90.0 } else { 0.0 },
                         ..ChannelInfo::default()
                     },
-                }),
+                }
+            }),
         };
         entry.channels.push(channel);
     }
@@ -1069,6 +1075,52 @@ mod tests {
         assert_eq!(at(150.0), (Some(100.0), Some(1.0)));
         assert_eq!(at(250.0), (Some(150.0), Some(3.0)));
         assert_eq!(at(50.0), (None, None));
+    }
+
+    /// When a later hint carries both an undated response and a dated one
+    /// covering the data, the dated epoch wins; when the dated epoch has no
+    /// response, the undated response is used instead.
+    #[test]
+    fn offline_stations_prefer_dated_response_over_undated() {
+        let undated_response = ChannelInfo {
+            loc: "00".into(),
+            cha: "HHZ".into(),
+            rate: 100.0,
+            azimuth: f64::NAN,
+            start: None,
+            end: None,
+            sensitivity: Some(9e9),
+            sensitivity_freq: Some(1.0),
+            ..ChannelInfo::default()
+        };
+        let nslcs = [Nslc::new("XX", "AAA", "00", "HHZ")];
+        let empty = station("AAA", 24.0, "Alpha", Vec::new());
+
+        let dated_response = station(
+            "AAA",
+            24.0,
+            "",
+            vec![undated_response.clone(), channel("HHZ", 100.0, Some(1.0))],
+        );
+        let built = build_offline_stations(
+            &nslcs,
+            &HashMap::new(),
+            &[empty.clone(), dated_response],
+            150.0,
+        );
+        let ch = built[0].channel(&nslcs[0], Some(150.0)).expect("listed");
+        assert_eq!((ch.start, ch.sensitivity), (Some(100.0), Some(1.0)));
+
+        let dated_no_response = station(
+            "AAA",
+            24.0,
+            "",
+            vec![channel("HHZ", 100.0, None), undated_response],
+        );
+        let built =
+            build_offline_stations(&nslcs, &HashMap::new(), &[empty, dated_no_response], 150.0);
+        let ch = built[0].channel(&nslcs[0], Some(150.0)).expect("listed");
+        assert_eq!((ch.start, ch.sensitivity), (None, Some(9e9)));
     }
 
     #[test]
