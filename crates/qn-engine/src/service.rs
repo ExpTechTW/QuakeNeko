@@ -240,8 +240,13 @@ struct HostSeedLink {
     active_streams: Vec<Nslc>,
     /// Already-open SeedLink socket from `INFO STREAMS`, consumed on first start.
     initial_conn: Option<SeedLinkConn>,
-    /// Debounced restart deadline set by `subscribe`/`unsubscribe`.
+    /// Debounced restart deadline set by `subscribe`/`unsubscribe`, or the
+    /// backoff deadline set when a finished worker is reaped.
     restart_at: Option<Instant>,
+    /// Consecutive reaped workers since the last `Connected`; the next
+    /// restart is delayed by `reconnect_min * 2^(attempts-1)`, capped at
+    /// `reconnect_max`.
+    reconnect_attempts: u32,
 }
 
 impl ActiveSource {

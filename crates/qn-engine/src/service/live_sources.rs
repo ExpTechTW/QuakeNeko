@@ -277,8 +277,10 @@ impl Actor {
             .cloned()
             .collect();
         for host_key in obsolete_hosts {
+            // Stop the worker but keep the host entry: `stop_host_link`
+            // preserves the resume points, so re-enabling the source can
+            // reconnect from them instead of starting over.
             self.stop_host_link(&host_key);
-            self.host_links.remove(&host_key);
         }
 
         self.rebuild_subscribed();

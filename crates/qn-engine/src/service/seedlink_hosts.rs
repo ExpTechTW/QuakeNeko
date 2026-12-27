@@ -1,7 +1,7 @@
 //! The SeedLink connection of each host and its packets.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use qn_core::{Epoch, Nslc, StationId, Trace};
 use qn_net::{SeedLinkConfig, SeedLinkEvent};
@@ -17,6 +17,9 @@ impl Actor {
     pub(super) fn on_seedlink_host(&mut self, host_key: &str, ev: SeedLinkEvent) -> bool {
         match ev {
             SeedLinkEvent::Connected { .. } => {
+                if let Some(link) = self.host_links.get_mut(host_key) {
+                    link.reconnect_attempts = 0;
+                }
                 self.set_host_phase(host_key, LinkPhase::Connected, String::new());
                 false
             }
@@ -86,16 +89,24 @@ impl Actor {
     }
 
     pub(super) fn ensure_host_link(&mut self, host_key: &str, host: &str) {
-        self.host_links
-            .entry(host_key.to_string())
-            .or_insert_with(|| HostSeedLink {
-                host: host.to_string(),
-                handle: None,
-                resume: HashMap::new(),
-                active_streams: Vec::new(),
-                initial_conn: None,
-                restart_at: None,
-            });
+        match self.host_links.entry(host_key.to_string()) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                // Same normalized key, possibly a different spelling of the
+                // host: keep the current effective spelling for reconnects.
+                entry.get_mut().host = host.to_string();
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(HostSeedLink {
+                    host: host.to_string(),
+                    handle: None,
+                    resume: HashMap::new(),
+                    active_streams: Vec::new(),
+                    initial_conn: None,
+                    restart_at: None,
+                    reconnect_attempts: 0,
+                });
+            }
+        }
     }
 
     fn host_source_indices(&self, host_key: &str) -> Vec<usize> {
@@ -132,7 +143,11 @@ impl Actor {
             return;
         }
         if let Some(link) = self.host_links.get_mut(host_key) {
-            link.restart_at = Some(Instant::now() + self.cfg.subscribe_debounce);
+            // Keep the earliest pending restart; a later trigger must not
+            // push a queued reconnect further out.
+            if link.restart_at.is_none() {
+                link.restart_at = Some(Instant::now() + self.cfg.subscribe_debounce);
+            }
         }
     }
 
@@ -263,13 +278,43 @@ impl Actor {
                 self.on_seedlink_host(&host_key, event);
             }
             handle.join();
-            self.set_host_phase(
-                &host_key,
-                LinkPhase::Error,
-                "SeedLink worker stopped".into(),
-            );
+            if !self.host_union_streams(&host_key).is_empty()
+                && !self.host_has_pending_discover(&host_key)
+            {
+                // The worker died while streams were still subscribed:
+                // queue a backoff restart instead of leaving the host dead.
+                if let Some(link) = self.host_links.get_mut(&host_key) {
+                    link.reconnect_attempts = link.reconnect_attempts.saturating_add(1);
+                    let backoff = reconnect_backoff(
+                        self.cfg.reconnect_min,
+                        self.cfg.reconnect_max,
+                        link.reconnect_attempts,
+                    );
+                    link.restart_at = Some(Instant::now() + backoff);
+                }
+                self.set_host_phase(
+                    &host_key,
+                    LinkPhase::Reconnecting,
+                    "SeedLink worker stopped".into(),
+                );
+            } else {
+                self.set_host_phase(
+                    &host_key,
+                    LinkPhase::Error,
+                    "SeedLink worker stopped".into(),
+                );
+            }
         }
     }
+}
+
+/// Backoff for an engine-level SeedLink restart: the first retry waits
+/// `min`, each subsequent attempt doubles, capped at `max`. `attempts` is
+/// the count after incrementing, so it is at least 1 for callers.
+fn reconnect_backoff(min: Duration, max: Duration, attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(31);
+    let scaled = min.checked_mul(1u32 << shift).unwrap_or(Duration::MAX);
+    scaled.min(max).max(min)
 }
 
 #[cfg(test)]
