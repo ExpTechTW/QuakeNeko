@@ -1265,6 +1265,83 @@ fn origin_text(o: &mut Origin, at: Place<'_>, text: &str) {
     }
 }
 
+/// A `qn:cmt` being read. `mt` is the threshold: only a fully parseable
+/// moment tensor lets the finished value become a `CmtSolution`; every
+/// other field defaults to `NaN` / `0` / `' '` when missing or unreadable.
+struct CmtBuilder {
+    lat: f64,
+    lon: f64,
+    depth_km: f64,
+    shift_s: f64,
+    mt: Option<[f64; 6]>,
+    m0: f64,
+    mw: f64,
+    dc: f64,
+    plane1: qn_core::FocalPlane,
+    plane2: qn_core::FocalPlane,
+    vr: f64,
+    n_sta: usize,
+    n_comp: usize,
+    band_lo: f64,
+    band_hi: f64,
+    quality: char,
+}
+
+impl CmtBuilder {
+    fn new() -> Self {
+        Self {
+            lat: f64::NAN,
+            lon: f64::NAN,
+            depth_km: f64::NAN,
+            shift_s: f64::NAN,
+            mt: None,
+            m0: f64::NAN,
+            mw: f64::NAN,
+            dc: f64::NAN,
+            plane1: qn_core::FocalPlane {
+                strike: f64::NAN,
+                dip: f64::NAN,
+                rake: f64::NAN,
+            },
+            plane2: qn_core::FocalPlane {
+                strike: f64::NAN,
+                dip: f64::NAN,
+                rake: f64::NAN,
+            },
+            vr: f64::NAN,
+            n_sta: 0,
+            n_comp: 0,
+            band_lo: f64::NAN,
+            band_hi: f64::NAN,
+            quality: ' ',
+        }
+    }
+
+    fn finish(self) -> Option<CmtSolution> {
+        let mt = self.mt?;
+        Some(CmtSolution {
+            lat: self.lat,
+            lon: self.lon,
+            depth_km: self.depth_km,
+            shift_s: self.shift_s,
+            mt,
+            m0: self.m0,
+            mw: self.mw,
+            dc: self.dc,
+            plane1: self.plane1,
+            plane2: self.plane2,
+            vr: self.vr,
+            n_sta: self.n_sta,
+            n_comp: self.n_comp,
+            gap_deg: f64::NAN,
+            band_lo: self.band_lo,
+            band_hi: self.band_hi,
+            quality: self.quality,
+            fits: Vec::new(),
+        })
+    }
+}
+
 /// What [`parse_auto_event_xml`] has read so far.
 #[derive(Default)]
 struct Parser {
@@ -1288,6 +1365,8 @@ struct Parser {
     cur_mag: Option<Magnitude>,
     station_mags: Vec<StationMagBuilder>,
     cur_sm: Option<StationMagBuilder>,
+    cmt: Option<CmtSolution>,
+    cur_cmt: Option<CmtBuilder>,
     plane_wave: Option<PlaneWave>,
 }
 
@@ -1310,6 +1389,58 @@ impl Parser {
                     n_stations: count("nStations"),
                     suspect: yes("suspect"),
                 });
+            }
+            "qn:cmt" => {
+                self.cur_cmt = Some(CmtBuilder {
+                    lat: num("lat"),
+                    lon: num("lon"),
+                    depth_km: num("depthKm"),
+                    shift_s: num("shiftS"),
+                    m0: num("m0"),
+                    mw: num("mw"),
+                    dc: num("dc"),
+                    vr: num("vr"),
+                    n_sta: count("nSta"),
+                    n_comp: count("nComp"),
+                    band_lo: num("bandLo"),
+                    band_hi: num("bandHi"),
+                    quality: letter("quality"),
+                    ..CmtBuilder::new()
+                });
+            }
+            "qn:nodalPlane" => {
+                if let Some(c) = &mut self.cur_cmt {
+                    let target = match attr::<usize>(el, "index") {
+                        Some(1) => &mut c.plane1,
+                        Some(2) => &mut c.plane2,
+                        _ => return Ok(()),
+                    };
+                    target.strike = attr_f64(el, "strike");
+                    target.dip = attr_f64(el, "dip");
+                    target.rake = attr_f64(el, "rake");
+                }
+            }
+            "qn:momentTensor" => {
+                if let Some(c) = &mut self.cur_cmt {
+                    let vals = [
+                        attr::<f64>(el, "nn"),
+                        attr::<f64>(el, "ee"),
+                        attr::<f64>(el, "dd"),
+                        attr::<f64>(el, "ne"),
+                        attr::<f64>(el, "nd"),
+                        attr::<f64>(el, "ed"),
+                    ];
+                    if vals.iter().all(|v| v.is_some_and(|x| x.is_finite())) {
+                        c.mt = Some([
+                            vals[0].unwrap(),
+                            vals[1].unwrap(),
+                            vals[2].unwrap(),
+                            vals[3].unwrap(),
+                            vals[4].unwrap(),
+                            vals[5].unwrap(),
+                        ]);
+                    }
+                }
             }
             "qn:monitor" => {
                 self.saw_monitor = true;
@@ -1535,6 +1666,13 @@ impl Parser {
             (_, "event", "origin") => self.origins.extend(self.cur_origin.take()),
             (_, "event", "magnitude") => self.magnitudes.extend(self.cur_mag.take()),
             (_, "event", "stationMagnitude") => self.station_mags.extend(self.cur_sm.take()),
+            (_, "event", "qn:cmt") => {
+                if let Some(c) = self.cur_cmt.take() {
+                    if let Some(cmt) = c.finish() {
+                        self.cmt = Some(cmt);
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1598,7 +1736,7 @@ impl Parser {
                 picks: self.picks,
                 origin,
                 magnitudes,
-                cmt: None,
+                cmt: self.cmt,
                 wphase: None,
                 comment: self.comment,
                 // Only the plane wave of the verdict is written.
@@ -2077,6 +2215,92 @@ mod tests {
         }
     }
 
+    /// CMT round-trip: the writer degrades `mw` to 3 decimals, the moment
+    /// tensor to 6 significant digits and the nodal planes to 0.1°, and
+    /// the reader restores exactly those degraded values. `gap_deg` and
+    /// `fits` are never written, so they come back as `NaN` and empty,
+    /// and `wphase` stays `None`.
+    #[test]
+    fn cmt_round_trips_at_written_precision() {
+        let mut a = sample_event();
+        a.event.cmt = Some(qn_core::CmtSolution {
+            lat: 23.812_345,
+            lon: 121.456_789,
+            depth_km: 12.345,
+            shift_s: -0.375,
+            mt: [1.25e15, -2.5e14, -1.0e15, 3.75e14, -6.0e13, 4.5e14],
+            m0: 1.618_033_988e15,
+            mw: 4.072_5,
+            dc: 0.876_54,
+            plane1: qn_core::FocalPlane {
+                strike: 23.45,
+                dip: 67.89,
+                rake: -91.25,
+            },
+            plane2: qn_core::FocalPlane {
+                strike: 205.55,
+                dip: 22.15,
+                rake: -87.05,
+            },
+            vr: 0.712_34,
+            n_sta: 7,
+            n_comp: 19,
+            gap_deg: 88.0,
+            band_lo: 0.02,
+            band_hi: 0.05,
+            quality: 'B',
+            fits: Vec::new(),
+        });
+        let xml = auto_event_xml(&a);
+        assert!(xml.contains("<qn:cmt "), "{xml}");
+        assert!(xml.contains("<qn:momentTensor "), "{xml}");
+        let b = parse_auto_event_xml(&xml).expect("XML parses back");
+        assert!(b.event.wphase.is_none());
+        let c = b.event.cmt.as_ref().expect("cmt restored");
+        // Degraded restores: exactly what the writer's formatting emits.
+        assert_eq!(
+            c.mw,
+            format!("{:.3}", a.event.cmt.as_ref().unwrap().mw)
+                .parse::<f64>()
+                .unwrap()
+        );
+        for i in 0..6 {
+            assert_eq!(
+                c.mt[i],
+                format!("{:.6e}", a.event.cmt.as_ref().unwrap().mt[i])
+                    .parse::<f64>()
+                    .unwrap()
+            );
+        }
+        for (got, want) in [
+            (&c.plane1, &a.event.cmt.as_ref().unwrap().plane1),
+            (&c.plane2, &a.event.cmt.as_ref().unwrap().plane2),
+        ] {
+            assert_eq!(
+                got.strike,
+                format!("{:.1}", want.strike).parse::<f64>().unwrap()
+            );
+            assert_eq!(got.dip, format!("{:.1}", want.dip).parse::<f64>().unwrap());
+            assert_eq!(
+                got.rake,
+                format!("{:.1}", want.rake).parse::<f64>().unwrap()
+            );
+        }
+        assert!(c.gap_deg.is_nan());
+        assert!(c.fits.is_empty());
+        // The moment tensor is the threshold: corrupting one component
+        // discards the whole solution.
+        let bad = xml.replacen(
+            &format!("{:.6e}", a.event.cmt.as_ref().unwrap().mt[0]),
+            "garbage",
+            1,
+        );
+        assert_ne!(bad, xml);
+        let d = parse_auto_event_xml(&bad).expect("document still parses");
+        assert!(d.event.cmt.is_none());
+        assert!(d.event.wphase.is_none());
+    }
+
     /// The writer's output and the reader's result, to the byte and to the
     /// bit (`Debug` prints every `f64` exactly), as of 2026-12-15.
     /// 2026-12-19: the sample picks carry the neutral picker name `auto`;
@@ -2090,6 +2314,8 @@ mod tests {
     /// `depth_source`), the sample's held depth from the default-depth grid
     /// (before: 0x02f7_8047…, 0xca48_7eda…, 0xd314_c691… (unchanged, no
     /// origin), 0x6a76_7287… for the XML).
+    /// 2026-12-27: `qn:cmt` is read back at written precision (the fourth
+    /// event's result gains a degraded `cmt`).
     #[test]
     fn writer_and_reader_are_pinned() {
         let mut got = Vec::new();
@@ -2108,7 +2334,7 @@ mod tests {
                 (0x3fe9_641d_b99a_788e, 0xfd00_4caf_a22e_473e),
                 (0xb640_6a3e_43e6_610d, 0xa3fc_08a9_06e6_1865),
                 (0xd314_c691_1c73_5101, 0xa46c_6f1b_59af_a50a),
-                (0xdcab_71be_ce1b_0d45, 0xfd00_4caf_a22e_473e),
+                (0xdcab_71be_ce1b_0d45, 0xfddd_241b_f4a3_790d),
             ],
             "{}",
             hex.join(", ")
