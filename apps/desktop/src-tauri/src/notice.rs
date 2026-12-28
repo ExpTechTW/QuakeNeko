@@ -177,7 +177,7 @@ fn send_to(pages: &mut Pages, wants: impl Fn(&str) -> bool, body: InvokeResponse
         } else {
             body.take()
         };
-        if !page_body.is_some_and(|page_body| channel.send(page_body).is_ok()) {
+        if page_body.is_none_or(|page_body| channel.send(page_body).is_err()) {
             dead.push(label.clone());
         }
     }

@@ -1280,10 +1280,8 @@ fn try_read_jma_csv(path: &Path, text: &str) -> Option<LoadedWaveforms> {
                         site_name = n;
                     }
                 }
-                "SITENAME" | "STATIONNAME" | "観測点名" | "観測点" => {
-                    if !val.is_empty() {
-                        site_name = Some(val.to_string());
-                    }
+                "SITENAME" | "STATIONNAME" | "観測点名" | "観測点" if !val.is_empty() => {
+                    site_name = Some(val.to_string());
                 }
                 "LAT" | "LATITUDE" | "STATIONLAT" | "緯度" => {
                     if let Some(v) = parse_jma_coord(val, true) {
@@ -1679,28 +1677,24 @@ fn try_read_structured_text(path: &Path, text: &str) -> Option<LoadedWaveforms> 
                     .replace([' ', '_', '-', '(', ')'], "");
                 let val = v.trim();
                 match key.as_str() {
-                    "network" | "net" => {
-                        if is_code(val, 1, 2) {
-                            net = val.to_ascii_uppercase();
-                        }
+                    "network" | "net" if is_code(val, 1, 2) => {
+                        net = val.to_ascii_uppercase();
                     }
-                    "station" | "stationcode" | "sta" | "stacode" => {
-                        if let Some(tok) = val.split_whitespace().next() {
-                            let code = tok.to_ascii_uppercase();
-                            if let Some(short) = tsmip_code(&code) {
-                                sta = short.into();
-                                if net == "XX" {
-                                    net = "TW".into();
-                                }
-                            } else if is_code(tok, 1, 5) {
-                                sta = code;
+                    "station" | "stationcode" | "sta" | "stacode"
+                        if let Some(tok) = val.split_whitespace().next() =>
+                    {
+                        let code = tok.to_ascii_uppercase();
+                        if let Some(short) = tsmip_code(&code) {
+                            sta = short.into();
+                            if net == "XX" {
+                                net = "TW".into();
                             }
+                        } else if is_code(tok, 1, 5) {
+                            sta = code;
                         }
                     }
-                    "location" | "loc" => {
-                        if val.len() <= 2 {
-                            loc = val.to_ascii_uppercase();
-                        }
+                    "location" | "loc" if val.len() <= 2 => {
+                        loc = val.to_ascii_uppercase();
                     }
                     "channel" | "cha" | "component" | "comp" => {
                         if let Some(tok) = val.split_whitespace().next()

@@ -1667,10 +1667,10 @@ impl Parser {
             (_, "event", "magnitude") => self.magnitudes.extend(self.cur_mag.take()),
             (_, "event", "stationMagnitude") => self.station_mags.extend(self.cur_sm.take()),
             (_, "event", "qn:cmt") => {
-                if let Some(c) = self.cur_cmt.take() {
-                    if let Some(cmt) = c.finish() {
-                        self.cmt = Some(cmt);
-                    }
+                if let Some(c) = self.cur_cmt.take()
+                    && let Some(cmt) = c.finish()
+                {
+                    self.cmt = Some(cmt);
                 }
             }
             _ => {}

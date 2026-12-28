@@ -823,9 +823,7 @@ fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
     // the average, and low PGA keeps the PGA reading.
     let raw = if pga_gal > 0.0 && pgv_cm_s <= 0.0 {
         from_pga
-    } else if pgv_cm_s > 0.0 && pga_gal <= 0.0 {
-        from_pgv
-    } else if from_pgv > 5.5 {
+    } else if pgv_cm_s > 0.0 && (pga_gal <= 0.0 || from_pgv > 5.5) {
         from_pgv
     } else if from_pga < 4.5 {
         from_pga

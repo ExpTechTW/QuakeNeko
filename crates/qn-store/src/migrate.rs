@@ -87,16 +87,15 @@ pub(crate) fn has_schema(conn: &Connection) -> Result<bool, StoreError> {
 ///
 /// The copy is made with `VACUUM INTO` into a fresh, uniquely-named file in
 /// the same directory as `db`, verified (integrity, `user_version` and
-/// schema), and only then installed by deleting any existing backup of the
-/// same version and renaming the verified copy over it. A failed or
-/// unverifiable copy is deleted and reported; the pre-existing backup, if
+/// schema), and only then installed by renaming the verified copy over
+/// the target. A failed or unverifiable copy is deleted and reported; the pre-existing backup, if
 /// any, is left untouched and no migration may follow. This is what keeps a
 /// corrupt or stale backup from being reused as a migration safety net.
 pub(crate) fn backup(conn: &Connection, db: &Path, version: u32) -> Result<PathBuf, StoreError> {
     // Force WAL contents into the main file so the snapshot is complete.
     // wal_checkpoint returns a row, so consume it with query_row.
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        .map_err(|source| StoreError::Sqlite(source))?;
+        .map_err(StoreError::Sqlite)?;
     let target = backup_path(db, version);
     let tmp = unique_tmp_path(db, version);
     let tmp_str = tmp
@@ -211,10 +210,11 @@ pub(crate) fn prune_backups(db: &Path, keep: Option<&Path>) -> Result<(), StoreE
         if entry.file_name().to_string_lossy().starts_with(&prefix) {
             // Includes leftover `.tmp-` copies of unfinished backups; a
             // successful migration means none of these is needed.
-            if let Err(e) = fs::remove_file(&path) {
-                if e.kind() != io::ErrorKind::NotFound && first_error.is_none() {
-                    first_error = Some(e);
-                }
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+                && first_error.is_none()
+            {
+                first_error = Some(e);
             }
         }
     }

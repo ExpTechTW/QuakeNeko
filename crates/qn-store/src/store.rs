@@ -699,7 +699,7 @@ fn open_file(path: &Path, opts: &StoreOptions, latest: u32) -> Result<Opened, St
         // Only now that the migration has succeeded may older backups be
         // pruned. A failure here must not fail the open, but it must not be
         // silent either: record it in the report.
-        if let Err(_) = migrate::prune_backups(path, report.backup.as_deref()) {
+        if migrate::prune_backups(path, report.backup.as_deref()).is_err() {
             report.prune_failed = true;
         }
     }
