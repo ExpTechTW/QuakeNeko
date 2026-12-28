@@ -207,12 +207,6 @@ fn same_solution(a: &Event, b: &Event) -> bool {
 /// refinement.
 const REJECT_DISPLACEMENT_KM: f64 = 25.0;
 
-/// Depth change (km) treated as a materially worse location when no
-/// evidence increased. A sub-kilometre depth refinement is still allowed
-/// through (see the depth-only test); a 2 km depth shift without new
-/// evidence is not.
-const REJECT_DEPTH_KM: f64 = 1.0;
-
 /// Number of distinct pick sources in `e`: distinct `(network, station,
 /// location, channel)` tuples. Duplicate picks from the same source,
 /// and time-only retiming of a pick, do not increase this count.
@@ -240,8 +234,11 @@ fn evidence_increased(new: &Event, old: &Event) -> bool {
 
 /// Whether `new` is a materially worse location than `old`: RMS worse
 /// than `old.rms * 1.05 + 1e-6` (uncomparable RMS — NaN, or a non-positive
-/// old RMS — never counts), epicentral displacement past
-/// [`REJECT_DISPLACEMENT_KM`], or depth change past [`REJECT_DEPTH_KM`].
+/// old RMS — never counts), or epicentral displacement past
+/// [`REJECT_DISPLACEMENT_KM`]. Depth change alone is not a criterion:
+/// depth is the least-constrained component and trades off against origin
+/// time, so a depth shift alone cannot distinguish a refinement from a
+/// regression.
 fn quality_degraded(new: &Event, old: &Event) -> bool {
     match (&new.origin, &old.origin) {
         (Some(n), Some(o)) => {
@@ -251,8 +248,7 @@ fn quality_degraded(new: &Event, old: &Event) -> bool {
                 && n.rms > o.rms * 1.05 + 1e-6;
             let displaced = geo::distance_km(n.hypo.lat, n.hypo.lon, o.hypo.lat, o.hypo.lon)
                 > REJECT_DISPLACEMENT_KM;
-            let depth_bad = (n.hypo.depth_km - o.hypo.depth_km).abs() > REJECT_DEPTH_KM;
-            rms_bad || displaced || depth_bad
+            rms_bad || displaced
         }
         _ => false,
     }
@@ -804,24 +800,27 @@ mod tests {
     }
 
     #[test]
-    fn best_match_wins_but_depth_only_degradation_is_rejected() {
+    fn best_match_wins_and_each_event_takes_one_solution() {
         let c = cfg();
         let mut tr = Tracker::new();
         let a = solution(T, 23.8, 121.6, &STA);
         tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
         // Two solutions both near the event: the one sharing picks takes
-        // it, the other (time/place only) becomes a new event. The
-        // pick-sharing solution changes only depth by 2 km with no new
-        // evidence, so the quality gate refuses it and the tracked event
-        // keeps its original depth.
+        // it, the other (time/place only) becomes a new event.
         let near = solution(T + 2.0, 23.85, 121.6, &["P", "Q", "R", "S", "U", "V"]);
         let mut same = a.clone();
         same.origin.as_mut().unwrap().hypo.depth_km = 12.0;
         let ch = tr.track(T + 45.0, vec![near, same], &c, &mut no_measure());
-        assert_eq!(kinds(&ch), [(ChangeKind::Created, event_id(T + 2.0), 1)]);
+        assert_eq!(
+            kinds(&ch),
+            [
+                (ChangeKind::Created, event_id(T + 2.0), 1),
+                (ChangeKind::Updated, event_id(T), 2)
+            ]
+        );
         assert_eq!(
             tr.events()[0].event.origin.as_ref().unwrap().hypo.depth_km,
-            10.0
+            12.0
         );
     }
 
@@ -857,25 +856,6 @@ mod tests {
     }
 
     #[test]
-    fn quality_gate_allows_depth_micro_adjustment() {
-        let c = cfg();
-        let mut tr = Tracker::new();
-        let a = solution(T, 23.8, 121.6, &STA);
-        tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
-        // Depth shifted by 0.5 km only, RMS unchanged, no new evidence:
-        // below the depth threshold, so the existing accept behaviour
-        // stands.
-        let mut tweak = a.clone();
-        tweak.origin.as_mut().unwrap().hypo.depth_km = 10.5;
-        let ch = tr.track(T + 45.0, vec![tweak], &c, &mut no_measure());
-        assert_eq!(kinds(&ch), [(ChangeKind::Updated, event_id(T), 2)]);
-        assert_eq!(
-            tr.events()[0].event.origin.as_ref().unwrap().hypo.depth_km,
-            10.5
-        );
-    }
-
-    #[test]
     fn evidence_and_quality_helpers() {
         let a = solution(T, 23.8, 121.6, &STA);
         assert!(!evidence_increased(&a.clone(), &a));
@@ -899,17 +879,10 @@ mod tests {
         let mut nan_rms = a.clone();
         nan_rms.origin.as_mut().unwrap().rms = f64::NAN;
         assert!(!quality_degraded(&nan_rms, &a));
-        // Displaced or depth-shifted solutions degrade; small depth
-        // shifts and small epicentral moves do not.
+        // Displaced solutions degrade; small epicentral moves do not.
         let mut moved = a.clone();
         moved.origin.as_mut().unwrap().hypo.lat += 1.0;
         assert!(quality_degraded(&moved, &a));
-        let mut deep = a.clone();
-        deep.origin.as_mut().unwrap().hypo.depth_km += 2.0;
-        assert!(quality_degraded(&deep, &a));
-        let mut shallow = a.clone();
-        shallow.origin.as_mut().unwrap().hypo.depth_km += 0.5;
-        assert!(!quality_degraded(&shallow, &a));
     }
 
     #[test]
