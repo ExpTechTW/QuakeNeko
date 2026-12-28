@@ -55,7 +55,8 @@ makes that `ci.sh --fast`.
 On GitHub, `ci.yml` checks the commit messages, that a pull request is rebased on its base without merge
 commits, and the workflow files. It then runs the parts of `ci.sh` on Ubuntu, and compiles the program for
 macOS, Windows and Linux on both architectures. A push to `main` that publishes a snapshot is compiled by
-`release.yml` instead. `retry.yml` runs jobs again that never got a machine.
+`release.yml` instead. Both compile the two macOS architectures one after the other on one machine, because
+GitHub has few of them. `retry.yml` runs jobs again that never got a machine.
 
 ## Tests
 
@@ -251,7 +252,9 @@ The compact Green's functions in `assets/gf/` are made by the ignored test `pack
 
 ## Snapshots and releases
 
-A push to `main` publishes a snapshot, such as `26w50a`, when a commit since the last tag has a changelog entry for
-users. A release is made by pushing a tag such as `v26.1`: the workflow builds it as a draft, and a person
-publishes it. Version numbers come from `tool/release/version.sh` and are never edited by hand.
+A push to `main` publishes a snapshot, such as `26w50a`, when a commit since the last published snapshot has a
+changelog entry for users. `tool/release/since.sh` finds that snapshot, so the note of the next one also has the
+changes of a snapshot whose build failed. A release is made by pushing a tag such as `v26.1`: the workflow builds
+it as a draft, and a person publishes it. Version numbers come from `tool/release/version.sh` and are never edited
+by hand.
 [commit.md](../commit.md) (in Chinese) has the names, the changelog format and the rules.

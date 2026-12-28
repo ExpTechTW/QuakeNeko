@@ -133,7 +133,7 @@ scope 選填，只能用小寫英文字母、數字與 `.`、`_`、`-`。腳本�
 | `code` | 單調遞增的建置序號 | `126000070` | `126000071` |
 
 - 發布版 tag 為 `v<yy>.<n>`（例：`v26.1`、`v26.1.1`），由人手動推 tag，Release workflow 會建立 draft release 待人工確認後發佈。
-- 快照 tag 為裸的 `<yy>w<week><letter>`（例：`26w50a`），推上 `main` 且上一個 tag 之後有更新日誌條目時，自動建置並發佈為 pre-release；手動執行 Release workflow 時，沒有更新日誌條目也會發佈，但已發佈過快照的 commit 會略過。
+- 快照 tag 為裸的 `<yy>w<week><letter>`（例：`26w50a`），推上 `main` 且上一個已發佈的快照之後有更新日誌條目時，自動建置並發佈為 pre-release；手動執行 Release workflow 時，沒有更新日誌條目也會發佈，但已發佈過快照的 commit 會略過。
 - 週次以 **Asia/Taipei** 時區的 ISO 週計算。
 
 ```sh

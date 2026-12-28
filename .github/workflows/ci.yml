@@ -92,18 +92,15 @@ jobs:
         id: snapshot
         if: github.event_name == 'push'
         env:
-          BEFORE: ${{ github.event.before }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          case "$BEFORE" in
-          '' | 0000000000000000000000000000000000000000) range="HEAD" ;;
-          *) range="$BEFORE..$GITHUB_SHA" ;;
-          esac
-          if bash tool/release/notes.sh --any "$range"; then
+          since="$(bash tool/release/since.sh)"
+          if bash tool/release/notes.sh --any "${since:+$since..}HEAD"; then
             echo "publishes=true" >>"$GITHUB_OUTPUT"
-            echo "this push brings a changelog entry: release.yml builds it"
+            echo "a changelog entry since ${since:-the first commit}: release.yml builds this push"
           else
             echo "publishes=false" >>"$GITHUB_OUTPUT"
-            echo "no changelog entry in this push: no snapshot, so it is built here"
+            echo "no changelog entry since ${since:-the first commit}: no snapshot, so it is built here"
           fi
 
   # Fast platform-independent checks for both frontend and Rust workspace.
@@ -178,12 +175,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both Macs on one machine, as in release.yml.
           - platform: macos-latest
             target: aarch64-apple-darwin
             args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
+            also: x86_64-apple-darwin
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             args: ""
@@ -239,12 +235,12 @@ jobs:
         run: |
           rustc --version
           bun --version
-          rustup target add ${{ matrix.target }}
+          rustup target add ${{ matrix.target }} ${{ matrix.also }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          shared-key: ci-build-${{ matrix.target }}-nolto
+          shared-key: ci-build-${{ matrix.also && 'macos' || matrix.target }}-nolto
           cache-on-failure: true
 
       - name: Cache Bun & node_modules
@@ -266,3 +262,8 @@ jobs:
       - name: Build desktop (compile check)
         working-directory: apps/desktop
         run: bun run tauri build --no-bundle ${{ matrix.args }}
+
+      - name: Build the second target (compile check)
+        if: matrix.also
+        working-directory: apps/desktop
+        run: bun run tauri build --no-bundle --target ${{ matrix.also }}

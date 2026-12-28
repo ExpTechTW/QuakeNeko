@@ -10,12 +10,12 @@
 #     Fix(en-US): apply the display filter to spectrogram, spectra, and particle-motion rows
 #
 # Usage:  tool/release/notes.sh <label> <code> [--release]
-#         tool/release/notes.sh --any [<range>]
+#         tool/release/notes.sh --any <range>
 set -euo pipefail
 
 if [ "${1:-}" = "--any" ]; then
   mode=any
-  any_range="${2:-}"
+  any_range="${2:?range required}"
   label="" code="" kind=""
 else
   mode=note
@@ -153,14 +153,17 @@ snapshot_order() {
     sort | awk '{ print $NF }'
 }
 
-if [ "$kind" = "--release" ]; then
-  since="$(git tag --list 'v[0-9]*' --sort=-v:refname |
-    grep -v "^v${label}\$" | head -n 1 || true)"
+if [ "$mode" = any ]; then
+  range="$any_range"
 else
-  since="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+  if [ "$kind" = "--release" ]; then
+    since="$(git tag --list 'v[0-9]*' --sort=-v:refname |
+      grep -v "^v${label}\$" | head -n 1 || true)"
+  else
+    since="$(bash "$(dirname "$0")/since.sh")"
+  fi
+  range="${since:+$since..}HEAD"
 fi
-range="${since:+$since..}HEAD"
-[ "$mode" = any ] && [ -n "$any_range" ] && range="$any_range"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
