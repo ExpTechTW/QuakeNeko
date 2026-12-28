@@ -56,7 +56,7 @@ On GitHub, `ci.yml` checks the commit messages, that a pull request is rebased o
 commits, and the workflow files. It then runs the parts of `ci.sh` on Ubuntu, and compiles the program for
 macOS, Windows and Linux on both architectures. A push to `main` that publishes a snapshot is compiled by
 `release.yml` instead. Both compile the two macOS architectures one after the other on one machine, because
-GitHub has few of them. `retry.yml` runs jobs again that never got a machine.
+GitHub has few of them. `retry.yml` runs jobs again that never got a machine, up to six attempts.
 
 ## Tests
 
