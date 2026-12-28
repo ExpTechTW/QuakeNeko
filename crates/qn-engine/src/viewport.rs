@@ -640,6 +640,8 @@ struct Slot {
     emitted_coverage: Vec<Vec<CoverageSpan>>,
     /// When `emitted_coverage` was last compared with the store's.
     coverage_checked: Option<Epoch>,
+    /// Loaded and never drawn ([`Viewports::set_hidden`]).
+    hidden: bool,
 }
 
 /// The viewports the engine is tracking. The actor is the only writer.
@@ -691,6 +693,7 @@ impl Viewports {
                 })
                 .collect();
             slot.spec = spec;
+            slot.hidden = false;
             if jumped {
                 for row in &mut slot.rows {
                     row.held = HeldRange::default();
@@ -720,9 +723,22 @@ impl Viewports {
                 filter_reported: std::collections::BTreeSet::new(),
                 emitted_coverage: Vec::new(),
                 coverage_checked: None,
+                hidden: false,
             });
         }
         true
+    }
+
+    /// Like [`Self::set`], for a viewport nobody looks at: what it shows is
+    /// loaded, and nothing is drawn or kept for it.
+    pub(crate) fn set_hidden(&mut self, spec: ViewportSpec) -> bool {
+        let id = spec.id.clone();
+        let set = self.set(spec);
+        if let Some(slot) = self.slots.iter_mut().find(|s| set && s.spec.id == id) {
+            slot.hidden = true;
+            slot.rows.clear();
+        }
+        set
     }
 
     /// Problems found while drawing (an invalid filter), each reported once.
@@ -1005,6 +1021,9 @@ fn slot_reason(
     now: Epoch,
     store: &ChannelStore,
 ) -> Option<bool> {
+    if slot.hidden {
+        return None;
+    }
     let view = resolve_window(slot.spec.window, now)?;
     let moved = match slot.emitted_view {
         None => true,

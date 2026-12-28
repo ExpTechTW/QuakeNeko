@@ -126,7 +126,7 @@ impl Actor {
             });
         match spec {
             Some(spec) => {
-                let _ = self.viewports.set(spec);
+                let _ = self.viewports.set_hidden(spec);
             }
             None => {
                 self.viewports.remove(SCOPE_VIEWPORT);
@@ -652,12 +652,23 @@ mod tests {
     #[test]
     fn applied_edits_and_their_undo_keep_the_last_message() {
         let (mut actor, rx) = actor();
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        assert!(actor.viewports.set(ViewportSpec {
+            id: "main".into(),
+            rows: vec![RowSpec::new(nacb.clone(), RowKind::Wave)],
+            window: TimeWindow::Fixed {
+                t0: NOW - 60.0,
+                t1: NOW,
+            },
+            px_width: 400.0,
+            display: DisplayOptions::default(),
+        }));
         actor.on_command(EngineCommand::MovePick {
             id: "p9".into(),
             time: NOW - 10.0,
         });
         actor.on_command(EngineCommand::PlacePick {
-            nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+            nslc: nacb,
             phase: Phase::P,
             time: NOW - 10.0,
         });
@@ -675,7 +686,7 @@ mod tests {
                 says("event.nothing_to_redo"),
             ]
         );
-        assert_eq!(frames, 1, "the scope's frame, once: the clock stays");
+        assert_eq!(frames, 1, "the viewport's frame, once: the clock stays");
         assert_eq!(actor.session.workspace().picks().len(), 1);
     }
 

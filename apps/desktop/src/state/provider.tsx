@@ -323,11 +323,6 @@ export function WorkspaceProvider({
       }
       try {
         const next = decodeFrame(bytes)
-        // The engine keeps its own viewport to load the event scope. Only the
-        // page's viewports are drawn.
-        if (next.viewport === "analyze") {
-          return
-        }
         frames.set(next.helicorder ? "heli" : "wave", next)
       } catch (error) {
         reportToEngine("error", String(error))

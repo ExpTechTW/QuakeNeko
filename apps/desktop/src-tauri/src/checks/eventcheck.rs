@@ -8,14 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use qn_core::Nslc;
-use qn_engine::{EngineCommand, decode_frame, taiwan_bhz};
+use qn_engine::{Coverage, EngineCommand, taiwan_bhz};
 use serde_json::Value;
 use tauri::Manager;
 
-use super::{coverage_seconds, park_offscreen};
+use super::park_offscreen;
 use crate::EXIT_CODE;
 use crate::hub::ShellHub;
-use crate::notice::ANALYZE_VIEWPORT;
 use crate::shell::Shell;
 
 /// Overall limit for the real event check.
@@ -111,30 +110,24 @@ fn current_event(shell: &Shell) -> Option<Value> {
         .and_then(|notice| notice.get("event").cloned())
 }
 
-/// The event notice does not carry coverage. The analyze frame's spans are
-/// what shows the archive window has settled.
-fn analyze_data_loaded(shell: &Shell) -> bool {
-    let frame = shell.held_frame(ANALYZE_VIEWPORT);
-    let Some((meta, _)) = frame.and_then(|bytes| decode_frame(&bytes).ok()) else {
+/// Whether the archive window has settled: the event notice does not say.
+fn data_loaded(shell: &Shell) -> bool {
+    let Some((t0, t1)) = event_window() else {
         return false;
     };
-    if meta.rows.is_empty() {
-        return false;
-    }
     let mut held = false;
-    let mut waiting = false;
-    for row in &meta.rows {
-        let have = coverage_seconds(&row.coverage, "held");
-        let pending = coverage_seconds(&row.coverage, "loading")
-            + coverage_seconds(&row.coverage, "unknown")
-            + coverage_seconds(&row.coverage, "awaiting");
-        if have > 0.0 {
+    for nslc in event_channels() {
+        let Ok(spans) = shell.engine.coverage(&nslc, t0, t1) else {
+            return false;
+        };
+        let has = |states: &[Coverage]| spans.iter().any(|span| states.contains(&span.state));
+        if has(&[Coverage::Held]) {
             held = true;
-        } else if pending > 0.0 {
-            waiting = true;
+        } else if has(&[Coverage::Loading, Coverage::Unknown, Coverage::AwaitingLive]) {
+            return false;
         }
     }
-    held && !waiting
+    held
 }
 
 /// Coordinates for the eight Taiwan stations. Discovery fills this list after
@@ -229,7 +222,7 @@ fn wait_event(
                 .unwrap_or("none");
             eprintln!(
                 "eventcheck: waiting {step} pending={pending} stage={stage} loaded={} stations={}",
-                analyze_data_loaded(shell),
+                data_loaded(shell),
                 stations_ready(shell)
             );
             last_log = Instant::now();

@@ -32,7 +32,7 @@ impl Actor {
         // Only mark global coverage dirty when the set of visible viewers or
         // channels changes (or a fixed window jumps). Smooth live-tail ticking
         // already triggers `moved` on the live viewport itself without forcing
-        // every fixed viewport (and hidden analyze scope) to redraw at 5 Hz.
+        // every fixed viewport to redraw at 5 Hz.
         let same_shape = windows.len() == self.viewport_windows.len()
             && windows.iter().zip(&self.viewport_windows).all(|(a, b)| {
                 a.viewer == b.viewer
@@ -310,6 +310,62 @@ mod tests {
         actor.coverage_dirty = false;
         actor.refresh_viewports(now);
         assert!(!actor.coverage_dirty, "already empty");
+    }
+
+    /// The event's channels are loaded like a viewport's. Nobody sees them, so
+    /// they send no frame and keep nothing for drawing.
+    #[test]
+    fn the_scope_is_loaded_and_not_drawn() {
+        let start = 100_000.0;
+        let (mut actor, clock, rx) = actor(start);
+        let row = Nslc::new("TW", "NACB", "", "BHZ");
+        let (t0, t1) = (start - 3_600.0, start - 3_400.0);
+        actor.store.insert_live(
+            Trace::new(row.clone(), t0, 20.0, vec![1.0; 20 * 200]),
+            start,
+        );
+        let scope = |channels| Some(crate::event::Scope { t0, t1, channels });
+        assert!(actor.session.set_scope(scope(vec![row.clone()])));
+        actor.sync_scope();
+        let loaded = &actor.viewport_windows;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].nslc, row);
+        assert!(loaded[0].t0 <= t0 && loaded[0].t1 >= t1);
+        actor.viewports.note_event();
+        actor.viewports.note_samples(&row, t0, t1);
+        actor.emit_frames();
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 0);
+        assert_eq!(actor.viewports.memory(), Default::default());
+
+        // A viewport beside it draws as before.
+        let window = TimeWindow::Fixed { t0, t1 };
+        let main = ViewportSpec {
+            id: "main".into(),
+            rows: vec![RowSpec::new(row, RowKind::Wave)],
+            window,
+            px_width: 400.0,
+            display: DisplayOptions::default(),
+        };
+        assert!(actor.viewports.set(main.clone()));
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 1);
+        assert_eq!(actor.viewports.memory().rows, 1);
+        assert_eq!(actor.viewport_windows.len(), 2);
+
+        // No channels: nothing to load.
+        actor.session.set_scope(scope(Vec::new()));
+        actor.sync_scope();
+        assert_eq!(actor.viewport_windows.len(), 1);
+
+        // Hidden once is not hidden for good.
+        assert!(actor.viewports.set_hidden(main.clone()));
+        actor.viewports.note_event();
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 0);
+        assert!(actor.viewports.set(main));
+        tick(&mut actor, &clock);
+        assert_eq!(frames(&rx), 1);
     }
 
     #[test]

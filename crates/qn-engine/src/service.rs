@@ -95,8 +95,8 @@ use self::analysis::{ActiveJob, AnalysisJob, AnalysisResult};
 use self::catalog::CatalogState;
 use self::jobs::{ArchiveClient, Job, JobOut};
 
-/// The engine's own viewport over the scope. It loads data; nothing draws it.
-pub const SCOPE_VIEWPORT: &str = "analyze";
+/// The engine's own viewport over the scope. It loads data and has no frames.
+const SCOPE_VIEWPORT: &str = "analyze";
 
 const DEFAULT_TICK: Duration = Duration::from_millis(200);
 /// Progress notices are kept to this pace, except a stage change or a finished count.

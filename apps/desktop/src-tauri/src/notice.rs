@@ -136,9 +136,6 @@ pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
     }
 }
 
-/// The engine's own viewport for fetching the event's scope. Nothing draws it,
-/// so its frames stay out of the page and of the frame counts.
-pub(crate) const ANALYZE_VIEWPORT: &str = qn_engine::SCOPE_VIEWPORT;
 /// The page's wave viewport (`WavePane.tsx`).
 pub(crate) const MAIN_VIEWPORT: &str = "main";
 pub(crate) const HELICORDER_VIEWPORT: &str = "helicorder";
@@ -185,20 +182,13 @@ fn send_to(pages: &mut Pages, wants: impl Fn(&str) -> bool, body: InvokeResponse
 }
 
 /// Holds a new frame for a page that subscribes later and sends it to the
-/// pages that draw its viewport. A frame of the analyze viewport goes no
-/// further; only the event check holds and reads it.
+/// pages that draw its viewport.
 pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>) {
     let viewport = qn_engine::frame_viewport_id(&bytes).unwrap_or_default();
-    let internal = viewport == ANALYZE_VIEWPORT;
-    if !internal || shell.mode == Mode::Eventcheck {
-        lock(&shell.held)
-            .entry(viewport.clone())
-            .or_default()
-            .apply(&bytes);
-    }
-    if internal {
-        return;
-    }
+    lock(&shell.held)
+        .entry(viewport.clone())
+        .or_default()
+        .apply(&bytes);
     shell.received.fetch_add(1, Ordering::Relaxed);
     send_to(
         &mut lock(&shell.frames),
@@ -1164,32 +1154,6 @@ pub(crate) mod tests {
             ticks: Vec::new(),
             helicorder: None,
         }
-    }
-
-    #[test]
-    fn the_engines_analyze_viewport_never_reaches_the_page() {
-        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
-        let (page, rx) = frame_channel();
-        lock(&shell.frames).insert("main".into(), page);
-        let mut meta = main_meta();
-        let shown = qn_engine::encode_frame(&meta, &[]).expect("frame");
-        meta.viewport = ANALYZE_VIEWPORT.into();
-        let hidden = qn_engine::encode_frame(&meta, &[]).expect("frame");
-        publish_frame(&shell, hidden.clone());
-        publish_frame(&shell, shown.clone());
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![shown.clone()]);
-        assert_eq!(shell.held_frame("main").as_ref(), Some(&shown));
-        assert_eq!(shell.held_frame(ANALYZE_VIEWPORT), None);
-        shell.shutdown();
-        // The event check reads it, and it is not replayed there either.
-        let check = shell_with(Mode::Eventcheck, None);
-        publish_frame(&check, hidden.clone());
-        assert_eq!(check.held_frame(ANALYZE_VIEWPORT), Some(hidden));
-        assert!(frames_on_subscribe(&check, "main").is_empty());
-        check.unsubscribe_window("main");
-        publish_frame(&check, shown.clone());
-        assert_eq!(frames_on_subscribe(&check, "main"), vec![shown]);
-        check.shutdown();
     }
 
     /// The frames window `label` is sent when it subscribes.

@@ -106,9 +106,9 @@ pub use service::{
     ChannelSourceInfo, Engine, EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineHandle,
     EngineStopped, HistoryFetchTarget, HistoryPlan, HistoryProgressView, HistorySourceCatalog,
     HistorySourceRequest, HistoryView, Inspect, LinkPhase, LinkStats, ManualClock, MseedLoadedView,
-    SCOPE_VIEWPORT, StationQcIssue, fetch_fdsn_responses_for_channels, history_queries,
-    is_taiwan_stream, plan_history_fetch, probe_history_region, taiwan_bhz,
-    taiwan_fallback_streams, test_source_connection,
+    StationQcIssue, fetch_fdsn_responses_for_channels, history_queries, is_taiwan_stream,
+    plan_history_fetch, probe_history_region, taiwan_bhz, taiwan_fallback_streams,
+    test_source_connection,
 };
 pub use shared::{ClockSpec, STORE_FILENAME, SharedState, TableRegistry};
 pub use sources::{

@@ -173,6 +173,17 @@ fn picks_work_without_an_event_grow_the_scope_and_land_in_frames() {
     let eng = Engine::spawn(test_config(), Arc::clone(&clock) as Arc<dyn EngineClock>);
     let events = eng.events();
     let channel = Nslc::new("TW", "NACB", "", "BHZ");
+    eng.send(EngineCommand::SetViewport(ViewportSpec {
+        id: "main".into(),
+        rows: vec![RowSpec::new(channel.clone(), RowKind::Wave)],
+        window: TimeWindow::Fixed {
+            t0: 9_700.0,
+            t1: 9_900.0,
+        },
+        px_width: 400.0,
+        display: DisplayOptions::default(),
+    }))
+    .unwrap();
     eng.send(EngineCommand::PlacePick {
         nslc: channel.clone(),
         phase: Phase::P,
