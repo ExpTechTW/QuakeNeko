@@ -88,6 +88,12 @@ jobs:
           fi
           /tmp/actionlint-bin/actionlint -shellcheck= .github/workflows/*.yml
 
+      # The same question as in release.yml, so that exactly one of the two
+      # compiles this push. The push cancels the snapshot under way, but not one
+      # that is already being published, which takes under a minute. release.yml
+      # waits for that; asked too early here, the two would answer differently and
+      # nothing would compile the push. Hence the second look when the last tag is
+      # a draft.
       - name: Does release.yml build this push
         id: snapshot
         if: github.event_name == 'push'
@@ -95,6 +101,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           since="$(bash tool/release/since.sh)"
+          if [ "$since" != "$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)" ]; then
+            sleep 90
+            since="$(bash tool/release/since.sh)"
+          fi
           if bash tool/release/notes.sh --any "${since:+$since..}HEAD"; then
             echo "publishes=true" >>"$GITHUB_OUTPUT"
             echo "a changelog entry since ${since:-the first commit}: release.yml builds this push"
