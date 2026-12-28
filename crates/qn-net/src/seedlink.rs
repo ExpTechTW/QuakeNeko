@@ -1827,18 +1827,26 @@ mod tests {
         assert_eq!(events.last(), Some(&SeedLinkEvent::Error(last)));
     }
 
-    /// A server that refuses and hangs up before it has read everything, so
-    /// that the next write fails. The refusal is read all the same.
+    /// The server ends its replies after refusing the first station, while
+    /// the client still has commands outstanding.
     #[test]
     fn a_refusal_before_the_server_hangs_up() {
-        let (mut conn, mut server) = tiny_pair();
-        conn.send("never read").unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        server.write_all(b"ERROR LIMIT\r\n").unwrap();
-        drop(server);
-        std::thread::sleep(Duration::from_millis(20));
+        let (mut conn, server) = tiny_pair();
+        let server_thread = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut lines = BufReader::new(server);
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), "STATION XX_S0000");
+            lines.get_mut().write_all(b"ERROR LIMIT\r\n").unwrap();
+            // Signal EOF after the refusal. Keep the read half alive until
+            // subscribe returns so unread commands cannot cause a reset.
+            lines.get_ref().shutdown(Shutdown::Write).unwrap();
+            lines
+        });
         let (mut worker, events) = worker(many_stations("mock"));
         let done = worker.subscribe(&mut conn, link(Way::V4));
+        drop(server_thread.join().unwrap());
         assert!(matches!(done, Err(Halt::Again)));
         let refusal = "station XX.S0000 rejected by server".to_string();
         let events: Vec<_> = events.try_iter().collect();
@@ -1850,11 +1858,8 @@ mod tests {
     #[test]
     fn stop_while_the_server_reads_nothing() {
         for batch in [false, true] {
-            let (conn, mut server) = tiny_pair();
+            let (conn, _server) = tiny_pair();
             let link = link(if batch { Way::Batch } else { Way::V4 });
-            if batch {
-                server.write_all(b"OK\r\n").unwrap();
-            }
             let h = spawn_with_conn(many_stations("mock"), Some(SeedLinkConn { conn, link }));
             std::thread::sleep(Duration::from_millis(200));
             let t = Instant::now();
