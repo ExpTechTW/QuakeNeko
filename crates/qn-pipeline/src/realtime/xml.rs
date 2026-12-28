@@ -2264,11 +2264,7 @@ mod tests {
                 .parse::<f64>()
                 .unwrap()
         );
-        for (got, want) in c
-            .mt
-            .iter()
-            .zip(a.event.cmt.as_ref().unwrap().mt.iter())
-        {
+        for (got, want) in c.mt.iter().zip(a.event.cmt.as_ref().unwrap().mt.iter()) {
             assert_eq!(*got, format!("{:.6e}", *want).parse::<f64>().unwrap());
         }
         for (got, want) in [
