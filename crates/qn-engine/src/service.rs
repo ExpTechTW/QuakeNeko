@@ -1149,9 +1149,12 @@ impl Actor {
         let (dummy, _) = unbounded();
         drop(std::mem::replace(&mut self.jobs, dummy));
         drop(done_rx);
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
+        // Workers exit when the job channel closes, but an in-flight
+        // request (a catalogue fetch, a waveform download) may still be
+        // running against its client timeout. Detach rather than join:
+        // the actor is gone, results go nowhere, and the worker ends
+        // when its request does.
+        self.workers.clear();
     }
 }
 
