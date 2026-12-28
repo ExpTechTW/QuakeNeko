@@ -1,83 +1,104 @@
 //! Transform plans every thread shares. A plan holds its twiddle factors,
-//! about as many bytes as the record it transforms, so one planner a thread
-//! would keep them once a core.
+//! more bytes than the record it transforms, so plans kept by each thread
+//! would be there once a core.
 
-use std::collections::BTreeSet;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// The lengths that keep their plans add up to at most this many samples
-/// (a few tens of MB). Records of any length are transformed, so without a
+/// The plans kept of one kind are for at most this many samples together
+/// (up to about 30 MB). Records of any length are transformed, so without a
 /// limit every new length would stay for good.
-const KEPT_SAMPLES: usize = 1 << 22;
+const KEPT_SAMPLES: usize = 1 << 20;
 
-/// A planner of the process, started again once it holds more than
-/// [`KEPT_SAMPLES`].
-pub(crate) struct SharedPlanner<P> {
-    new: fn() -> P,
-    kept: Mutex<Kept<P>>,
+/// The plans of one kind of transform, by its length.
+pub(crate) struct Plans<T: ?Sized> {
+    /// The ones used last are at the end.
+    kept: Mutex<Vec<(usize, Arc<T>)>>,
 }
 
-struct Kept<P> {
-    planner: Option<P>,
-    lengths: BTreeSet<usize>,
-    samples: usize,
-}
-
-impl<P> SharedPlanner<P> {
-    pub const fn new(new: fn() -> P) -> Self {
+impl<T: ?Sized> Plans<T> {
+    pub const fn new() -> Self {
         Self {
-            new,
-            kept: Mutex::new(Kept {
-                planner: None,
-                lengths: BTreeSet::new(),
-                samples: 0,
-            }),
+            kept: Mutex::new(Vec::new()),
         }
     }
 
-    /// The plan `plan` asks the planner for, of a transform of `n` samples.
-    pub fn plan<R>(&self, n: usize, plan: impl FnOnce(&mut P) -> R) -> R {
-        let mut guard = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = &mut *guard;
-        if !kept.lengths.contains(&n) {
-            if kept.samples + n > KEPT_SAMPLES {
-                (kept.planner, kept.samples) = (None, 0);
-                kept.lengths.clear();
+    /// The plan for `n` samples: a kept one, else what `make` makes. Threads
+    /// do not wait for each other's plans; two may make the same one.
+    pub fn get(&self, n: usize, make: impl FnOnce() -> Arc<T>) -> Arc<T> {
+        let lock = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let find = |kept: &[(usize, Arc<T>)]| kept.iter().rposition(|(len, _)| *len == n);
+        {
+            let mut kept = lock();
+            if let Some(at) = find(&kept) {
+                kept[at..].rotate_left(1);
+                return Arc::clone(&kept[kept.len() - 1].1);
             }
-            kept.lengths.insert(n);
-            kept.samples += n;
         }
-        plan(kept.planner.get_or_insert_with(self.new))
+        let plan = make();
+        if n <= KEPT_SAMPLES {
+            let mut kept = lock();
+            if find(&kept).is_none() {
+                kept.push((n, Arc::clone(&plan)));
+                let mut samples: usize = kept.iter().map(|(len, _)| len).sum();
+                let old = kept.iter().take_while(|(len, _)| {
+                    let over = samples > KEPT_SAMPLES;
+                    samples -= len;
+                    over
+                });
+                let old = old.count();
+                kept.drain(..old);
+            }
+        }
+        plan
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The planner counts its plans here: a fresh one starts at zero.
     #[test]
-    fn plans_are_kept_up_to_the_limit() {
-        static PLANNER: SharedPlanner<usize> = SharedPlanner::new(|| 0);
-        let plan = |n| {
-            PLANNER.plan(n, |made| {
-                *made += 1;
-                *made
-            })
-        };
-        assert_eq!(plan(KEPT_SAMPLES / 2), 1);
-        assert_eq!(plan(KEPT_SAMPLES / 4), 2);
-        // A known length adds nothing, however often it is asked for.
-        for made in 3..20 {
-            assert_eq!(plan(KEPT_SAMPLES / 2), made);
+    fn the_plans_used_last_are_kept_up_to_the_limit() {
+        static PLANS: Plans<usize> = Plans::new();
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        /// Whether the plan for `n` had to be made.
+        fn made(n: usize) -> bool {
+            let before = MADE.load(Ordering::Relaxed);
+            let plan = PLANS.get(n, || {
+                MADE.fetch_add(1, Ordering::Relaxed);
+                Arc::new(n)
+            });
+            assert_eq!(*plan, n);
+            MADE.load(Ordering::Relaxed) > before
         }
-        assert_eq!(plan(KEPT_SAMPLES / 4 + 1), 1, "over the limit: anew");
-        // One longer than the limit is planned too, alone.
-        assert_eq!(plan(2 * KEPT_SAMPLES), 1);
-        assert_eq!(plan(2 * KEPT_SAMPLES), 2);
-        assert_eq!(plan(8), 1);
-        // Every thread uses the same planner.
-        let other = std::thread::spawn(move || plan(8)).join().unwrap();
-        assert_eq!(other, 2);
+        let (half, quarter) = (KEPT_SAMPLES / 2, KEPT_SAMPLES / 4);
+        assert!(made(half) && made(quarter) && made(quarter - 1));
+        assert!(!made(half) && !made(quarter) && !made(quarter - 1));
+        // Over the limit: the one not used for longest makes room.
+        assert!(!made(half));
+        assert!(made(2));
+        assert!(!made(half) && !made(quarter - 1) && !made(2));
+        assert!(made(quarter), "it was the oldest");
+        // One longer than the limit is made each time and moves none.
+        assert!(made(KEPT_SAMPLES + 1) && made(KEPT_SAMPLES + 1));
+        assert!(!made(quarter));
+        // Every thread has the same ones.
+        assert!(!std::thread::spawn(move || made(quarter)).join().unwrap());
+    }
+
+    /// A plan is made without the lock, so a slow one holds nobody up.
+    #[test]
+    fn a_plan_can_be_made_while_another_is() {
+        static PLANS: Plans<usize> = Plans::new();
+        let outer = PLANS.get(8, || {
+            assert_eq!(*PLANS.get(4, || Arc::new(4)), 4);
+            // The same length, made by another thread meanwhile.
+            assert_eq!(*PLANS.get(8, || Arc::new(80)), 80);
+            Arc::new(8)
+        });
+        assert_eq!(*outer, 8);
+        assert_eq!(*PLANS.get(8, || unreachable!()), 80);
+        assert_eq!(PLANS.kept.lock().unwrap().len(), 2);
     }
 }

@@ -3,21 +3,22 @@
 
 use crate::detrend::{Detrend, detrend};
 use crate::error::{Result, check_rate, invalid};
-use crate::plans::SharedPlanner;
+use crate::plans::Plans;
 use crate::window::Window;
 use num_complex::Complex64;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-static FFT_PLANNER: SharedPlanner<RealFftPlanner<f64>> = SharedPlanner::new(RealFftPlanner::new);
+static FORWARD: Plans<dyn RealToComplex<f64>> = Plans::new();
+static INVERSE: Plans<dyn ComplexToReal<f64>> = Plans::new();
 
 fn plan_forward(nfft: usize) -> Arc<dyn RealToComplex<f64>> {
-    FFT_PLANNER.plan(nfft, |p| p.plan_fft_forward(nfft))
+    FORWARD.get(nfft, || RealFftPlanner::new().plan_fft_forward(nfft))
 }
 
 fn plan_inverse(nfft: usize) -> Arc<dyn ComplexToReal<f64>> {
-    FFT_PLANNER.plan(nfft, |p| p.plan_fft_inverse(nfft))
+    INVERSE.get(nfft, || RealFftPlanner::new().plan_fft_inverse(nfft))
 }
 
 /// The smallest power of two `>= n` (1 for `n == 0`).

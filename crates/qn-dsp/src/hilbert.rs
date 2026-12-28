@@ -10,13 +10,13 @@ use std::sync::Arc;
 use num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
 
-use crate::plans::SharedPlanner;
+use crate::plans::Plans;
 use crate::spectrum::rfft;
 
-static PLANNER: SharedPlanner<FftPlanner<f64>> = SharedPlanner::new(FftPlanner::new);
+static INVERSE: Plans<dyn Fft<f64>> = Plans::new();
 
 fn plan_inverse(n: usize) -> Arc<dyn Fft<f64>> {
-    PLANNER.plan(n, |p| p.plan_fft_inverse(n))
+    INVERSE.get(n, || FftPlanner::new().plan_fft_inverse(n))
 }
 
 /// The analytic signal of `x`, `x + i·H[x]`, equal (to rounding) to

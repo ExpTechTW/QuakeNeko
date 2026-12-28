@@ -204,7 +204,11 @@ pub fn save_station_tables(
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, &buf).map_err(|e| VelocityError::io(&tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| VelocityError::io(path, e))
+    std::fs::rename(&tmp, path).map_err(|e| {
+        // Windows refuses to replace a file that is mapped.
+        let _ = std::fs::remove_file(&tmp);
+        VelocityError::io(path, e)
+    })
 }
 
 /// Reads a station's tables written by [`save_station_tables`] or by
@@ -219,7 +223,8 @@ pub fn load_station_tables(path: &Path) -> Result<(TableFileHeader, StationTable
     }
     // SAFETY: the mapping is of a file nothing writes to in place: the cache
     // renames finished files over old ones, which leaves the mapped one as
-    // it was.
+    // it was. Another program that shortens the file would crash this one at
+    // the next look at the missing part.
     let file = Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
     parse_tables(path, &file, |at, len| Values::Mapped {
         file: Arc::clone(&file),
