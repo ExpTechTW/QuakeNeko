@@ -125,6 +125,7 @@ impl Fonts {
     /// other weight's faces, so a character carried only by the opposite
     /// weight's faces is reported as uncovered. Tests use this to prove the
     /// bold chain's own faces cover the report's literals on their own.
+    #[cfg(test)]
     pub(crate) fn covers_own(&self, weight: Weight, ch: char) -> bool {
         let faces = self.parse_faces();
         let own: &[usize] = match weight {
