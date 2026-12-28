@@ -2,6 +2,8 @@
 //! multi-country seismic intensity analysis backed by the response epochs in
 //! the settings store (`response_epochs` in `quakeneko.db`).
 
+use std::borrow::Cow;
+
 use qn_core::{Epoch, Nslc, Paz, ResponseUnits, Station, StationId, Trace};
 use qn_dsp::{
     DEFAULT_PRE_FILT, DEFAULT_WATER_LEVEL_DB, GroundMotion, GroundMotionAnalysis,
@@ -180,13 +182,13 @@ impl ContinuousCut {
     }
 
     /// The traces at the cut's rate, each with the place of its first sample.
-    fn pieces(&self) -> impl Iterator<Item = (isize, &[f32])> {
+    fn pieces(&self) -> impl Iterator<Item = (isize, Cow<'_, [f32]>)> {
         self.traces
             .iter()
             .filter(|tr| (tr.rate - self.fs).abs() <= 0.05 * self.fs)
             .map(|tr| {
                 let offset = ((tr.start - self.start) * self.fs).round() as isize;
-                (offset, &tr.data[..])
+                (offset, tr.data.read(0..tr.len()))
             })
     }
 

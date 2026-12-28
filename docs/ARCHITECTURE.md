@@ -188,6 +188,15 @@ be drawn, and `coverage_matches_buffer_under_random_operations` tests that.
 
 ## Memory
 
+Waveforms that are imported or fetched for a range are kept packed (`qn_core::Samples::pack`): the
+counts of a digitiser take a quarter to a third of their size as `f32`, and come back exactly. A
+file's channels are decoded and packed a few at a time. Three methods read a part and keep nothing:
+`read`, `pieces` and `at`. Reading packed samples as a slice unpacks the whole channel and keeps that
+until these `Samples` are dropped, so do it only on a clone, one station at a time. Live streams are
+not packed, because every packet makes them longer.
+
+The channels of the current event are loaded like those of a viewport, and nothing is drawn for them.
+
 The log window's memory page says what the app takes and what it goes to. Its numbers come from
 three places, and its rows add up to the first:
 

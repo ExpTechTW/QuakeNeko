@@ -7,6 +7,7 @@
 //! `coverage` is the partition the frontend draws, so a sample cannot be stored
 //! and still look missing.
 
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -487,6 +488,13 @@ impl ChannelStore {
             .values()
             .map(|ch| ch.buffer.total_samples() * SAMPLE_BYTES)
             .sum()
+    }
+
+    /// Packs every channel's samples ([`qn_core::Samples::pack`]).
+    pub fn pack(&mut self) {
+        self.channels
+            .par_iter_mut()
+            .for_each(|(_, channel)| channel.buffer.pack());
     }
 
     pub fn in_flight(&self) -> usize {
@@ -1177,23 +1185,16 @@ fn clip_trace(trace: &Trace, window: Iv) -> Option<Trace> {
 }
 
 fn slice_half_open(trace: &Trace, iv: Iv) -> Option<Trace> {
-    let mut data = Vec::new();
-    let mut start = None;
-    for i in 0..trace.len() {
+    let within = |&i: &usize| {
         let ts = trace.time_at(i);
-        if ts >= iv.t0 - EPS && ts < iv.t1 - EPS {
-            if start.is_none() {
-                start = Some(ts);
-            }
-            data.push(trace.data[i]);
-        }
-    }
-    let start = start?;
-    if data.is_empty() {
-        None
-    } else {
-        Some(Trace::new(trace.nslc.clone(), start, trace.rate, data))
-    }
+        ts >= iv.t0 - EPS && ts < iv.t1 - EPS
+    };
+    // The times only grow, so the samples within are one run.
+    let first = (0..trace.len()).find(within)?;
+    let last = (first..trace.len()).rfind(within)?;
+    let data = trace.data.read(first..last + 1).into_owned();
+    let start = trace.time_at(first);
+    Some(Trace::new(trace.nslc.clone(), start, trace.rate, data))
 }
 
 fn sample_run(seg: &Trace, iv: Iv) -> (usize, f64) {

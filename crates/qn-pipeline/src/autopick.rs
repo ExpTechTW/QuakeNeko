@@ -237,6 +237,8 @@ pub fn auto_pick_with(
     let picked: Vec<StationPicks> = instruments
         .par_iter()
         .map(|inst| {
+            // What is unpacked of the samples goes with the clone.
+            let inst = &inst.clone();
             if control
                 .cancel
                 .is_some_and(|flag| flag.load(Ordering::Acquire))

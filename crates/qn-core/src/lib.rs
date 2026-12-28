@@ -12,6 +12,7 @@
 pub mod event;
 pub mod geo;
 pub mod nslc;
+pub mod packed;
 pub mod pick;
 pub mod samples;
 pub mod serde_nan;
@@ -27,6 +28,7 @@ pub use event::{
     TELESEISMIC_BROADBAND_FROM, headline_magnitude, teleseismic_preference,
 };
 pub use nslc::{Nslc, StationId};
+pub use packed::Packed;
 pub use pick::{Onset, Phase, Pick, PickSource, Polarity};
 pub use samples::Samples;
 pub use station::{ChannelInfo, Paz, ResponseUnits, Station};

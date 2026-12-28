@@ -23,8 +23,10 @@
 //! a clock-tear seam ([`qn_core::STITCH_TOLERANCE_SAMPLES`]) it is the previous
 //! segment's last sample. Envelopes are exact — identical to a brute-force scan.
 
-use qn_core::{Epoch, Trace, TraceBuffer, seam_is_clock_tear};
+use qn_core::{Epoch, Samples, Trace, TraceBuffer, seam_is_clock_tear};
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::memory::list_bytes;
@@ -187,13 +189,14 @@ pub fn first_index_at_or_after(seg: &Trace, t: Epoch) -> usize {
     x.ceil().clamp(0.0, seg.len() as f64) as usize
 }
 
-/// A run of consecutive samples for polyline drawing (borrowed, zero-copy).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A run of consecutive samples for polyline drawing: borrowed from the
+/// buffer, or unpacked from it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct LineRun<'a> {
     /// Time of `data[0]`.
     pub start: Epoch,
     pub rate: f64,
-    pub data: &'a [f32],
+    pub data: Cow<'a, [f32]>,
 }
 
 impl LineRun<'_> {
@@ -229,7 +232,7 @@ pub fn line_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<LineRun<'_>> {
             out.push(LineRun {
                 start: seg.time_at(a),
                 rate: seg.rate,
-                data: &seg.data[a..b],
+                data: seg.data.read(a..b),
             });
         }
     }
@@ -351,7 +354,7 @@ impl<'a> StitchedRun<'a> {
         let (mut p, mut j) = self.locate(i0);
         let mut k = 0;
         while k < out.len() {
-            let data = self.pieces[p].data;
+            let data = &self.pieces[p].data;
             let take = (data.len() - j).min(out.len() - k);
             for (dst, &v) in out[k..k + take].iter_mut().zip(&data[j..j + take]) {
                 if !v.is_finite() {
@@ -388,7 +391,7 @@ pub fn stitched_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<StitchedRun
         let piece = LineRun {
             start: seg.time_at(a),
             rate: seg.rate,
-            data: &seg.data[a..b],
+            data: seg.data.read(a..b),
         };
         match out.last_mut() {
             Some(run) if open && a == 0 && run.continues_with(&piece) => run.push(piece),
@@ -397,6 +400,14 @@ pub fn stitched_runs(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Vec<StitchedRun
         open = b == seg.len();
     }
     out
+}
+
+/// The first sample of [`stitched_runs`].
+pub(crate) fn first_sample(buf: &TraceBuffer, t0: Epoch, t1: Epoch) -> Option<f32> {
+    buf.segments().iter().find_map(|seg| {
+        let (a, b) = run_bounds(seg, t0, t1);
+        (a < b).then(|| seg.data.at(a))
+    })
 }
 
 fn same_rate(a: f64, b: f64) -> bool {
@@ -464,6 +475,59 @@ impl Acc {
                 self.hi = self.hi.max(v);
                 self.sum += v as f64;
             }
+        }
+    }
+}
+
+/// A segment's samples as the queries read them, by their index in it.
+struct Raw<'a> {
+    samples: &'a Samples,
+    /// The samples from `from` on, read once for many small reads.
+    open: Cow<'a, [f32]>,
+    from: usize,
+}
+
+impl<'a> Raw<'a> {
+    /// For `columns` queries that together cover `range`. Packed samples are
+    /// unpacked for all of them at once unless the columns are so wide that
+    /// their blocks tell nearly everything.
+    fn new(samples: &'a Samples, range: Range<usize>, columns: i64) -> Self {
+        const WIDE: usize = 256;
+        let columns = usize::try_from(columns).unwrap_or(0);
+        let range = if !samples.is_packed() {
+            0..samples.len()
+        } else if range.start < range.end && range.len() <= columns.saturating_mul(WIDE) {
+            range
+        } else {
+            0..0
+        };
+        Raw {
+            samples,
+            from: range.start,
+            open: samples.read(range),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn opened(&self, range: Range<usize>) -> Option<&[f32]> {
+        let from = range.start.checked_sub(self.from)?;
+        self.open.get(from..range.end.checked_sub(self.from)?)
+    }
+
+    fn pieces(&self, range: Range<usize>, mut each: impl FnMut(&[f32])) {
+        match self.opened(range.clone()) {
+            Some(samples) => each(samples),
+            None => self.samples.pieces(range, each),
+        }
+    }
+
+    fn at(&self, index: usize) -> f32 {
+        match self.opened(index..index + 1) {
+            Some(samples) => samples[0],
+            None => self.samples.at(index),
         }
     }
 }
@@ -599,12 +663,12 @@ impl SegPyr {
     /// Accumulates samples `[a, b)` (absolute indices within the segment):
     /// raw samples at the ragged ends, then bottom-up at most `FANOUT − 1`
     /// blocks per side and level — O(BASE + FANOUT·levels), no recursion.
-    fn query_abs(&self, raw: &[f32], a: usize, b: usize, acc: &mut Acc) {
+    fn query_abs(&self, raw: &Raw<'_>, a: usize, b: usize, acc: &mut Acc) {
         let scan = |acc: &mut Acc, x: usize, y: usize| {
             let lo = x.saturating_sub(self.origin).min(raw.len());
             let hi = y.saturating_sub(self.origin).min(raw.len());
             if lo < hi {
-                acc.scan(&raw[lo..hi]);
+                raw.pieces(lo..hi, |samples| acc.scan(samples));
             }
         };
         if a >= b {
@@ -652,7 +716,7 @@ impl SegPyr {
     }
 
     /// Accumulates buffer samples `[a, b)`.
-    fn query(&self, raw: &[f32], a: usize, b: usize, acc: &mut Acc) {
+    fn query(&self, raw: &Raw<'_>, a: usize, b: usize, acc: &mut Acc) {
         let b = b.min(self.len).min(raw.len());
         if a < b {
             self.query_abs(raw, self.origin + a, self.origin + b, acc);
@@ -818,19 +882,19 @@ impl MinMaxPyramid {
                     let o = old_meta[j];
                     let margin = 1.0 / o.rate;
                     if d > 0 {
-                        p.trim_front(d, &s.data);
+                        p.trim_front(d, &s.data.read(0..s.len()));
                         dirty.push((o.start - margin, s.start + margin));
                     }
                     if s.len() > p.len {
                         dirty.push((o.end_exclusive() - 2.0 * margin, s.end_exclusive() + margin));
-                        p.extend(&s.data);
+                        p.extend(&s.data.read(0..s.len()));
                     }
                     p
                 }
                 None => {
                     let margin = 1.0 / s.rate;
                     dirty.push((s.start - margin, s.end_exclusive() + margin));
-                    SegPyr::build(&s.data)
+                    SegPyr::build(&s.data.read(0..s.len()))
                 }
             };
             self.segs.push(pyr);
@@ -968,32 +1032,42 @@ impl<'a> PyramidView<'a> {
                 .checked_sub(1)
                 .map(|p| &segs[p])
                 .filter(|p| p.joins_across_tear(seg))
-                .and_then(|p| p.data.last().copied());
+                .and_then(|p| Some(p.data.at(p.len().checked_sub(1)?)));
             let ka = grid.column_of(seg.start).saturating_sub(1).max(k0);
             let kb = grid.column_of(seg.end()).saturating_add(1).min(k_end - 1);
             if ka > kb {
                 continue;
             }
             let mut ia = first_index_at_or_after(seg, grid.start(ka));
+            let end = first_index_at_or_after(seg, grid.start(kb + 1));
+            let raw = Raw::new(&seg.data, ia.saturating_sub(1)..end, kb - ka + 1);
             for k in ka..=kb {
                 let ib = first_index_at_or_after(seg, grid.start(k + 1));
                 if ib > ia {
                     let mut acc = Acc::EMPTY;
-                    sp.query(&seg.data, ia, ib, &mut acc);
+                    let before = ia.saturating_sub(1);
+                    let (prev, first, last) = match raw.opened(before..ib) {
+                        // Too narrow to hold a block: all its samples.
+                        Some(near) if ib - ia < BASE_BLOCK => {
+                            let own = &near[ia - before..];
+                            acc.scan(own);
+                            (near[0], own[0], own[own.len() - 1])
+                        }
+                        _ => {
+                            sp.query(&raw, ia, ib, &mut acc);
+                            (raw.at(before), raw.at(ia), raw.at(ib - 1))
+                        }
+                    };
                     // Fold the sample just before this column (same segment, or
                     // across a clock-tear seam) into lo/hi only, so a steep slope
                     // still touches the previous column. first/last/count stay on
                     // [ia, ib).
-                    let prev = if ia > 0 {
-                        Some(seg.data[ia - 1])
-                    } else {
-                        seam_prev
-                    };
+                    let prev = if ia > 0 { Some(prev) } else { seam_prev };
                     if let Some(prev) = prev.filter(|v| v.is_finite()) {
                         acc.lo = acc.lo.min(prev);
                         acc.hi = acc.hi.max(prev);
                     }
-                    out[(k - k0) as usize].absorb(&acc, seg.data[ia], seg.data[ib - 1], ib - ia);
+                    out[(k - k0) as usize].absorb(&acc, first, last, ib - ia);
                 }
                 ia = ib.max(ia);
             }
@@ -1011,7 +1085,7 @@ impl<'a> PyramidView<'a> {
             let a = first_index_at_or_after(seg, t0);
             let b = first_index_at_or_after(seg, t1);
             if b > a {
-                sp.query(&seg.data, a, b, &mut acc);
+                sp.query(&Raw::new(&seg.data, 0..0, 0), a, b, &mut acc);
                 count += b - a;
             }
         }
@@ -1396,6 +1470,54 @@ mod tests {
                     &format!("case {case} query {q}"),
                 );
             }
+        }
+    }
+
+    /// Packed samples draw the same: columns, statistics and lines.
+    #[test]
+    fn packed_samples_draw_the_same() {
+        let mut rng = Rng(0x51_7cc1_b727_220a);
+        for case in 0..40 {
+            let mut plain = TraceBuffer::new(None);
+            for seg in random_buffer(&mut rng, None).segments() {
+                let counts = |v: &f32| if v.is_finite() { v.round() } else { 0.0 };
+                plain.insert(trace(
+                    seg.start,
+                    seg.rate,
+                    seg.data.iter().map(counts).collect(),
+                ));
+            }
+            let mut packed = plain.clone();
+            packed.pack();
+            let long = |s: &&Trace| s.len() > 500;
+            let segments = packed.segments().iter();
+            assert!(segments.filter(long).all(|s| s.data.is_packed()));
+            let pyramids = [&plain, &packed].map(MinMaxPyramid::build);
+            let views = [
+                pyramids[0].view(&plain).unwrap(),
+                pyramids[1].view(&packed).unwrap(),
+            ];
+            for q in 0..12 {
+                let (grid, k0, n) = random_grid(&mut rng, &plain);
+                let (t0, t1) = (grid.start(k0), grid.start(k0 + n as i64));
+                let columns = views.map(|view| {
+                    let mut out = vec![Column::EMPTY; n];
+                    view.columns(grid, k0, &mut out);
+                    out
+                });
+                assert_columns_eq(&columns[1], &columns[0], &format!("case {case} query {q}"));
+                assert_eq!(views[1].range_stats(t0, t1), views[0].range_stats(t0, t1));
+                assert_eq!(line_runs(&packed, t0, t1), line_runs(&plain, t0, t1));
+                let lines = [&plain, &packed].map(|buf| -> Vec<Vec<f32>> {
+                    let runs = stitched_runs(buf, t0, t1);
+                    runs.iter().map(|run| run.values().collect()).collect()
+                });
+                assert_eq!(lines[1], lines[0]);
+            }
+            // Nothing of it stays unpacked.
+            let bytes = packed.buffer_bytes();
+            packed.pack();
+            assert_eq!(packed.buffer_bytes(), bytes);
         }
     }
 
@@ -1826,7 +1948,7 @@ mod tests {
         buf.insert(trace(20.0, 10.0, (0..100).map(|i| i as f32).collect())); // 20..29.9
         let runs = line_runs(&buf, 5.05, 5.25);
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].data, &[50.0, 51.0, 52.0, 53.0]);
+        assert_eq!(runs[0].data, [50.0, 51.0, 52.0, 53.0].as_slice());
         assert!((runs[0].time_at(0) - 5.0).abs() < 1e-9);
         let runs = line_runs(&buf, 9.0, 21.0);
         assert_eq!(runs.len(), 2);
@@ -1840,9 +1962,9 @@ mod tests {
         assert!(line_runs(&buf, 15.0, 12.0).is_empty());
         // Edges exactly on samples need no extra neighbour.
         let runs = line_runs(&buf, 5.0, 5.0);
-        assert_eq!(runs[0].data, &[50.0]);
+        assert_eq!(runs[0].data, [50.0].as_slice());
         let runs = line_runs(&buf, 5.0, 5.2);
-        assert_eq!(runs[0].data, &[50.0, 51.0, 52.0]);
+        assert_eq!(runs[0].data, [50.0, 51.0, 52.0].as_slice());
     }
 
     #[test]
@@ -1854,6 +1976,11 @@ mod tests {
         buf.insert(trace(20.155, 10.0, (200..300).map(|i| i as f32).collect()));
         assert_eq!(buf.segments().len(), 3, "the buffer keeps all three apart");
 
+        for (t0, t1) in [(0.0, 40.0), (10.0, 10.0), (20.1, 21.0), (31.0, 40.0)] {
+            let runs = stitched_runs(&buf, t0, t1);
+            let first = runs.first().and_then(|run| run.values().next());
+            assert_eq!(first_sample(&buf, t0, t1), first, "{t0} {t1}");
+        }
         let runs = stitched_runs(&buf, 0.0, 40.0);
         assert_eq!(runs.len(), 2, "the tear joins, the missing sample does not");
         let run = &runs[0];
@@ -1915,12 +2042,12 @@ mod tests {
         let run = StitchedRun::new(LineRun {
             start: 0.0,
             rate: 10.0,
-            data: &data,
+            data: Cow::Borrowed(&data),
         });
         let piece = |start: f64, rate: f64| LineRun {
             start,
             rate,
-            data: &data[..1],
+            data: Cow::Borrowed(&data[..1]),
         };
         assert!(run.continues_with(&piece(1.055, 10.0)), "late tear");
         assert!(run.continues_with(&piece(0.945, 10.0)), "early tear");

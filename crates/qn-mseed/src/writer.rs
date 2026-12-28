@@ -400,7 +400,7 @@ fn write_trace_seq(
     let mut out = Vec::new();
     let mut nrec = 0u64;
     let mut i = 0usize;
-    let d = &trace.data;
+    let d = trace.data.read(0..trace.len());
     while i < d.len() {
         if !d[i].is_finite() {
             i += 1;

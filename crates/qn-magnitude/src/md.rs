@@ -112,7 +112,7 @@ pub fn coda_duration(z: &Trace, tp: Epoch, cfg: &MdConfig) -> Result<f64, CodaFa
     if !positive(fs) || !positive(cfg.noise_window_s) || !positive(cfg.smoothing_s) {
         return Err(CodaFailure::InvalidSettings);
     }
-    let x = &z.data;
+    let x = z.data.read(0..z.len());
     let n0 = index_of(tp - 1.0 - cfg.noise_window_s, z.start, fs);
     let n1 = index_of(tp - 1.0, z.start, fs);
     if n0 < 0 || n1 as usize > x.len() || n1 <= n0 {

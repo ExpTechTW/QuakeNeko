@@ -275,7 +275,7 @@ pub fn pick_guided(z: &Trace, tp: Epoch, cfg: &GuidedConfig) -> Result<GuidedPic
         return Err(GuidedMiss::Unusable);
     }
     let (a, b) = (a.max(0.0) as usize, b.min(n) as usize);
-    let mut x: Vec<f64> = z.data[a..b].iter().map(|&v| f64::from(v)).collect();
+    let mut x: Vec<f64> = z.data.read(a..b).iter().map(|&v| f64::from(v)).collect();
     if x.iter().any(|v| !v.is_finite()) {
         return Err(GuidedMiss::Unusable);
     }

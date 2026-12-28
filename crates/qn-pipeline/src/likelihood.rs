@@ -441,8 +441,8 @@ fn noise_level(
     let mut peaks = Vec::new();
     // Per window, the spread of the raw counts (max − min).
     let mut spreads = Vec::new();
-    let data = &z.data;
-    for run in finite_runs(data) {
+    let data = z.data.read(0..z.len());
+    for run in finite_runs(&data) {
         let (a, b) = (run.start, run.end);
         if b - a < n_settle + n_win {
             continue;
@@ -533,7 +533,7 @@ pub fn measure_pd(
 
 /// The finite runs of `t` as (first, last) sample times.
 fn runs_of(t: &Trace) -> Vec<(Epoch, Epoch)> {
-    finite_runs(&t.data)
+    finite_runs(&t.data.read(0..t.len()))
         .map(|r| (t.time_at(r.start), t.time_at(r.end - 1)))
         .collect()
 }

@@ -1742,10 +1742,7 @@ fn unchanged_columns(
     // A missing sample is filtered as the last one before it, which a pass
     // that starts on the missing sample does not know.
     let starts_on_missing = |from: Epoch| {
-        crate::pyramid::stitched_runs(buf, from, geom.grid.start(k))
-            .first()
-            .and_then(|run| run.values().next())
-            .is_some_and(|v| !v.is_finite())
+        crate::pyramid::first_sample(buf, from, geom.grid.start(k)).is_some_and(|v| !v.is_finite())
     };
     if starts_on_missing(start) || starts_on_missing(full_start) {
         return None;

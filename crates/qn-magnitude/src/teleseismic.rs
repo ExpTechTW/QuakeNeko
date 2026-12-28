@@ -838,7 +838,7 @@ pub(crate) fn record_from(
     }
     let (mut i, floor) = (i_need as usize, i_want as usize);
     while i > floor {
-        let v = f64::from(trace.data[i - 1]);
+        let v = f64::from(trace.data.at(i - 1));
         if !(v.is_finite() && v.abs() < clip) {
             break;
         }

@@ -674,7 +674,7 @@ fn rasterize_report_trace(
         if tr.data.is_empty() || !tr.rate.is_finite() || tr.rate <= 0.0 {
             continue;
         }
-        let mut vals: Vec<f64> = tr.data.iter().map(|&v| f64::from(v)).collect();
+        let mut vals = tr.to_f64();
         qn_dsp::demean(&mut vals);
         let nyq = tr.rate * 0.5;
         let band = (1.0, (10.0_f64).min(nyq * 0.82));

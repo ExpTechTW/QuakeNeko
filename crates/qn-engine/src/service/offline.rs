@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use qn_core::{Epoch, Nslc, Station, Trace};
@@ -16,6 +17,22 @@ use super::api::{EngineEvent, HistoryProgressView, HistoryView, MseedLoadedView}
 use super::history_probe::HistoryFetchTarget;
 use super::jobs::Job;
 use super::streams::sort_unique;
+
+/// Runs `work` on threads that only imports use. The engine's thread waits
+/// for it; the common threads finish a running pick before they take up
+/// something new, and the engine would stand still as long.
+fn on_import_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    static THREADS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+        let pool = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("qn-import-{i}"));
+        let pool = pool.build();
+        pool.inspect_err(|e| log::warn!("import: no threads of its own ({e})"))
+            .ok()
+    });
+    match &*THREADS {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
 
 impl Actor {
     pub(super) fn load_mseed(&mut self, paths: Vec<PathBuf>, append: bool) {
@@ -58,7 +75,11 @@ impl Actor {
                 .map_or_else(|| path.display().to_string(), str::to_string);
             match std::fs::read(path) {
                 Ok(bytes) => match crate::waveform_io::read_waveform_file(path, &bytes) {
-                    Ok(loaded) if !loaded.traces.is_empty() => {
+                    Ok(mut loaded) if !loaded.traces.is_empty() => {
+                        // Before the next file is read.
+                        for trace in &mut loaded.traces {
+                            trace.data.pack();
+                        }
                         decoded.extend(loaded.traces);
                         decoded_stations.extend(loaded.stations);
                         loaded_names.push(label);
@@ -368,6 +389,8 @@ impl Actor {
             self.store.insert_live(trace, now);
             self.offline_traces += 1;
         }
+        // Kept until the window closes, and read a part at a time.
+        on_import_threads(|| self.store.pack());
         sort_unique(&mut self.subscribed);
         self.monitor.counts = None;
         (rates, (min_t, max_t))
@@ -481,6 +504,7 @@ mod tests {
 
     use crate::service::streams::tests::{random, random_streams};
     use crate::service::{EngineConfig, ManualClock};
+    use crate::viewport::{DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportSpec};
 
     const T0: Epoch = 1_700_000_000.0;
 
@@ -928,6 +952,97 @@ mod tests {
                 assert_eq!(actor.subscribed, listed);
             }
         }
+    }
+
+    /// Imported counts are kept packed, and stay so when they are drawn, cut
+    /// and analysed.
+    #[test]
+    fn imported_waveforms_stay_packed() {
+        let dir = temp_dir("packed");
+        let file = dir.join("a.mseed");
+        let traces = ["BHZ", "BHN", "BHE"].map(|cha| {
+            let samples = (0..60_000).map(|i| ((i * 7919) % 2003) as f32 - 900.0);
+            Trace::new(
+                Nslc::new("TW", "NACB", "", cha),
+                T0,
+                100.0,
+                samples.collect(),
+            )
+        });
+        write_mseed(&file, &traces);
+        let (mut actor, rx, _jobs) = actor(T0 + 3_600.0);
+        actor.load_mseed(vec![file], false);
+        let kept = |actor: &Actor| -> usize {
+            let buffers = actor.store.buffers();
+            buffers.map(|buffer| buffer.buffer_bytes().0).sum()
+        };
+        let bytes = kept(&actor);
+        assert!(bytes < 3 * 60_000 * 2, "{bytes}");
+
+        for (id, kind, filter) in [
+            ("wave", RowKind::Wave, r#"{"kind":"none"}"#),
+            (
+                "filtered",
+                RowKind::Wave,
+                r#"{"kind":"highpass","low_hz":2.0}"#,
+            ),
+            ("spectrogram", RowKind::Spectrogram, r#"{"kind":"none"}"#),
+            ("spectra", RowKind::Spectra, r#"{"kind":"none"}"#),
+            ("motion", RowKind::ParticleMotion, r#"{"kind":"none"}"#),
+        ] {
+            for (t0, t1) in [(T0, T0 + 600.0), (T0 + 100.0, T0 + 103.0)] {
+                assert!(actor.viewports.set(ViewportSpec {
+                    id: id.into(),
+                    rows: vec![RowSpec::new(nacb_z(), kind)],
+                    window: TimeWindow::Fixed { t0, t1 },
+                    px_width: 800.0,
+                    display: DisplayOptions {
+                        filter: serde_json::from_str(filter).unwrap(),
+                        ..DisplayOptions::default()
+                    },
+                }));
+                actor.emit_frames();
+            }
+        }
+        let frames = rx.try_iter();
+        let frames = frames.filter(|event| matches!(event, EngineEvent::Frame(_)));
+        assert!(frames.count() >= 5);
+        actor.refresh_station_qc(true);
+        let cut = actor.store.extract(&nacb_z(), T0 + 5.0, T0 + 590.0);
+        assert_eq!(cut[0].data[..], traces[0].data[500..=59_000]);
+        assert_eq!(kept(&actor), bytes);
+    }
+
+    /// A pick keeps the common threads busy for many seconds. An import does
+    /// not wait for it: it may be the very thing that cancels the pick.
+    #[test]
+    fn an_import_does_not_wait_for_a_running_pick() {
+        let dir = temp_dir("busy");
+        let file = dir.join("a.mseed");
+        let traces = ["BHZ", "BHN", "BHE"].map(|cha| {
+            let nslc = Nslc::new("TW", "NACB", "", cha);
+            Trace::new(nslc, T0, 100.0, vec![5.0; 6_000])
+        });
+        write_mseed(&file, &traces);
+        let (mut actor, _rx, _jobs) = actor(T0 + 3_600.0);
+
+        // Every common thread is busy until the import is over, or this long.
+        let limit = Duration::from_secs(20);
+        let (busy, held) = crossbeam_channel::unbounded();
+        let (done, over) = crossbeam_channel::bounded::<()>(0);
+        rayon::spawn_broadcast(move |_| {
+            let _ = busy.send(());
+            let _ = over.recv_timeout(limit);
+        });
+        for _ in 0..rayon::current_num_threads() {
+            held.recv_timeout(limit).expect("the threads are free soon");
+        }
+        let start = std::time::Instant::now();
+        actor.load_mseed(vec![file], false);
+        let took = start.elapsed();
+        drop(done);
+        assert_eq!(actor.offline_traces, 3);
+        assert!(took < limit / 2, "{took:?}");
     }
 
     /// `append` adds the files to those loaded: the channels, the span and

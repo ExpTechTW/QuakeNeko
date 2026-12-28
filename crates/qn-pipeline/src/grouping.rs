@@ -133,7 +133,11 @@ fn cut(buf: &TraceBuffer, window: Option<(Epoch, Epoch)>) -> Option<Trace> {
 }
 
 fn finite_count(t: &Trace) -> usize {
-    t.data.iter().filter(|v| v.is_finite()).count()
+    let mut n = 0;
+    t.data.pieces(0..t.len(), |x| {
+        n += x.iter().filter(|v| v.is_finite()).count();
+    });
+    n
 }
 
 /// Every instrument in `traces` (several segments of one channel are merged

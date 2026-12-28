@@ -215,6 +215,7 @@ fn inspect(trace: &Trace, windowed: bool, measure: bool) -> QcMetrics {
     let fs = out.sample_rate;
     let finite: Vec<f64> = trace
         .data
+        .read(0..trace.len())
         .iter()
         .copied()
         .filter(|v| v.is_finite())

@@ -101,7 +101,7 @@ pub fn cut(tr: &Trace, from: Epoch, to: Epoch) -> Trace {
         tr.nslc.clone(),
         tr.start + i0 as f64 / tr.rate,
         tr.rate,
-        tr.data[i0..i1].to_vec(),
+        tr.data.read(i0..i1).into_owned(),
     )
 }
 

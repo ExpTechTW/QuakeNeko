@@ -1104,7 +1104,12 @@ fn prepare(
         a.round().max(0.0) as usize,
         (b.round() as usize).min(tr.data.len() - 1),
     );
-    let mut x: Vec<f64> = tr.data[a..=b].iter().map(|&v| f64::from(v)).collect();
+    let mut x: Vec<f64> = tr
+        .data
+        .read(a..b + 1)
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
     if x.iter().any(|v| !v.is_finite()) {
         return Err(DepthPhaseError::Gap);
     }

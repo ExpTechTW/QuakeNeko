@@ -3609,7 +3609,8 @@ fn the_memory_of_a_file_and_its_rows_is_counted() {
     wait_subscribed(&eng, std::slice::from_ref(&bhz), "the loaded file");
     let loaded = eng.memory().unwrap();
     assert_eq!((loaded.channels, loaded.samples), (1, samples));
-    assert_eq!(loaded.waveforms, 4 * samples);
+    // Packed: not even a byte a sample, for the few values of this one.
+    assert!(loaded.waveforms > 0 && loaded.waveforms < samples);
     assert_eq!(loaded.drawing, DrawingMemory::default());
 
     let show = |rows: Vec<RowSpec>| {

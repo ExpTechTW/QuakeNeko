@@ -109,8 +109,12 @@ impl Trace {
         }
         let i = x.floor() as usize;
         let f = (x - i as f64) as f32;
-        let a = self.data[i];
-        let b = *self.data.get(i + 1).unwrap_or(&a);
+        let a = self.data.at(i);
+        let b = if i + 1 < self.len() {
+            self.data.at(i + 1)
+        } else {
+            a
+        };
         Some(a + (b - a) * f)
     }
 
@@ -155,14 +159,23 @@ impl Trace {
 
     /// Minimum and maximum of the finite samples, or `None` if there are none.
     pub fn min_max(&self) -> Option<(f32, f32)> {
-        let mut it = self.data.iter().copied().filter(|v| v.is_finite());
-        let first = it.next()?;
-        Some(it.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v))))
+        let mut out: Option<(f32, f32)> = None;
+        self.data.pieces(0..self.len(), |x| {
+            out = x.iter().filter(|v| v.is_finite()).fold(out, |out, &v| {
+                let (lo, hi) = out.unwrap_or((v, v));
+                Some((lo.min(v), hi.max(v)))
+            });
+        });
+        out
     }
 
     /// The samples as `f64`.
     pub fn to_f64(&self) -> Vec<f64> {
-        self.data.iter().map(|&v| v as f64).collect()
+        let mut out = Vec::with_capacity(self.len());
+        self.data.pieces(0..self.len(), |x| {
+            out.extend(x.iter().map(|&v| f64::from(v)));
+        });
+        out
     }
 }
 
@@ -245,6 +258,13 @@ impl TraceBuffer {
             .iter()
             .map(|s| s.end_exclusive())
             .reduce(f64::max)
+    }
+
+    /// Packs the segments' samples ([`Samples::pack`]).
+    pub fn pack(&mut self) {
+        for segment in &mut self.segments {
+            segment.data.pack();
+        }
     }
 
     /// Memory the segments take, bytes, and how much of it is room for
@@ -476,7 +496,7 @@ impl TraceBuffer {
                 // the first at `back`, and `n` reaches the last one's end.
                 for (off, p) in placed {
                     let off = off as usize;
-                    data[off..off + p.len()].copy_from_slice(&p.data);
+                    data[off..off + p.len()].copy_from_slice(&p.data.read(0..p.len()));
                 }
                 data.into()
             }
