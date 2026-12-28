@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 qn-core.workspace = true
+rayon.workspace = true
 thiserror.workspace = true
 log.workspace = true
 

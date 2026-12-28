@@ -46,7 +46,7 @@ pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, 
         "mseed" | "miniseed" | "seed" | "ms" | "mseed2" | "mseed3"
     ) || looks_like_mseed(bytes);
     if mseed_tried {
-        if let Ok(traces) = qn_mseed::read_traces(bytes)
+        if let Ok(traces) = qn_mseed::read_traces_packed(bytes)
             && !traces.is_empty()
         {
             return Ok(LoadedWaveforms {
@@ -100,7 +100,7 @@ pub fn read_waveform_file(path: &Path, bytes: &[u8]) -> Result<LoadedWaveforms, 
     // 5. Fallback: try MiniSEED even with non-standard extension (unless
     // step 1 already did, with the same answer), then SU.
     if !mseed_tried
-        && let Ok(traces) = qn_mseed::read_traces(bytes)
+        && let Ok(traces) = qn_mseed::read_traces_packed(bytes)
         && !traces.is_empty()
     {
         return Ok(LoadedWaveforms {

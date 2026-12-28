@@ -73,8 +73,11 @@ impl Actor {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map_or_else(|| path.display().to_string(), str::to_string);
+            let read = |bytes: Vec<u8>| {
+                on_import_threads(|| crate::waveform_io::read_waveform_file(path, &bytes))
+            };
             match std::fs::read(path) {
-                Ok(bytes) => match crate::waveform_io::read_waveform_file(path, &bytes) {
+                Ok(bytes) => match read(bytes) {
                     Ok(mut loaded) if !loaded.traces.is_empty() => {
                         // Before the next file is read.
                         for trace in &mut loaded.traces {

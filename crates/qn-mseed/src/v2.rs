@@ -6,6 +6,7 @@ use crate::{DecodeWarning, Encoding, Header, MseedError, Payload, Record, V2Head
 use qn_core::Nslc;
 use qn_core::time::from_year_doy;
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// Fixed section of data header length.
 pub(crate) const FIXED_HEADER_LEN: usize = 48;
@@ -72,6 +73,19 @@ fn code(bytes: &[u8]) -> Cow<'_, str> {
         Cow::Borrowed(s) => Cow::Borrowed(trim(s)),
         Cow::Owned(s) => Cow::Owned(trim(&s).to_owned()),
     }
+}
+
+/// The bytes of a header that name the stream.
+pub(crate) const CODES: Range<usize> = 8..20;
+
+/// The stream that the bytes at [`CODES`] name.
+pub(crate) fn codes_nslc(codes: &[u8]) -> Nslc {
+    Nslc::new(
+        &code(&codes[10..12]),
+        &code(&codes[..5]),
+        &code(&codes[5..7]),
+        &code(&codes[7..10]),
+    )
 }
 
 /// Fields from the blockette chain.
@@ -212,12 +226,7 @@ pub(crate) fn decode_v2(buf: &[u8], len_hint: Option<usize>) -> Result<Record, M
     } else {
         None
     };
-    let nslc = Nslc::new(
-        &code(&rec[18..20]),
-        &code(&rec[8..13]),
-        &code(&rec[13..15]),
-        &code(&rec[15..18]),
-    );
+    let nslc = codes_nslc(&rec[CODES]);
     let year = rd16(20) as i32;
     let doy = rd16(22) as u32;
     let frac = rd16(28) as i64;

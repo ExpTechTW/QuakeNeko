@@ -36,7 +36,7 @@ mod writer;
 
 pub use encoding::Encoding;
 pub use error::MseedError;
-pub use reader::{Records, decode, read_traces, records};
+pub use reader::{Records, decode, read_traces, read_traces_packed, records};
 pub use record::{DecodeWarning, Header, Payload, Record, V2Header, V3Header};
 pub use v3::sid_to_nslc;
 pub use writer::{WriteOptions, encode_int, write_text, write_trace, write_traces};

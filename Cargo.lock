@@ -3686,6 +3686,7 @@ dependencies = [
  "approx",
  "log",
  "qn-core",
+ "rayon",
  "thiserror 2.0.21",
 ]
 

@@ -6,10 +6,12 @@ mod common;
 
 use common::{Rng, fixture, us};
 use qn_core::Nslc;
+use qn_core::{Trace, TraceBuffer};
 use qn_mseed::{
     DecodeWarning, Encoding, Header, MseedError, Payload, WriteOptions, decode, encode_int,
-    read_traces, records,
+    read_traces, read_traces_packed, records,
 };
+use std::collections::BTreeMap;
 
 fn nslc() -> Nslc {
     Nslc::new("XX", "TEST", "00", "HHZ")
@@ -380,7 +382,91 @@ fn exercise(buf: &[u8]) {
         let _ = r.end();
     }
     let _ = decode(buf);
-    let _ = read_traces(buf);
+    let want = one_after_another(buf);
+    assert_eq!(bits(read_traces(buf)), want);
+    assert_eq!(bits(read_traces_packed(buf)), want);
+}
+
+/// A trace with its numbers as bits, so that NaN is equal to itself.
+type Bits = (Nslc, u64, u64, Vec<u32>);
+
+fn bits(traces: Result<Vec<Trace>, MseedError>) -> Result<Vec<Bits>, MseedError> {
+    let one = |t: Trace| {
+        let samples = t.data.iter().map(|v| v.to_bits()).collect();
+        (t.nslc, t.start.to_bits(), t.rate.to_bits(), samples)
+    };
+    Ok(traces?.into_iter().map(one).collect())
+}
+
+/// What reading a buffer means: its records in their order, each added to
+/// its stream.
+fn one_after_another(buf: &[u8]) -> Result<Vec<Bits>, MseedError> {
+    let mut streams: BTreeMap<Nslc, TraceBuffer> = BTreeMap::new();
+    let mut first_err = None;
+    let mut decoded = buf.is_empty();
+    for record in records(buf) {
+        match record {
+            Ok(record) => {
+                decoded = true;
+                if let Some(trace) = record.to_trace() {
+                    streams.entry(trace.nslc.clone()).or_default().insert(trace);
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if !decoded {
+        return Err(first_err.unwrap_or(MseedError::NotMiniSeed));
+    }
+    let streams = streams.into_values();
+    bits(Ok(streams.flat_map(TraceBuffer::into_segments).collect()))
+}
+
+/// The records of several streams, version 2 and 3, one of each in turn, with
+/// broken ones between them.
+#[test]
+fn mixed_streams_are_read_as_one_after_another() {
+    let opts = |first_seq| WriteOptions {
+        encoding: Encoding::Steim2,
+        first_seq,
+        ..WriteOptions::default()
+    };
+    let mut buf = Vec::new();
+    for i in 0..40 {
+        for (k, sta) in ["AAA", "BBB", "CCC"].iter().enumerate() {
+            let samples: Vec<i32> = (0..300)
+                .map(|j| (i * 300 + j) * (k as i32 + 1) % 977)
+                .collect();
+            let name = Nslc::new("XX", sta, "", "HHZ");
+            // The third stream has gaps.
+            let start = T0 + f64::from(i) * [3.0, 3.0, 3.5][k];
+            buf.extend(encode_int(&name, start, 100.0, &samples, &opts(1)).unwrap());
+        }
+        match i {
+            7 => buf.extend(fixture("v3_mixed.mseed3")),
+            9 | 21 => {
+                let mut bad = base(Encoding::Int32, &[1]);
+                bad[52] = 19;
+                buf.extend(bad);
+            }
+            11 => buf.extend(fixture("anmo_bhz.mseed")),
+            30 => buf.extend([0; 100]),
+            _ => {}
+        }
+    }
+    exercise(&buf);
+    let packed = read_traces_packed(&buf).unwrap();
+    let held = |sta: &str| {
+        packed
+            .iter()
+            .filter(|t| t.nslc.sta == sta)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!((held("AAA").len(), held("CCC").len()), (1, 40));
+    assert_eq!(held("AAA")[0].len(), 12_000);
+    assert!(held("AAA")[0].data.is_packed());
 }
 
 #[test]

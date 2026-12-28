@@ -62,6 +62,18 @@ pub fn sid_to_nslc(sid: &str) -> Result<Nslc, MseedError> {
     Ok(Nslc::new(net, sta, loc, &cha))
 }
 
+/// The bytes of a whole record that name the stream.
+pub(crate) fn sid_bytes(rec: &[u8]) -> &[u8] {
+    &rec[FIXED_HEADER_LEN..FIXED_HEADER_LEN + rec[33] as usize]
+}
+
+/// The source identifier in [`sid_bytes`].
+pub(crate) fn sid_text(sid: &[u8]) -> String {
+    String::from_utf8_lossy(sid)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
 /// Decodes the miniSEED 3 record at the start of `buf`, verifying its CRC.
 pub(crate) fn decode_v3(buf: &[u8]) -> Result<Record, MseedError> {
     if buf.len() < FIXED_HEADER_LEN {
@@ -111,9 +123,7 @@ pub(crate) fn decode_v3(buf: &[u8]) -> Result<Record, MseedError> {
     let extra_len = u16_at(rec, 34, false).unwrap_or(0) as usize;
     let id_end = FIXED_HEADER_LEN + id_len;
     let extra_end = id_end + extra_len;
-    let sid = String::from_utf8_lossy(&rec[FIXED_HEADER_LEN..id_end])
-        .trim_end_matches('\0')
-        .to_string();
+    let sid = sid_text(sid_bytes(rec));
     let nslc = sid_to_nslc(&sid)?;
     let extra_headers = String::from_utf8_lossy(&rec[id_end..extra_end]).into_owned();
     let encoding =
