@@ -25,14 +25,17 @@ use crate::process_memory::{
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 
-/// Seconds a point of the timeline stands for, and how many are kept: three
-/// hours.
+/// Seconds a point of the timeline stands for, and how far back it goes.
 const POINT_S: f64 = 10.0;
-const POINTS: usize = 1080;
+const TIMELINE_S: f64 = 3.0 * 3600.0;
 
-/// A high counts as new once it is this much above the last one, so a slow
-/// rise is not broken down every second.
-const NEW_HIGH: f64 = 1.05;
+/// A high counts as new once it is this much above the last one, less than
+/// the page shows, so a slow rise is not broken down every second.
+const NEW_HIGH: u64 = 8 * MB;
+
+/// How long an engine that was too busy to answer at a high is asked again,
+/// seconds. Reading a file keeps it busy, and that is when the highs are.
+const ASK_AGAIN_S: f64 = 30.0;
 
 /// Freed memory is given back once it is more than this, and the program has
 /// held about the same for [`STEADY_S`] seconds.
@@ -67,7 +70,8 @@ pub(crate) struct EngineShare {
 #[derive(Debug, Serialize)]
 pub(crate) struct MemoryReport {
     now: Breakdown,
-    /// The highest since the app started, broken down when it was reached.
+    /// The highest since the app started, broken down when it was reached
+    /// (engines busy then: as soon as they answered).
     peak: Breakdown,
     /// The machine's memory.
     machine: Option<u64>,
@@ -110,7 +114,10 @@ impl Past {
             }
             _ => {
                 self.timeline.push_back((at, process, live));
-                if self.timeline.len() > POINTS {
+                // By age, not by number: nothing is read while the machine
+                // sleeps.
+                let old = |first: &(f64, u64, u64)| at - first.0 > TIMELINE_S;
+                while self.timeline.front().is_some_and(old) {
                     self.timeline.pop_front();
                 }
             }
@@ -127,7 +134,28 @@ impl Past {
     fn is_new_high(&self, process: u64) -> bool {
         self.peak
             .as_ref()
-            .is_none_or(|peak| process as f64 > peak.process as f64 * NEW_HIGH)
+            .is_none_or(|peak| process > peak.process + NEW_HIGH)
+    }
+
+    /// Whether an engine has yet to say what it held at the highest.
+    fn asks_again(&self, now: f64) -> bool {
+        self.peak.as_ref().is_some_and(|peak| {
+            (0.0..ASK_AGAIN_S).contains(&(now - peak.at))
+                && peak.engines.iter().any(|engine| engine.memory.is_none())
+        })
+    }
+
+    /// Fills in what the engines busy at the highest have answered since.
+    fn complete(&mut self, answers: Vec<EngineShare>) {
+        let Some(peak) = &mut self.peak else {
+            return;
+        };
+        for engine in peak.engines.iter_mut().filter(|e| e.memory.is_none()) {
+            engine.memory = answers
+                .iter()
+                .find(|answer| answer.window == engine.window)
+                .and_then(|answer| answer.memory);
+        }
     }
 
     /// Whether to ask the allocator for the memory it keeps.
@@ -135,9 +163,16 @@ impl Past {
         self.steady >= STEADY_S && process.saturating_sub(live) > self.kept + KEPT_LIMIT
     }
 
-    /// Keeps `high` as the highest, and says whether it belongs in the log:
-    /// each whole GB does once.
+    /// Keeps `high` as the highest unless a higher one is known, and says
+    /// whether it belongs in the log: each whole GB does once.
     fn set_high(&mut self, high: Breakdown) -> bool {
+        if self
+            .peak
+            .as_ref()
+            .is_some_and(|p| p.process >= high.process)
+        {
+            return false;
+        }
         let gb = high.process / GB;
         let log = gb > self.logged_gb;
         self.logged_gb = self.logged_gb.max(gb);
@@ -174,21 +209,24 @@ impl MemoryWatch {
         let Some(process) = process_bytes(std::process::id()) else {
             return;
         };
-        let live = live_bytes();
-        let (new_high, give) = {
+        let (at, live) = (unix_now(), live_bytes());
+        let (new_high, ask_again, give) = {
             let mut past = lock(&self.past);
-            past.note(unix_now(), process, live);
+            past.note(at, process, live);
             (
                 past.is_new_high(process),
+                past.asks_again(at),
                 past.should_give_back(process, live),
             )
         };
         // The engines are asked without the lock: they may be busy.
-        if new_high && let Some(high) = self.breakdown() {
+        if new_high && let Some(high) = self.breakdown(at, process, live) {
             let line = high.to_string();
             if lock(&self.past).set_high(high) {
                 log::info!("memory: {line}");
             }
+        } else if ask_again && let Some(engines) = self.engines() {
+            lock(&self.past).complete(engines);
         }
         if give {
             give_back();
@@ -205,23 +243,29 @@ impl MemoryWatch {
         }
     }
 
-    /// What the memory goes to now.
-    fn breakdown(&self) -> Option<Breakdown> {
-        let hub = self.hub.upgrade()?;
-        let engines = hub
-            .engines()
-            .into_iter()
-            .map(|(window, shell)| EngineShare {
-                window,
-                memory: shell.memory(),
-            })
-            .collect();
+    /// What each window's engine holds; one that is busy is waited for, up
+    /// to a second.
+    fn engines(&self) -> Option<Vec<EngineShare>> {
+        let engines = self.hub.upgrade()?.engines().into_iter();
+        Some(
+            engines
+                .map(|(window, shell)| EngineShare {
+                    window,
+                    memory: shell.memory(),
+                })
+                .collect(),
+        )
+    }
+
+    /// What the `process` and `live` bytes read at `at` go to.
+    fn breakdown(&self, at: f64, process: u64, live: u64) -> Option<Breakdown> {
+        let engines = self.engines()?;
         Some(Breakdown {
-            at: unix_now(),
-            process: process_bytes(std::process::id()).unwrap_or(0),
-            live: live_bytes(),
+            at,
+            process,
+            live,
             engines,
-            tables: hub.shared.tables.memory(),
+            tables: self.hub.upgrade()?.shared.tables.memory(),
             pages: web_view_processes()
                 .into_iter()
                 .filter_map(process_bytes)
@@ -230,7 +274,10 @@ impl MemoryWatch {
     }
 
     pub(crate) fn report(&self) -> Result<MemoryReport, String> {
-        let now = self.breakdown().ok_or("the app is closing")?;
+        let process = process_bytes(std::process::id()).unwrap_or(0);
+        let now = self
+            .breakdown(unix_now(), process, live_bytes())
+            .ok_or("the app is closing")?;
         let past = lock(&self.past);
         // Higher than the kept high by less than counts as a new one.
         let peak = past
@@ -280,7 +327,16 @@ impl fmt::Display for Breakdown {
             Size(self.live.saturating_sub(counted)),
             Size(self.process.saturating_sub(self.live)),
             Size(self.pages)
-        )
+        )?;
+        // Held, but never written or moved out: the system does not count it.
+        if self.live > self.process {
+            write!(
+                f,
+                "; {} of it not in physical memory",
+                Size(self.live - self.process)
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -331,10 +387,15 @@ mod tests {
         }
         let points: Vec<_> = past.timeline.iter().copied().collect();
         assert_eq!(points, [(0.0, 9, 8), (10.0, 3, 2), (21.0, 8, 7)]);
-        for point in 0..2 * POINTS {
-            past.note(100.0 + POINT_S * point as f64, 1, 1);
+        for point in 0..2000 {
+            past.note(100.0 + POINT_S * f64::from(point), 1, 1);
         }
-        assert_eq!(past.timeline.len(), POINTS);
+        let age = |past: &Past| past.timeline.back().unwrap().0 - past.timeline[0].0;
+        assert_eq!(age(&past), TIMELINE_S);
+        // A night's sleep: what was before it is too old.
+        let morning = past.timeline.back().unwrap().0 + 8.0 * 3600.0;
+        past.note(morning, 2, 2);
+        assert_eq!(past.timeline, [(morning, 2, 2)]);
         // The clock was set back.
         past.note(50.0, 4, 4);
         assert_eq!(past.timeline.back(), Some(&(50.0, 4, 4)));
@@ -345,12 +406,47 @@ mod tests {
         let mut past = Past::default();
         assert!(past.is_new_high(1));
         assert!(!past.set_high(high(900 * MB)));
-        assert!(!past.is_new_high(910 * MB));
-        assert!(past.is_new_high(1000 * MB));
+        assert!(!past.is_new_high(908 * MB));
+        assert!(past.is_new_high(909 * MB));
         assert!(past.set_high(high(GB + 10 * MB)));
         assert!(!past.set_high(high(2 * GB - MB)));
         assert!(past.set_high(high(5 * GB)));
         assert!(!past.set_high(high(5 * GB + 500 * MB)));
+        // A lower one never takes its place.
+        assert!(!past.set_high(high(GB)));
+        assert_eq!(past.peak.unwrap().process, 5 * GB + 500 * MB);
+    }
+
+    /// Reading a file keeps its engine busy while the memory rises: what it
+    /// holds is filled in when it answers.
+    #[test]
+    fn an_engine_busy_at_the_highest_is_asked_again() {
+        let share = |window: &str, channels: Option<usize>| EngineShare {
+            window: window.into(),
+            memory: channels.map(|channels| EngineMemory {
+                channels,
+                ..EngineMemory::default()
+            }),
+        };
+        let mut past = Past::default();
+        assert!(!past.asks_again(0.0));
+        past.set_high(Breakdown {
+            at: 100.0,
+            engines: vec![share("main", Some(1)), share("manual-1", None)],
+            ..high(GB)
+        });
+        assert!(past.asks_again(101.0));
+        assert!(!past.asks_again(100.0 + ASK_AGAIN_S));
+        past.complete(vec![share("main", Some(5)), share("manual-1", None)]);
+        assert!(past.asks_again(102.0), "still busy");
+        past.complete(vec![share("main", Some(5)), share("manual-1", Some(1464))]);
+        assert!(!past.asks_again(103.0));
+        let peak = past.peak.unwrap();
+        assert_eq!((peak.at, peak.process), (100.0, GB));
+        assert_eq!(
+            peak.engines,
+            [share("main", Some(1)), share("manual-1", Some(1464))]
+        );
     }
 
     #[test]

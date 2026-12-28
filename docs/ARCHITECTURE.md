@@ -195,13 +195,16 @@ three places, and its rows add up to the first:
   macOS, the private working set on Windows, private memory and swap on Linux. Mapped files, such as
   the 3-D travel-time tables, do not count: the system drops them when memory is short.
 - **What the program holds.** The desktop app counts every allocation. The difference to the first
-  number is freed memory that the allocator keeps, and what the system's libraries use.
+  number is freed memory that the allocator keeps, and what the system's libraries use. Memory that
+  was asked for and never written, or moved out to disk, makes it the other way round: that is a row
+  of its own, below zero.
 - **What the engines name.** `EngineHandle::memory` adds up the waveforms and what is drawn of them
   (`crates/qn-engine/src/memory.rs`). Held memory that no engine names, such as the work of a pick
   under way, is one row. Name a new large cache there.
 
 The `qn-memory` thread (`src-tauri/src/memory.rs`) keeps three hours of the first two numbers, and
-the whole breakdown of the highest one, because the page is usually opened after the fact. Each
+the whole breakdown of the highest one, because the page is usually opened after the fact. An engine
+that is reading a file cannot answer at that moment and is asked again for the next 30 s. Each
 further GB is written to the log with its breakdown. Once the program has held about the same for
 5 s and more than 256 MB of freed memory stays, the thread asks the allocator to give it back
 (Windows and Linux; macOS does so by itself).

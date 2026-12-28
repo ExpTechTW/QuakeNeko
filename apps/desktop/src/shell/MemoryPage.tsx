@@ -27,6 +27,7 @@ import {
   formatMemory,
   memoryRows,
   memoryText,
+  peakTime,
   stretches,
   type MemoryReport,
   type MemoryRow,
@@ -97,7 +98,6 @@ export function MemoryPage({ locale }: { locale: Locale }) {
     )
   }
 
-  const clock = (epoch: number) => clockLabel(epoch, offsetSeconds, 1)
   const copy = () => {
     if (!navigator.clipboard) {
       return
@@ -126,7 +126,7 @@ export function MemoryPage({ locale }: { locale: Locale }) {
         />
         <Figure
           id="peak"
-          label={`${t("memory.peak")} · ${clock(report.peak.at)}`}
+          label={`${t("memory.peak")} · ${peakTime(report, offsetSeconds)}`}
           value={formatMemory(report.peak.process)}
         />
         {report.machine === null ? null : (
@@ -234,7 +234,8 @@ function Size({
 
 /** One purpose. `whole` is what the bar is a part of; null draws none. */
 function Row({ row, whole }: { row: MemoryRow; whole: number | null }) {
-  const share = whole ? Math.min(1, (row.now ?? 0) / whole) : 0
+  const part = whole ? (row.now ?? 0) / whole : 0
+  const share = Math.max(0, Math.min(1, part))
   return (
     <tr
       data-memory-row={row.id}
@@ -262,7 +263,7 @@ function Row({ row, whole }: { row: MemoryRow; whole: number | null }) {
               />
             </span>
             <span className="w-9 text-right font-mono text-ui-sm tabular-nums">
-              {Math.round(share * 100)}%
+              {row.now === null ? "—" : `${Math.round(share * 100)}%`}
             </span>
           </span>
         )}
@@ -407,8 +408,15 @@ function Timeline({
       <div ref={box}>
         <svg
           data-memory-timeline
-          role="img"
+          role="slider"
           aria-label={t("memory.timeline")}
+          aria-valuemin={0}
+          aria-valuemax={Math.max(0, points.length - 1)}
+          aria-valuenow={index}
+          aria-valuetext={
+            shown &&
+            `${clockLabel(shown[0], offsetSeconds, 1)}, ${t("memory.process")} ${formatMemory(shown[1])}, ${t("memory.live")} ${formatMemory(shown[2])}`
+          }
           tabIndex={0}
           width={width}
           height={CHART_H}

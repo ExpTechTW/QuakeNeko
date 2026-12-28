@@ -6,6 +6,7 @@ import {
   formatMemory,
   memoryRows,
   memoryText,
+  peakTime,
   stretches,
   type EngineMemory,
   type MemoryBreakdown,
@@ -119,10 +120,32 @@ it("a window that closed, one that is busy and one that works say so", () => {
   })
 })
 
-it("nothing is negative while part of the program is paged out", () => {
+it("the rows add up while part of the program is not in memory", () => {
   const now = breakdown({ process: 500 * MB })
   const { counted } = memoryRows(report({ now }), t)
   expect(counted.find((r) => r.id === "kept")?.now).toBe(0)
+  const absent = counted.find((r) => r.id === "absent")
+  expect([absent?.now, absent?.peak]).toEqual([-600 * MB, 0])
+  expect(sum(counted)).toBe(500 * MB)
+})
+
+it("what a busy window holds is said to be under the other data", () => {
+  const busy = { window: "manual-1", memory: null }
+  const all = report({ now: breakdown({ engines: [busy] }) })
+  const other = memoryRows(all, t).counted.find((r) => r.id === "other")
+  expect(other?.detail).toBe(t("memory.other.busy"))
+  expect(other?.now).toBe((1100 - 2) * MB)
+})
+
+it("the highest names its day when that is not today", () => {
+  expect(peakTime(report(), 0)).toBe("06:23:20")
+  const peak = breakdown({ at: 1_798_440_000 - 86_400 })
+  expect(peakTime(report({ peak }), 0)).toBe("2026-12-27 06:40:00")
+  // Today in Taipei, still yesterday in UTC.
+  const now = breakdown({ at: 1_798_416_000 + 3600 })
+  const night = breakdown({ at: 1_798_416_000 - 3600 })
+  expect(peakTime(report({ now, peak: night }), 0)).toMatch(/^2026/)
+  expect(peakTime(report({ now, peak: night }), 8 * 3600)).toMatch(/^\d\d:/)
 })
 
 it("sizes read as GB from 1 GB on, whole MB below", () => {
@@ -132,12 +155,15 @@ it("sizes read as GB from 1 GB on, whole MB below", () => {
   expect(formatMemory(1023.9 * MB)).toBe("1023 MB")
   expect(formatMemory(1024 * MB)).toBe("1.00 GB")
   expect(formatMemory(8155 * MB)).toBe("7.96 GB")
+  expect(formatMemory(-80 * MB)).toBe("−80 MB")
 })
 
 it("the copied text has every row with both sizes", () => {
   const all = report()
   const lines = memoryText(all, memoryRows(all, t), 8 * 3600, t).split("\n")
-  expect(lines[0]).toBe("Item\tNow 14:40:00\tHighest 14:23:20")
+  expect(lines[0]).toBe(
+    "Item\tNow 2026-12-28 14:40:00 UTC+8\tHighest 2026-12-28 14:23:20 UTC+8"
+  )
   expect(lines[1]).toBe("Taken by the app\t1.76 GB\t2.14 GB")
   expect(lines).toContain(
     "  Waveforms\t640 MB\t640 MB\t1,464 channels, 167,335,200 samples"

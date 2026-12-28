@@ -1,4 +1,5 @@
-import { clockLabel } from "@/lib/chartAxis.ts"
+import { zoneLabel } from "@/event/format.ts"
+import { clockLabel, dateLabel } from "@/lib/chartAxis.ts"
 
 /**
  * The memory page's numbers (docs/ARCHITECTURE.md, "Memory"): the shell's
@@ -47,8 +48,11 @@ export interface MemoryReport {
 const MB = 2 ** 20
 const GB = 2 ** 30
 
-/** A size as the page shows it: `2.14 GB`, `690 MB`, `< 1 MB`, `0 MB`. */
+/** A size as the page shows it: `2.14 GB`, `690 MB`, `< 1 MB`, `−80 MB`. */
 export function formatMemory(bytes: number): string {
+  if (bytes < 0) {
+    return `−${formatMemory(-bytes)}`
+  }
   if (bytes >= GB) {
     return `${(bytes / GB).toFixed(2)} GB`
   }
@@ -100,6 +104,14 @@ function otherBytes(at: MemoryBreakdown): number {
 /** Freed memory the allocator keeps, and what the system's libraries use. */
 function keptBytes(at: MemoryBreakdown): number {
   return Math.max(0, at.process - at.live)
+}
+
+/**
+ * What the rows above count that the system does not, negative: memory asked
+ * for and not written yet, or moved out to disk.
+ */
+function absentBytes(at: MemoryBreakdown): number {
+  return Math.min(0, at.process - at.live)
 }
 
 /** `main` or `manual-<n>` as the page names the window. */
@@ -206,6 +218,8 @@ export function memoryRows(report: MemoryReport, t: Texts): MemoryRows {
     peak: of(peak),
     part: false,
   })
+  // What a busy engine holds is known to be there, not what it is for.
+  const busy = now.engines.some((engine) => engine.memory === null)
   counted.push(
     single(
       "tables",
@@ -213,9 +227,23 @@ export function memoryRows(report: MemoryReport, t: Texts): MemoryRows {
       t("memory.tables.detail"),
       (at) => at.tables.held
     ),
-    single("other", t("memory.other"), t("memory.other.detail"), otherBytes),
+    single(
+      "other",
+      t("memory.other"),
+      t(busy ? "memory.other.busy" : "memory.other.detail"),
+      otherBytes
+    ),
     single("kept", t("memory.kept"), t("memory.kept.detail"), keptBytes)
   )
+  const absent = single(
+    "absent",
+    t("memory.absent"),
+    t("memory.absent.detail"),
+    absentBytes
+  )
+  if (absent.now !== 0 || absent.peak !== 0) {
+    counted.push(absent)
+  }
   const stations = count(now.tables.stations)
   const beside = [
     single(
@@ -234,6 +262,14 @@ export function memoryRows(report: MemoryReport, t: Texts): MemoryRows {
   return { counted, beside: beside.filter((r) => r.now !== 0 || r.peak !== 0) }
 }
 
+/** When the highest was, with the day when that is not today. */
+export function peakTime(report: MemoryReport, offsetSeconds: number): string {
+  const day = (epoch: number) => dateLabel(epoch, offsetSeconds)
+  const { at } = report.peak
+  const clock = clockLabel(at, offsetSeconds, 1)
+  return day(at) === day(report.now.at) ? clock : `${day(at)} ${clock}`
+}
+
 /** The page as text, to send with a report of a problem. */
 export function memoryText(
   report: MemoryReport,
@@ -241,7 +277,8 @@ export function memoryText(
   offsetSeconds: number,
   t: Texts
 ): string {
-  const clock = (epoch: number) => clockLabel(epoch, offsetSeconds, 1)
+  const clock = (epoch: number) =>
+    `${dateLabel(epoch, offsetSeconds)} ${clockLabel(epoch, offsetSeconds, 1)} ${zoneLabel(offsetSeconds)}`
   const size = (bytes: number | null) =>
     bytes === null ? "?" : formatMemory(bytes)
   const line = (row: MemoryRow) =>
