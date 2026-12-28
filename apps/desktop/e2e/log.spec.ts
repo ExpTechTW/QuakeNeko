@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test"
 
 import { defaultConfigView, type ConfigView } from "../src/engine/client.ts"
 import type { LogEntry } from "../src/shell/LogWindow.tsx"
+import type { MemoryReport } from "../src/shell/memoryView.ts"
 import { blockExternal } from "./helpers-shell.ts"
 
 // The log window (`index.html?mode=log`) talks to Tauri directly: it invokes
@@ -61,6 +62,10 @@ async function openLog(
             return new Promise((resolve) => {
               w.__qnReleaseSnapshot = () => resolve(initial)
             })
+          }
+          if (cmd === "memory_report" && w.__qnMemory) {
+            w.__qnMemoryReads = ((w.__qnMemoryReads as number) ?? 0) + 1
+            return Promise.resolve(w.__qnMemory)
           }
           if (cmd === "log_dir") {
             return Promise.resolve("/tmp/quakeneko/logs")
@@ -429,4 +434,147 @@ test("the log window follows a theme or language change made in another window",
       )
     )
     .toMatch(/^QuakeNeko — (?!Log)/)
+})
+
+const MB = 2 ** 20
+
+/**
+ * A review desk with a large file: 40 min of use, a pick at its highest
+ * 20 min ago, and the machine asleep for 5 min before that.
+ */
+function memoryReport(): MemoryReport {
+  const now = 1_798_440_000
+  const engine = {
+    channels: 1464,
+    samples: 167_335_200,
+    waveforms: 640 * MB,
+    waveforms_spare: 51 * MB,
+    drawing: {
+      rows: 1464,
+      levels: 96 * MB,
+      columns: 71 * MB,
+      spectra: 0,
+    },
+    analysing: false,
+  }
+  const idle = {
+    channels: 0,
+    samples: 0,
+    waveforms: 0,
+    waveforms_spare: 0,
+    drawing: { rows: 0, levels: 0, columns: 0, spectra: 0 },
+    analysing: false,
+  }
+  const at = (over: Partial<MemoryReport["now"]>) => ({
+    at: now,
+    process: 1243 * MB,
+    live: 1066 * MB,
+    engines: [
+      { window: "main", memory: idle },
+      { window: "manual-1", memory: engine },
+    ],
+    tables: { stations: 488, held: MB, mapped: 3891 * MB },
+    pages: 412 * MB,
+    ...over,
+  })
+  const timeline: MemoryReport["timeline"] = []
+  for (let s = 2400; s > 0; s -= 10) {
+    if (s > 1500 && s < 1800) {
+      continue
+    }
+    const pick = Math.exp(-(((s - 1200) / 120) ** 2))
+    const loaded = s < 2300 ? 1 : 0.2
+    timeline.push([
+      now - s,
+      (loaded * 1100 + pick * 1087 + 90) * MB,
+      (loaded * 950 + pick * 480) * MB,
+    ])
+  }
+  return {
+    now: at({}),
+    peak: at({
+      at: now - 1200,
+      process: 2277 * MB,
+      live: 1430 * MB,
+      engines: [
+        { window: "main", memory: idle },
+        { window: "manual-1", memory: { ...engine, analysing: true } },
+      ],
+    }),
+    machine: 65536 * MB,
+    timeline,
+  }
+}
+
+async function openMemory(page: Page): Promise<void> {
+  await page.addInitScript((report) => {
+    ;(window as unknown as Record<string, unknown>).__qnMemory = report
+  }, memoryReport())
+  await openLog(page, range(1, 5).map(entry))
+  await page.getByRole("tab").nth(1).click()
+  await expect(page.locator("[data-memory-page]")).toBeVisible()
+}
+
+test("the memory page shows what the app takes, now and at its highest, and reads it again", async ({
+  page,
+}) => {
+  await openMemory(page)
+  const figure = (id: string) => page.locator(`[data-memory-figure="${id}"] p`)
+  await expect(figure("now").last()).toHaveText("1.21 GB")
+  await expect(figure("peak").last()).toHaveText("2.22 GB")
+  await expect(figure("machine").last()).toHaveText("64.00 GB")
+
+  const sizes = (id: string) =>
+    page.locator(`[data-memory-row="${id}"] td.font-mono`).allTextContents()
+  expect(await sizes("manual-1.all")).toEqual(["858 MB", "858 MB"])
+  expect(await sizes("manual-1.waveforms")).toEqual(["640 MB", "640 MB"])
+  expect(await sizes("other")).toEqual(["207 MB", "571 MB"])
+  expect(await sizes("kept")).toEqual(["177 MB", "847 MB"])
+  expect(await sizes("mapped")).toEqual(["3.80 GB", "3.80 GB"])
+  // The live window holds nothing.
+  await expect(page.locator('[data-memory-row^="main."]')).toHaveCount(0)
+
+  const reads = () =>
+    page.evaluate(
+      () => (window as unknown as { __qnMemoryReads: number }).__qnMemoryReads
+    )
+  await expect.poll(reads, { timeout: 6000 }).toBeGreaterThanOrEqual(2)
+
+  // Going back, the log is as it was, and its page went on taking entries.
+  await emit(page, [6])
+  await page.getByRole("tab").first().click()
+  await expect
+    .poll(() => rowMessages(page))
+    .toEqual(range(1, 6).map((n) => `m${n}`))
+  const before = await reads()
+  await page.waitForTimeout(2500)
+  expect(await reads(), "the hidden page reads nothing").toBe(before)
+})
+
+test("the timeline's readout follows the pointer and the arrow keys", async ({
+  page,
+}) => {
+  await openMemory(page)
+  const readout = page.locator("[data-memory-readout]")
+  await expect(readout).toContainText("1.21 GB")
+  const chart = page.locator("[data-memory-timeline]")
+  const box = await chart.boundingBox()
+  if (!box) {
+    throw new Error("the timeline has no box")
+  }
+  // Half way: the pick, at its highest.
+  await page.mouse.move(box.x + 56 + (box.width - 68) / 2, box.y + 60)
+  await expect(readout).toContainText("2.22 GB")
+  await page.mouse.move(box.x + 60, box.y - 40)
+  await expect(readout).toContainText("1.21 GB")
+
+  await chart.focus()
+  await page.keyboard.press("ArrowLeft")
+  await expect(readout).toContainText("1.16 GB")
+  await page.keyboard.press("ArrowRight")
+  await expect(readout).toContainText("1.21 GB")
+
+  // The machine slept once, so each line has two stretches.
+  const line = await chart.locator("path.stroke-foreground").getAttribute("d")
+  expect(line?.match(/M/g)).toHaveLength(2)
 })

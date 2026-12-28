@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use qn_core::{Nslc, Trace};
 use qn_engine::{
-    ClockSpec, ConfigCommand, Coverage, DataSourceConfig, DisplayOptions, Engine, EngineClock,
-    EngineCommand, EngineConfig, EngineEvent, FetchLimits, HelicorderSpec, LinkPhase, ManualClock,
-    RowKind, RowSpec, SharedState, SourceProtocol, SourceStatusView, TimeWindow, ViewportSpec,
-    VisibleWindow, decode_frame, is_taiwan_stream, taiwan_bhz, taiwan_fallback_streams,
+    ClockSpec, ConfigCommand, Coverage, DataSourceConfig, DisplayOptions, DrawingMemory, Engine,
+    EngineClock, EngineCommand, EngineConfig, EngineEvent, EngineMemory, FetchLimits,
+    HelicorderSpec, LinkPhase, ManualClock, RowKind, RowSpec, SharedState, SourceProtocol,
+    SourceStatusView, TimeWindow, ViewportSpec, VisibleWindow, decode_frame, is_taiwan_stream,
+    taiwan_bhz, taiwan_fallback_streams,
 };
 
 use common::{
@@ -3577,6 +3578,72 @@ fn manual_engine_unsubscribe_leaves_config() {
         (vec!["TW.NACB.--.BHZ".to_string()], Vec::new())
     );
     eng.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a loaded file and its rows on screen take is counted by purpose,
+/// and is gone with the rows and the file.
+#[test]
+fn the_memory_of_a_file_and_its_rows_is_counted() {
+    let bhz = Nslc::new("TW", "NACB", "", "BHZ");
+    let dir = temp_store_dir("memory");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("nacb.mseed");
+    let t0 = 1_700_000_000.0;
+    let trace = trace_covering(&bhz, t0, t0 + 600.0, 100.0);
+    let samples = trace.data.len();
+    std::fs::write(&file, encode_traces(&[trace])).expect("write the file");
+    let eng = Engine::spawn(
+        EngineConfig {
+            offline: true,
+            ..test_config()
+        },
+        clock(t0 + 900.0),
+    );
+    assert_eq!(eng.memory(), Some(EngineMemory::default()));
+    eng.send(EngineCommand::LoadMseed {
+        paths: vec![file],
+        append: false,
+    })
+    .unwrap();
+    wait_subscribed(&eng, std::slice::from_ref(&bhz), "the loaded file");
+    let loaded = eng.memory().unwrap();
+    assert_eq!((loaded.channels, loaded.samples), (1, samples));
+    assert_eq!(loaded.waveforms, 4 * samples);
+    assert_eq!(loaded.drawing, DrawingMemory::default());
+
+    let show = |rows: Vec<RowSpec>| {
+        eng.send(EngineCommand::SetViewport(ViewportSpec {
+            id: "main".into(),
+            rows,
+            window: TimeWindow::Fixed { t0, t1: t0 + 600.0 },
+            px_width: 800.0,
+            display: DisplayOptions::default(),
+        }))
+        .unwrap();
+    };
+    show(vec![
+        RowSpec::new(bhz.clone(), RowKind::Wave),
+        RowSpec::new(bhz, RowKind::Spectrogram),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let drawn = loop {
+        let drawing = eng.memory().unwrap().drawing;
+        if drawing.levels > 0 && drawing.columns > 0 && drawing.spectra > 0 {
+            break drawing;
+        }
+        assert!(Instant::now() < deadline, "nothing drawn: {drawing:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(drawn.rows, 2);
+    // Less than the samples it is made of, or drawing again would not pay.
+    assert!(drawn.levels < 4 * samples && drawn.columns < 4 * samples);
+
+    eng.send(EngineCommand::RemoveViewport("main".into()))
+        .unwrap();
+    assert_eq!(eng.memory().unwrap().drawing, DrawingMemory::default());
+    eng.shutdown();
+    assert_eq!(eng.memory(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

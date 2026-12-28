@@ -40,6 +40,7 @@ the page appear at once; changes to Rust rebuild and restart the program.
 | `src-tauri/src/hub.rs`, `shell.rs` | one engine for each live or review window; what a window may ask of it |
 | `src-tauri/src/commands/` | the Tauri commands, by subject |
 | `src-tauri/src/notice.rs` | what Rust sends to the page |
+| `src-tauri/src/memory.rs`, `process_memory.rs` | what the app's memory goes to |
 | `src-tauri/src/checks/`, `modes.rs` | the [self-check modes](../../docs/DEVELOPMENT.md#self-check-modes) |
 | `src-tauri/src/bridge.rs` | the shell over a WebSocket, for browser tests (feature `bridge`) |
 | `e2e/` | Playwright tests, with recorded frames in `e2e/fixtures/` |

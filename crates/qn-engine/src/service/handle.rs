@@ -7,6 +7,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use qn_core::{Epoch, Nslc};
 
+use crate::memory::EngineMemory;
 use crate::store::CoverageSpan;
 use crate::time_axis::TimeView;
 
@@ -145,6 +146,12 @@ impl EngineHandle {
 
     pub fn inspect(&self) -> Result<Inspect, EngineStopped> {
         Ok(self.ask(Msg::Inspect, REPLY_TIMEOUT)?)
+    }
+
+    /// What the engine holds in memory; `None` when it has stopped or is too
+    /// busy to answer within a second.
+    pub fn memory(&self) -> Option<EngineMemory> {
+        self.ask(Msg::Memory, Duration::from_secs(1)).ok()
     }
 
     pub fn samples(&self, nslc: &Nslc) -> Result<usize, EngineStopped> {
@@ -381,6 +388,7 @@ mod tests {
         assert!(engine.coverage(&nslc, 0.0, 1.0).is_ok());
         assert!(engine.inspect().is_ok());
         assert_eq!(engine.samples(&nslc), Ok(0));
+        assert_eq!(engine.memory(), Some(EngineMemory::default()));
         assert_eq!(engine.viewport_window("none"), Ok(None));
         assert_eq!(
             engine.search_available_streams("NACB".into(), 5),

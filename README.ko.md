@@ -135,7 +135,7 @@ macOS에서는 `⌘`, Windows와 Linux에서는 `Ctrl`을 사용합니다. `?`�
 | 로그 | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
 | 설정(`quakeneko.db`) | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
 
-로그는 매일 또는 10 MB마다 새 파일로 바뀌며, 7일 동안 최대 30개를 보관합니다. "설정 → 일반"에서 이벤트와 로그 폴더의 위치를 확인하고 로그 폴더를 열 수 있습니다.
+로그는 매일 또는 10 MB마다 새 파일로 바뀌며, 7일 동안 최대 30개를 보관합니다. "설정 → 일반"에서 이벤트와 로그 폴더의 위치를 확인하고 로그 폴더를 열 수 있습니다. 실행 로그 창의 "메모리" 탭에는 현재와 최고 메모리 사용량, 그리고 그 내역이 표시됩니다.
 
 ## 개발
 

@@ -82,6 +82,7 @@ use qn_pipeline::models::{ModelRegistry, TableProgress};
 
 use crate::event::{EventSession, MessageView, RowUpdate, TableView};
 use crate::helicorder::Helicorders;
+use crate::memory::EngineMemory;
 use crate::monitor::{MonitorJob, MonitorOutcome, MonitorRuntime};
 use crate::shared::TableRegistry;
 use crate::sources::{DataSourceConfig, SourceProtocol, SourceStatusView};
@@ -110,6 +111,8 @@ enum Msg {
         reply: Sender<Vec<CoverageSpan>>,
     },
     Inspect(Sender<Inspect>),
+    /// What the engine holds in memory.
+    Memory(Sender<EngineMemory>),
     Samples {
         nslc: Nslc,
         reply: Sender<usize>,
@@ -665,6 +668,12 @@ impl Actor {
             }
             Msg::Inspect(reply) => {
                 let _ = reply.send(self.inspect());
+            }
+            Msg::Memory(reply) => {
+                let mut drawing = self.viewports.memory();
+                drawing += self.helicorders.memory();
+                let memory = EngineMemory::of(&self.store, drawing, self.active.is_some());
+                let _ = reply.send(memory);
             }
             Msg::Samples { nslc, reply } => {
                 let n = self

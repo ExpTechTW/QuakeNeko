@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use qn_core::Nslc;
 use qn_engine::sources::fdsn_endpoints_in_priority;
 use qn_engine::{
-    EngineCommand, HelicorderSpec, HistorySourceRequest, ViewportSpec, plan_history_fetch,
+    EngineCommand, EngineMemory, HelicorderSpec, HistorySourceRequest, ViewportSpec,
+    plan_history_fetch,
 };
 
 use crate::intents::{EventCommand, MonitorCommand, monitor_to_engine, to_engine};
@@ -39,6 +40,11 @@ impl Shell {
 
     pub(crate) fn send(&self, command: EngineCommand) -> Result<(), String> {
         self.engine.send(command).map_err(|err| err.to_string())
+    }
+
+    /// What the engine holds in memory; `None` when it is too busy to say.
+    pub(crate) fn memory(&self) -> Option<EngineMemory> {
+        self.engine.memory()
     }
 
     pub(crate) fn set_viewport(&self, spec: ViewportSpec) -> Result<(), String> {

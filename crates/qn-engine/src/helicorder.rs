@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{
     FrameMeta, GridMeta, HelicorderMeta, RowMeta, SpanMeta, TickMeta, coverage_name, encode_frame,
 };
+use crate::memory::{DrawingMemory, list_bytes};
 use crate::pyramid::{Column, ColumnGrid, Dirty, EnvelopeCache, MinMaxPyramid};
 use crate::spectro::{
     SpectroCache, next_pow2_seconds, normalize_spectro_window_s, spectro_window_sizes,
@@ -184,6 +185,25 @@ impl Layout {
 }
 
 impl Helicorders {
+    /// What the drum records keep.
+    pub(crate) fn memory(&self) -> DrawingMemory {
+        let mut sum = DrawingMemory::default();
+        for slot in &self.slots {
+            let filtered: usize = slot.filtered.values().map(list_bytes).sum();
+            let sent = slot
+                .wave_sent
+                .as_ref()
+                .map_or(0, |s| list_bytes(&s.samples));
+            sum += DrawingMemory {
+                rows: 1,
+                levels: slot.pyramid.bytes(),
+                columns: slot.env.bytes() + filtered + sent,
+                spectra: slot.spectro.bytes() + slot.xy.bytes(),
+            };
+        }
+        sum
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

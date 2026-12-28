@@ -3794,6 +3794,7 @@ dependencies = [
  "crossbeam-channel",
  "env_logger",
  "flate2",
+ "libc",
  "log",
  "minisign-verify 0.2.5",
  "objc2",

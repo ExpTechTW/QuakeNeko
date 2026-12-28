@@ -21,6 +21,7 @@ use qn_store::{Store, StoreError};
 use qn_velocity::BuildParams;
 
 use crate::config::ConfigStore;
+use crate::memory::TableMemory;
 use crate::responses::{
     ResponseInventorySummary, ResponseStore, combined_summary_with_revision, install_responses,
     install_temporary_responses,
@@ -290,6 +291,19 @@ impl TableRegistry {
     /// How many services are open.
     pub fn service_count(&self) -> usize {
         lock(&self.open).len()
+    }
+
+    /// The tables of every open service, and where they are.
+    pub fn memory(&self) -> TableMemory {
+        let mut sum = TableMemory::default();
+        for open in lock(&self.open).iter() {
+            let tables = open.service.snapshot();
+            let (held, mapped) = tables.bytes();
+            sum.stations += tables.len();
+            sum.held += held;
+            sum.mapped += mapped;
+        }
+        sum
     }
 
     /// Station builds started by every open service, failed ones included;

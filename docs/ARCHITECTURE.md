@@ -145,6 +145,7 @@ messages, and it must never wait for the network or for a long calculation.
 | `qn-sntp`, `qn-store-watch`, `qn-tt3d` | one per process | the clock; changes of the settings file by another process; 3-D travel-time tables, while any are to be built |
 | `qn-frames` | one per engine, in the shell | frames and notices to the pages |
 | `qn-shared` | one, in the shell | settings changes to all windows |
+| `qn-memory` | one, in the shell | reads the app's memory once a second ([Memory](#memory)) |
 
 To add slow work, make it a job for one of these threads and handle its result as a message. A
 calculation that reads waveforms gets traces that share the store's samples (`qn_core::Samples`):
@@ -184,6 +185,26 @@ be drawn, and `coverage_matches_buffer_under_random_operations` tests that.
   drawing, filtering and coverage.
 - **Eviction.** Every 30 s, when the store of the live engine holds more than 512 MiB, it drops the
   oldest samples that neither a plot nor the auto monitor needs. A manual engine drops nothing.
+
+## Memory
+
+The log window's memory page says what the app takes and what it goes to. Its numbers come from
+three places, and its rows add up to the first:
+
+- **What the system counts** for the process (`src-tauri/src/process_memory.rs`): the footprint on
+  macOS, the private working set on Windows, private memory and swap on Linux. Mapped files, such as
+  the 3-D travel-time tables, do not count: the system drops them when memory is short.
+- **What the program holds.** The desktop app counts every allocation. The difference to the first
+  number is freed memory that the allocator keeps, and what the system's libraries use.
+- **What the engines name.** `EngineHandle::memory` adds up the waveforms and what is drawn of them
+  (`crates/qn-engine/src/memory.rs`). Held memory that no engine names, such as the work of a pick
+  under way, is one row. Name a new large cache there.
+
+The `qn-memory` thread (`src-tauri/src/memory.rs`) keeps three hours of the first two numbers, and
+the whole breakdown of the highest one, because the page is usually opened after the fact. Each
+further GB is written to the log with its breakdown. Once the program has held about the same for
+5 s and more than 256 MB of freed memory stays, the thread asks the allocator to give it back
+(Windows and Linux; macOS does so by itself).
 
 ## Time
 

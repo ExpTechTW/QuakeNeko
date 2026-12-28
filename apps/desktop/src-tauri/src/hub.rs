@@ -10,6 +10,7 @@ use qn_engine::{EngineCommand, SharedState};
 use serde_json::{Value, json};
 
 use crate::commands::backup::Dialogs;
+use crate::commands::config::MAIN_WINDOW;
 use crate::intents::{EventCommand, MonitorCommand};
 use crate::leave::{Leave, Leaving};
 use crate::lock;
@@ -90,6 +91,18 @@ impl ShellHub {
         let mut shells = vec![Arc::clone(&self.live)];
         shells.extend(lock(&self.files).values().cloned());
         shells
+    }
+
+    /// The window and shell of every engine, the live one first.
+    pub(crate) fn engines(&self) -> Vec<(String, Arc<Shell>)> {
+        let mut engines: Vec<(String, Arc<Shell>)> = lock(&self.files)
+            .iter()
+            .map(|(label, shell)| (label.clone(), Arc::clone(shell)))
+            .collect();
+        // `manual-<n>` by its number.
+        engines.sort_by_key(|(label, _)| (label.len(), label.clone()));
+        engines.insert(0, (MAIN_WINDOW.to_string(), Arc::clone(&self.live)));
+        engines
     }
 
     /// Publishes `notice` into every shell, retained. The list stays locked

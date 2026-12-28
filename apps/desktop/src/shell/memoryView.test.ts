@@ -1,0 +1,175 @@
+import { expect, it } from "vitest"
+
+import { fill, translate } from "@/i18n/index.ts"
+
+import {
+  formatMemory,
+  memoryRows,
+  memoryText,
+  stretches,
+  type EngineMemory,
+  type MemoryBreakdown,
+  type MemoryReport,
+} from "./memoryView.ts"
+
+const MB = 2 ** 20
+
+const t = (key: string, values?: Record<string, string>) =>
+  fill(translate("en", key), values ?? {})
+
+const IDLE: EngineMemory = {
+  channels: 0,
+  samples: 0,
+  waveforms: 0,
+  waveforms_spare: 0,
+  drawing: { rows: 0, levels: 0, columns: 0, spectra: 0 },
+  analysing: false,
+}
+
+const LOADED: EngineMemory = {
+  channels: 1464,
+  samples: 167_335_200,
+  waveforms: 640 * MB,
+  waveforms_spare: 50 * MB,
+  drawing: {
+    rows: 1464,
+    levels: 100 * MB,
+    columns: 60 * MB,
+    spectra: 40 * MB,
+  },
+  analysing: false,
+}
+
+function breakdown(over: Partial<MemoryBreakdown> = {}): MemoryBreakdown {
+  return {
+    at: 1_798_440_000,
+    process: 1800 * MB,
+    live: 1100 * MB,
+    engines: [
+      { window: "main", memory: IDLE },
+      { window: "manual-1", memory: LOADED },
+    ],
+    tables: { stations: 488, held: 2 * MB, mapped: 3900 * MB },
+    pages: 300 * MB,
+    ...over,
+  }
+}
+
+function report(over: Partial<MemoryReport> = {}): MemoryReport {
+  return {
+    now: breakdown(),
+    peak: breakdown({ at: 1_798_439_000, process: 2187 * MB }),
+    machine: 65536 * MB,
+    timeline: [],
+    ...over,
+  }
+}
+
+const sum = (rows: { part: boolean; now: number | null }[]) =>
+  rows.filter((r) => !r.part).reduce((all, r) => all + (r.now ?? 0), 0)
+
+it("the counted rows add up to what the app takes", () => {
+  const { counted, beside } = memoryRows(report(), t)
+  expect(counted.map((r) => r.id)).toEqual([
+    // The live window holds nothing, so it has no row.
+    "manual-1.all",
+    "manual-1.waveforms",
+    "manual-1.spare",
+    "manual-1.drawing",
+    "tables",
+    "other",
+    "kept",
+  ])
+  expect(sum(counted)).toBe(1800 * MB)
+  const parts = counted.filter((r) => r.part)
+  expect(parts.reduce((all, r) => all + (r.now ?? 0), 0)).toBe(890 * MB)
+  const by = Object.fromEntries(counted.map((r) => [r.id, r]))
+  expect(by["other"]?.now).toBe((1100 - 890 - 2) * MB)
+  expect(by["kept"]?.now).toBe(700 * MB)
+  expect(by["kept"]?.peak).toBe((2187 - 1100) * MB)
+  expect(beside.map((r) => [r.id, r.now])).toEqual([
+    ["mapped", 3900 * MB],
+    ["pages", 300 * MB],
+  ])
+})
+
+it("a window that closed, one that is busy and one that works say so", () => {
+  const now = breakdown({
+    engines: [
+      { window: "main", memory: IDLE },
+      { window: "manual-2", memory: null },
+      { window: "manual-10", memory: { ...IDLE, analysing: true } },
+    ],
+  })
+  const { counted } = memoryRows(report({ now }), t)
+  const windows = counted
+    .filter((r) => r.id.endsWith(".all"))
+    .map((r) => [r.label, r.detail, r.now, r.peak])
+  expect(windows).toEqual([
+    ["Review desk 2", t("memory.window.busy"), null, 0],
+    ["Review desk 10", t("memory.window.analysing"), 0, 0],
+    ["Review desk 1", t("memory.window.closed"), 0, 890 * MB],
+  ])
+  // The closed window's parts tell what it held at the highest.
+  const waveforms = counted.find((r) => r.id === "manual-1.waveforms")
+  expect(waveforms).toMatchObject({
+    now: 0,
+    peak: 640 * MB,
+    detail: "1,464 channels, 167,335,200 samples",
+  })
+})
+
+it("nothing is negative while part of the program is paged out", () => {
+  const now = breakdown({ process: 500 * MB })
+  const { counted } = memoryRows(report({ now }), t)
+  expect(counted.find((r) => r.id === "kept")?.now).toBe(0)
+})
+
+it("sizes read as GB from 1 GB on, whole MB below", () => {
+  expect(formatMemory(0)).toBe("0 MB")
+  expect(formatMemory(1000)).toBe("< 1 MB")
+  expect(formatMemory(690.4 * MB)).toBe("690 MB")
+  expect(formatMemory(1023.9 * MB)).toBe("1023 MB")
+  expect(formatMemory(1024 * MB)).toBe("1.00 GB")
+  expect(formatMemory(8155 * MB)).toBe("7.96 GB")
+})
+
+it("the copied text has every row with both sizes", () => {
+  const all = report()
+  const lines = memoryText(all, memoryRows(all, t), 8 * 3600, t).split("\n")
+  expect(lines[0]).toBe("Item\tNow 14:40:00\tHighest 14:23:20")
+  expect(lines[1]).toBe("Taken by the app\t1.76 GB\t2.14 GB")
+  expect(lines).toContain(
+    "  Waveforms\t640 MB\t640 MB\t1,464 channels, 167,335,200 samples"
+  )
+  expect(lines.at(-1)).toBe("Memory of this computer\t64.00 GB")
+  expect(lines).toHaveLength(2 + 7 + 1 + 2 + 1)
+})
+
+it("the timeline ends now and is cut where nothing was read", () => {
+  const now = breakdown({ at: 1000, process: 9, live: 8 })
+  const runs = stretches(
+    report({
+      now,
+      timeline: [
+        [0, 1, 1],
+        [10, 2, 2],
+        // Asleep.
+        [500, 3, 3],
+        [510, 4, 4],
+        // The clock was set back.
+        [505, 5, 5],
+        [990, 6, 6],
+      ],
+    })
+  )
+  expect(runs.map((run) => run.map((p) => p[0]))).toEqual([
+    [0, 10],
+    [500, 510],
+    [505],
+    [990, 1000],
+  ])
+  expect(stretches(report({ now, timeline: [[1000, 5, 5]] }))).toEqual([
+    [[1000, 5, 5]],
+  ])
+})

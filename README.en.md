@@ -135,7 +135,7 @@ The program looks for an update every 10 minutes, downloads it in the background
 | Logs | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
 | Settings (`quakeneko.db`) | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
 
-A new log file starts every day or at 10 MB; logs are kept for 7 days, at most 30 files. Settings → General shows where the event and log folders are, and opens the log folder.
+A new log file starts every day or at 10 MB; logs are kept for 7 days, at most 30 files. Settings → General shows where the event and log folders are, and opens the log folder. The Memory tab of the log window shows how much memory the app takes, now and at its highest, and what for.
 
 ## Development
 

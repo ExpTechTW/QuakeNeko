@@ -16,7 +16,9 @@ import { NekoLogo } from "@/components/NekoLogo.tsx"
 import { Button } from "@/components/ui/button.tsx"
 import { FOCUS_RING } from "@/components/ui/focus-ring.ts"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
-import { translate } from "@/i18n/index.ts"
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@/components/ui/tabs.tsx"
+import { translate, type Locale } from "@/i18n/index.ts"
+import { MemoryPage } from "@/shell/MemoryPage.tsx"
 import { useGeneral } from "@/state/config.ts"
 import { cn } from "cn"
 
@@ -147,14 +149,60 @@ function formatLine(entry: LogEntry): string {
   return `${entry.time} [${entry.level.toUpperCase()}] [${entry.target}] ${entry.message}`
 }
 
-/**
- * Standalone, live-streaming, level-colored Log Window (`index.html?mode=log`).
- * Receives initial snapshot via `log_entries` and live entries via `"log-entry"`.
- */
+/** The log window (`index.html?mode=log`): the log, and the app's memory. */
 export function LogWindow() {
   // The engine's language, from the boot cache until its view arrives
   // (src/main.tsx attaches this window's settings mirror).
   const { locale } = useGeneral()
+  const t = (key: string) => translate(locale, key)
+
+  useEffect(() => {
+    document.documentElement.lang = locale
+    document.title = `QuakeNeko — ${t("log.header")}`
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().setTitle(`QuakeNeko — ${t("log.header")}`)
+      )
+      .catch(() => undefined)
+  }, [locale])
+
+  return (
+    <Tabs
+      data-log-window
+      defaultValue="log"
+      className="flex h-svh flex-col overflow-hidden bg-background text-ui text-foreground"
+    >
+      <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-3 border-b bg-panel px-3">
+        <NekoLogo className="size-4 shrink-0 text-foreground" />
+        <TabsList className="flex items-center gap-1">
+          <TabsTab look="bar" value="log">
+            {t("log.tab.log")}
+          </TabsTab>
+          <TabsTab look="bar" value="memory">
+            {t("log.tab.memory")}
+          </TabsTab>
+        </TabsList>
+      </div>
+      {/* Kept while hidden: it goes on taking entries in. */}
+      <TabsPanel
+        value="log"
+        keepMounted
+        className="flex min-h-0 flex-1 flex-col data-hidden:hidden"
+      >
+        <LogPage locale={locale} />
+      </TabsPanel>
+      <TabsPanel value="memory" className="flex min-h-0 flex-1 flex-col">
+        <MemoryPage locale={locale} />
+      </TabsPanel>
+    </Tabs>
+  )
+}
+
+/**
+ * The live, level-coloured log. Receives the initial snapshot via
+ * `log_entries` and live entries via `"log-entry"`.
+ */
+function LogPage({ locale }: { locale: Locale }) {
   const t = (key: string) => translate(locale, key)
   const [entries, setEntries] = useState<LogEntry[]>([])
   const [filter, setFilter] = useState<FilterLevel>("all")
@@ -168,16 +216,7 @@ export function LogWindow() {
   /** Streamed entries not drawn yet (see the `log-entry` listener). */
   const queued = useRef<LogEntry[]>([])
 
-  useEffect(() => {
-    document.documentElement.lang = locale
-    document.title = `QuakeNeko — ${t("log.header")}`
-    void import("@tauri-apps/api/window")
-      .then(({ getCurrentWindow }) =>
-        getCurrentWindow().setTitle(`QuakeNeko — ${t("log.header")}`)
-      )
-      .catch(() => undefined)
-    return () => window.clearTimeout(copyTimer.current)
-  }, [locale])
+  useEffect(() => () => window.clearTimeout(copyTimer.current), [])
 
   useEffect(() => {
     let active = true
@@ -382,19 +421,11 @@ export function LogWindow() {
   ]
 
   return (
-    <div
-      data-log-window
-      className="flex h-svh flex-col overflow-hidden bg-background text-ui text-foreground"
-    >
-      {/* Top toolbar */}
-      <header className="flex flex-wrap items-center gap-2 border-b bg-panel px-3 py-2">
-        <div className="flex shrink-0 items-center gap-1.5 pr-1">
-          <NekoLogo className="size-4 shrink-0 text-foreground" />
-          <span className="font-medium text-foreground">{t("log.header")}</span>
-          <span className="rounded-[3px] bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground tabular-nums">
-            {filtered.length}/{entries.length}
-          </span>
-        </div>
+    <>
+      <header className="flex flex-wrap items-center gap-2 border-b bg-panel px-3 py-1.5">
+        <span className="shrink-0 rounded-[3px] bg-raised px-1.5 py-0.5 font-mono text-micro text-muted-foreground tabular-nums">
+          {filtered.length}/{entries.length}
+        </span>
 
         {/* Level filter pills */}
         <Segmented<FilterLevel>
@@ -567,7 +598,7 @@ export function LogWindow() {
           </span>
         </footer>
       ) : null}
-    </div>
+    </>
   )
 }
 

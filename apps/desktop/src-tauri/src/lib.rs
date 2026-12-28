@@ -36,10 +36,12 @@ mod hub;
 mod intents;
 mod leave;
 mod logging;
+mod memory;
 mod modes;
 mod nap;
 mod notice;
 mod paths;
+mod process_memory;
 mod review;
 mod shell;
 mod shell_ops;
@@ -48,6 +50,9 @@ mod updater;
 mod version;
 mod window;
 mod window_state;
+
+#[global_allocator]
+static ALLOCATOR: process_memory::Counting = process_memory::Counting;
 
 /// How long shutdown may take before the process ends anyway.
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
@@ -264,6 +269,11 @@ pub fn run() {
                     }
                 });
             }
+            let memory = memory::MemoryWatch::new(&hub);
+            if mode == Mode::Normal {
+                memory.start();
+            }
+            app.manage(memory);
             app.manage(hub);
             app.manage(audio::AudioEngine::new());
             let win_state = window_state::WindowStateStore::new(
@@ -420,6 +430,7 @@ pub fn run() {
             commands::logs::open_log_dir,
             commands::logs::log_entries,
             commands::logs::log_clear,
+            commands::logs::memory_report,
             commands::windows::open_log_window,
             commands::windows::open_helicorder_window,
             commands::windows::open_analysis_window,

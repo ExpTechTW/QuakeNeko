@@ -165,8 +165,17 @@ What the scales mean and how they are measured: [SEISMOLOGY.md](SEISMOLOGY.md).
 
 ### Log window
 
-One instance, opened by `⚠ n` or `▤`. It shows the entries of the Rust log: level filter with
-counts, search, automatic scrolling, copy, clear, open the log folder.
+One instance, opened by `⚠ n` or `▤`, with two tabs.
+
+- **紀錄:** the entries of the Rust log: level filter with counts, search, automatic scrolling, copy,
+  clear, open the log folder.
+- **記憶體** (`src/shell/MemoryPage.tsx`): what the app takes, now and at its highest since it
+  started; both over the last three hours; and a table of what it goes to, per window, that adds up
+  to the total. Files read in place and the processes that draw the pages stand below it, not in it.
+  Bars and lines are neutral, because every free hue has a meaning. It reads again every 2 s while it
+  is shown. 複製明細 copies the table as text.
+
+Where the numbers come from: [ARCHITECTURE.md, "Memory"](ARCHITECTURE.md#memory).
 
 ### Rules between windows
 

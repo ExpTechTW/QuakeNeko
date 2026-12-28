@@ -27,6 +27,7 @@ use qn_dsp::spectrum::{PsdAverage, PsdScaling, WelchConfig, welch};
 use qn_dsp::window::Window;
 
 use crate::frame::{WelchMeta, XyCurve, XyEvent, XyMeta};
+use crate::memory::list_bytes;
 use crate::noise_model::NoiseModel;
 use crate::pyramid::{StitchedRun, stitched_runs};
 use crate::responses::ResponseLookup;
@@ -177,6 +178,12 @@ pub(crate) struct XyCache {
 }
 
 impl XyCache {
+    /// The bytes its points and response take.
+    pub(crate) fn bytes(&self) -> usize {
+        let response = self.response.as_ref().map_or(0, |r| list_bytes(&r.power));
+        list_bytes(&self.points) + response
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             ready: false,

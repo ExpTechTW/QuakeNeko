@@ -454,6 +454,11 @@ impl ChannelStore {
         self.channels.get(nslc).map_or(0, |ch| ch.shortened_at)
     }
 
+    /// Every channel's buffer, by the channel's name.
+    pub(crate) fn buffers(&self) -> impl Iterator<Item = &TraceBuffer> {
+        self.channels.values().map(|channel| &channel.buffer)
+    }
+
     /// All channels that currently hold at least one sample in memory.
     pub fn buffered_channels(&self) -> Vec<Nslc> {
         self.channels

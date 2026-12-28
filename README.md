@@ -135,7 +135,7 @@ macOS 用 `⌘`，Windows 與 Linux 用 `Ctrl`。按 `?` 可看完整列表並�
 | 紀錄檔 | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
 | 設定（`quakeneko.db`） | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
 
-紀錄檔每天或滿 10 MB 換一個新檔，保留 7 天、最多 30 個。「設定 → 一般」顯示事件與紀錄檔資料夾的位置，也能直接開啟紀錄檔資料夾。
+紀錄檔每天或滿 10 MB 換一個新檔，保留 7 天、最多 30 個。「設定 → 一般」顯示事件與紀錄檔資料夾的位置，也能直接開啟紀錄檔資料夾。執行紀錄視窗的「記憶體」分頁列出目前與最高的記憶體用量，以及各用在哪裡。
 
 ## 開發
 

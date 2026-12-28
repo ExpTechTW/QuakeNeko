@@ -27,6 +27,8 @@ use qn_core::{Epoch, Trace, TraceBuffer, seam_is_clock_tear};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::memory::list_bytes;
+
 /// Samples per block at level 0.
 pub const BASE_BLOCK: usize = 32;
 /// Blocks of level `l` per block of level `l + 1`.
@@ -743,6 +745,15 @@ impl Clone for MinMaxPyramid {
 }
 
 impl MinMaxPyramid {
+    /// The bytes its blocks take.
+    pub(crate) fn bytes(&self) -> usize {
+        self.segs
+            .iter()
+            .flat_map(|seg| &seg.levels)
+            .map(|level| level.blocks.capacity() * size_of::<Block>())
+            .sum()
+    }
+
     /// An empty pyramid (call [`MinMaxPyramid::sync`] before querying).
     pub fn new() -> Self {
         Self {
@@ -1100,6 +1111,11 @@ pub struct EnvelopeCache {
 }
 
 impl EnvelopeCache {
+    /// The bytes its columns take.
+    pub(crate) fn bytes(&self) -> usize {
+        list_bytes(&self.cols) + list_bytes(&self.valid)
+    }
+
     /// An empty cache.
     pub fn new() -> Self {
         Self::default()

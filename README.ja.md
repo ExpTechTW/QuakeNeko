@@ -135,7 +135,7 @@ macOS では `⌘`、Windows と Linux では `Ctrl` を使います。`?` を�
 | ログ | macOS `~/Library/Logs/tw.exptech.quakeneko.desktop/`<br>Windows `%LOCALAPPDATA%\tw.exptech.quakeneko.desktop\logs\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/logs/` |
 | 設定（`quakeneko.db`） | macOS `~/Library/Application Support/tw.exptech.quakeneko.desktop/`<br>Windows `%APPDATA%\tw.exptech.quakeneko.desktop\`<br>Linux `~/.local/share/tw.exptech.quakeneko.desktop/` |
 
-ログは毎日、または 10 MB ごとに新しいファイルになり、7 日間、最大 30 ファイルを保持します。「設定 → 一般」でイベントとログのフォルダの場所を確認でき、ログフォルダを開けます。
+ログは毎日、または 10 MB ごとに新しいファイルになり、7 日間、最大 30 ファイルを保持します。「設定 → 一般」でイベントとログのフォルダの場所を確認でき、ログフォルダを開けます。実行ログのウィンドウの「メモリ」タブには、現在と最大のメモリ使用量とその内訳が表示されます。
 
 ## 開発
 

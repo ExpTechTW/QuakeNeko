@@ -1,6 +1,11 @@
-//! The process log: frontend reports, the log folder and the recent entries.
+//! The log window's commands: the process log, its folder and recent entries,
+//! and the app's memory.
 
+use std::sync::Arc;
+
+use super::blocking;
 use crate::logging;
+use crate::memory::{MemoryReport, MemoryWatch};
 use crate::paths::open_in_file_manager;
 
 /// Reports a frontend failure in the process log; the page has no console of its own.
@@ -35,4 +40,14 @@ pub(crate) fn log_entries() -> Vec<logging::LogEntry> {
 #[tauri::command]
 pub(crate) fn log_clear() {
     logging::clear_recent();
+}
+
+/// What the app's memory goes to, now and at its highest.
+#[tauri::command]
+pub(crate) async fn memory_report(
+    watch: tauri::State<'_, Arc<MemoryWatch>>,
+) -> Result<MemoryReport, String> {
+    let watch = Arc::clone(&watch);
+    // It waits for the engines' answers.
+    blocking(move || watch.report()).await?
 }

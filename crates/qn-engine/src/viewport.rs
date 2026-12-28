@@ -17,6 +17,7 @@ use qn_core::{Epoch, Nslc, Trace, TraceBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::FreqTick;
+use crate::memory::{DrawingMemory, list_bytes};
 use crate::pyramid::{ColumnGrid, Dirty, EnvelopeCache, MinMaxPyramid, RangeStats};
 use crate::scale::{HeldRange, fit_range};
 use crate::spectro::{GridLayout, PayloadChoice, SpectroCache};
@@ -573,6 +574,20 @@ struct RowDeps {
 }
 
 impl RowCache {
+    /// What the row keeps.
+    fn memory(&self) -> DrawingMemory {
+        let filtered = self
+            .filtered
+            .as_ref()
+            .map_or(0, |f| list_bytes(&f.lo_hi) + list_bytes(&f.points));
+        DrawingMemory {
+            rows: 1,
+            levels: self.pyramid.bytes(),
+            columns: self.env.bytes() + filtered,
+            spectra: self.spectro.bytes() + self.xy.bytes(),
+        }
+    }
+
     fn new(row: &RowSpec) -> Self {
         Self {
             nslc: row.nslc.clone(),
@@ -640,6 +655,15 @@ pub(crate) struct Viewports {
 }
 
 impl Viewports {
+    /// What the rows of every viewport keep.
+    pub(crate) fn memory(&self) -> DrawingMemory {
+        let mut sum = DrawingMemory::default();
+        for row in self.slots.iter().flat_map(|slot| &slot.rows) {
+            sum += row.memory();
+        }
+        sum
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

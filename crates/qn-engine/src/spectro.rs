@@ -24,6 +24,7 @@ use qn_dsp::spectrum::RfftScratch;
 use qn_dsp::window::Window;
 
 use crate::frame::FreqTick;
+use crate::memory::list_bytes;
 use crate::pyramid::{Coverage, StitchedRun, stitched_runs};
 use crate::time_axis::TimeView;
 
@@ -403,6 +404,11 @@ pub(crate) struct SpectroCache {
 }
 
 impl SpectroCache {
+    /// The bytes its columns and workspace take.
+    pub(crate) fn bytes(&self) -> usize {
+        list_bytes(&self.values) + list_bytes(&self.hann) + list_bytes(&self.db_scratch)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             dt: 0.0,

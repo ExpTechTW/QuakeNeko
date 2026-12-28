@@ -15,6 +15,7 @@ pub mod global_stations;
 mod helicorder;
 mod history;
 pub mod intensity_map;
+mod memory;
 mod monitor;
 mod noise_model;
 pub mod pyramid;
@@ -66,6 +67,7 @@ pub use intensity_map::{
     INVALID_WINDOW, IntensityMapView, IntensityStatus, MAX_INTENSITY_WINDOW_S, SUPERSEDED,
     ScaleReading, StationIntensity, StationScales, WINDOW_TOO_LONG,
 };
+pub use memory::{DrawingMemory, EngineMemory, TableMemory};
 pub use monitor::{
     ArrivalCircleItem, AutoEventFileError, AutoEventItem, AutoMagnitude, AutoOrigin,
     MONITOR_MIN_STATIONS, MonitorCirclesView, MonitorInstrument, MonitorPickItem, MonitorScanView,
