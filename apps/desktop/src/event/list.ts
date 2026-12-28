@@ -229,11 +229,14 @@ export function unassociatedRows(
     .map((item) => item.row)
 }
 
-/** The event numbers `#n` that removing (or clearing) would lose edits of. */
-export function dirtyNumbers(
+/**
+ * The events that removing `ids` (null: every event) would lose edits of,
+ * by number.
+ */
+export function dirtyEvents(
   view: Pick<EventView, "events" | "current_id" | "dirty"> | null,
   ids: string[] | null
-): number[] {
+): EventView["events"] {
   if (!view) {
     return []
   }
@@ -244,5 +247,4 @@ export function dirtyNumbers(
         (item.dirty || (item.id === view.current_id && view.dirty))
     )
     .sort((a, b) => a.number - b.number)
-    .map((item) => item.number)
 }

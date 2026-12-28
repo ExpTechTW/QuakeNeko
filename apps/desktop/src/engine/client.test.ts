@@ -9,6 +9,7 @@ import {
   BUILTIN_SOURCES,
   BUNDLED_VELOCITY_MODELS,
   defaultConfigView,
+  emptyEventItem,
   emptyEventView,
   FrameDrawnReports,
   isStaleRevision,
@@ -280,6 +281,41 @@ it("lists the automatic event a saved event was reviewed from, as the engine doe
     ["20261108T135140Z_event.json", null],
     [path, { kind: "auto", id: "qn-a" }],
   ])
+})
+
+it("saves the events asked for and stays at the current one", async () => {
+  const engine = new MockEngine()
+  let seen: EventView | null = null
+  await engine.subscribeEvents((notice) => {
+    if (notice.type === "event") {
+      seen = notice.event
+    }
+  })
+  engine.pushEvent({
+    type: "event",
+    event: emptyEventView({
+      dirty: true,
+      picks: [
+        pickItem("k1", "e1", "TW.NACB..BHZ", "P", 100),
+        pickItem("k2", "e2", "TW.SSLB..BHZ", "P", 900),
+      ],
+      events: [
+        { ...emptyEventItem("e1", 1), dirty: true },
+        { ...emptyEventItem("e2", 2), dirty: true },
+        { ...emptyEventItem("e3", 3), dirty: true },
+      ],
+    }),
+  })
+  await engine.event({ type: "save_events", ids: ["e1", "e2", "e9"] })
+  expect(seen).toMatchObject({
+    current_id: "e1",
+    dirty: false,
+    events: [
+      { id: "e1", dirty: false },
+      { id: "e2", dirty: false },
+      { id: "e3", dirty: true },
+    ],
+  })
 })
 
 it("publishes job progress for the page to draw", async () => {

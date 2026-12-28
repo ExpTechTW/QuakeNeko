@@ -13,7 +13,7 @@ import {
 } from "@/state/provider.tsx"
 import type { ConfirmAction } from "@/state/workspace.ts"
 import type { AutoEventItem, EventCommand } from "@/engine/client.ts"
-import { dirtyNumbers } from "@/event/list.ts"
+import { dirtyEvents } from "@/event/list.ts"
 import {
   depthText,
   magnitudeBadge,
@@ -93,10 +93,10 @@ export function ConfirmCloseDesk() {
 
 /**
  * `事件 #n 有未儲存的變更。` before `proceed` loses them: of the event
- * `removed`, or of every event when null. 儲存後繼續 saves each of those
- * events (selecting it first when it is not current, and going back to the
- * current one after a remove), waits until none is dirty, then proceeds.
- * 捨棄 proceeds at once.
+ * `removed`, or of every event when null. 儲存後繼續 saves those events and
+ * proceeds once none is dirty. When the engine has answered and one still
+ * is, because it could not be written or was changed meanwhile, the dialog
+ * says so and offers every answer again. 捨棄 proceeds at once.
  */
 function UnsavedDialog({
   removed,
@@ -112,21 +112,27 @@ function UnsavedDialog({
   const { t } = useLocale()
   const events = useEventActions()
   const event = useSessionSelector((state) => state.event)
-  const [saving, setSaving] = useState(false)
-  const ids = removed === null ? null : [removed]
-  const numbers = dirtyNumbers(event, ids)
-  const message = event?.message ?? null
-  const unsaved = numbers.length > 0
+  const dirty = dirtyEvents(event, removed === null ? null : [removed])
+  const unsaved = dirty.length > 0
   const text = fill(
-    t(numbers.length > 1 ? "confirm.unsaved_many" : "confirm.unsaved_one"),
+    t(dirty.length > 1 ? "confirm.unsaved_many" : "confirm.unsaved_one"),
     {
-      events: numbers
-        .map((number) => `#${number}`)
+      events: dirty
+        .map((item) => `#${item.number}`)
         .join(t("confirm.separator")),
     }
   )
-  // The text stays as it was asked, while the saves clear the dirty flags.
-  const [shown] = useState(text)
+  // The number of answered saves at the click on save.
+  const [asked, setAsked] = useState<number | null>(null)
+  const saves = event?.saves ?? 0
+  const saving = asked === saves
+  const failure = asked === null || saving ? null : event?.save_failure
+
+  // What is unsaved, and still that once the save has cleared it.
+  const [shown, setShown] = useState(text)
+  if (unsaved && shown !== text) {
+    setShown(text)
+  }
 
   // Once: an effect may run again before the dialog is gone.
   const done = useRef(false)
@@ -143,39 +149,21 @@ function UnsavedDialog({
   }, [finish, unsaved])
 
   const save = () => {
-    if (!event) {
-      return
-    }
-    setSaving(true)
-    const current = event.current_id
-    const targets = event.events.filter(
-      (item) =>
-        (ids === null || ids.includes(item.id)) &&
-        (item.dirty || (item.id === current && event.dirty))
-    )
-    const cmds: EventCommand[] = []
-    for (const item of targets) {
-      if (item.id !== current) {
-        cmds.push({ type: "select_event", id: item.id })
-      }
-      cmds.push({ type: "save_event" })
-    }
-    const away = targets.some((item) => item.id !== current)
-    if (removed !== null && away && removed !== current) {
-      cmds.push({ type: "select_event", id: current })
-    }
-    void events.sequence(cmds)
+    setAsked(saves)
+    events.command({ type: "save_events", ids: dirty.map((item) => item.id) })
   }
 
   return (
     <ModalShell kind="confirm" title={t("confirm.title")} onClose={cancel}>
       <p data-confirm-text>{shown}</p>
-      {saving && message ? (
+      {failure ? (
         <p
+          role="alert"
           data-ui="label"
-          className="mt-2 text-ui-sm break-words text-muted-foreground"
+          data-confirm-failure
+          className="mt-2 text-ui-sm break-words text-danger"
         >
-          {fill(t(message.key), message.args)}
+          {fill(t(failure.key), failure.args)}
         </p>
       ) : null}
       <div className="mt-4 flex items-center justify-end gap-1">

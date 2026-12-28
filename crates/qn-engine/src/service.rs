@@ -865,6 +865,7 @@ impl Actor {
             EngineCommand::SaveEvent => {
                 let _ = self.save_event();
             }
+            EngineCommand::SaveEvents { ids } => self.save_events(&ids),
             EngineCommand::OpenEvent { path } => self.open_event(&path),
             EngineCommand::ExportEvent { format } => self.export_event(format),
             EngineCommand::ListSavedEvents => self.emit_saved_events(),

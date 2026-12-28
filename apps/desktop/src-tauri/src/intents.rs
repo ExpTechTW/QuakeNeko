@@ -50,6 +50,7 @@ event_commands! {
     BuildTables3d,
     RefreshCatalog,
     SaveEvent,
+    SaveEvents { ids: Vec<String> },
     OpenEvent { path: String },
     ExportEvent { format: ExportFormat },
     ListSavedEvents,
@@ -249,6 +250,12 @@ mod tests {
         assert_eq!(
             command(json!({"type": "save_event"})),
             EngineCommand::SaveEvent
+        );
+        assert_eq!(
+            command(json!({"type": "save_events", "ids": ["e1", "e3"]})),
+            EngineCommand::SaveEvents {
+                ids: vec!["e1".into(), "e3".into()]
+            }
         );
         assert_eq!(
             command(json!({"type": "open_event", "path": "20261108T135000Z_a.json"})),

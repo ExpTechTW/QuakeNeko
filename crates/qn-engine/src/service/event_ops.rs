@@ -401,30 +401,70 @@ impl Actor {
         dir
     }
 
-    /// Writes the event file. Returns its full path.
+    /// Writes the current event's file. Returns its full path.
     pub(super) fn save_event(&mut self) -> Option<PathBuf> {
         let Some(dir) = self.events_dir() else {
             self.emit_event();
             return None;
         };
-        let written = self.write_event_file(&dir);
-        match written {
-            Ok((name, path)) => {
-                self.session.mark_saved(
-                    name.clone(),
-                    MessageView::new("event.saved")
-                        .arg("name", &name)
-                        .arg("path", path.display()),
-                );
+        match self.save_current(&dir) {
+            Ok(path) => {
                 self.emit_event();
                 self.emit_saved_events();
                 Some(path)
             }
-            Err(text) => {
-                self.say(MessageView::new("event.save_failed").arg("text", text));
+            Err(message) => {
+                self.say(message);
                 None
             }
         }
+    }
+
+    /// Writes the files of the events `ids`; the current event stays the
+    /// current one. A running job does not hold this back, unlike
+    /// [`Self::select_event`]: it changes no pick and no result. An event
+    /// that cannot be written does not keep the others from being saved.
+    pub(super) fn save_events(&mut self, ids: &[String]) {
+        let Some(dir) = self.events_dir() else {
+            self.session
+                .answer_save(Some(MessageView::new("event.no_events_dir")));
+            self.emit_event();
+            return;
+        };
+        let current = self.session.current_id().to_string();
+        let scope = self.session.scope().cloned();
+        let mut failed = None;
+        for id in ids {
+            if !self.session.select_event(id) {
+                continue;
+            }
+            // A saved event names its scope: the one that selecting it gives.
+            self.session.set_scope(scope.clone());
+            if *id != current {
+                self.scope_to_current(None);
+            }
+            if let Err(message) = self.save_current(&dir) {
+                failed.get_or_insert(message);
+            }
+        }
+        self.session.select_event(&current);
+        self.session.set_scope(scope);
+        self.session.answer_save(failed);
+        self.emit_event();
+        self.emit_saved_events();
+    }
+
+    /// Writes the current event's file and marks the event saved. Returns
+    /// the file's full path, or the message that says why there is none.
+    fn save_current(&mut self, dir: &Path) -> Result<PathBuf, MessageView> {
+        let (name, path) = self
+            .write_event_file(dir)
+            .map_err(|text| MessageView::new("event.save_failed").arg("text", text))?;
+        let message = MessageView::new("event.saved")
+            .arg("name", &name)
+            .arg("path", path.display());
+        self.session.mark_saved(name, message);
+        Ok(path)
     }
 
     fn write_event_file(&mut self, dir: &Path) -> Result<(String, PathBuf), String> {
@@ -717,5 +757,122 @@ mod tests {
         };
         assert_eq!(message.key, "event.save_failed");
         assert!(message.args["text"].contains("events"));
+    }
+
+    /// An actor with two unsaved events, one pick each: the ids `[older,
+    /// current]`, and the folder the events are saved in, empty.
+    fn two_unsaved(name: &str) -> (Actor, Receiver<EngineEvent>, [String; 2], PathBuf) {
+        let dir = std::env::temp_dir().join(format!("qn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut actor, rx) = actor();
+        actor.cfg.events_dir = Some(dir.clone());
+        let mut ids = Vec::new();
+        for (station, time) in [("NACB", NOW - 5000.0), ("TWGB", NOW - 1000.0)] {
+            actor.on_command(EngineCommand::NewEvent);
+            actor.on_command(EngineCommand::PlacePick {
+                nslc: Nslc::new("TW", station, "", "BHZ"),
+                phase: Phase::P,
+                time,
+            });
+            ids.push(actor.session.current_id().to_string());
+        }
+        let _ = sent(&rx);
+        (actor, rx, ids.try_into().unwrap(), dir)
+    }
+
+    fn unsaved(actor: &Actor) -> Vec<String> {
+        let events = actor.session.view().events;
+        events
+            .into_iter()
+            .filter(|event| event.dirty)
+            .map(|event| event.id)
+            .collect()
+    }
+
+    /// The review desk saves its events before it closes, whatever runs.
+    #[test]
+    fn several_events_are_saved_while_a_job_runs() {
+        let (mut actor, rx, ids, dir) = two_unsaved("save-events");
+        assert_eq!(unsaved(&actor), ids);
+        let scope = actor.session.scope().cloned();
+        actor.session.mark_pending("magnitude");
+        let mut asked = ids.to_vec();
+        asked.push("e99".into());
+        actor.on_command(EngineCommand::SaveEvents { ids: asked });
+
+        assert!(unsaved(&actor).is_empty());
+        let view = actor.session.view();
+        assert_eq!((view.saves, view.save_failure), (1, None));
+        assert_eq!(actor.session.current_id(), ids[1]);
+        assert_eq!(actor.session.scope().cloned(), scope);
+        assert!(actor.session.is_busy(), "the job goes on");
+        let (messages, _) = sent(&rx);
+        assert_eq!(messages.len(), 1, "one view, with every event saved");
+        assert_eq!(messages[0].as_ref().unwrap().key, "event.saved");
+
+        // Each file holds its own event, with the scope of that event.
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        let read: Vec<(String, f64, Scope)> = files
+            .iter()
+            .map(|path| crate::saved::decode(&std::fs::read_to_string(path).unwrap()).unwrap())
+            .map(|(event, state)| {
+                let pick = &event.picks[0];
+                (pick.nslc.sta.to_string(), pick.time, state.scope.unwrap())
+            })
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].0.as_str(), read[0].1), ("NACB", NOW - 5000.0));
+        assert_eq!((read[1].0.as_str(), read[1].1), ("TWGB", NOW - 1000.0));
+        // The older event's own window; the current one's is the session's.
+        let (_, time, own) = &read[0];
+        assert!(own.t0 < *time && *time < own.t1, "{time}: {own:?}");
+        assert!(own.t1 < read[1].1, "{own:?}");
+        assert_eq!(Some(&read[1].2), scope.as_ref());
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_written_does_not_keep_the_others_from_it() {
+        let (mut actor, rx, ids, dir) = two_unsaved("save-some");
+        actor.session.select_event(&ids[0]);
+        let written = actor.save_event().unwrap();
+        actor.on_command(EngineCommand::MovePick {
+            id: actor.session.workspace().picks()[0].id.clone(),
+            time: NOW - 4990.0,
+        });
+        assert_eq!(unsaved(&actor), ids);
+        let _ = sent(&rx);
+        // A folder in the place of the first event's file.
+        std::fs::remove_file(&written).unwrap();
+        std::fs::create_dir_all(written.join("in the way")).unwrap();
+        actor.on_command(EngineCommand::SaveEvents { ids: ids.to_vec() });
+        let left = unsaved(&actor);
+        let (messages, _) = sent(&rx);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ids[..1]);
+        assert_eq!(actor.session.current_id(), ids[0]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].as_ref().unwrap().key, "event.save_failed");
+        let view = actor.session.view();
+        assert_eq!((view.saves, view.save_failure), (1, messages[0].clone()));
+    }
+
+    #[test]
+    fn without_an_events_folder_nothing_is_saved() {
+        let (mut actor, rx, ids, dir) = two_unsaved("save-nowhere");
+        std::fs::remove_dir_all(&dir).unwrap();
+        actor.cfg.events_dir = None;
+        actor.on_command(EngineCommand::SaveEvents { ids: ids.to_vec() });
+        assert_eq!(unsaved(&actor), ids);
+        assert_eq!(sent(&rx).0, vec![says("event.no_events_dir")]);
+        assert_eq!(
+            actor.session.view().save_failure,
+            says("event.no_events_dir")
+        );
     }
 }

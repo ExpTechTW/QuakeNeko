@@ -27,6 +27,7 @@ import {
 import {
   BHZ,
   buildFrame,
+  eventItem,
   openWave,
   plotBox,
   pushFrame,
@@ -991,6 +992,97 @@ test("closing the desk with unsaved events asks, and the answer goes to the shel
   await ask()
   await confirm.locator("[data-confirm=save]").click()
   await expect.poll(answers).toEqual([true, false, false, true, true])
-  expect(await commands(page)).toEqual([{ type: "save_event" }])
+  expect(await commands(page)).toEqual([{ type: "save_events", ids: ["e1"] }])
   await expect(confirm).toHaveCount(0)
+})
+
+test("儲存後關閉 saves every event while an analysis runs, and says why it cannot", async ({
+  page,
+}) => {
+  await openDesk(page, null)
+  const closed = () =>
+    page.evaluate(() =>
+      (window.__QN_ENGINE as MockEngine).closeAnswers.includes(true)
+    )
+  const confirm = page.locator("[data-modal=confirm]")
+  const save = confirm.locator("[data-confirm=save]")
+  const discard = confirm.locator("[data-confirm=discard]")
+  const failure = confirm.locator("[data-confirm-failure]")
+  // The older event is not the current one, and the current one is measured.
+  const two = {
+    picks: PICKS,
+    origin: origin({ time: T }),
+    dirty: true,
+    pending: "magnitude" as const,
+    events: [
+      eventItem("e1", 1, { dirty: true }),
+      eventItem("e2", 2, { dirty: true }),
+    ],
+  }
+  await pushEvent(page, two)
+  await pushNotice(page, { type: "close_requested" })
+  await expect(confirm.locator("[data-confirm-text]")).toContainText("#1")
+  await expect(confirm.locator("[data-confirm-text]")).toContainText("#2")
+
+  // The engine takes the command and cannot write.
+  await page.evaluate(() => {
+    const engine = window.__QN_ENGINE as MockEngine
+    engine.event = (cmd) => {
+      engine.events.push(cmd)
+      return Promise.resolve()
+    }
+  })
+  await save.click()
+  await expect(save).toBeDisabled()
+  await expect(discard).toBeDisabled()
+  await expect(failure).toHaveCount(0)
+  // Another view of the running job is no answer.
+  await pushEvent(page, { ...two, revision: 7 })
+  await expect(save).toBeDisabled()
+  const failed = {
+    ...two,
+    saves: 1,
+    save_failure: { key: "event.save_failed", args: { text: "disk full" } },
+  }
+  await pushEvent(page, { ...failed, revision: 8 })
+  await expect(failure).toContainText("disk full")
+  // The analysis ends: its view takes the answer back from nobody.
+  await pushEvent(page, { ...failed, revision: 9, pending: null })
+  await expect(failure).toContainText("disk full")
+  await expect(save).toBeEnabled()
+  await expect(discard).toBeEnabled()
+  expect(await closed()).toBe(false)
+
+  // Both are saved now, but the analysis has added an event of its own.
+  await save.click()
+  await expect(save).toBeDisabled()
+  await expect(failure).toHaveCount(0)
+  await pushEvent(page, {
+    ...two,
+    revision: 10,
+    dirty: false,
+    saves: 2,
+    events: [
+      eventItem("e1", 1),
+      eventItem("e2", 2),
+      eventItem("e3", 3, { dirty: true }),
+    ],
+  })
+  await expect(confirm.locator("[data-confirm-text]")).toContainText("#3")
+  await expect(confirm.locator("[data-confirm-text]")).not.toContainText("#1")
+  await expect(save).toBeEnabled()
+  expect(await closed()).toBe(false)
+
+  // The same button saves that one too, and the window closes.
+  await page.evaluate(() => {
+    delete (window.__QN_ENGINE as Partial<MockEngine>).event
+  })
+  await save.click()
+  await expect.poll(closed).toBe(true)
+  await expect(confirm).toHaveCount(0)
+  expect(await commands(page)).toEqual([
+    { type: "save_events", ids: ["e1", "e2"] },
+    { type: "save_events", ids: ["e1", "e2"] },
+    { type: "save_events", ids: ["e3"] },
+  ])
 })

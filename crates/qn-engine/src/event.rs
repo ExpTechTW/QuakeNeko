@@ -509,6 +509,11 @@ pub struct EventView {
     /// (`service::magnitude_due`).
     pub measuring: Option<ProgressView>,
     pub message: Option<MessageView>,
+    /// How many `EngineCommand::SaveEvents` were answered, and why the last
+    /// one could not save every event: the page knows its answer by the
+    /// count, whatever has taken the place of `message` since.
+    pub saves: u32,
+    pub save_failure: Option<MessageView>,
     /// Picks the last auto-pick left unassociated.
     pub rejected: Option<usize>,
     /// Events the last auto-pick created or extended.
@@ -912,6 +917,8 @@ pub struct EventSession {
     pending: Option<String>,
     progress: Option<ProgressView>,
     message: Option<MessageView>,
+    saves: u32,
+    save_failure: Option<MessageView>,
     rejected: Option<usize>,
     associated: Option<usize>,
     tables: TableView,
@@ -1150,6 +1157,17 @@ impl EventSession {
         current.dirty = false;
         current.edited = true;
         self.message = Some(message);
+        self.touch();
+    }
+
+    /// Counts a `SaveEvents` as answered; `failure` says why an event could
+    /// not be saved.
+    pub fn answer_save(&mut self, failure: Option<MessageView>) {
+        self.saves = self.saves.wrapping_add(1);
+        if failure.is_some() {
+            self.message.clone_from(&failure);
+        }
+        self.save_failure = failure;
         self.touch();
     }
 
@@ -1554,7 +1572,9 @@ impl EventSession {
         self.prerequisites().magnitudes
     }
 
-    /// An auto-pick's result replaces the workspace in one undo step.
+    /// An auto-pick's result replaces the workspace in one undo step. An
+    /// event saved while it ran keeps its file, and is clean when the result
+    /// left it as it was.
     ///
     /// The message always says what happened: how many events were created
     /// or extended and how many of this run's picks were associated and left
@@ -1567,7 +1587,11 @@ impl EventSession {
         self.measuring = false;
         self.pending = None;
         self.progress = None;
-        let AutoOutcome { workspace, summary } = outcome;
+        let AutoOutcome {
+            mut workspace,
+            summary,
+        } = outcome;
+        adopt_history(&mut workspace, &self.ws, false);
         self.rejected = Some(summary.unassociated);
         self.associated = Some(summary.events);
         self.message = Some(auto_message(&summary, missing));
@@ -1758,6 +1782,8 @@ impl EventSession {
                 })
             }),
             message: self.message.clone(),
+            saves: self.saves,
+            save_failure: self.save_failure.clone(),
             rejected: self.rejected,
             associated: self.associated,
             tables: self.tables,
@@ -1886,7 +1912,7 @@ impl EventSession {
             return false;
         };
         snapshot.adopt_counters(&self.ws);
-        adopt_history(&mut snapshot, &self.ws);
+        adopt_history(&mut snapshot, &self.ws, true);
         let live = std::mem::replace(&mut self.ws, snapshot);
         self.undo.keep(undo, live);
         self.touch();
@@ -1929,10 +1955,24 @@ fn mark_touched(ws: &mut Workspace, before: &Workspace, edit: bool) {
     }
 }
 
-/// After undo or redo restored `ws` from a snapshot: an event that is the
-/// same as in `live` keeps its `dirty`, a changed one is dirty, and the file
-/// it was saved to since stays its file (a saved event stays edited).
-fn adopt_history(ws: &mut Workspace, live: &Workspace) {
+/// Before `ws`, made from an earlier state, takes the place of `live`: an
+/// event that is the same as in `live` keeps its `dirty`, and the file it
+/// was saved to since stays its file, with the name it was given for it (a
+/// saved event stays edited). A changed event is dirty after an undo or redo
+/// (`restored`); a job's result says itself whether it is.
+fn adopt_history(ws: &mut Workspace, live: &Workspace, restored: bool) {
+    let unnamed: Vec<(String, String)> = ws
+        .events()
+        .iter()
+        .filter(|event| event.name.is_empty())
+        .filter_map(|event| Some((event.id.clone(), live.event(&event.id)?.name.clone())))
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    for (id, name) in unnamed {
+        if let Some(event) = ws.event_mut(&id) {
+            event.name = name;
+        }
+    }
     let plain = |event: &WsEvent| WsEvent {
         dirty: false,
         path: None,
@@ -1952,7 +1992,11 @@ fn adopt_history(ws: &mut Workspace, live: &Workspace) {
                     (
                         event.id.clone(),
                         old.path.clone().or_else(|| event.path.clone()),
-                        if same { old.dirty } else { true },
+                        if same {
+                            old.dirty
+                        } else {
+                            restored || event.dirty
+                        },
                         old.path.is_some(),
                     )
                 }
@@ -3436,6 +3480,66 @@ mod tests {
         assert_eq!(entry.path.as_deref(), Some("x.json"));
     }
 
+    /// The pick works on the workspace of its start; events saved meanwhile
+    /// keep their file, and stay saved where it changed nothing.
+    #[test]
+    fn events_saved_during_an_auto_pick_stay_saved() {
+        let mut session = EventSession::default();
+        session.place(nslc("A"), Phase::P, 1.0);
+        let older = session.current_id().to_string();
+        session.new_event();
+        session.place(nslc("B"), Phase::P, 900.0);
+        let current = session.current_id().to_string();
+        let mut found = session.workspace().clone();
+
+        for id in [&older, &current] {
+            session.select_event(id);
+            let name = session.ensure_id(|| format!("id-{id}"));
+            session.mark_saved(format!("{name}.json"), MessageView::new("event.saved"));
+        }
+        // The pick adds one to the current event and an event of its own.
+        found.add_pick(automatic("C", Phase::P, 901.0), Some(current.clone()));
+        found.event_mut(&current).unwrap().dirty = true;
+        let new = found.add_with_picks(WsEvent::default(), vec![automatic("D", Phase::P, 5.0)]);
+        found.event_mut(&new).unwrap().dirty = true;
+        session.apply_auto(
+            AutoOutcome {
+                workspace: found,
+                summary: AutoSummary::default(),
+            },
+            &[],
+        );
+        let of = |id: &str| {
+            let event = session.workspace().event(id).unwrap();
+            (event.name.clone(), event.path.clone(), event.dirty)
+        };
+        let file = |id: &str| Some(format!("id-{id}.json"));
+        assert_eq!(of(&older), (format!("id-{older}"), file(&older), false));
+        assert_eq!(
+            of(&current),
+            (format!("id-{current}"), file(&current), true)
+        );
+        assert_eq!(of(&new), (String::new(), None, true));
+    }
+
+    #[test]
+    fn a_save_is_answered_by_its_count() {
+        let mut session = EventSession::default();
+        let answer = |session: &EventSession| {
+            let view = session.view();
+            (view.saves, view.save_failure.map(|m| m.key))
+        };
+        assert_eq!(answer(&session), (0, None));
+        session.answer_save(Some(MessageView::new("event.save_failed")));
+        assert_eq!(session.view().message.unwrap().key, "event.save_failed");
+        // The answer stays when another message takes the place of its own.
+        session.set_message(MessageView::new("event.busy"));
+        assert_eq!(answer(&session), (1, Some("event.save_failed".into())));
+        session.answer_save(None);
+        assert_eq!(answer(&session), (2, None));
+        assert_eq!(session.view().message.unwrap().key, "event.busy");
+    }
+
     #[test]
     fn edits_keep_results_and_mark_them_stale() {
         let mut session = EventSession::default();
@@ -3952,6 +4056,8 @@ mod tests {
                 "reference",
                 "rejected",
                 "revision",
+                "save_failure",
+                "saves",
                 "scope",
                 "tables",
                 "unassociated",

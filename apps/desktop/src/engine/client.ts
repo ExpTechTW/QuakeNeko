@@ -238,6 +238,11 @@ export type EventCommand =
   | { type: "refresh_catalog" }
   /** Writes the event as JSON into the event folder; sets `path`, clears `dirty`. */
   | { type: "save_event" }
+  /**
+   * Saves these events of the workspace, also while a job runs. The current
+   * event stays the current one.
+   */
+  | { type: "save_events"; ids: string[] }
   /** Opens a saved event (a `path` from the `saved_events` notice). */
   | { type: "open_event"; path: string }
   /** Writes the event in another format next to the saved JSON. */
@@ -280,11 +285,7 @@ export interface PickItem {
  * none) or `user` (fixed by hand).
  */
 export type DepthSource =
-  | "free"
-  | "depth_phases"
-  | "seismicity_prior"
-  | "conventional"
-  | "user"
+  "free" | "depth_phases" | "seismicity_prior" | "conventional" | "user"
 
 /**
  * Mirrors `DepthPhasesView`: what the teleseismic depth-phase step found
@@ -822,6 +823,10 @@ export interface EventView {
     failed: number
   }
   fallback_1d: boolean
+  /** How many `save_events` the engine has answered. */
+  saves: number
+  /** Why the last of them could not save every event. */
+  save_failure: MessageView | null
 }
 
 /** Mirrors `GlobalStationsView`: 加入全球測站 (`add_global_stations`) in the view. */
@@ -4640,7 +4645,7 @@ export class MockEngine implements EngineClient {
           break
         }
         this.pushEventView(this.apply(this.load(), cmd))
-        if (cmd.type === "save_event") {
+        if (cmd.type === "save_event" || cmd.type === "save_events") {
           this.pushSavedEvents()
         }
         break
@@ -4782,6 +4787,21 @@ export class MockEngine implements EngineClient {
           this.savedSources.delete(path)
         }
         return view
+      }
+      case "save_events": {
+        const current = ws.currentId
+        let said: MessageView | null = null
+        for (const id of cmd.ids) {
+          if (ws.events.some((event) => event.id === id)) {
+            ws.currentId = id
+            said = this.apply(ws, { type: "save_event" }).message
+          }
+        }
+        ws.currentId = current
+        return this.render(ws, said, {
+          saves: ws.base.saves + 1,
+          save_failure: null,
+        })
       }
       case "open_event":
         return this.openEvent(ws, cmd.path)
@@ -5204,6 +5224,8 @@ export function emptyEventView(extra: Partial<EventView> = {}): EventView {
     associated: null,
     tables: { requested: 0, ready: 0, pending: 0, building: 0, failed: 0 },
     fallback_1d: false,
+    saves: 0,
+    save_failure: null,
     ...extra,
   }
 }

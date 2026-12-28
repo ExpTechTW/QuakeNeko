@@ -1089,9 +1089,8 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
   ).toHaveAttribute("data-unassociated-count", "1")
   expect(await sentSince(page, start)).not.toContain("save_event")
 
-  // 儲存後繼續 selects that event and saves it, then removes it once it is
-  // no longer dirty, and goes back to the current event (the page sends the
-  // remove as soon as the save is in, so it may come before the way back).
+  // 儲存後繼續 saves that event, then removes it once it is no longer dirty.
+  // The current event stays the current one.
   await pushEvent(page, workspace(9))
   await expect(list).toHaveCount(3)
   const before = (await commands(page)).length
@@ -1102,19 +1101,10 @@ test("removing a dirty event asks first: 取消 keeps it, 捨棄 removes it, 儲
   await expect(confirm).toBeVisible()
   await save.click()
   await expect(confirm).toHaveCount(0)
-  await expect.poll(async () => (await sentAfter()).length).toBe(4)
-  const sent = await sentAfter()
-  expect(sent.slice(0, 2)).toEqual([
-    { type: "select_event", id: "e2" },
-    { type: "save_event" },
+  await expect.poll(sentAfter).toEqual([
+    { type: "save_events", ids: ["e2"] },
+    { type: "remove_event", id: "e2", keep_picks: false },
   ])
-  expect(sent.slice(2)).toHaveLength(2)
-  expect(sent.slice(2)).toEqual(
-    expect.arrayContaining([
-      { type: "remove_event", id: "e2", keep_picks: false },
-      { type: "select_event", id: "e1" },
-    ])
-  )
   await showEventList(page)
   await expect(list).toHaveCount(2)
   await expect(

@@ -637,9 +637,11 @@ One at a time: while a dialog is open, another does not open over it (`openModal
   取消. Before the review desk closes: 儲存後關閉, 捨棄 or 取消, in place of any dialog that is
   open. Quitting and restarting, also for an update, ask every desk with unsaved events in the same
   way and go on once all of them have closed; one 取消 keeps the app running
-  (`src-tauri/src/leave.rs`). A desk whose page crashed or hangs cannot ask: closing or quitting
-  again more than 3 s later goes on without. The Dock's own Quit, and logging out, cannot be held up
-  and do not ask.
+  (`src-tauri/src/leave.rs`). Saving works while an analysis runs, and the current event stays the
+  current one. When an event cannot be written, or an analysis has changed one meanwhile, the dialog
+  stays, says so and offers all three answers again. A desk whose page crashed or hangs cannot ask:
+  closing or quitting again more than 3 s later goes on without. The Dock's own Quit, and logging
+  out, cannot be held up and do not ask.
 - **自動挑選 with manual picks present**: 清除並自動挑選 clears the whole workspace first, all
   events included. Undo brings them back.
 - **Delete an automatic event**, with its file.

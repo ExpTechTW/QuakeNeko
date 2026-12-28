@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import type { PickItem, WorkspaceEvent } from "@/engine/client.ts"
 import { translate } from "@/i18n/index.ts"
 import {
-  dirtyNumbers,
+  dirtyEvents,
   eventChips,
   eventFocusWindow,
   eventListRows,
@@ -311,7 +311,7 @@ describe("unassociatedRows", () => {
   })
 })
 
-describe("dirtyNumbers", () => {
+describe("dirtyEvents", () => {
   const view = {
     current_id: "e1",
     dirty: true,
@@ -323,16 +323,18 @@ describe("dirtyNumbers", () => {
   }
 
   it("counts the view's own flag for the current event", () => {
-    expect(dirtyNumbers(view, null)).toEqual([1, 3])
+    expect(dirtyEvents(view, null).map((item) => item.number)).toEqual([1, 3])
   })
 
   it("keeps to the ids asked about", () => {
-    expect(dirtyNumbers(view, ["e2", "e3"])).toEqual([3])
-    expect(dirtyNumbers(view, ["e2"])).toEqual([])
+    expect(dirtyEvents(view, ["e2", "e3"]).map((item) => item.number)).toEqual([
+      3,
+    ])
+    expect(dirtyEvents(view, ["e2"]).map((item) => item.number)).toEqual([])
   })
 
   it("has nothing to lose without a view", () => {
-    expect(dirtyNumbers(null, null)).toEqual([])
+    expect(dirtyEvents(null, null).map((item) => item.number)).toEqual([])
   })
 })
 

@@ -306,6 +306,11 @@ pub enum EngineCommand {
     /// `YYYYMMDDTHHMMSSZ_<id>.json` from the origin time, else the first pick,
     /// else now. A saved event overwrites its own file. Clears `dirty`.
     SaveEvent,
+    /// Save the events `ids` of the workspace like [`Self::SaveEvent`],
+    /// also while a job runs. The current event stays the current one.
+    SaveEvents {
+        ids: Vec<String>,
+    },
     /// Add the saved event `path` (a file name inside the event folder) to
     /// the workspace as the current event, or select it when it is already
     /// there.
