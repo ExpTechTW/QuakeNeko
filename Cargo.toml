@@ -45,6 +45,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "glyph-names"] }
 ruzstd = "0.8"
 flate2 = "1"
+memmap2 = "0.9"
 ureq = { version = "3", features = ["gzip"] }
 tract-onnx = "0.23"
 rfd = "0.17"

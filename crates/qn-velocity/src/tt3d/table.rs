@@ -182,6 +182,74 @@ pub(crate) fn lookup_depth(v: f64) -> bool {
     }
 }
 
+/// A table's stored values, `[k][j][i]`: held in memory (a table just
+/// built), or read in place from its mapped file. The system loads the pages
+/// of a mapped file as they are read and takes them back when memory is
+/// short, so the tables of a whole network cost what is read of them, not
+/// 8 MB a station.
+#[derive(Clone)]
+pub(crate) enum Values {
+    /// In memory.
+    Held(Vec<i16>),
+    /// `len` little-endian values from byte `at` of a table file.
+    Mapped {
+        file: Arc<memmap2::Mmap>,
+        at: usize,
+        len: usize,
+    },
+}
+
+impl Values {
+    /// How many values.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Values::Held(v) => v.len(),
+            Values::Mapped { len, .. } => *len,
+        }
+    }
+
+    /// The bytes of a mapped file's values.
+    fn mapped(file: &memmap2::Mmap, at: usize, len: usize) -> &[[u8; 2]] {
+        file[at..at + 2 * len].as_chunks::<2>().0
+    }
+
+    /// Every value, copied out.
+    pub(crate) fn to_vec(&self) -> Vec<i16> {
+        match self {
+            Values::Held(v) => v.clone(),
+            Values::Mapped { file, at, len } => Self::mapped(file, *at, *len)
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect(),
+        }
+    }
+
+    /// Memory the values take of the process itself, bytes.
+    fn held_bytes(&self) -> usize {
+        match self {
+            Values::Held(v) => v.len() * std::mem::size_of::<i16>(),
+            Values::Mapped { .. } => 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for Values {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Values::Held(_) => "Held",
+            Values::Mapped { .. } => "Mapped",
+        };
+        write!(f, "{kind}({} values)", self.len())
+    }
+}
+
+/// The values, wherever they are kept.
+impl PartialEq for Values {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.to_vec() == other.to_vec()
+    }
+}
+
 /// One station's travel times for one phase, on a grid in the station's
 /// frame. What is stored is T less a smooth reference that has the source's
 /// cone — s₀·r near the station, s_far·r far from it — so the stored field is
@@ -204,7 +272,7 @@ pub struct Table {
     pub(crate) s0: f64,
     pub(crate) s_far: f64,
     /// (T − ref) / DEV_UNIT, [k][j][i].
-    pub(crate) dev: Vec<i16>,
+    pub(crate) dev: Values,
 }
 
 impl Table {
@@ -268,13 +336,30 @@ impl Table {
 
     /// The stored deviation interpolated trilinearly in a located cell.
     #[inline]
-    fn deviation(&self, (i, j, wx, wy): (usize, usize, f64, f64), (k, wz): (usize, f64)) -> f64 {
+    fn deviation(&self, cell: (usize, usize, f64, f64), level: (usize, f64)) -> f64 {
+        match &self.dev {
+            Values::Held(v) => self.interpolate(cell, level, |n| v[n]),
+            Values::Mapped { file, at, len } => {
+                let v = Values::mapped(file, *at, *len);
+                self.interpolate(cell, level, |n| i16::from_le_bytes(v[n]))
+            }
+        }
+    }
+
+    /// [`Self::deviation`] with `value` reading the stored values.
+    #[inline]
+    fn interpolate(
+        &self,
+        (i, j, wx, wy): (usize, usize, f64, f64),
+        (k, wz): (usize, f64),
+        value: impl Fn(usize) -> i16,
+    ) -> f64 {
         let nxy = self.nx * self.ny;
         let mut v = 0.0;
         for dk in 0..2 {
             let ww = if dk == 0 { 1.0 - wz } else { wz };
             let base = (k + dk) * nxy + j * self.nx + i;
-            let d = |o: usize| f64::from(self.dev[base + o]);
+            let d = |o: usize| f64::from(value(base + o));
             let a = d(0) * (1.0 - wx) + d(1) * wx;
             let b = d(self.nx) * (1.0 - wx) + d(self.nx + 1) * wx;
             v += ww * (a * (1.0 - wy) + b * wy);
@@ -326,13 +411,20 @@ impl Table {
     }
 
     /// The stored deviations, `[level][north][east]`, in units of 2 ms.
-    pub fn deviations(&self) -> &[i16] {
-        &self.dev
+    pub fn deviations(&self) -> Vec<i16> {
+        self.dev.to_vec()
     }
 
-    /// Memory held by the stored values, bytes.
+    /// Memory the table holds, bytes: its levels, and its values unless they
+    /// are read from its file ([`Self::mapped_bytes`]).
     pub fn memory_bytes(&self) -> usize {
-        self.dev.len() * std::mem::size_of::<i16>() + self.z.len() * std::mem::size_of::<f64>()
+        self.dev.held_bytes() + self.z.len() * std::mem::size_of::<f64>()
+    }
+
+    /// The part of the table's file its values are read from, bytes; zero
+    /// for a table held in memory.
+    pub fn mapped_bytes(&self) -> usize {
+        self.dev.len() * std::mem::size_of::<i16>() - self.dev.held_bytes()
     }
 }
 
@@ -409,6 +501,11 @@ impl StationTables {
     /// Memory held by both tables, bytes.
     pub fn memory_bytes(&self) -> usize {
         self.p.memory_bytes() + self.s.memory_bytes()
+    }
+
+    /// The part of the tables' file their values are read from, bytes.
+    pub fn mapped_bytes(&self) -> usize {
+        self.p.mapped_bytes() + self.s.mapped_bytes()
     }
 }
 
@@ -573,9 +670,9 @@ pub fn build_station(
             zs,
             s0: f64::from(slow[g.index(si, sj, sk)]),
             s_far,
-            dev: Vec::new(),
+            dev: Values::Held(Vec::new()),
         };
-        t.dev = vec![0; t.nx * t.ny * t.z.len()];
+        let mut dev = vec![0; t.nx * t.ny * t.z.len()];
         let mut clipped = 0usize;
         for (kk, &k) in lookup_k.iter().enumerate() {
             for j in 0..t.ny {
@@ -588,7 +685,7 @@ pub fn build_station(
                         clipped += 1;
                         d = d.clamp(f64::from(i16::MIN), f64::from(i16::MAX));
                     }
-                    t.dev[(kk * t.ny + j) * t.nx + i] = d as i16;
+                    dev[(kk * t.ny + j) * t.nx + i] = d as i16;
                 }
             }
         }
@@ -598,6 +695,7 @@ pub fn build_station(
                 msg: format!("{clipped} nodes outside the stored range"),
             });
         }
+        t.dev = Values::Held(dev);
         Ok(t)
     };
     let p = mk(&sp, flat_slow(1.0 / 7.0, 0.0))?;
@@ -655,6 +753,14 @@ impl TableSet {
     /// Whether no station has tables.
     pub fn is_empty(&self) -> bool {
         self.stations.is_empty()
+    }
+
+    /// Memory the tables hold, and the part of their files they are read
+    /// from, bytes.
+    pub fn bytes(&self) -> (usize, usize) {
+        self.stations.values().fold((0, 0), |(held, mapped), t| {
+            (held + t.memory_bytes(), mapped + t.mapped_bytes())
+        })
     }
 
     /// The station codes with tables (unordered).
@@ -722,7 +828,7 @@ mod tests {
             zs: 0.0,
             s0: 0.0,
             s_far: 0.0,
-            dev,
+            dev: Values::Held(dev),
         };
         // Level index as a function of zf: piecewise linear between levels.
         let kf = |zf: f64| {
@@ -753,6 +859,7 @@ mod tests {
         assert_eq!(t.origin(), (-10.0, -8.0));
         assert_eq!(t.deviations().len(), 120);
         assert_eq!(t.memory_bytes(), 240 + 32);
+        assert_eq!(t.mapped_bytes(), 0);
         // The reference cone: s_far·r far away, s0·r close in.
         let mut t2 = t.clone();
         t2.s0 = 0.25;

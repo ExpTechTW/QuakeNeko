@@ -183,7 +183,9 @@ in-memory store. In a lookup the closer channel match wins, and at an equal matc
 
 `TableRegistry` keeps one table service per velocity folder, cache folder and set of build
 parameters. All engines share it, so a station's table is built once and one cache file has one
-writer. One station is built at a time, since a build needs about 0.3–0.5 GB of memory.
+writer. One station is built at a time, since a build needs about 0.3–0.5 GB of memory. A finished
+table is read in place from its mapped file: 8 MB a station that the system loads as they are read
+and drops when memory is short, not memory of the program.
 
 ### The earthquake catalogue
 

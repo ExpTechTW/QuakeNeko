@@ -176,10 +176,10 @@ fn rust_build_matches_go_build() {
             assert!((za - zb).abs() <= 1e-12, "{ph}: levels {za} {zb}");
         }
         let (da, db) = (a.deviations(), b.deviations());
-        let differ = da.iter().zip(db).filter(|(x, y)| x != y).count();
+        let differ = da.iter().zip(&db).filter(|(x, y)| x != y).count();
         let worst = da
             .iter()
-            .zip(db)
+            .zip(&db)
             .map(|(x, y)| (i32::from(*x) - i32::from(*y)).abs())
             .max()
             .unwrap_or(0);

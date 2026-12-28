@@ -658,6 +658,21 @@ fn table_file_round_trip() {
     assert_eq!(back.p.deviations(), t.p.deviations());
     assert_eq!(back.s.deviations(), t.s.deviations());
     assert_eq!(back.p.dims(), t.p.dims());
+    // Read in place: the file's values take no memory of the process.
+    assert_eq!(back.mapped_bytes(), t.memory_bytes() - back.memory_bytes());
+    assert!(back.memory_bytes() < 4096 && t.mapped_bytes() == 0);
+    let copied = station_tables_from_bytes(&path, &std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(copied.1, back);
+    // Another file renamed over the mapped one leaves its values as they were.
+    let moved = Station3D {
+        lat: st.lat + 0.1,
+        ..st.clone()
+    };
+    let other = build_station(&m, &moved, &params).unwrap();
+    save_station_tables(&path, m.name(), &params, &other).unwrap();
+    assert_eq!(back.p.deviations(), t.p.deviations());
+    let replaced = load_station_tables(&path).unwrap().1;
+    assert_eq!(replaced.p.deviations(), other.p.deviations());
     for (lat, lon, d) in [
         (23.6, 120.9, 10.0),
         (23.9, 121.1, 30.0),
@@ -762,6 +777,12 @@ fn malformed_table_files() {
         load_station_tables(&dir.0.join("missing.tt3d")),
         Err(VelocityError::Io { .. })
     ));
+    let empty = dir.0.join("empty.tt3d");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(matches!(
+        load_station_tables(&empty),
+        Err(VelocityError::BadFile { .. })
+    ));
 }
 
 #[test]
@@ -782,6 +803,11 @@ fn cache_builds_loads_and_rebuilds() {
     assert!(c1.path_for("SSLB").exists());
     assert!(!dir.0.join("FAR.tt3d").exists());
     assert_eq!(c1.builds(), 1, "only SSLB was built");
+    let (held, mapped) = s1.bytes();
+    assert!(
+        held < 4096 && mapped > 16 * held,
+        "just built, read from its file"
+    );
     // A second ensure on the same cache is a no-op.
     assert_eq!(c1.ensure(std::slice::from_ref(&st)).len(), 1);
     assert_eq!(c1.builds(), 1);

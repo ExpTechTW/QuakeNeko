@@ -6,6 +6,10 @@
 //! values. Files are interchangeable with gdms-eq's: Go reads ours (it
 //! ignores the optional `MarchH` field this crate adds for a non-default
 //! spacing) and we read Go's.
+//!
+//! Tables are read in place from their mapped file ([`load_station_tables`]).
+//! A file is only ever replaced by renaming a finished one over it, so what
+//! is mapped never changes under a reader.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +25,7 @@ use crate::error::VelocityError;
 use super::frame::Frame;
 use super::model::VelocityGrid;
 use super::table::{
-    BuildParams, DEFAULT_MARCH_H, Domain, Station3D, StationTables, Table, build_station,
+    BuildParams, DEFAULT_MARCH_H, Domain, Station3D, StationTables, Table, Values, build_station,
 };
 
 /// The table file magic (gdms-eq `fileMagic`).
@@ -151,7 +155,7 @@ impl TableHead {
             .ok_or_else(|| format!("absurd table size {}×{}×{}", self.nx, self.ny, self.z.len()))
     }
 
-    fn table(&self, dev: Vec<i16>) -> Table {
+    fn table(&self, dev: Values) -> Table {
         Table {
             fr: Frame::new(self.lat0, self.lon0),
             nx: self.nx,
@@ -193,7 +197,7 @@ pub fn save_station_tables(
     buf.extend_from_slice(TABLE_FILE_MAGIC);
     buf.extend_from_slice(&hlen.to_le_bytes());
     buf.extend_from_slice(&hb);
-    for v in t.p.dev.iter().chain(&t.s.dev) {
+    for v in [&t.p, &t.s].into_iter().flat_map(Table::deviations) {
         buf.extend_from_slice(&v.to_le_bytes());
     }
     let mut tmp = path.as_os_str().to_owned();
@@ -204,16 +208,44 @@ pub fn save_station_tables(
 }
 
 /// Reads a station's tables written by [`save_station_tables`] or by
-/// gdms-eq. Malformed files are errors, never panics.
+/// gdms-eq. The values stay in the file, mapped: the system loads what is
+/// read of them. Malformed files are errors, never panics.
 pub fn load_station_tables(path: &Path) -> Result<(TableFileHeader, StationTables), VelocityError> {
-    let b = std::fs::read(path).map_err(|e| VelocityError::io(path, e))?;
-    station_tables_from_bytes(path, &b)
+    let io = |e| VelocityError::io(path, e);
+    let file = std::fs::File::open(path).map_err(io)?;
+    // An empty file cannot be mapped everywhere.
+    if file.metadata().map_err(io)?.len() == 0 {
+        return station_tables_from_bytes(path, &[]);
+    }
+    // SAFETY: the mapping is of a file nothing writes to in place: the cache
+    // renames finished files over old ones, which leaves the mapped one as
+    // it was.
+    let file = Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
+    parse_tables(path, &file, |at, len| Values::Mapped {
+        file: Arc::clone(&file),
+        at,
+        len,
+    })
 }
 
-/// Parses a table file's bytes; `origin` names it in errors.
+/// Parses a table file's bytes, copying the values; `origin` names it in
+/// errors.
 pub fn station_tables_from_bytes(
     origin: &Path,
     b: &[u8],
+) -> Result<(TableFileHeader, StationTables), VelocityError> {
+    parse_tables(origin, b, |at, len| {
+        let values = b[at..at + 2 * len].as_chunks::<2>().0;
+        Values::Held(values.iter().map(|c| i16::from_le_bytes(*c)).collect())
+    })
+}
+
+/// Checks a table file's bytes `b` and makes its tables, `values` taking the
+/// byte offset and the count of each table's values in them.
+fn parse_tables(
+    origin: &Path,
+    b: &[u8],
+    values: impl Fn(usize, usize) -> Values,
 ) -> Result<(TableFileHeader, StationTables), VelocityError> {
     let bad = |msg: String| VelocityError::bad_file(origin, msg);
     if b.len() < 12 || &b[..8] != TABLE_FILE_MAGIC {
@@ -227,25 +259,14 @@ pub fn station_tables_from_bytes(
         serde_json::from_slice(&b[12..end]).map_err(|e| bad(format!("header: {e}")))?;
     let np = h.p.cells().map_err(|e| bad(format!("P table: {e}")))?;
     let ns = h.s.cells().map_err(|e| bad(format!("S table: {e}")))?;
-    let body = &b[end..];
-    let want = 2 * (np + ns);
-    if body.len() != want {
-        return Err(bad(format!("{} bytes of tables, want {want}", body.len())));
+    let (len, want) = (b.len() - end, 2 * (np + ns));
+    if len != want {
+        return Err(bad(format!("{len} bytes of tables, want {want}")));
     }
-    let vals = |from: usize, count: usize| -> Vec<i16> {
-        body[2 * from..2 * (from + count)]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| i16::from_le_bytes(*c))
-            .collect()
-    };
-    let p = h.p.table(vals(0, np));
-    let s = h.s.table(vals(np, ns));
     let mut st = StationTables {
         station: h.station.clone(),
-        p,
-        s,
+        p: h.p.table(values(end, np)),
+        s: h.s.table(values(end + 2 * np, ns)),
     };
     st.share_levels();
     Ok((h, st))
@@ -398,13 +419,18 @@ impl TableCache {
             let total = build.len();
             let run = |st: &Station3D| {
                 self.builds.fetch_add(1, Ordering::Relaxed);
-                let r = build_station(&self.model, st, &self.params);
-                if let Ok(t) = &r {
-                    // Not saved is only rebuilt next start; the tables are good.
-                    if let Err(e) =
-                        save_station_tables(&self.path_for(&st.code), &model_name, &self.params, t)
+                let mut r = build_station(&self.model, st, &self.params);
+                if let Ok(t) = &mut r {
+                    // Saved, the tables are read from their file from now on.
+                    // Not saved (or not readable: Windows may refuse to
+                    // replace the mapped file of a station that moved), they
+                    // stay in memory and are only rebuilt next start.
+                    let path = self.path_for(&st.code);
+                    match save_station_tables(&path, &model_name, &self.params, t)
+                        .and_then(|()| load_station_tables(&path))
                     {
-                        log::warn!("tt3d: {}: not saved: {e}", st.code);
+                        Ok((_, saved)) => *t = saved,
+                        Err(e) => log::warn!("tt3d: {}: not saved: {e}", st.code),
                     }
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(20) {
