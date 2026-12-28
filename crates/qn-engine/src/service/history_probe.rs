@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId};
-use qn_net::{Area, DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClient};
+use qn_net::{
+    Area, DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClient, WaveServerSession,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::sources::{HistorySourceQuery, SourceProtocol};
@@ -204,12 +206,16 @@ fn probe_one_history_source(
     match src.protocol {
         SourceProtocol::Winston | SourceProtocol::Earthworm => {
             let client = WaveServerClient::new(endpoint).with_timeout(timeout);
-            let Ok(entries) = client.menu() else {
+            let mut session = match WaveServerSession::new(&client) {
+                Ok(s) => s,
+                Err(_) => return HistorySourceCatalog::failed(&src.id, "menu query failed"),
+            };
+            let Ok(entries) = session.menu() else {
                 return HistorySourceCatalog::failed(&src.id, "menu query failed");
             };
             let mut by_id: HashMap<StationId, Station> = HashMap::new();
             if src.protocol == SourceProtocol::Winston
-                && let Ok(meta) = client.winston_channels()
+                && let Ok(meta) = session.winston_channels()
             {
                 for st in meta {
                     by_id.insert(st.id.clone(), st);

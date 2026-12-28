@@ -8,7 +8,8 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 use qn_core::{Epoch, Hypocenter, Nslc, Station, Trace};
 use qn_net::{
-    DataRequest, EventQuery, EventSummary, FdsnClient, SeedLinkConn, StationQuery, WaveServerClient,
+    DataRequest, EventQuery, EventSummary, FdsnClient, SeedLinkConn, StationQuery,
+    WaveServerClient, WaveServerSession,
 };
 use qn_store::Store;
 
@@ -200,8 +201,11 @@ pub(super) struct DiscoverHostItem {
     pub(super) error: Option<String>,
 }
 
-/// `nslcs` over `[t0, t1]` from WaveServer `client`, one request each:
-/// every trace returned, or the last error when there are none.
+/// `nslcs` over `[t0, t1]` from WaveServer `client`, one request each,
+/// reusing a single WaveServer session within the batch. A failed request
+/// poisons the session; it is dropped and the next channel opens a fresh
+/// session (the failed request itself is never retried). Every trace
+/// returned, or the last error when there are none.
 fn fetch_waveserver(
     client: &WaveServerClient,
     nslcs: &[Nslc],
@@ -210,10 +214,23 @@ fn fetch_waveserver(
 ) -> Result<Vec<Trace>, String> {
     let mut all = Vec::new();
     let mut last_err = None;
+    let mut session: Option<WaveServerSession> = None;
     for nslc in nslcs {
-        match client.get_raw(nslc, t0, t1) {
+        if session.is_none() {
+            session = match WaveServerSession::new(client) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                    continue;
+                }
+            };
+        }
+        match session.as_mut().unwrap().get_raw(nslc, t0, t1) {
             Ok(mut traces) => all.append(&mut traces),
-            Err(err) => last_err = Some(err.to_string()),
+            Err(err) => {
+                last_err = Some(err.to_string());
+                session = None;
+            }
         }
     }
     match last_err {
@@ -484,41 +501,63 @@ mod tests {
 
     /// A loopback WaveServer: station `GOOD` has four samples, `NONE` no
     /// data (`FN`), and any other station answers its own name as an
-    /// unknown flag.
-    fn mock_wave_server() -> WaveServerClient {
+    /// unknown flag. Serves multiple requests per connection, echoing the
+    /// request id. Returns the client and the connection count.
+    fn mock_wave_server_counted() -> (
+        WaveServerClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns2 = conns.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                conns2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let Ok(mut writer) = stream.try_clone() else {
                     continue;
                 };
-                let mut line = String::new();
-                if BufReader::new(stream).read_line(&mut line).is_err() {
-                    continue;
-                }
-                // GETSCNLRAW: 1 STA CHA NET LOC t0 t1
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                let (sta, cha, net) = (tokens[2], tokens[3], tokens[4]);
-                let reply = match sta {
-                    "GOOD" => {
-                        let nslc = Nslc::new(net, sta, "", cha);
-                        let payload = tracebuf2(&nslc, 1000.0, 20.0, &[1, -2, 3, 4]);
-                        let mut out = format!(
-                            "1 1 {sta} {cha} {net} -- F i4 1000.0 1000.15 {}\n",
-                            payload.len()
-                        )
-                        .into_bytes();
-                        out.extend_from_slice(&payload);
-                        out
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.is_empty() {
+                        break;
                     }
-                    "NONE" => format!("1 1 {sta} {cha} {net} -- FN\n").into_bytes(),
-                    other => format!("1 1 {sta} {cha} {net} -- X{other}\n").into_bytes(),
-                };
-                let _ = writer.write_all(&reply);
+                    // GETSCNLRAW: <id> STA CHA NET LOC t0 t1
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    if tokens.len() < 5 || tokens[0] != "GETSCNLRAW:" {
+                        break;
+                    }
+                    let (req_id, sta, cha, net) = (tokens[1], tokens[2], tokens[3], tokens[4]);
+                    let reply = match sta {
+                        "GOOD" => {
+                            let nslc = Nslc::new(net, sta, "", cha);
+                            let payload = tracebuf2(&nslc, 1000.0, 20.0, &[1, -2, 3, 4]);
+                            let mut out = format!(
+                                "{req_id} 1 {sta} {cha} {net} -- F i4 1000.0 1000.15 {}\n",
+                                payload.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&payload);
+                            out
+                        }
+                        "NONE" => format!("{req_id} 1 {sta} {cha} {net} -- FN\n").into_bytes(),
+                        other => format!("{req_id} 1 {sta} {cha} {net} -- X{other}\n").into_bytes(),
+                    };
+                    if writer.write_all(&reply).is_err() {
+                        break;
+                    }
+                }
             }
         });
-        WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5))
+        (
+            WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5)),
+            conns,
+        )
+    }
+
+    fn mock_wave_server() -> WaveServerClient {
+        mock_wave_server_counted().0
     }
 
     /// What the worker answers to a poll and to a one-client fetch of
@@ -599,5 +638,29 @@ mod tests {
                 [empty.clone(), empty.clone()]
             );
         }
+    }
+
+    #[test]
+    fn wave_server_batch_reuses_session_but_reconnects_after_flag_error() {
+        let (client, conns) = mock_wave_server_counted();
+        let good = Nslc::new("TW", "GOOD", "", "BHZ");
+        let none = Nslc::new("TW", "NONE", "", "BHZ");
+        let bad = Nslc::new("TW", "BAD", "", "BHZ");
+        // GOOD + NONE (benign FN) on one session: one connection, traces kept.
+        assert_eq!(
+            fetch_waveserver(&client, &[good.clone(), none.clone()], 990.0, 1010.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // BAD (flag error) poisons the session; GOOD then opens a new one.
+        assert_eq!(
+            fetch_waveserver(&client, &[bad, good], 990.0, 1010.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

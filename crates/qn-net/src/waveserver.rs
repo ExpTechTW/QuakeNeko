@@ -32,10 +32,6 @@ pub enum WaveServerError {
     ServerFlag(String),
 }
 
-fn io_err(e: std::io::Error) -> WaveServerError {
-    WaveServerError::Io(e.to_string())
-}
-
 /// One entry from a `MENU: <id> SCNL` reply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveMenuEntry {
@@ -109,47 +105,179 @@ impl WaveServerClient {
         )))
     }
 
-    /// Connects, sends `cmd` and reads the first line of the reply; returns
-    /// the reader positioned after it.
-    fn request(&self, cmd: &[u8]) -> Result<(BufReader<TcpStream>, String), WaveServerError> {
-        let mut stream = self.connect()?;
-        stream.write_all(cmd).map_err(io_err)?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(io_err)?;
-        Ok((reader, line))
+    /// Opens a [`WaveServerSession`] on a new connection. The session
+    /// serializes requests on that connection and must be dropped at the
+    /// end of the batch that uses it.
+    pub fn session(&self) -> Result<WaveServerSession, WaveServerError> {
+        let stream = self.connect()?;
+        Ok(WaveServerSession {
+            stream: Some(BufReader::new(stream)),
+            next_id: 1,
+        })
     }
 
     /// Queries `MENU: 1 SCNL` and parses every available channel entry.
+    /// One-shot: opens a session and discards it.
     pub fn menu(&self) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
-        let (_, line) = self.request(b"MENU: 1 SCNL\n")?;
-        parse_menu_scnl(&line)
+        self.session()?.menu()
     }
 
     /// Queries Winston's `GETCHANNELS: 1 METADATA` extension for station coordinates.
     /// Plain Earthworm WaveServerV servers do not implement this command, in which
     /// case callers should treat errors gracefully as empty metadata.
+    /// One-shot: opens a session and discards it.
     pub fn winston_channels(&self) -> Result<Vec<Station>, WaveServerError> {
-        let (mut reader, header) = self.request(b"GETCHANNELS: 1 METADATA\n")?;
+        self.session()?.winston_channels()
+    }
+
+    /// Fetches raw TraceBuf2 packets for `nslc` over `[t0, t1]` via `GETSCNLRAW`.
+    /// One-shot: opens a session and discards it.
+    pub fn get_raw(
+        &self,
+        nslc: &Nslc,
+        t0: Epoch,
+        t1: Epoch,
+    ) -> Result<Vec<Trace>, WaveServerError> {
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return Ok(Vec::new());
+        }
+        self.session()?.get_raw(nslc, t0, t1)
+    }
+}
+
+/// A single TCP connection to a WaveServer, reused for a batch of requests.
+///
+/// Replies to `MENU`, `GETSCNLRAW` and `GETCHANNELS` echo the request id
+/// supplied in the command as their first token. Session requests therefore
+/// use monotonically increasing ids and every reply is checked against the
+/// id that was sent; a mismatch is a protocol error and poisons the
+/// session. The check is only possible because the echo is present in the
+/// wire format.
+///
+/// A session is strictly serial: each request is fully read before the next
+/// is sent. On any error other than a benign no-data flag
+/// (`FL`/`FR`/`FG`/`FN`/`FB`), the session is poisoned — the socket is
+/// dropped and further calls fail — so a caller must discard it and open a
+/// fresh session for the next request. Benign no-data replies leave the
+/// session usable.
+pub struct WaveServerSession {
+    stream: Option<BufReader<TcpStream>>,
+    next_id: u64,
+}
+
+impl WaveServerSession {
+    /// Opens a session against `client`'s target. Equivalent to
+    /// `client.session()`.
+    pub fn new(client: &WaveServerClient) -> Result<Self, WaveServerError> {
+        client.session()
+    }
+
+    fn poison(&mut self) {
+        self.stream = None;
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn request_header(&mut self, cmd: &[u8]) -> Result<String, WaveServerError> {
+        let Some(reader) = self.stream.as_mut() else {
+            return Err(WaveServerError::Protocol(
+                "WaveServer session is closed".into(),
+            ));
+        };
+        if reader.get_mut().write_all(cmd).is_err() {
+            self.poison();
+            return Err(WaveServerError::Io("write to WaveServer failed".into()));
+        }
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            self.poison();
+            return Err(WaveServerError::Io(
+                "read of WaveServer reply failed".into(),
+            ));
+        }
+        Ok(line)
+    }
+
+    pub fn menu(&mut self) -> Result<Vec<WaveMenuEntry>, WaveServerError> {
+        let id = self.alloc_id();
+        let header = self.request_header(&format!("MENU: {id} SCNL\n").into_bytes())?;
+        if header.trim().is_empty() {
+            self.poison();
+            return Err(WaveServerError::Protocol("empty MENU reply".into()));
+        }
+        if header_is_bad_id(&header, id) {
+            self.poison();
+            return Err(WaveServerError::Protocol(
+                "MENU reply request id mismatch".into(),
+            ));
+        }
+        match parse_menu_scnl(&header) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.poison();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn winston_channels(&mut self) -> Result<Vec<Station>, WaveServerError> {
+        let id = self.alloc_id();
+        let header = self.request_header(&format!("GETCHANNELS: {id} METADATA\n").into_bytes())?;
+        if header_is_bad_id(&header, id) {
+            self.poison();
+            return Err(WaveServerError::Protocol(
+                "GETCHANNELS reply request id mismatch".into(),
+            ));
+        }
         let tokens: Vec<&str> = header.split_whitespace().collect();
-        let count: usize = tokens.get(1).and_then(|s| s.parse().ok()).ok_or_else(|| {
-            WaveServerError::Protocol(format!("unexpected GETCHANNELS reply: {}", header.trim()))
-        })?;
+        let count: usize = match tokens.get(1).and_then(|s| s.parse().ok()) {
+            Some(v) => v,
+            None => {
+                self.poison();
+                return Err(WaveServerError::Protocol(format!(
+                    "unexpected GETCHANNELS reply: {}",
+                    header.trim()
+                )));
+            }
+        };
         let mut lines = Vec::with_capacity(count.min(100_000));
+        let mut hit_eof = false;
         for _ in 0..count.min(100_000) {
             let mut row = String::new();
-            let n = reader.read_line(&mut row).map_err(io_err)?;
-            if n == 0 {
-                break;
+            match self.stream.as_mut() {
+                Some(r) => match r.read_line(&mut row) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(_) => lines.push(row),
+                    Err(_) => {
+                        self.poison();
+                        return Err(WaveServerError::Io(
+                            "read of GETCHANNELS reply failed".into(),
+                        ));
+                    }
+                },
+                None => {
+                    self.poison();
+                    return Err(WaveServerError::Io(
+                        "read of GETCHANNELS reply failed".into(),
+                    ));
+                }
             }
-            lines.push(row);
+        }
+        if hit_eof {
+            self.poison();
         }
         Ok(parse_winston_metadata(&lines))
     }
 
-    /// Fetches raw TraceBuf2 packets for `nslc` over `[t0, t1]` via `GETSCNLRAW`.
     pub fn get_raw(
-        &self,
+        &mut self,
         nslc: &Nslc,
         t0: Epoch,
         t1: Epoch,
@@ -162,14 +290,22 @@ impl WaveServerClient {
         } else {
             nslc.loc.as_str()
         };
+        let id = self.alloc_id();
         let cmd = format!(
-            "GETSCNLRAW: 1 {} {} {} {} {:.3} {:.3}\n",
+            "GETSCNLRAW: {id} {} {} {} {} {:.3} {:.3}\n",
             nslc.sta, nslc.cha, nslc.net, loc, t0, t1
         );
-        let (mut reader, header) = self.request(cmd.as_bytes())?;
+        let header = self.request_header(cmd.as_bytes())?;
+        if header_is_bad_id(&header, id) {
+            self.poison();
+            return Err(WaveServerError::Protocol(
+                "GETSCNLRAW reply request id mismatch".into(),
+            ));
+        }
         let tokens: Vec<&str> = header.split_whitespace().collect();
         // Format: reqid pinno sta cha net loc flag [datatype start end nbytes]
         if tokens.len() < 7 {
+            self.poison();
             return Err(WaveServerError::Protocol(format!(
                 "short GETSCNLRAW reply: {}",
                 header.trim()
@@ -180,7 +316,10 @@ impl WaveServerClient {
             "F" => {}
             // Standard no-data / out-of-range flags: return empty without failing.
             "FL" | "FR" | "FG" | "FN" | "FB" => return Ok(Vec::new()),
-            other => return Err(WaveServerError::ServerFlag(other.to_string())),
+            other => {
+                self.poison();
+                return Err(WaveServerError::ServerFlag(other.to_string()));
+            }
         }
         let nbytes: usize = tokens.get(10).and_then(|s| s.parse().ok()).ok_or_else(|| {
             WaveServerError::Protocol(format!("missing byte count in: {}", header.trim()))
@@ -189,13 +328,46 @@ impl WaveServerClient {
             return Ok(Vec::new());
         }
         if nbytes > MAX_RAW_BYTES {
+            self.poison();
             return Err(WaveServerError::Protocol(format!(
                 "GETSCNLRAW reply too large ({nbytes} bytes)"
             )));
         }
         let mut buf = vec![0u8; nbytes];
-        reader.read_exact(&mut buf).map_err(io_err)?;
-        parse_tracebuf2_stream(&buf)
+        let payload_read = match self.stream.as_mut() {
+            Some(r) => r.read_exact(&mut buf),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "WaveServer session is closed",
+            )),
+        };
+        if payload_read.is_err() {
+            self.poison();
+            return Err(WaveServerError::Io(
+                "read of GETSCNLRAW payload failed".into(),
+            ));
+        }
+        match parse_tracebuf2_stream(&buf) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.poison();
+                Err(e)
+            }
+        }
+    }
+}
+
+fn header_is_bad_id(header: &str, id: u64) -> bool {
+    // Only a numeric request id that disagrees with the request counts as
+    // an id mismatch; non-numeric garbage falls through to the reply
+    // parsers, which reject it with their usual errors.
+    match header
+        .split_whitespace()
+        .next()
+        .and_then(|t| t.parse::<u64>().ok())
+    {
+        Some(other) => other != id,
+        None => false,
     }
 }
 
@@ -656,5 +828,250 @@ mod tests {
         assert_eq!(traces[0].nslc, Nslc::new("TW", "NACB", "", "BHZ"));
         assert_eq!(traces[0].data, vec![10.0f32, -20.0, 30.0, 40.0]);
         server.join().unwrap();
+    }
+
+    /// Persistent WaveServer mock: serves MENU and GETSCNLRAW on one
+    /// connection, echoing the request id. NACB gets a payload, other
+    /// stations get `FN`. Returns the address plus shared counters.
+    fn multi_request_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (conns2, seen2) = (conns.clone(), seen.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                conns2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut writer = match stream.try_clone() {
+                    Ok(w) => w,
+                    Err(_) => continue,
+                };
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    seen2.lock().unwrap().push(line.clone());
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    let req_id = tokens
+                        .get(1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if line.starts_with("MENU:") {
+                        let resp =
+                            format!("{req_id} 101 NACB BHZ TW -- 1700000000.0 1700003600.0 i4\n");
+                        if writer.write_all(resp.as_bytes()).is_err() {
+                            break;
+                        }
+                    } else if line.starts_with("GETSCNLRAW:") {
+                        let sta = tokens.get(2).copied().unwrap_or("");
+                        if sta == "NACB" {
+                            let payload = make_tracebuf2_i4(
+                                "TW",
+                                "NACB",
+                                "",
+                                "BHZ",
+                                1_700_000_100.0,
+                                20.0,
+                                &[7, 8],
+                            );
+                            let mut out = format!(
+                                "{req_id} 101 NACB BHZ TW -- F i4 1700000100.0 1700000100.05 {}\n",
+                                payload.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&payload);
+                            if writer.write_all(&out).is_err() {
+                                break;
+                            }
+                        } else {
+                            let resp = format!("{req_id} 101 {sta} BHZ TW -- FN\n");
+                            if writer.write_all(resp.as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        });
+        (addr, conns, seen)
+    }
+
+    #[test]
+    fn session_reuses_one_connection_for_menu_and_multiple_getscnlraw() {
+        let (addr, conns, seen) = multi_request_server();
+        let client = WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5));
+        let mut session = WaveServerSession::new(&client).unwrap();
+        assert_eq!(session.menu().unwrap().len(), 1);
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        assert_eq!(
+            session
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            session
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(session);
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("MENU: 1 "));
+        assert!(seen[1].starts_with("GETSCNLRAW: 2 "));
+        assert!(seen[2].starts_with("GETSCNLRAW: 3 "));
+    }
+
+    #[test]
+    fn session_survives_benign_no_data_flag() {
+        let (addr, conns, _seen) = multi_request_server();
+        let client = WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5));
+        let mut session = WaveServerSession::new(&client).unwrap();
+        let none = Nslc::new("TW", "NONE", "", "BHZ");
+        assert!(
+            session
+                .get_raw(&none, 1_700_000_000.0, 1_700_000_200.0)
+                .unwrap()
+                .is_empty()
+        );
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        assert_eq!(
+            session
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(session);
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_id_mismatch_poisons_and_next_session_is_fresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns2 = conns.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = conns2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut writer = match stream.try_clone() {
+                    Ok(w) => w,
+                    Err(_) => continue,
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                if n == 0 {
+                    // Wrong request id: client must reject and poison.
+                    let resp = "999 101 NACB BHZ TW -- F i4 1 2 0\n";
+                    let _ = writer.write_all(resp.as_bytes());
+                } else {
+                    let payload =
+                        make_tracebuf2_i4("TW", "NACB", "", "BHZ", 1_700_000_100.0, 20.0, &[1]);
+                    let mut out = format!(
+                        "1 101 NACB BHZ TW -- F i4 1700000100.0 1700000100.05 {}\n",
+                        payload.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&payload);
+                    let _ = writer.write_all(&out);
+                }
+            }
+        });
+        let client = WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5));
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let mut session = WaveServerSession::new(&client).unwrap();
+        assert!(
+            session
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .is_err()
+        );
+        drop(session);
+        // A fresh session against a compliant server succeeds.
+        assert_eq!(
+            client
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn session_eof_mid_batch_poisons_and_next_session_is_fresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns2 = conns.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = conns2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut writer = match stream.try_clone() {
+                    Ok(w) => w,
+                    Err(_) => continue,
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                if n == 0 {
+                    // Serve MENU once, then drop the connection on the
+                    // next request (simulated EOF mid-batch).
+                    if line.starts_with("MENU:") {
+                        let _ = writer
+                            .write_all(b"1 101 NACB BHZ TW -- 1700000000.0 1700003600.0 i4\n");
+                        // Drain one more request, then close.
+                        let mut second = String::new();
+                        let _ = reader.read_line(&mut second);
+                    }
+                } else {
+                    let payload =
+                        make_tracebuf2_i4("TW", "NACB", "", "BHZ", 1_700_000_100.0, 20.0, &[1]);
+                    let mut out = format!(
+                        "1 101 NACB BHZ TW -- F i4 1700000100.0 1700000100.05 {}\n",
+                        payload.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&payload);
+                    let _ = writer.write_all(&out);
+                }
+            }
+        });
+        let client = WaveServerClient::new(&addr).with_timeout(Duration::from_secs(5));
+        let nacb = Nslc::new("TW", "NACB", "", "BHZ");
+        let mut session = WaveServerSession::new(&client).unwrap();
+        assert_eq!(session.menu().unwrap().len(), 1);
+        assert!(
+            session
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .is_err()
+        );
+        drop(session);
+        assert_eq!(
+            client
+                .get_raw(&nacb, 1_700_000_000.0, 1_700_000_200.0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

@@ -70,4 +70,6 @@ pub use sntp::{
 pub use stationxml::parse_station_xml;
 pub use syngine::{PREM_A_10S, SyngineClient, SyntheticRequest};
 pub use text::{parse_event_text, parse_station_text};
-pub use waveserver::{DEFAULT_WAVESERVER_PORT, WaveMenuEntry, WaveServerClient, WaveServerError};
+pub use waveserver::{
+    DEFAULT_WAVESERVER_PORT, WaveMenuEntry, WaveServerClient, WaveServerError, WaveServerSession,
+};
