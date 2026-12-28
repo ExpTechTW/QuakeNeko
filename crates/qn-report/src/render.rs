@@ -3295,6 +3295,21 @@ mod tests {
         .expect("parse bundled fonts")
     }
 
+    /// The same regular face with only the first bold face: no
+    /// NotoSansTC-Black, so characters only that face carries are missing
+    /// from the bold chain's own faces.
+    fn test_fonts_mplus_only() -> Fonts {
+        let dir = repo_root().join("assets/fonts");
+        let read = |name: &str| {
+            std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        Fonts::with_weights(
+            vec![read("NotoSansCJKtc-Regular-subset.otf")],
+            vec![read("mplus-2p-bold.ttf")],
+        )
+        .expect("parse bundled fonts")
+    }
+
     fn synth_wave(start: f64, dur: f64, p_rel: f64, s_rel: f64) -> Vec<f32> {
         let n = 720usize;
         (0..n)
@@ -4464,5 +4479,64 @@ mod tests {
         }
         let missing: String = missing.into_iter().collect();
         assert!(missing.is_empty(), "the regular face lacks: {missing}");
+    }
+
+    /// The bold chain's own faces (mplus-2p-bold and NotoSansTC-Black,
+    /// excluding the regular fallback) cover every literal and town name
+    /// the report prints. A hit here would mean bold rendering silently
+    /// falls back to the regular face for that character.
+    #[test]
+    fn the_bold_faces_cover_every_literal_and_town_name() {
+        let fonts = test_fonts();
+        assert!(fonts.has_own(crate::text::Weight::Bold));
+        let basemap = Basemap::embedded().expect("basemap");
+        let mut missing: BTreeSet<char> = BTreeSet::new();
+        let texts = words::ALL
+            .iter()
+            .chain(&words::SOURCES)
+            .chain(&words::REVISIONS)
+            .map(|s| s.to_string())
+            .chain(basemap.town_names.iter().cloned())
+            .chain(["北方東北方東方東南方南方西南方西方西北方近海外海".to_string()]);
+        for text in texts {
+            for ch in text.chars().filter(|c| !c.is_whitespace()) {
+                if !fonts.covers_own(crate::text::Weight::Bold, ch) {
+                    missing.insert(ch);
+                }
+            }
+        }
+        let missing: String = missing.into_iter().collect();
+        assert!(missing.is_empty(), "the bold faces lack: {missing}");
+    }
+
+    /// The corpus needs both bold faces: some character the report prints
+    /// is in NotoSansTC-Black but not in mplus-2p-bold, so dropping the
+    /// Black face from the bold chain would lose it.
+    #[test]
+    fn the_bold_chain_needs_both_bold_faces() {
+        let fonts = test_fonts();
+        let mplus_only = test_fonts_mplus_only();
+        let basemap = Basemap::embedded().expect("basemap");
+        let texts = words::ALL
+            .iter()
+            .chain(&words::SOURCES)
+            .chain(&words::REVISIONS)
+            .map(|s| s.to_string())
+            .chain(basemap.town_names.iter().cloned())
+            .chain(["北方東北方東方東南方南方西南方西方西北方近海外海".to_string()]);
+        let mut black_only: BTreeSet<char> = BTreeSet::new();
+        for text in texts {
+            for ch in text.chars().filter(|c| !c.is_whitespace()) {
+                if fonts.covers_own(crate::text::Weight::Bold, ch)
+                    && !mplus_only.covers_own(crate::text::Weight::Bold, ch)
+                {
+                    black_only.insert(ch);
+                }
+            }
+        }
+        assert!(
+            !black_only.is_empty(),
+            "no corpus character requires the Black face"
+        );
     }
 }
