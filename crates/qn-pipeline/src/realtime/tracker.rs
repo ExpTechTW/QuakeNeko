@@ -199,6 +199,72 @@ fn same_solution(a: &Event, b: &Event) -> bool {
     picks && origin
 }
 
+/// Epicentral displacement (km) at which a new solution is treated as
+/// locating a different place than the tracked one. Half of
+/// [`MonitorConfig::match_km`]'s default (50 km): a match by time and
+/// place already requires the two epicentres within `match_km`, so a
+/// displacement past half of that is a materially worse location, not a
+/// refinement.
+const REJECT_DISPLACEMENT_KM: f64 = 25.0;
+
+/// Depth change (km) treated as a materially worse location when no
+/// evidence increased. A sub-kilometre depth refinement is still allowed
+/// through (see the depth-only test); a 2 km depth shift without new
+/// evidence is not.
+const REJECT_DEPTH_KM: f64 = 1.0;
+
+/// Number of distinct pick sources in `e`: distinct `(network, station,
+/// location, channel)` tuples. Duplicate picks from the same source,
+/// and time-only retiming of a pick, do not increase this count.
+fn distinct_pick_sources(e: &Event) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for p in &e.picks {
+        seen.insert((
+            p.nslc.net.clone(),
+            p.nslc.sta.clone(),
+            p.nslc.loc.clone(),
+            p.nslc.cha.clone(),
+        ));
+    }
+    seen.len()
+}
+
+/// Whether `new` carries materially more evidence than `old`: more
+/// distinct pick sources, or a larger origin `n_stations`. Either one
+/// suffices. Repeating a pick, retiming it, or shifting the origin
+/// without new stations does not count.
+fn evidence_increased(new: &Event, old: &Event) -> bool {
+    distinct_pick_sources(new) > distinct_pick_sources(old)
+        || matches!((&new.origin, &old.origin), (Some(n), Some(o)) if n.n_stations > o.n_stations)
+}
+
+/// Whether `new` is a materially worse location than `old`: RMS worse
+/// than `old.rms * 1.05 + 1e-6` (uncomparable RMS — NaN, or a non-positive
+/// old RMS — never counts), epicentral displacement past
+/// [`REJECT_DISPLACEMENT_KM`], or depth change past [`REJECT_DEPTH_KM`].
+fn quality_degraded(new: &Event, old: &Event) -> bool {
+    match (&new.origin, &old.origin) {
+        (Some(n), Some(o)) => {
+            let rms_bad = o.rms.is_finite()
+                && o.rms > 0.0
+                && n.rms.is_finite()
+                && n.rms > o.rms * 1.05 + 1e-6;
+            let displaced = geo::distance_km(n.hypo.lat, n.hypo.lon, o.hypo.lat, o.hypo.lon)
+                > REJECT_DISPLACEMENT_KM;
+            let depth_bad = (n.hypo.depth_km - o.hypo.depth_km).abs() > REJECT_DEPTH_KM;
+            rms_bad || displaced || depth_bad
+        }
+        _ => false,
+    }
+}
+
+/// Whether an update from `old` to `new` must be refused: no material
+/// evidence increase and a materially worse quality. Such a solution is
+/// discarded and the tracked event keeps its old solution.
+fn reject_update(new: &Event, old: &Event) -> bool {
+    !evidence_increased(new, old) && quality_degraded(new, old)
+}
+
 /// `base`, or `base-2`, `base-3`, … — the first that `taken` refuses.
 fn unique_id(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(base) {
@@ -412,6 +478,22 @@ impl Tracker {
                     run.misses = 0;
                     run.streak = if reopened { 1 } else { run.streak + 1 };
                     if reopened || !same_solution(&sol, &e.event) {
+                        // Quality gate: a matched solution that adds no
+                        // material evidence and locates materially worse
+                        // than the tracked solution is discarded. The
+                        // event keeps its old solution, status, revision
+                        // and updated_at; no measurement is performed and
+                        // no revision record is written. The solution was
+                        // still matched, so it counts as a sighting for
+                        // the open event (misses/streak above stand);
+                        // a refused reopen, however, leaves the event
+                        // withdrawn with no run bookkeeping.
+                        if reject_update(&sol, &e.event) {
+                            if reopened {
+                                self.runs.remove(&e.id);
+                            }
+                            continue;
+                        }
                         let mut ev = sol;
                         ev.id = e.id.clone();
                         measure(&mut ev);
@@ -647,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn match_by_shared_picks() {
+    fn match_by_shared_picks_but_tracker_rejects_worse_location() {
         let c = cfg();
         let a = solution(T, 23.8, 121.6, &STA);
         // Located 80 km and 9 s away (a bad solution) but sharing 6 of its 8
@@ -674,18 +756,28 @@ mod tests {
         d.picks[1].time = a.picks[1].time + 0.2;
         assert_eq!(shared_picks(&d.picks, &a.picks, 0.5), 2);
         assert_eq!(match_score(&d, &a, &c), None);
-        // Through the tracker: an update, not a new event.
+        // Through the tracker: the bad solution matches by shared picks,
+        // but it adds no new evidence (its distinct sources and
+        // n_stations do not exceed the tracked event's) and locates
+        // ~80 km / 9 s away, so the update is refused: the tracked event
+        // keeps its original solution and revision.
         let mut tr = Tracker::new();
         tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
         let mut e = a.clone();
         e.origin.as_mut().unwrap().hypo.lat = 24.5;
         e.origin.as_mut().unwrap().hypo.time = T + 9.0;
         let ch = tr.track(T + 45.0, vec![e], &c, &mut no_measure());
-        assert_eq!(kinds(&ch), [(ChangeKind::Updated, event_id(T), 2)]);
+        assert!(ch.is_empty(), "{ch:?}");
+        let e = &tr.events()[0];
+        assert_eq!(
+            (e.revision, e.event.origin.as_ref().unwrap().hypo.lat),
+            (1, 23.8)
+        );
+        assert_eq!(tr.events().len(), 1);
     }
 
     #[test]
-    fn match_by_time_and_place() {
+    fn match_by_time_and_place_but_tracker_rejects_displaced_solution() {
         let c = cfg();
         let a = solution(T, 23.8, 121.6, &STA);
         // No common station, 4 s and ~33 km apart: the same event.
@@ -699,41 +791,125 @@ mod tests {
         assert_eq!(match_score(&far_t, &a, &c), None);
         let far_x = solution(T + 1.0, 24.35, 121.6, &["P", "Q", "R", "S"]);
         assert_eq!(match_score(&far_x, &a, &c), None);
+        // Through the tracker: `b` matches by time and place, but it is
+        // ~33 km displaced with no evidence increase over the tracked
+        // event, so the update is refused and the event is retained.
+        // `far_t` does not match anything and is a new event.
         let mut tr = Tracker::new();
         tr.track(T + 30.0, vec![a], &c, &mut no_measure());
         let ch = tr.track(T + 45.0, vec![b, far_t], &c, &mut no_measure());
-        assert_eq!(
-            kinds(&ch),
-            [
-                (ChangeKind::Updated, event_id(T), 2),
-                (ChangeKind::Created, event_id(T + 6.0), 1)
-            ]
-        );
+        assert_eq!(kinds(&ch), [(ChangeKind::Created, event_id(T + 6.0), 1)]);
+        assert_eq!(tr.events()[0].revision, 1);
+        assert_eq!(tr.events()[0].event.origin.as_ref().unwrap().hypo.lat, 23.8);
     }
 
     #[test]
-    fn best_match_wins_and_each_event_takes_one_solution() {
+    fn best_match_wins_but_depth_only_degradation_is_rejected() {
         let c = cfg();
         let mut tr = Tracker::new();
         let a = solution(T, 23.8, 121.6, &STA);
         tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
-        // Two solutions both near the event: the one sharing picks takes it,
-        // the other (time/place only) becomes a new event.
+        // Two solutions both near the event: the one sharing picks takes
+        // it, the other (time/place only) becomes a new event. The
+        // pick-sharing solution changes only depth by 2 km with no new
+        // evidence, so the quality gate refuses it and the tracked event
+        // keeps its original depth.
         let near = solution(T + 2.0, 23.85, 121.6, &["P", "Q", "R", "S", "U", "V"]);
         let mut same = a.clone();
         same.origin.as_mut().unwrap().hypo.depth_km = 12.0;
         let ch = tr.track(T + 45.0, vec![near, same], &c, &mut no_measure());
-        assert_eq!(
-            kinds(&ch),
-            [
-                (ChangeKind::Created, event_id(T + 2.0), 1),
-                (ChangeKind::Updated, event_id(T), 2)
-            ]
-        );
+        assert_eq!(kinds(&ch), [(ChangeKind::Created, event_id(T + 2.0), 1)]);
         assert_eq!(
             tr.events()[0].event.origin.as_ref().unwrap().hypo.depth_km,
-            12.0
+            10.0
         );
+    }
+
+    #[test]
+    fn quality_gate_refuses_rms_degradation_without_new_evidence() {
+        let c = cfg();
+        let mut tr = Tracker::new();
+        let a = solution(T, 23.8, 121.6, &STA);
+        tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
+        // Same picks, same location, only RMS worsened: no evidence
+        // increase, so the update is refused.
+        let mut worse = a.clone();
+        worse.origin.as_mut().unwrap().rms = 0.3;
+        let ch = tr.track(T + 45.0, vec![worse], &c, &mut no_measure());
+        assert!(ch.is_empty(), "{ch:?}");
+        assert_eq!(tr.events()[0].revision, 1);
+        assert_eq!(tr.events()[0].event.origin.as_ref().unwrap().rms, 0.2);
+    }
+
+    #[test]
+    fn quality_gate_allows_rms_degradation_with_new_evidence() {
+        let c = cfg();
+        let mut tr = Tracker::new();
+        let a = solution(T, 23.8, 121.6, &STA);
+        tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
+        // Extra distinct station (evidence increase) but RMS worsened:
+        // the evidence exception lets the update through.
+        let mut better_evidence = solution(T + 0.4, 23.81, 121.61, &STA);
+        better_evidence.picks.push(pick("I", Phase::P, T + 14.0));
+        better_evidence.origin.as_mut().unwrap().rms = 0.3;
+        let ch = tr.track(T + 45.0, vec![better_evidence], &c, &mut no_measure());
+        assert_eq!(kinds(&ch), [(ChangeKind::Updated, event_id(T), 2)]);
+    }
+
+    #[test]
+    fn quality_gate_allows_depth_micro_adjustment() {
+        let c = cfg();
+        let mut tr = Tracker::new();
+        let a = solution(T, 23.8, 121.6, &STA);
+        tr.track(T + 30.0, vec![a.clone()], &c, &mut no_measure());
+        // Depth shifted by 0.5 km only, RMS unchanged, no new evidence:
+        // below the depth threshold, so the existing accept behaviour
+        // stands.
+        let mut tweak = a.clone();
+        tweak.origin.as_mut().unwrap().hypo.depth_km = 10.5;
+        let ch = tr.track(T + 45.0, vec![tweak], &c, &mut no_measure());
+        assert_eq!(kinds(&ch), [(ChangeKind::Updated, event_id(T), 2)]);
+        assert_eq!(
+            tr.events()[0].event.origin.as_ref().unwrap().hypo.depth_km,
+            10.5
+        );
+    }
+
+    #[test]
+    fn evidence_and_quality_helpers() {
+        let a = solution(T, 23.8, 121.6, &STA);
+        assert!(!evidence_increased(&a.clone(), &a));
+        // Duplicate pick from a known source is not new evidence.
+        let mut dup = a.clone();
+        dup.picks.push(pick("A", Phase::P, T + 20.0));
+        assert!(!evidence_increased(&dup, &a));
+        // A new distinct source is.
+        let mut extra = a.clone();
+        extra.picks.push(pick("Z", Phase::P, T + 20.0));
+        assert!(evidence_increased(&extra, &a));
+        // n_stations increase alone counts as evidence.
+        let mut more_stations = a.clone();
+        more_stations.origin.as_mut().unwrap().n_stations += 1;
+        assert!(evidence_increased(&more_stations, &a));
+        // RMS degradation only when finite and above the old RMS.
+        let mut worse = a.clone();
+        worse.origin.as_mut().unwrap().rms = 0.3;
+        assert!(quality_degraded(&worse, &a));
+        assert!(!evidence_increased(&worse, &a));
+        let mut nan_rms = a.clone();
+        nan_rms.origin.as_mut().unwrap().rms = f64::NAN;
+        assert!(!quality_degraded(&nan_rms, &a));
+        // Displaced or depth-shifted solutions degrade; small depth
+        // shifts and small epicentral moves do not.
+        let mut moved = a.clone();
+        moved.origin.as_mut().unwrap().hypo.lat += 1.0;
+        assert!(quality_degraded(&moved, &a));
+        let mut deep = a.clone();
+        deep.origin.as_mut().unwrap().hypo.depth_km += 2.0;
+        assert!(quality_degraded(&deep, &a));
+        let mut shallow = a.clone();
+        shallow.origin.as_mut().unwrap().hypo.depth_km += 0.5;
+        assert!(!quality_degraded(&shallow, &a));
     }
 
     #[test]
