@@ -2264,13 +2264,12 @@ mod tests {
                 .parse::<f64>()
                 .unwrap()
         );
-        for i in 0..6 {
-            assert_eq!(
-                c.mt[i],
-                format!("{:.6e}", a.event.cmt.as_ref().unwrap().mt[i])
-                    .parse::<f64>()
-                    .unwrap()
-            );
+        for (got, want) in c
+            .mt
+            .iter()
+            .zip(a.event.cmt.as_ref().unwrap().mt.iter())
+        {
+            assert_eq!(*got, format!("{:.6e}", *want).parse::<f64>().unwrap());
         }
         for (got, want) in [
             (&c.plane1, &a.event.cmt.as_ref().unwrap().plane1),
