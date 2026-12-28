@@ -20,6 +20,8 @@
 
 QuakeNeko는 [ExpTech Studio](https://exptech.dev/)가 개발하는 오픈소스 지진 분석 프로그램입니다. 관측소의 실시간 데이터를 받아 지진을 자동으로 찾아 알려 줍니다. 과거 파형을 가져오거나 가지고 있는 파일을 열어 직접 피킹하고, 진원을 결정하고, 규모와 진도를 계산할 수도 있습니다. 화면 언어는 번체 중국어, 간체 중국어, 영어, 일본어, 한국어입니다.
 
+![검토 창: 지도, 파형, 피킹, 진원 결정, 규모](.github/assets/screenshots/review.ko.webp)
+
 ## 다운로드 및 설치
 
 [GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases)에서 설치 파일을 받으세요.
@@ -50,6 +52,8 @@ QuakeNeko는 [ExpTech Studio](https://exptech.dev/)가 개발하는 오픈소스
 
 알림이나 자동 이벤트에서 "검토"를 누르면 그 이벤트를 검토 창에서 열고 파형을 가져옵니다. 목록의 지진은 파형만 가져오므로 피킹과 진원 결정은 직접 해야 합니다. 헬리코더, 채널별 진도 분석, 실행 로그는 각각 별도의 창에서 열립니다.
 
+![실시간 창: 지도, 파형, 자동으로 감지한 지진](.github/assets/screenshots/live.ko.webp)
+
 ## 기능
 
 ### 데이터 소스
@@ -69,6 +73,8 @@ QuakeNeko는 [ExpTech Studio](https://exptech.dev/)가 개발하는 오픈소스
 - Butterworth 대역 통과, 고역 통과, 저역 통과 필터(1~20차). 과거 데이터와 파일에는 위상 지연이 없는 양방향 필터도 쓸 수 있습니다.
 - 스펙트로그램 색상표는 Swarm의 고전 색상표를 포함해 7종입니다. dB 범위는 자동 또는 수동이며 채널별로도 설정할 수 있습니다.
 - 헬리코더: 한 채널의 몇 시간 분량 파형을 여러 줄로 표시합니다. 두 번 클릭하면 그 시간대를 검토 창에서 엽니다.
+
+![관측소별 스펙트로그램 표시](.github/assets/screenshots/spectrogram.ko.webp)
 
 ### 피킹과 진원 결정
 
@@ -93,6 +99,8 @@ QuakeNeko는 [ExpTech Studio](https://exptech.dev/)가 개발하는 오픈소스
 - 지도의 "진도" 모드는 화면의 시간 범위(최대 30분)에서 각 관측소의 진도를 보여 줍니다.
 - 등급: 대만 CWA 2020과 2020년 이전 기준, 일본 JMA 진도와 장주기 지진동 계급, 미국 USGS MMI, 중국 CSIS.
 - 채널별 "지반운동 및 진도 분석"에서는 PGA, PGV, 푸리에 스펙트럼, 응답 스펙트럼, H/V 스펙트럼 비도 볼 수 있습니다.
+
+![채널별 지반운동 및 진도 분석](.github/assets/screenshots/analysis.ko.webp)
 
 ### 자동 감시와 알림
 

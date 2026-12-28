@@ -20,6 +20,8 @@
 
 QuakeNeko is open-source earthquake analysis software by [ExpTech Studio](https://exptech.dev/). It receives live data from seismic stations, finds earthquakes by itself and alerts you. It also fetches past waveforms or opens files you already have, so that you can pick arrivals, locate the event and compute its magnitudes and intensities yourself. The interface is available in Traditional Chinese, Simplified Chinese, English, Japanese and Korean.
 
+![The review desk: map, waveforms, picks, location and magnitudes](.github/assets/screenshots/review.en.webp)
+
 ## Download and install
 
 Get an installer from [GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases):
@@ -50,6 +52,8 @@ The program looks for an update every 10 minutes, downloads it in the background
 
 "Review" on an alert or an automatic event opens it in a review desk and fetches its waveforms. On a catalogue earthquake it fetches only the waveforms; you pick and locate it yourself. The helicorder, the intensity analysis of a channel and the log have windows of their own.
 
+![The live window: map, waveforms and an earthquake the auto monitor found](.github/assets/screenshots/live.en.webp)
+
 ## Features
 
 ### Data sources
@@ -69,6 +73,8 @@ The program looks for an update every 10 minutes, downloads it in the background
 - Butterworth band-pass, high-pass and low-pass filters (order 1–20). Past data and files can also be filtered in both directions, which adds no phase delay.
 - Seven spectrogram colormaps, Swarm's classic one among them. The dB range is automatic or manual, for all channels or for one.
 - Helicorder: hours of one channel, line by line. Double-click a time to open it in a review desk.
+
+![Each station as a spectrogram](.github/assets/screenshots/spectrogram.en.webp)
 
 ### Picking and location
 
@@ -93,6 +99,8 @@ The program looks for an update every 10 minutes, downloads it in the background
 - The map's "Intensity" mode shows each station's intensity over the time range on screen, up to 30 minutes.
 - Scales: Taiwan's CWA 2020 and the scale before 2020, Japan's JMA intensity and long-period ground motion classes, the USGS MMI, and China's CSIS.
 - "Ground-motion & intensity analysis" of one channel adds PGA, PGV, the Fourier spectrum, response spectra and the H/V spectral ratio.
+
+![Ground-motion & intensity analysis of one channel](.github/assets/screenshots/analysis.en.webp)
 
 ### Auto monitor and notifications
 

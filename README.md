@@ -20,6 +20,8 @@
 
 QuakeNeko 是 [ExpTech Studio](https://exptech.dev/) 開發的開源地震分析軟體。它接收地震站的即時資料，自動找出地震並通知你；也能取回過去的波形或開啟你手上的檔案，讓你自己挑選到時、定位、計算規模與震度。介面有繁體中文、簡體中文、英文、日文與韓文。
 
+![審閱台：地圖、波形、挑選、定位與規模](.github/assets/screenshots/review.zh-TW.webp)
+
 ## 下載與安裝
 
 到 [GitHub Releases](https://github.com/ExpTechTW/QuakeNeko/releases) 下載：
@@ -50,6 +52,8 @@ QuakeNeko 是 [ExpTech Studio](https://exptech.dev/) 開發的開源地震分析
 
 在警報或自動事件上按「審閱」，會在審閱台開啟該事件並取回波形；目錄地震則只取回波形，由你自己挑選與定位。連續記錄圖（Helicorder）、單一頻道的震度分析與執行紀錄各有自己的視窗。
 
+![即時視窗：地圖、波形與自動偵測到的地震](.github/assets/screenshots/live.zh-TW.webp)
+
 ## 功能
 
 ### 資料來源
@@ -69,6 +73,8 @@ QuakeNeko 是 [ExpTech Studio](https://exptech.dev/) 開發的開源地震分析
 - Butterworth 帶通、高通、低通濾波（1–20 階）。歷史與檔案波形可用沒有相位延遲的雙向濾波。
 - 頻譜圖有 7 種配色，含 Swarm 的經典配色；dB 範圍可自動或手動，也可各頻道分開設定。
 - 連續記錄圖：以多行顯示一個頻道數小時的波形；點兩下即在審閱台開啟該時段。
+
+![以頻譜圖顯示各測站](.github/assets/screenshots/spectrogram.zh-TW.webp)
 
 ### 挑選與定位
 
@@ -93,6 +99,8 @@ QuakeNeko 是 [ExpTech Studio](https://exptech.dev/) 開發的開源地震分析
 - 地圖的「震度」模式顯示各測站在該時段的震度，時段最長 30 分鐘。
 - 分級可選：台灣 CWA 2020 與 2020 年以前的舊制、日本 JMA 震度與長週期地震動階級、美國 USGS MMI、中國 CSIS 烈度。
 - 單一頻道的「進階地動與震度分析」另有 PGA、PGV、傅立葉譜、反應譜與 H/V 頻譜比。
+
+![單一頻道的進階地動與震度分析](.github/assets/screenshots/analysis.zh-TW.webp)
 
 ### 自動監測與通知
 
