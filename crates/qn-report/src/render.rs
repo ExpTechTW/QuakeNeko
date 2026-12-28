@@ -4031,6 +4031,9 @@ mod tests {
     fn the_palette_copies_the_css_tokens() {
         let css = std::fs::read_to_string(repo_root().join("apps/desktop/src/index.css"))
             .expect("read index.css");
+        // The working tree may carry CRLF (core.autocrlf); the theme-block
+        // selector below is an LF literal, so normalize line endings first.
+        let css = css.replace("\r\n", "\n").replace('\r', "\n");
         let charts =
             std::fs::read_to_string(repo_root().join("docs/CHARTS.md")).expect("read CHARTS.md");
         let block = |selector: &str| -> Vec<(String, String)> {
