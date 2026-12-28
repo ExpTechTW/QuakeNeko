@@ -347,7 +347,7 @@ fn a_record_not_covering_the_window_is_skipped() {
     // S04's starts 10 s before P: no noise window.
     let s = &mut net[4];
     let cut = ((LEAD_S - 10.0) * RATE) as usize;
-    s.trace.data.drain(..cut);
+    s.trace.data.drop_front(cut);
     s.trace.start += cut as f64 / RATE;
     assert!(matches!(
         check_station(EPICENTRE, s, &table, &cfg),
@@ -483,7 +483,7 @@ fn a_record_over_the_planned_span_is_enough_at_every_distance() {
         let (from, to) = record_span(s.p_time, MAX_DELAY_S, &cfg);
         let a = ((from - s.trace.start) * RATE).floor() as usize;
         let b = ((to - s.trace.start) * RATE).ceil() as usize;
-        s.trace.data = s.trace.data[a..=b].to_vec();
+        s.trace.data = s.trace.data.slice(a..b + 1);
         s.trace.start += a as f64 / RATE;
         assert!(
             check_station(EPICENTRE, &s, &table, &cfg).is_ok(),

@@ -32,7 +32,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::channel_analysis::{
-    CalibrationMode, ExtractedComponent, axis_slot, calibrate_motion, extract_continuous,
+    CalibrationMode, ContinuousCut, ExtractedComponent, axis_slot, calibrate_motion,
     has_calibration, station_place,
 };
 use crate::responses::{installed_responses, installed_temporary_responses};
@@ -365,7 +365,7 @@ fn hash_station(station: &Station, instruments: &[InstrumentChannels], hasher: &
 /// One instrument's components cut from the store, `[NS, EW, UD]`.
 pub(crate) struct InstrumentInput {
     label: String,
-    components: [Option<ExtractedComponent>; 3],
+    components: [Option<(Nslc, ContinuousCut)>; 3],
 }
 
 /// One station's instruments cut from the store, best first.
@@ -378,8 +378,10 @@ pub(crate) struct StationInput {
 }
 
 impl IntensityPlan {
-    /// Cuts the window of every planned instrument from `store`. A station
-    /// with no samples in the window, or without a place, is left out.
+    /// Cuts the window of every planned instrument from `store`, as traces
+    /// that share its samples: [`read_station`] makes the series, so only the
+    /// stations being read hold one. A station with no samples in the window,
+    /// or without a place, is left out.
     pub fn inputs(&self, store: &ChannelStore, stations: &[Station]) -> Vec<StationInput> {
         let known = by_id(stations);
         let mut out = Vec::with_capacity(self.stations.len());
@@ -393,8 +395,8 @@ impl IntensityPlan {
                 .filter_map(|inst| {
                     let components = inst.slots.clone().map(|slot| {
                         let nslc = slot?;
-                        let data = extract_continuous(store, &nslc, Some(self.t0), Some(self.t1))?;
-                        Some((nslc, data))
+                        let cut = ContinuousCut::new(store, &nslc, Some(self.t0), Some(self.t1))?;
+                        Some((nslc, cut))
                     });
                     components
                         .iter()
@@ -434,11 +436,14 @@ impl IntensityPlan {
 }
 
 /// The span of an instrument's present components: earliest start, latest end.
-fn data_span(components: &[Option<ExtractedComponent>; 3]) -> (Epoch, Epoch) {
-    components.iter().flatten().fold(
-        (f64::INFINITY, f64::NEG_INFINITY),
-        |(lo, hi), (_, (s, r, v))| (lo.min(*s), hi.max(*s + v.len() as f64 / *r)),
-    )
+fn data_span(components: &[Option<(Nslc, ContinuousCut)>; 3]) -> (Epoch, Epoch) {
+    components
+        .iter()
+        .flatten()
+        .map(|(_, cut)| cut.span())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (s, e)| {
+            (lo.min(s), hi.max(e))
+        })
 }
 
 /// The index of a CWA / JMA class label in `INTENSITY_LEVELS`.
@@ -543,7 +548,11 @@ pub(crate) fn read_station(input: &StationInput, stations: &[Station]) -> Statio
             ));
             continue;
         }
-        let raws = inst.components.each_ref().map(Option::as_ref);
+        let series: [Option<ExtractedComponent>; 3] = inst.components.each_ref().map(|slot| {
+            let (nslc, cut) = slot.as_ref()?;
+            Some((nslc.clone(), cut.samples()))
+        });
+        let raws = series.each_ref().map(Option::as_ref);
         let motion = match calibrate_motion(raws, stations, CalibrationMode::Auto, &inst.label) {
             Ok(motion) => motion,
             Err(_) => {
@@ -908,12 +917,14 @@ mod tests {
     /// 60 s of a 1 Hz sine of `amp` gal on N, quiet E and Z.
     fn sine_input(sid: StationId, amp: f64) -> StationInput {
         let n = (60.0 * FS) as usize;
-        let ns: Vec<f64> = (0..n)
-            .map(|i| amp * (2.0 * PI * i as f64 / FS).sin())
+        let ns: Vec<f32> = (0..n)
+            .map(|i| (amp * (2.0 * PI * i as f64 / FS).sin()) as f32)
             .collect();
         let quiet = vec![0.0; n];
-        let comp = |cha: &str, data: Vec<f64>| {
-            Some((Nslc::new(&sid.net, &sid.sta, "", cha), (T0, FS, data)))
+        let comp = |cha: &str, data: Vec<f32>| {
+            let nslc = Nslc::new(&sid.net, &sid.sta, "", cha);
+            let cut = ContinuousCut::of(vec![Trace::new(nslc.clone(), T0, FS, data)])?;
+            Some((nslc, cut))
         };
         StationInput {
             name: String::new(),
@@ -1037,8 +1048,9 @@ mod tests {
 
         let stations = vec![gal_station("JP", "SHORT", 35.0, 139.0)];
         let mut input = sine_input(StationId::new("JP", "SHORT"), 10.0);
-        for comp in input.instruments[0].components.iter_mut().flatten() {
-            comp.1.2.truncate(200);
+        for (nslc, cut) in input.instruments[0].components.iter_mut().flatten() {
+            let short = Trace::new(nslc.clone(), T0, FS, vec![1.0; 200]);
+            *cut = ContinuousCut::of(vec![short]).unwrap();
         }
         let read = read_station(&input, &stations);
         assert_eq!(read.status, IntensityStatus::TooShort);

@@ -2,7 +2,7 @@
 //! multi-country seismic intensity analysis backed by the response epochs in
 //! the settings store (`response_epochs` in `quakeneko.db`).
 
-use qn_core::{Epoch, Nslc, Paz, ResponseUnits, Station, StationId};
+use qn_core::{Epoch, Nslc, Paz, ResponseUnits, Station, StationId, Trace};
 use qn_dsp::{
     DEFAULT_PRE_FILT, DEFAULT_WATER_LEVEL_DB, GroundMotion, GroundMotionAnalysis,
     MIN_DECONV_DURATION_S, RespEpoch, analyze_ground_motion, clamp_pre_filt, remove_response_epoch,
@@ -98,91 +98,139 @@ fn band_of(cha: &str) -> &str {
     }
 }
 
-/// Extracts a continuous waveform vector over `[t0, t1]` from `store` for `nslc`,
-/// filling small internal gaps via linear interpolation and returning `(start, fs, samples)`.
-pub(crate) fn extract_continuous(
-    store: &ChannelStore,
-    nslc: &Nslc,
-    t0: Option<Epoch>,
-    t1: Option<Epoch>,
-) -> Option<(Epoch, f64, Vec<f64>)> {
-    let (buf_t0, buf_t1) = store.buffer_span(nslc)?;
-    let (win_t0, win_t1) = match (t0, t1) {
-        (Some(a), Some(b)) if b > a => (a.max(buf_t0), b.min(buf_t1)),
-        _ => {
-            // Default to latest 600 s so huge live buffers stay crisp.
-            let max_span = 600.0;
-            let a = if buf_t1 - buf_t0 > max_span {
-                buf_t1 - max_span
-            } else {
-                buf_t0
-            };
-            (a, buf_t1)
+/// One channel's window cut from the store: its traces, which share the
+/// store's samples, and the part of them [`ContinuousCut::samples`] makes
+/// into one series. The series takes four times the bytes of its traces, so
+/// it is made only where it is read.
+pub(crate) struct ContinuousCut {
+    traces: Vec<Trace>,
+    /// The sample rate most of the samples have.
+    fs: f64,
+    /// Start of the first trace, where sample 0 is.
+    start: Epoch,
+    /// The first and the last finite sample.
+    first: usize,
+    last: usize,
+}
+
+impl ContinuousCut {
+    /// Cuts `[t0, t1]` of `nslc` from `store`; without a window, the newest
+    /// 600 s. `None` when the first and the last finite sample are fewer than
+    /// 8 samples apart.
+    pub fn new(
+        store: &ChannelStore,
+        nslc: &Nslc,
+        t0: Option<Epoch>,
+        t1: Option<Epoch>,
+    ) -> Option<Self> {
+        let (buf_t0, buf_t1) = store.buffer_span(nslc)?;
+        let (win_t0, win_t1) = match (t0, t1) {
+            (Some(a), Some(b)) if b > a => (a.max(buf_t0), b.min(buf_t1)),
+            _ => {
+                // Default to latest 600 s so huge live buffers stay crisp.
+                let max_span = 600.0;
+                let a = if buf_t1 - buf_t0 > max_span {
+                    buf_t1 - max_span
+                } else {
+                    buf_t0
+                };
+                (a, buf_t1)
+            }
+        };
+        if win_t1 <= win_t0 {
+            return None;
         }
-    };
-    if win_t1 <= win_t0 {
-        return None;
+        Self::of(store.extract(nslc, win_t0, win_t1))
     }
-    let traces = store.extract(nslc, win_t0, win_t1);
-    if traces.is_empty() {
-        return None;
-    }
-    // Use the dominant sample rate among extracted segments.
-    let fs = traces
-        .iter()
-        .max_by_key(|tr| tr.data.len())
-        .map(|tr| tr.rate)
-        .filter(|&r| r.is_finite() && r > 0.0)?;
-    let start = traces.first()?.start;
-    let end = traces
-        .iter()
-        .map(|tr| tr.end_exclusive())
-        .fold(start, f64::max);
-    let n = ((end - start) * fs).round().max(0.0) as usize;
-    if n < 8 {
-        return None;
-    }
-    let mut out = vec![f64::NAN; n];
-    for tr in &traces {
-        if (tr.rate - fs).abs() > 0.05 * fs {
-            continue;
-        }
-        let offset = ((tr.start - start) * fs).round() as isize;
-        for (i, &s) in tr.data.iter().enumerate() {
-            let idx = offset + i as isize;
-            if idx >= 0 && (idx as usize) < n && s.is_finite() {
-                out[idx as usize] = s as f64;
+
+    /// The cut of `traces`, in time order.
+    pub fn of(traces: Vec<Trace>) -> Option<Self> {
+        // Use the dominant sample rate among extracted segments.
+        let fs = traces
+            .iter()
+            .max_by_key(|tr| tr.data.len())
+            .map(|tr| tr.rate)
+            .filter(|&r| r.is_finite() && r > 0.0)?;
+        let start = traces.first()?.start;
+        let end = traces
+            .iter()
+            .map(|tr| tr.end_exclusive())
+            .fold(start, f64::max);
+        let n = ((end - start) * fs).round().max(0.0) as usize;
+        let mut cut = Self {
+            traces,
+            fs,
+            start,
+            first: usize::MAX,
+            last: 0,
+        };
+        let (mut first, mut last) = (usize::MAX, 0);
+        for (offset, data) in cut.pieces() {
+            let place = |i: usize| usize::try_from(offset + i as isize).ok();
+            let inside = |i: &usize| data[*i].is_finite() && place(*i).is_some_and(|at| at < n);
+            if let Some(at) = (0..data.len()).find(inside).and_then(place) {
+                first = first.min(at);
+            }
+            if let Some(at) = (0..data.len()).rfind(inside).and_then(place) {
+                last = last.max(at);
             }
         }
+        (cut.first, cut.last) = (first, last);
+        (first < last && last - first > 7).then_some(cut)
     }
-    // Trim leading / trailing NaNs.
-    let first_valid = out.iter().position(|v| v.is_finite())?;
-    let last_valid = out.iter().rposition(|v| v.is_finite())?;
-    if last_valid <= first_valid + 7 {
-        return None;
+
+    /// The traces at the cut's rate, each with the place of its first sample.
+    fn pieces(&self) -> impl Iterator<Item = (isize, &[f32])> {
+        self.traces
+            .iter()
+            .filter(|tr| (tr.rate - self.fs).abs() <= 0.05 * self.fs)
+            .map(|tr| {
+                let offset = ((tr.start - self.start) * self.fs).round() as isize;
+                (offset, &tr.data[..])
+            })
     }
-    let mut trimmed = out[first_valid..=last_valid].to_vec();
-    // Linearly interpolate internal gaps (NaN runs).
-    let mut i = 0;
-    while i < trimmed.len() {
-        if trimmed[i].is_finite() {
-            i += 1;
-            continue;
-        }
-        let g0 = i;
-        while i < trimmed.len() && !trimmed[i].is_finite() {
-            i += 1;
-        }
-        let left = trimmed[g0 - 1];
-        let right = trimmed[i];
-        let span = (i - g0 + 1) as f64;
-        for (offset, slot) in trimmed[g0..i].iter_mut().enumerate() {
-            let frac = (offset + 1) as f64 / span;
-            *slot = left * (1.0 - frac) + right * frac;
-        }
+
+    /// The time from the first finite sample to the end of the last one.
+    pub fn span(&self) -> (Epoch, Epoch) {
+        let start = self.start + self.first as f64 / self.fs;
+        (start, start + (self.last - self.first + 1) as f64 / self.fs)
     }
-    let adj_start = start + first_valid as f64 / fs;
-    Some((adj_start, fs, trimmed))
+
+    /// The samples from the first to the last finite one as `(start, fs,
+    /// samples)`, with the gaps between them filled by linear interpolation.
+    pub fn samples(&self) -> (Epoch, f64, Vec<f64>) {
+        let mut out = vec![f64::NAN; self.last - self.first + 1];
+        for (offset, data) in self.pieces() {
+            for (i, &s) in data.iter().enumerate() {
+                let at = usize::try_from(offset + i as isize - self.first as isize);
+                if s.is_finite()
+                    && let Some(slot) = at.ok().and_then(|at| out.get_mut(at))
+                {
+                    *slot = s as f64;
+                }
+            }
+        }
+        // Linearly interpolate internal gaps (NaN runs).
+        let mut i = 0;
+        while i < out.len() {
+            if out[i].is_finite() {
+                i += 1;
+                continue;
+            }
+            let g0 = i;
+            while i < out.len() && !out[i].is_finite() {
+                i += 1;
+            }
+            let left = out[g0 - 1];
+            let right = out[i];
+            let span = (i - g0 + 1) as f64;
+            for (offset, slot) in out[g0..i].iter_mut().enumerate() {
+                let frac = (offset + 1) as f64 / span;
+                *slot = left * (1.0 - frac) + right * frac;
+            }
+        }
+        (self.span().0, self.fs, out)
+    }
 }
 
 /// The poles and zeros the station metadata gives `nslc` at `t`.
@@ -515,7 +563,7 @@ pub fn analyze_channel_from_store(
     }
     let raws = slots.map(|slot| {
         let channel = slot?;
-        let data = extract_continuous(store, &channel, t0, t1)?;
+        let data = ContinuousCut::new(store, &channel, t0, t1)?.samples();
         Some((channel, data))
     });
     if raws.iter().all(Option::is_none) {
@@ -595,6 +643,43 @@ mod tests {
         INSTALL_TEST_LOCK, ResponseOrigin, ResponseStore, install_responses,
         install_temporary_responses, parse_stationxml_responses,
     };
+
+    /// Traces with a gap, a stray rate and values that are no numbers become
+    /// one series from the first finite sample to the last, the gap filled
+    /// along a line.
+    #[test]
+    fn a_cut_makes_one_series_of_its_traces() {
+        let nslc = Nslc::new("XX", "CUT", "", "HNZ");
+        let trace =
+            |start: f64, rate: f64, data: Vec<f32>| Trace::new(nslc.clone(), start, rate, data);
+        let ramp = |from: usize, to: usize| (from..to).map(|i| i as f32).collect::<Vec<_>>();
+        let mut head = ramp(0, 10);
+        head[0] = f32::NAN;
+        head[4] = f32::NAN;
+        let mut tail = ramp(15, 25);
+        tail[9] = f32::INFINITY;
+        let traces = vec![
+            trace(100.0, 10.0, head),
+            trace(101.1, 20.0, vec![1e9; 4]),
+            trace(101.5, 10.0, tail),
+        ];
+        let cut = ContinuousCut::of(traces).unwrap();
+        let (start, fs, samples) = cut.samples();
+        assert_eq!((start, fs), (100.1, 10.0));
+        let ramp: Vec<f64> = (1..24).map(f64::from).collect();
+        assert_eq!(samples.len(), ramp.len());
+        for (got, want) in samples.iter().zip(&ramp) {
+            assert!((got - want).abs() < 1e-12, "{got} for {want}");
+        }
+        let span = cut.span();
+        assert!(span.0 == start && (span.1 - 102.4).abs() < 1e-9);
+
+        // Eight samples are too few, nine are enough.
+        let of = |n: usize| ContinuousCut::of(vec![trace(0.0, 10.0, vec![1.0; n])]);
+        assert!(of(8).is_none() && of(9).is_some());
+        assert!(ContinuousCut::of(Vec::new()).is_none());
+        assert!(ContinuousCut::of(vec![trace(0.0, 10.0, vec![f32::NAN; 50])]).is_none());
+    }
 
     /// The components of one instrument may state slightly different rates.
     /// Each is cut at the common start by its own, so the last second of a

@@ -26,6 +26,7 @@ pub mod evalresp;
 pub mod filter;
 pub mod hilbert;
 pub mod intensity;
+mod plans;
 pub mod resample;
 pub mod response;
 pub mod seismograph;

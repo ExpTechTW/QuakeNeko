@@ -147,7 +147,8 @@ messages, and it must never wait for the network or for a long calculation.
 | `qn-shared` | one, in the shell | settings changes to all windows |
 
 To add slow work, make it a job for one of these threads and handle its result as a message. A
-calculation that reads waveforms gets a copy of the samples it needs.
+calculation that reads waveforms gets traces that share the store's samples (`qn_core::Samples`):
+nothing is copied until one side writes.
 
 ## Data store and coverage
 

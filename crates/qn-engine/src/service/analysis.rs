@@ -1522,6 +1522,8 @@ fn run_pick_job(job: PickJob, tx: &Sender<Msg>) {
             on_failure: Some(&on_failure),
         },
     );
+    // Copies of the traces, padded to the window: not needed any more.
+    drop(instruments);
     if picked.cancelled || head.cancelled() {
         finish(tx, id, AnalysisResult::Cancelled);
         return;

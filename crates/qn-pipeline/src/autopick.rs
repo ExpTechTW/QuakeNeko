@@ -441,7 +441,7 @@ mod tests {
             crate::qc::check_trace_qc(&tele),
             Some(crate::qc::QcIssue::TeleseismicInterference)
         );
-        let vertical = |sta: &str, data: Vec<f32>| Instrument {
+        let vertical = |sta: &str, data: qn_core::Samples| Instrument {
             station: StationId::new("TW", sta),
             location: String::new(),
             band: "BH".into(),
@@ -458,7 +458,7 @@ mod tests {
         };
         let insts = [
             vertical("TELE", tele.data.clone()),
-            vertical("DEAD", vec![5.0; tele.data.len()]),
+            vertical("DEAD", vec![5.0; tele.data.len()].into()),
         ];
         let r = auto_pick(&picker, &insts, &AutoPickConfig::default());
         let qc_excluded = |s: &StationPicks| {

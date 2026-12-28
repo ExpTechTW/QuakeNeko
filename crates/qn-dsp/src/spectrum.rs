@@ -3,23 +3,21 @@
 
 use crate::detrend::{Detrend, detrend};
 use crate::error::{Result, check_rate, invalid};
+use crate::plans::SharedPlanner;
 use crate::window::Window;
 use num_complex::Complex64;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::sync::Arc;
 
-thread_local! {
-    static FFT_PLANNER: RefCell<RealFftPlanner<f64>> = RefCell::new(RealFftPlanner::new());
-}
+static FFT_PLANNER: SharedPlanner<RealFftPlanner<f64>> = SharedPlanner::new(RealFftPlanner::new);
 
 fn plan_forward(nfft: usize) -> Arc<dyn RealToComplex<f64>> {
-    FFT_PLANNER.with(|p| p.borrow_mut().plan_fft_forward(nfft))
+    FFT_PLANNER.plan(nfft, |p| p.plan_fft_forward(nfft))
 }
 
 fn plan_inverse(nfft: usize) -> Arc<dyn ComplexToReal<f64>> {
-    FFT_PLANNER.with(|p| p.borrow_mut().plan_fft_inverse(nfft))
+    FFT_PLANNER.plan(nfft, |p| p.plan_fft_inverse(nfft))
 }
 
 /// The smallest power of two `>= n` (1 for `n == 0`).
@@ -28,7 +26,7 @@ pub fn next_pow2(n: usize) -> usize {
 }
 
 /// Reusable workspace for repeated real-to-complex FFTs of the same `nfft`.
-/// Avoids per-call TLS planner lookups and heap allocations in hot STFT loops.
+/// Avoids per-call planner lookups and heap allocations in hot STFT loops.
 pub struct RfftScratch {
     nfft: usize,
     plan: Arc<dyn RealToComplex<f64>>,

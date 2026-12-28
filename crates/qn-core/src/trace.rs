@@ -1,6 +1,6 @@
 //! Evenly sampled waveform segments and a gap-aware per-stream buffer.
 
-use crate::{Epoch, Nslc};
+use crate::{Epoch, Nslc, Samples};
 use serde::{Deserialize, Serialize};
 
 /// One contiguous, evenly sampled segment. `data[i]` is at `start + i / rate`.
@@ -11,7 +11,8 @@ pub struct Trace {
     pub start: Epoch,
     /// Samples per second.
     pub rate: f64,
-    pub data: Vec<f32>,
+    /// Shared with the trace's clones and long slices ([`Samples`]).
+    pub data: Samples,
 }
 
 /// Whether two sample rates are the same but for rounding (one part in 10⁶).
@@ -60,7 +61,7 @@ impl Trace {
             nslc,
             start,
             rate,
-            data,
+            data: data.into(),
         }
     }
 
@@ -131,7 +132,7 @@ impl Trace {
             nslc: self.nslc.clone(),
             start: self.time_at(a),
             rate: self.rate,
-            data: self.data[a..=b].to_vec(),
+            data: self.data.slice(a..b + 1),
         })
     }
 
@@ -246,6 +247,15 @@ impl TraceBuffer {
             .reduce(f64::max)
     }
 
+    /// Memory the segments take, bytes, and how much of it is room for
+    /// samples not there yet ([`Samples::buffer_bytes`]).
+    pub fn buffer_bytes(&self) -> (usize, usize) {
+        self.segments
+            .iter()
+            .map(|s| s.data.buffer_bytes())
+            .fold((0, 0), |(all, room), (a, r)| (all + a, room + r))
+    }
+
     pub fn total_samples(&self) -> usize {
         self.segments.iter().map(|s| s.len()).sum()
     }
@@ -345,7 +355,7 @@ impl TraceBuffer {
                         nslc: tr.nslc.clone(),
                         start: tr.time_at(a),
                         rate: tr.rate,
-                        data: tr.data[a..i].to_vec(),
+                        data: tr.data.slice(a..i),
                     });
                     run = None;
                 }
@@ -360,7 +370,7 @@ impl TraceBuffer {
     fn coalesce(&mut self) {
         self.segments.dedup_by(|next, last| {
             if last.is_followed_by(next) {
-                last.data.append(&mut next.data);
+                last.data.extend_from_slice(&next.data);
                 true
             } else {
                 false
@@ -391,7 +401,7 @@ impl TraceBuffer {
         {
             let drop = ((cutoff - first.start) * first.rate).ceil() as usize;
             let drop = drop.min(first.data.len());
-            first.data.drain(..drop);
+            first.data.drop_front(drop);
             first.start += drop as f64 / first.rate;
         }
         self.segments.retain(|s| !s.is_empty());
@@ -457,13 +467,20 @@ impl TraceBuffer {
         }
         let end = placed.last().map_or(0, |&(o, p)| o + p.len() as i64);
         let n = (grid_len + shift).max(end).max(1) as usize;
-        let mut data = vec![f32::NAN; n];
-        // Each part starts at or after the end of the one before it, the
-        // first at `back`, and `n` reaches the last one's end.
-        for (off, p) in placed {
-            let off = off as usize;
-            data[off..off + p.len()].copy_from_slice(&p.data);
-        }
+        let data = match placed[..] {
+            // One part, all of it: its own samples.
+            [(0, p)] if p.len() == n => p.data.clone(),
+            _ => {
+                let mut data = vec![f32::NAN; n];
+                // Each part starts at or after the end of the one before it,
+                // the first at `back`, and `n` reaches the last one's end.
+                for (off, p) in placed {
+                    let off = off as usize;
+                    data[off..off + p.len()].copy_from_slice(&p.data);
+                }
+                data.into()
+            }
+        };
         Some(Trace {
             nslc: first.nslc.clone(),
             start,
@@ -956,7 +973,7 @@ mod tests {
                             nslc: tr.nslc.clone(),
                             start: tr.time_at(a),
                             rate: tr.rate,
-                            data: tr.data[a..i].to_vec(),
+                            data: tr.data[a..i].to_vec().into(),
                         });
                         run = None;
                     }
@@ -999,7 +1016,7 @@ mod tests {
             {
                 let drop = ((cutoff - first.start) * first.rate).ceil() as usize;
                 let drop = drop.min(first.data.len());
-                first.data.drain(..drop);
+                first.data.drop_front(drop);
                 first.start += drop as f64 / first.rate;
             }
             self.segments.retain(|s| !s.is_empty());
@@ -1090,7 +1107,7 @@ mod tests {
 
     impl Trace {
         fn with(mut self, data: Vec<f32>) -> Self {
-            self.data = data;
+            self.data = data.into();
             self
         }
     }
@@ -1255,7 +1272,7 @@ mod tests {
             nslc: first.nslc.clone(),
             start,
             rate,
-            data,
+            data: data.into(),
         })
     }
 

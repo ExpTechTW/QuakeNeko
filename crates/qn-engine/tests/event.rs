@@ -2544,7 +2544,7 @@ fn doubled_nov8() -> (Vec<Nslc>, Vec<qn_core::Trace>, f64) {
         .into_iter()
         .map(|mut trace| {
             let copy = trace.data.clone();
-            trace.data.extend(copy);
+            trace.data.extend_from_slice(&copy);
             trace
         })
         .collect();

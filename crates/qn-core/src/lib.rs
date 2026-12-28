@@ -13,6 +13,7 @@ pub mod event;
 pub mod geo;
 pub mod nslc;
 pub mod pick;
+pub mod samples;
 pub mod serde_nan;
 pub mod station;
 pub mod time;
@@ -27,6 +28,7 @@ pub use event::{
 };
 pub use nslc::{Nslc, StationId};
 pub use pick::{Onset, Phase, Pick, PickSource, Polarity};
+pub use samples::Samples;
 pub use station::{ChannelInfo, Paz, ResponseUnits, Station};
 pub use time::Epoch;
 pub use trace::{Gap, STITCH_TOLERANCE_SAMPLES, Trace, TraceBuffer, same_rate, seam_is_clock_tear};

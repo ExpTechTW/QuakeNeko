@@ -2795,7 +2795,7 @@ mod tests {
                 let mut s = s.clone();
                 for ch in &mut s.channels {
                     let n = noise(&mut rng, 1e-5, ch.trace.rate, ch.trace.data.len(), 0.0);
-                    ch.trace.data = record(&n, ch.trace.rate, &bb_paz());
+                    ch.trace.data = record(&n, ch.trace.rate, &bb_paz()).into();
                 }
                 s
             })

@@ -1381,7 +1381,7 @@ mod tests {
         };
         let dead = |sta: &str, loc: &str| Trace {
             nslc: Nslc::new("TW", sta, loc, "BHZ"),
-            data: vec![5.0; tele.data.len()],
+            data: vec![5.0; tele.data.len()].into(),
             ..tele.clone()
         };
         let traces = vec![
@@ -1594,7 +1594,8 @@ mod tests {
         }
         let cut = |tr: &Trace, from_s: f64| Trace {
             data: tr.data[(from_s * tr.rate) as usize..((from_s + 360.0) * tr.rate) as usize]
-                .to_vec(),
+                .to_vec()
+                .into(),
             ..tr.clone()
         };
         let tele = long_teleseismic();
@@ -1742,7 +1743,7 @@ mod tests {
             nslc: Nslc::new("HK", "HKPS", "", "HNZ"),
             start: 0.0,
             rate: 100.0,
-            data: vec![12.0; 6000],
+            data: vec![12.0; 6000].into(),
         };
         let healthy_bhz = Trace {
             nslc: Nslc::new("HK", "HKPS", "00", "BHZ"),

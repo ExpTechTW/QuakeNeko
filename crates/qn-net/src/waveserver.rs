@@ -348,7 +348,7 @@ fn parse_tracebuf2_stream(bytes: &[u8]) -> Result<Vec<Trace>, WaveServerError> {
                 nslc: Nslc::new(&net, &sta, loc, &cha),
                 start,
                 rate,
-                data,
+                data: data.into(),
             });
         }
         offset = end;

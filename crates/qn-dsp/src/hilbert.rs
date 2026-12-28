@@ -5,20 +5,18 @@
 //! periodic signal, so it is exact for a band-limited periodic record and
 //! wraps a little energy from one end to the other otherwise (taper first).
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
 
+use crate::plans::SharedPlanner;
 use crate::spectrum::rfft;
 
-thread_local! {
-    static PLANNER: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
-}
+static PLANNER: SharedPlanner<FftPlanner<f64>> = SharedPlanner::new(FftPlanner::new);
 
 fn plan_inverse(n: usize) -> Arc<dyn Fft<f64>> {
-    PLANNER.with(|p| p.borrow_mut().plan_fft_inverse(n))
+    PLANNER.plan(n, |p| p.plan_fft_inverse(n))
 }
 
 /// The analytic signal of `x`, `x + i·H[x]`, equal (to rounding) to

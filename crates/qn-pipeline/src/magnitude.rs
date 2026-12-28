@@ -520,12 +520,12 @@ mod tests {
             crate::qc::check_trace_qc(&tele),
             Some(crate::qc::QcIssue::TeleseismicInterference)
         );
-        let on = |sta: &str, loc: &str, data: Option<Vec<f32>>| Trace {
+        let on = |sta: &str, loc: &str, data: Option<qn_core::Samples>| Trace {
             nslc: Nslc::new("TW", sta, loc, "BHZ"),
             data: data.unwrap_or_else(|| tele.data.clone()),
             ..tele.clone()
         };
-        let dead = Some(vec![5.0; tele.data.len()]);
+        let dead = Some(vec![5.0; tele.data.len()].into());
         let traces = vec![
             on("YULB", "", None),
             on("MIX", "00", None),
