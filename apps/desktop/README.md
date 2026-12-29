@@ -32,10 +32,11 @@ the page appear at once; changes to Rust rebuild and restart the program.
 | `src/map/` | the map |
 | `src/event/` | picks, location and magnitudes of the current event |
 | `src/monitor/` | the alerts of the auto monitor |
+| `src/tsunami/` | the tsunami window: form, map, result |
 | `src/engine/` | the client of the Tauri commands, the decoder of binary frames, and two stand-ins for the shell: `MockEngine` and `BridgeEngine` |
 | `src/state/` | page state, the mirror of the settings, key bindings |
 | `src/i18n/` | the UI strings |
-| `src/lib/` | shared helpers: design tokens, density, intensity colours; the tests that guard the style rules |
+| `src/lib/` | shared helpers: design tokens, density, intensity and tsunami colours; the tests that guard the style rules |
 | `src-tauri/src/lib.rs` | start-up |
 | `src-tauri/src/hub.rs`, `shell.rs` | one engine for each live or review window; what a window may ask of it |
 | `src-tauri/src/commands/` | the Tauri commands, by subject |
@@ -76,6 +77,7 @@ of a running `bun run tauri dev` shows it too. The URL takes these parameters:
 | `mode=manual` | the review desk instead of the live window |
 | `mode=helicorder` | the helicorder of the channel `nslc=<NET.STA.LOC.CHA>`; `source=manual` opens it as from a review desk |
 | `mode=analysis` | the intensity analysis of the channel `nslc=…`. `MockEngine` has none, so the page shows its error unless a test supplies one |
+| `mode=tsunami` | the tsunami window over a made-up sea; `event` fills its first tab from an event |
 | `frame=3h` | the recorded 3-hour frame instead of the 120-second one |
 | `rows=0` | no waveform rows |
 | `span=<seconds>`, `fixed` | the length of the time window; a fixed window instead of a live one |

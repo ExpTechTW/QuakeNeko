@@ -44,6 +44,7 @@ mod streams;
 mod subscription_config;
 mod subscriptions;
 mod tables;
+mod tsunami;
 mod wphase_job;
 
 pub use self::api::{
@@ -187,6 +188,11 @@ enum Msg {
         t0: Epoch,
         t1: Epoch,
         reply: Sender<Result<crate::intensity_map::IntensityMapView, String>>,
+    },
+    /// A simulation's request filled in from an event (`service/tsunami.rs`).
+    TsunamiRequest {
+        prefill: crate::tsunami::TsunamiPrefill,
+        reply: Sender<Result<qn_tsunami::Request, String>>,
     },
     /// A Discord test message (`discord_glue`).
     DiscordTest {
@@ -419,6 +425,8 @@ struct Actor {
     last_qc_scan_now: Option<Epoch>,
     /// The intensity map's worker and cache.
     intensity: crate::intensity_map::IntensityRunner,
+    /// The tsunami simulations. The handle has them too.
+    tsunami: crate::tsunami::Tsunami,
     /// The live monitor's Discord notifications.
     discord: discord_glue::DiscordRuntime,
 }
@@ -440,6 +448,11 @@ impl Actor {
         }
         let offline_mode = config.offline;
         let velocity = velocity_dir(config.data_dir.as_deref());
+        let tsunami = crate::tsunami::Tsunami::new(
+            config.data_dir.as_deref(),
+            config.tsunami_downloads,
+            events.clone(),
+        );
         let station_registry = config
             .shared
             .as_ref()
@@ -524,6 +537,7 @@ impl Actor {
             last_channel_qc: Vec::new(),
             last_qc_scan_now: None,
             intensity: crate::intensity_map::IntensityRunner::default(),
+            tsunami,
             discord: discord_glue::DiscordRuntime::default(),
         }
     }
@@ -672,7 +686,8 @@ impl Actor {
             Msg::Memory(reply) => {
                 let mut drawing = self.viewports.memory();
                 drawing += self.helicorders.memory();
-                let memory = EngineMemory::of(&self.store, drawing, self.active.is_some());
+                let mut memory = EngineMemory::of(&self.store, drawing, self.active.is_some());
+                (memory.simulations, memory.simulating) = self.tsunami.memory();
                 let _ = reply.send(memory);
             }
             Msg::Samples { nslc, reply } => {
@@ -739,6 +754,9 @@ impl Actor {
                 reply,
             } => self.render_intensity_report(theme, tz_offset_secs, version, scale, t0, t1, reply),
             Msg::IntensityMap { t0, t1, reply } => self.intensity_map(t0, t1, reply),
+            Msg::TsunamiRequest { prefill, reply } => {
+                let _ = reply.send(self.tsunami_request(&prefill));
+            }
             Msg::DiscordTest { target, reply } => self.discord_test(target, reply),
         }
     }
@@ -1108,6 +1126,7 @@ impl Actor {
     fn shutdown_threads(mut self, done_rx: Receiver<JobOut>) {
         self.stop_all_links();
         self.intensity.shutdown();
+        self.tsunami.shutdown();
         self.discord_shutdown();
         if let Some(job) = self.active.take() {
             job.cancel.store(true, Ordering::SeqCst);
@@ -1204,6 +1223,7 @@ mod tests {
         source!("service/subscription_config.rs"),
         source!("service/subscriptions.rs"),
         source!("service/tables.rs"),
+        source!("service/tsunami.rs"),
         source!("service/wphase_job.rs"),
     ];
 

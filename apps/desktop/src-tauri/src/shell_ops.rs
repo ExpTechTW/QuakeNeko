@@ -215,6 +215,18 @@ impl Shell {
         )
     }
 
+    /// The report picture of the finished tsunami simulation `id`.
+    pub(crate) fn render_tsunami_png(
+        &self,
+        id: u64,
+        theme: &str,
+        tz_offset_secs: i32,
+    ) -> Result<Vec<u8>, String> {
+        self.engine
+            .tsunami()
+            .render_png(id, report_theme(theme), tz_offset_secs, &report_version())
+    }
+
     /// Station metadata comes from the shared station registry, which every
     /// engine reads and writes (docs/STATE.md, "Station metadata").
     pub(crate) fn load_mseed(&self, paths: Vec<PathBuf>, append: bool) -> Result<usize, String> {

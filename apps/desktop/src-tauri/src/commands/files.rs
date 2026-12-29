@@ -23,7 +23,7 @@ pub(crate) fn open_saved_events_dir(
     hub.shell_for(window.label())?.open_saved_events_dir()
 }
 
-/// `png` as a page gets it: base64 text.
+/// `png`, or other bytes, as a page gets it: base64 text.
 pub(crate) fn png_base64(png: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(png)
@@ -143,7 +143,7 @@ fn png_file_name(default_name: Option<String>, fallback: &str) -> String {
 
 /// Asks where to save `png`, on the main thread, and writes it there.
 /// `Ok(None)` when the dialog was cancelled; else the path written.
-fn save_png_dialog(
+pub(crate) fn save_png_dialog(
     app: &tauri::AppHandle,
     png: &[u8],
     title: &'static str,

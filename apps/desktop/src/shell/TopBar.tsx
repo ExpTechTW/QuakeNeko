@@ -14,6 +14,7 @@ import {
   SettingsIcon,
   SquareArrowOutUpRightIcon,
   TriangleAlertIcon,
+  WavesIcon,
 } from "lucide-react"
 
 import { NekoLogo } from "@/components/NekoLogo.tsx"
@@ -38,6 +39,7 @@ import {
 import { unreadCount } from "@/state/readout.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
+import { useOpenTsunami } from "@/tsunami/open.ts"
 import { cn } from "cn"
 import { TopBarFrame } from "./AppShell.tsx"
 import { MonitorControl } from "./MonitorControl.tsx"
@@ -208,6 +210,7 @@ function WindowTools() {
   const { t } = useLocale()
   const actions = useActions()
   const engine = useEngine()
+  const openTsunami = useOpenTsunami()
   const problems = useSessionSelector((state) => state.problemCount)
   const logSeen = useWorkspace((state) => state.logSeen)
   const unreadLogs = unreadCount(problems, logSeen)
@@ -219,6 +222,17 @@ function WindowTools() {
   )
   return (
     <>
+      <Button
+        data-ui="control"
+        data-open="tsunami"
+        size="icon"
+        variant="ghost"
+        aria-label={t("tsunami.title")}
+        title={t("tsunami.open")}
+        onClick={() => openTsunami()}
+      >
+        <WavesIcon className="size-3.5" />
+      </Button>
       <Button
         data-ui="control"
         data-open="log"

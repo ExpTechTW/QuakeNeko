@@ -1,11 +1,13 @@
-//! The log, manual, helicorder and analysis windows.
+//! The log, manual, helicorder, analysis and tsunami windows.
 
 use std::sync::Arc;
 
+use qn_engine::TsunamiPrefill;
 use serde_json::{Value, json};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
-use crate::hub::{LOG_WINDOW, ShellHub};
+use super::blocking;
+use crate::hub::{LOG_WINDOW, ShellHub, TSUNAMI_WINDOW};
 use crate::leave;
 use crate::review::{DeskChoice, EventRef, choose_desk};
 use crate::version;
@@ -62,6 +64,19 @@ fn on_destroyed(win: &WebviewWindow, closed: impl Fn() + Send + 'static) {
 fn forget_when_closed(win: &WebviewWindow, hub: &Arc<ShellHub>) {
     let (hub, label) = (Arc::clone(hub), win.label().to_string());
     on_destroyed(win, move || hub.window_closed(&label));
+}
+
+/// Keeps `win` open while its page asks the user about what would be lost
+/// ([`ShellHub::ask_desk`]).
+fn ask_before_closing(win: &WebviewWindow, hub: &Arc<ShellHub>) {
+    let (hub, label) = (Arc::clone(hub), win.label().to_string());
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event
+            && hub.ask_desk(&label)
+        {
+            api.prevent_close();
+        }
+    });
 }
 
 #[tauri::command]
@@ -142,14 +157,7 @@ pub(crate) async fn open_manual_window(
         (320.0, 220.0),
     )
     .inspect_err(|_| hub.remove_file_shell(&label))?;
-    let (asking, asked) = (Arc::clone(hub.inner()), label.clone());
-    win.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event
-            && asking.ask_desk(&asked)
-        {
-            api.prevent_close();
-        }
-    });
+    ask_before_closing(&win, &hub);
     let hub_ref = Arc::clone(hub.inner());
     let close_label = label.clone();
     on_destroyed(&win, move || {
@@ -164,17 +172,17 @@ pub(crate) async fn open_manual_window(
     Ok(label)
 }
 
-/// A review desk's answer to `close_requested` ([`leave`]): true closes its
-/// window, false keeps it, and so the app. None: the page took the question
-/// and asks the user.
+/// The answer of a review desk or the tsunami window to `close_requested`
+/// ([`leave`]): true closes its window, false keeps it, and so the app. None:
+/// the page took the question and asks the user.
 #[tauri::command]
 pub(crate) fn answer_close(
     window: tauri::Window,
     hub: tauri::State<'_, Arc<ShellHub>>,
     close: Option<bool>,
 ) -> Result<(), String> {
-    if !window.label().starts_with("manual-") {
-        return Err(format!("{} is not a review desk", window.label()));
+    if !window.label().starts_with("manual-") && window.label() != TSUNAMI_WINDOW {
+        return Err(format!("{} is not asked before it closes", window.label()));
     }
     match close {
         None => hub.shell_for(window.label())?.heard(window.label()),
@@ -248,9 +256,64 @@ pub(crate) async fn open_analysis_window(
     Ok(label)
 }
 
+/// Opens the tsunami window, or brings it to the front, with a new tab filled
+/// in from the event `prefill` names. Without one the page opens a blank tab,
+/// unless it has one.
+#[tauri::command]
+pub(crate) async fn open_tsunami_window(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    hub: tauri::State<'_, Arc<ShellHub>>,
+    prefill: Option<TsunamiPrefill>,
+) -> Result<(), String> {
+    let request = match prefill {
+        Some(prefill) => {
+            let (hub, caller) = (Arc::clone(hub.inner()), window.label().to_string());
+            Some(blocking(move || hub.tsunami_request(&caller, prefill)).await??)
+        }
+        None => None,
+    };
+    hub.live.engine.tsunami().prepare();
+    if !hub.register_tsunami() {
+        // A window that another click is still opening gets the tab once its
+        // page is there.
+        let tab = json!({ "type": "tsunami_tab", "request": request });
+        hub.live.hand_off(TSUNAMI_WINDOW, tab);
+        if let Some(existing) = app.get_webview_window(TSUNAMI_WINDOW) {
+            bring_to_front(&existing);
+        }
+        return Ok(());
+    }
+    let win = child_window(
+        &app,
+        TSUNAMI_WINDOW,
+        "Tsunami",
+        &json!({ "mode": "tsunami", "request": request }),
+        (1280.0, 860.0),
+        (960.0, 640.0),
+    )
+    .inspect_err(|_| hub.window_closed(TSUNAMI_WINDOW))?;
+    ask_before_closing(&win, &hub);
+    let hub = Arc::clone(hub.inner());
+    on_destroyed(&win, move || {
+        hub.window_closed(TSUNAMI_WINDOW);
+        leave::desk_closed(&app, TSUNAMI_WINDOW);
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that no capability names cannot use the core commands.
+    #[test]
+    fn the_tsunami_window_has_the_default_permissions() {
+        let text = include_str!("../../capabilities/default.json");
+        let capability: Value = serde_json::from_str(text).expect("json");
+        let windows = capability["windows"].as_array().expect("windows");
+        assert!(windows.contains(&json!(TSUNAMI_WINDOW)));
+    }
 
     #[test]
     fn a_child_window_gets_its_title_and_params_script() {

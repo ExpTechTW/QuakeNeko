@@ -54,6 +54,7 @@ import {
   useWorkspace,
 } from "@/state/provider.tsx"
 import type { EventSection } from "@/state/workspace.ts"
+import { useOpenTsunami } from "@/tsunami/open.ts"
 import { cn } from "cn"
 import {
   revealScrollTop,
@@ -674,6 +675,7 @@ export function EventMenu({
   t: Translate
 }) {
   const actions = useActions()
+  const openTsunami = useOpenTsunami()
   const events = useEventActions()
   const mod = keyCap("Mod", isMac())
   const busy = locked ? t("event.busy") : undefined
@@ -763,6 +765,15 @@ export function EventMenu({
               onClick={() => actions.openModal({ kind: "share_report" })}
             >
               <span className="flex-1">{t("share.button")}</span>
+            </Menu.Item>
+            <Menu.Item
+              data-menu="tsunami"
+              className={MENU_ITEM}
+              disabled={!hasOrigin}
+              title={!hasOrigin ? t("tsunami.locate_first") : undefined}
+              onClick={() => openTsunami({ kind: "open" })}
+            >
+              <span className="flex-1">{t("tsunami.from_event_menu")}</span>
             </Menu.Item>
             <Menu.Separator className={MENU_SEPARATOR} />
             <Menu.Item

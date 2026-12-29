@@ -10,6 +10,7 @@ use qn_core::{Epoch, Nslc};
 use crate::memory::EngineMemory;
 use crate::store::CoverageSpan;
 use crate::time_axis::TimeView;
+use crate::tsunami::{Tsunami, TsunamiPrefill};
 
 use super::analysis::analysis_worker;
 use super::api::{
@@ -26,6 +27,7 @@ use super::{Actor, Msg, lock};
 pub struct EngineHandle {
     tx: Sender<Msg>,
     events: Receiver<EngineEvent>,
+    tsunami: Tsunami,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -75,6 +77,7 @@ impl Engine {
         actor.monitor_tx = monitor_tx;
         actor.monitor_rx = monitor_rx;
         actor.monitor_thread = Some(monitor);
+        let tsunami = actor.tsunami.clone();
         let thread = std::thread::Builder::new()
             .name("qn-engine".into())
             .spawn(move || actor.run(cmd_rx, done_rx))
@@ -82,6 +85,7 @@ impl Engine {
         EngineHandle {
             tx: cmd_tx,
             events: event_rx,
+            tsunami,
             thread: Mutex::new(Some(thread)),
         }
     }
@@ -313,6 +317,22 @@ impl EngineHandle {
             |reply| Msg::IntensityMap { t0, t1, reply },
             INTENSITY_TIMEOUT,
             "intensity map timed out",
+        )?
+    }
+
+    /// The tsunami simulations of this engine. They answer without the engine
+    /// thread.
+    pub fn tsunami(&self) -> &Tsunami {
+        &self.tsunami
+    }
+
+    /// The request of a simulation filled in from an event. Fails with
+    /// `no_location` or `unknown_event`.
+    pub fn tsunami_request(&self, prefill: TsunamiPrefill) -> Result<qn_tsunami::Request, String> {
+        self.ask_text(
+            |reply| Msg::TsunamiRequest { prefill, reply },
+            REPLY_TIMEOUT,
+            "reading the event timed out",
         )?
     }
 

@@ -38,10 +38,10 @@ pub(crate) struct Shell {
     pub(crate) last_notice: Mutex<Option<Arc<Value>>>,
     /// The latest notice of each retained kind ([`crate::notice::RETAINED`]).
     pub(crate) retained: Mutex<Retained>,
-    /// A notice for one window that had no page subscribed when it was
+    /// Notices for one window that had no page subscribed when they were
     /// handed over ([`Self::hand_off`]), by window label: sent once when
     /// that page subscribes.
-    pub(crate) handoffs: Mutex<HashMap<String, Value>>,
+    pub(crate) handoffs: Mutex<HashMap<String, Vec<Value>>>,
     /// Since when a page has not taken a question ([`Self::ask`]), by window
     /// label.
     pub(crate) unheard: Mutex<HashMap<String, Instant>>,
@@ -91,6 +91,7 @@ impl Shell {
             events_dir: events_dir.clone(),
             offline: mode == Mode::Manual,
             auto_build_tables3d: !matches!(mode, Mode::Smoke | Mode::Record | Mode::Eventcheck),
+            tsunami_downloads: mode == Mode::Normal,
             shared: Some(Arc::clone(&shared)),
             startup_steps: startup_steps(mode),
             ..EngineConfig::default()
@@ -224,9 +225,9 @@ impl Shell {
         {
             let _sent = send_notice(&channel, &last);
         }
-        let handoff = lock(&self.handoffs).remove(label);
-        if let Some(notice) = handoff {
-            let _sent = send_notice(&channel, &notice);
+        let handoffs = lock(&self.handoffs).remove(label);
+        for notice in handoffs.iter().flatten() {
+            let _sent = send_notice(&channel, notice);
         }
         drop(pages);
         Ok(())
@@ -234,8 +235,10 @@ impl Shell {
 
     /// Sends `notice` to window `label`'s page only: not retained, not the
     /// last notice, so no other page and no later subscription gets it (a
-    /// review hand-off, `review::EventRef::notice`). A page not subscribed
-    /// yet, such as one still loading, gets it once when it subscribes.
+    /// review hand-off, `review::EventRef::notice`, or a new tab of the
+    /// tsunami window). A page not subscribed yet, such as one still loading,
+    /// gets it once when it subscribes: every tab, but only the last review,
+    /// since a desk shows one event.
     pub(crate) fn hand_off(&self, label: &str, notice: Value) {
         // Under the pages' lock ([`Pages`]), so a subscription either finds
         // it kept or was there to take it directly, after its replay.
@@ -244,7 +247,12 @@ impl Shell {
             .get(label)
             .is_some_and(|channel| send_notice(channel, &notice).is_ok());
         if !sent {
-            lock(&self.handoffs).insert(label.to_string(), notice);
+            let mut handoffs = lock(&self.handoffs);
+            let waiting = handoffs.entry(label.to_string()).or_default();
+            if notice["type"] == "review" {
+                waiting.clear();
+            }
+            waiting.push(notice);
         }
     }
 
@@ -305,6 +313,29 @@ impl Drop for Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notice::tests::{page_channel, smoke_shared};
+
+    /// A page still loading gets every tab it was handed, and of the reviews
+    /// only the last.
+    #[test]
+    fn every_tab_waits_for_the_page_and_only_the_last_review() {
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let tab = |n: u32| serde_json::json!({"type": "tsunami_tab", "request": n});
+        let review = |n: u32| serde_json::json!({"type": "review", "event": n});
+        shell.hand_off("tsunami", tab(1));
+        shell.hand_off("tsunami", tab(2));
+        shell.hand_off("manual-1", review(1));
+        shell.hand_off("manual-1", review(2));
+        let handed = |label: &str, kind: &str| -> Vec<Value> {
+            let (page, rx) = page_channel();
+            shell.subscribe_events(label, page).expect("subscribe");
+            rx.try_iter().filter(|n| n["type"] == kind).collect()
+        };
+        assert_eq!(handed("tsunami", "tsunami_tab"), [tab(1), tab(2)]);
+        assert_eq!(handed("manual-1", "review"), [review(2)]);
+        assert!(handed("tsunami", "tsunami_tab").is_empty(), "once only");
+        shell.shutdown();
+    }
 
     #[test]
     fn only_the_desktop_live_engine_connects_the_saved_sources() {

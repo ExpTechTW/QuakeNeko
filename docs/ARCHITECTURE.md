@@ -19,7 +19,9 @@ The rule has a reason. When two places work out the same thing they disagree soo
 this program that means a trace drawn at the wrong time or a gap shown where there is data.
 
 A second rule follows from the first: the product shows recorded data only. It has no demo mode and
-no synthetic source.
+no synthetic source. The one exception is the [tsunami simulation](#tsunami-simulation), which the user
+starts. It has a window of its own, every screen and picture of it says that it is a simulation and no
+warning, and nothing of it gets into the data, the events or the notifications.
 
 ## Crates
 
@@ -33,6 +35,7 @@ The libraries under `crates/` form layers. A crate depends only on those above i
 | `qn-dsp` | filters, spectra, response removal, simulated seismographs, intensity measures | core |
 | `qn-velocity` | travel times: layered models, 3-D tables, global tables, the travel-time catalogue | core |
 | `qn-locate` | earthquake location by Geiger's method, with errors and quality | core |
+| `qn-tsunami` | simulates a tsunami: the fault and the motion of the sea floor, the depths, eight shallow-water models, gauges and coasts | core |
 | `qn-report` | draws the report pictures (PNG) without a GUI | core |
 | `qn-net` | SeedLink, FDSN, Winston and Earthworm, Syngine and NTP clients | core, mseed |
 | `qn-magnitude` | all magnitude types, the regional moment tensor, the W phase | core, dsp |
@@ -123,11 +126,47 @@ station held and reads its intensity on the chosen scale (`intensity_map.rs`), o
 
 The methods, their sources and their limits are in [SEISMOLOGY.md](SEISMOLOGY.md).
 
+## Tsunami simulation
+
+```text
+request ──► resolve ──► depths ──► sea floor ──► solver ──► gauges, coast ──► fields, picture
+page        qn-tsunami  packs,     Okada         one of     stations, zones   page, qn-report
+                        tiles                    8 models
+```
+
+A **request** is the form of the page: what the user typed or an event gave, and blanks. `resolve`
+settles every blank and says where each value came from, so the page can show what a run will use
+before it starts. `qn_tsunami::run` does the rest. It is a plain function that tells its progress and
+looks at a flag to stop.
+
+`crates/qn-engine/src/tsunami.rs` runs it. The simulations belong to the live engine but do not go
+through its thread: a command reads or changes a list behind a lock that nobody holds for long. One
+simulation runs at a time and the others wait. The solver has a thread pool of its own with two fewer
+threads than the machine has fast cores, so that the monitor and the interface keep theirs.
+
+- **Data.** Five files (plates, stations, coasts, coarse depths) are fetched once, when the window
+  opens. Their checksums are compared each time the app reads them, and a damaged file is fetched again.
+  Only the depths of the whole Earth are indispensable; without another file a run knows less, and the
+  page says which is not there. Depths finer than theirs come from GEBCO's server in tiles, for the grids
+  of a run, and are kept. Without a network a run takes coarser depths and says so. An attempt to
+  download ends when nothing came for 20 s.
+- **Time left.** It is measured, not assumed: the rate of the last steps, and for models that leave
+  out still water also how the part they work on grows. It is blank until 0.25 s of work was seen, and
+  when nothing moved for 3 s.
+  The cost before the start comes from the last run of the same model.
+- **Results.** They stay in memory until the run is closed. The page gets the numbers as JSON and each
+  field as a picture in Web Mercator, thinned to at most 1600 pixels a side; the report picture is
+  drawn from the full fields.
+
+What the page and the shell exchange is in
+[STATE.md, "Tsunami simulations"](STATE.md#tsunami-simulations).
+
 ## Threads and windows
 
 One process holds one live engine and one engine per manual window. The other windows have none:
-helicorder and analysis windows use the engine of the window that opened them. The table of windows
-is in [STATE.md, "The shell hub"](STATE.md#the-shell-hub).
+helicorder and analysis windows use the engine of the window that opened them, and the tsunami window
+uses the live one. The table of windows is in
+[STATE.md, "The shell hub"](STATE.md#the-shell-hub).
 
 **One thread owns the data.** The engine thread (`qn-engine`, in `service.rs`) owns the channel store,
 the viewports, the workspace and the sources. No lock guards them. All other threads send it
@@ -141,6 +180,8 @@ messages, and it must never wait for the network or for a long calculation.
 | `qn-monitor` | one per engine | one cycle of the auto monitor at a time |
 | `seedlink` | one per server | the connection and miniSEED decoding |
 | `qn-intensity`, `qn-report` | as needed | the intensity map; report pictures |
+| `qn-tsunami`, `qn-tsunami-<i>` | one with its pool, while simulations run or wait | the [tsunami simulation](#tsunami-simulation) |
+| `qn-tsunami-data` | one, while the data is fetched | the files that every simulation needs |
 | `qn-discord` | one, from the first report on | delivery to Discord |
 | `qn-sntp`, `qn-store-watch`, `qn-tt3d` | one per process | the clock; changes of the settings file by another process; 3-D travel-time tables, while any are to be built |
 | `qn-frames` | one per engine, in the shell | frames and notices to the pages |
@@ -209,7 +250,8 @@ three places, and its rows add up to the first:
   of its own, below zero.
 - **What the engines name.** `EngineHandle::memory` adds up the waveforms and what is drawn of them
   (`crates/qn-engine/src/memory.rs`). Held memory that no engine names, such as the work of a pick
-  under way, is one row. Name a new large cache there.
+  under way, is one row. Name a new large cache there. The kept fields of tsunami simulations are
+  named; the arrays of a running solver are not, and the breakdown says that one runs.
 
 The `qn-memory` thread (`src-tauri/src/memory.rs`) keeps three hours of the first two numbers, and
 the whole breakdown of the highest one, because the page is usually opened after the fact. An engine

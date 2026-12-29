@@ -14,6 +14,7 @@ import {
   RefreshCwIcon,
   Share2Icon,
   Trash2Icon,
+  WavesIcon,
   XIcon,
 } from "lucide-react"
 
@@ -68,6 +69,7 @@ import {
   useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { reviewWindow } from "@/state/review.ts"
+import { useOpenTsunami } from "@/tsunami/open.ts"
 import { cn } from "cn"
 import { TONE_CLASS } from "./MonitorControl.tsx"
 
@@ -438,6 +440,7 @@ function SectionHeader({
 function AutoSection({ onReview }: { onReview: () => void }) {
   const { t } = useLocale()
   const engine = useEngine()
+  const openTsunami = useOpenTsunami()
   const opened = useSessionSelector((state) => state.event?.auto_id ?? null)
   const items = useSessionSelector((state) => state.autoEvents)
   const state = useSessionSelector((session) => session.monitor?.state ?? null)
@@ -556,6 +559,7 @@ function AutoSection({ onReview }: { onReview: () => void }) {
                   actions.openModal({ kind: "share_report" })
                 }
               }}
+              onTsunami={() => openTsunami({ kind: "auto", id: item.id })}
               onDelete={() =>
                 actions.openModal({ kind: "delete_auto", event: item })
               }
@@ -588,6 +592,7 @@ function AutoRow({
   onOpen,
   onReview,
   onShare,
+  onTsunami,
   onDelete,
 }: {
   item: AutoEventItem
@@ -598,6 +603,7 @@ function AutoRow({
   onOpen: () => void
   onReview: () => void
   onShare: () => void
+  onTsunami: () => void
   onDelete: () => void
 }) {
   const { t } = useLocale()
@@ -719,6 +725,21 @@ function AutoRow({
           }}
         >
           <Share2Icon className="size-3.5" />
+        </Button>
+        <Button
+          data-ui="control"
+          data-auto-tsunami={item.id}
+          size="icon-xs"
+          variant="ghost"
+          aria-label={t("tsunami.from_event_menu")}
+          title={t("tsunami.from_event_menu")}
+          className="text-muted-foreground opacity-60 group-hover:opacity-100 hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+          onClick={(e) => {
+            e.stopPropagation()
+            onTsunami()
+          }}
+        >
+          <WavesIcon className="size-3.5" />
         </Button>
         <Button
           data-ui="control"

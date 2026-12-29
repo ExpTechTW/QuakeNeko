@@ -1,0 +1,186 @@
+{
+  "islands": [
+    {
+      "id": "taiwan",
+      "name": "臺灣",
+      "name_en": "Taiwan",
+      "country": "TW",
+      "lon": 121,
+      "lat": 23.7,
+      "long": 190,
+      "wide": 62,
+      "axis": 17
+    },
+    {
+      "id": "luzon",
+      "name": "Luzon",
+      "name_en": "",
+      "country": "PH",
+      "lon": 121.1,
+      "lat": 16.9,
+      "long": 240,
+      "wide": 85,
+      "axis": 175
+    },
+    {
+      "id": "ishigaki",
+      "name": "石垣島",
+      "name_en": "Ishigaki",
+      "country": "JP",
+      "lon": 124.2,
+      "lat": 24.4,
+      "long": 22,
+      "wide": 12,
+      "axis": 60
+    },
+    {
+      "id": "miyako",
+      "name": "宮古島",
+      "name_en": "Miyako",
+      "country": "JP",
+      "lon": 125.35,
+      "lat": 24.8,
+      "long": 18,
+      "wide": 10,
+      "axis": 120
+    },
+    {
+      "id": "okinawa",
+      "name": "沖縄本島",
+      "name_en": "Okinawa",
+      "country": "JP",
+      "lon": 128,
+      "lat": 26.5,
+      "long": 52,
+      "wide": 11,
+      "axis": 35
+    },
+    {
+      "id": "kyushu",
+      "name": "九州",
+      "name_en": "Kyushu",
+      "country": "JP",
+      "lon": 130.9,
+      "lat": 32.5,
+      "long": 150,
+      "wide": 78,
+      "axis": 15
+    },
+    {
+      "id": "shikoku",
+      "name": "四国",
+      "name_en": "Shikoku",
+      "country": "JP",
+      "lon": 133.5,
+      "lat": 33.7,
+      "long": 105,
+      "wide": 42,
+      "axis": 70
+    },
+    {
+      "id": "honshu_west",
+      "name": "本州西部",
+      "name_en": "Western Honshu",
+      "country": "JP",
+      "lon": 134.2,
+      "lat": 34.9,
+      "long": 250,
+      "wide": 55,
+      "axis": 78
+    },
+    {
+      "id": "honshu_east",
+      "name": "本州東部",
+      "name_en": "Eastern Honshu",
+      "country": "JP",
+      "lon": 139.6,
+      "lat": 37.3,
+      "long": 270,
+      "wide": 95,
+      "axis": 28
+    }
+  ],
+  "sides": [
+    {
+      "name": "北部",
+      "name_en": "north"
+    },
+    {
+      "name": "東部",
+      "name_en": "east"
+    },
+    {
+      "name": "南部",
+      "name_en": "south"
+    },
+    {
+      "name": "西部",
+      "name_en": "west"
+    }
+  ],
+  "stations": [
+    {
+      "id": "hual",
+      "name": "花蓮",
+      "name_en": "Hualien",
+      "lat": 23.98,
+      "lon": 121.66
+    },
+    {
+      "id": "chen",
+      "name": "成功",
+      "name_en": "Chenggong",
+      "lat": 23.1,
+      "lon": 121.42
+    },
+    {
+      "id": "suao",
+      "name": "蘇澳",
+      "name_en": "Su'ao",
+      "lat": 24.6,
+      "lon": 121.9
+    },
+    {
+      "id": "ishi",
+      "name": "石垣",
+      "name_en": "Ishigaki",
+      "lat": 24.33,
+      "lon": 124.05
+    },
+    {
+      "id": "hira",
+      "name": "宮古島平良",
+      "name_en": "Miyakojima Hirara",
+      "lat": 24.68,
+      "lon": 125.25
+    },
+    {
+      "id": "naha",
+      "name": "那覇",
+      "name_en": "Naha",
+      "lat": 26.2,
+      "lon": 127.6
+    },
+    {
+      "id": "keel",
+      "name": "基隆",
+      "name_en": "Keelung",
+      "lat": 25.2,
+      "lon": 121.75
+    },
+    {
+      "id": "kaos",
+      "name": "高雄",
+      "name_en": "Kaohsiung",
+      "lat": 22.5,
+      "lon": 120.2
+    },
+    {
+      "id": "aogu",
+      "name": "Cape Bojeador",
+      "name_en": "",
+      "lat": 18.75,
+      "lon": 120.4
+    }
+  ]
+}

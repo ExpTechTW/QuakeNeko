@@ -23,6 +23,13 @@ import type {
   SourceStatusView,
   SourceTestResult,
 } from "./sources.ts"
+import type {
+  TsunamiDataView,
+  TsunamiRequest,
+  TsunamiRunView,
+} from "./tsunami.ts"
+import { tsunamiClient, type TsunamiClient } from "./tsunamiClient.ts"
+import { MockTsunami } from "./tsunamiMock.ts"
 
 export type {
   DataSourceConfig,
@@ -931,9 +938,20 @@ export type EngineNotice =
   /**
    * The user is closing this review desk, or quitting, while its workspace
    * has unsaved changes. The desk asks and replies with `answerClose`. Sent
-   * to this window only, once: neither retained nor replayed.
+   * to this window only, once: neither retained nor replayed. The tsunami
+   * window is asked the same while a simulation goes on.
    */
   | { type: "close_requested" }
+  /**
+   * The tsunami simulations in the order they were started, and the world data
+   * they need. Retained; at most every 100 ms while one goes on.
+   */
+  | { type: "tsunami"; runs: TsunamiRunView[]; data: TsunamiDataView }
+  /**
+   * A new tab for the tsunami window, which was open: filled from `request`,
+   * or blank. Sent once: neither retained nor replayed.
+   */
+  | { type: "tsunami_tab"; request: TsunamiRequest | null }
 
 /**
  * The event a review desk (manual window) is asked to review: an automatic
@@ -2659,6 +2677,8 @@ export class FrameDrawnReports {
 }
 
 export interface EngineClient {
+  /** The tsunami window and its simulations. */
+  readonly tsunami: TsunamiClient
   setViewport(spec: ViewportSpec): Promise<void>
   setHelicorder(spec: HelicorderSpec): Promise<void>
   removeViewport(id: string): Promise<void>
@@ -2799,6 +2819,8 @@ export interface EngineClient {
 
 /** Tauri commands. Each one forwards to `qn-engine`. */
 export class TauriEngine implements EngineClient {
+  readonly tsunami = tsunamiClient((command, args) => invoke(command, args))
+
   config(cmd: ConfigCommand): Promise<ConfigView> {
     return invoke("config_command", { cmd })
   }
@@ -3215,6 +3237,8 @@ export class MockEngine implements EngineClient {
   readonly saved = new Map<string, EventView>()
   /** What each saved file was reviewed from (its `session.source`). */
   private readonly savedSources = new Map<string, SavedSource>()
+  /** Simulations of a made-up sea, with the engine's stages and notices. */
+  readonly tsunami = new MockTsunami((notice) => this.pushEvent(notice))
   private frameHandlers: ((bytes: ArrayBuffer) => void)[] = []
   private eventHandlers: ((event: EngineNotice) => void)[] = []
   private lastFrame: ArrayBuffer | null = null
@@ -5181,6 +5205,13 @@ export class MockEngine implements EngineClient {
   pushEvent(event: EngineNotice): void {
     if (event.type === "event") {
       this.remember(event.event)
+    }
+    if (event.type === "tsunami") {
+      // As the shell does: a page that subscribes gets the latest only.
+      const last = this.notices.findIndex(({ type }) => type === event.type)
+      if (last >= 0) {
+        this.notices.splice(last, 1)
+      }
     }
     this.notices.push(event)
     for (const handler of this.eventHandlers) {

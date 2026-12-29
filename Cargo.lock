@@ -3629,6 +3629,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "encoding_rs",
+ "libc",
  "log",
  "num-complex",
  "qn-core",
@@ -3641,6 +3642,7 @@ dependencies = [
  "qn-pipeline",
  "qn-report",
  "qn-store",
+ "qn-tsunami",
  "qn-velocity",
  "quick-xml 0.38.4",
  "rayon",
@@ -3753,6 +3755,7 @@ name = "qn-report"
 version = "26.1.0-26w50a"
 dependencies = [
  "qn-core",
+ "rayon",
  "serde",
  "tiny-skia",
  "ttf-parser",

@@ -326,10 +326,11 @@ test("Tab from the start of the page reaches every top-bar control of the live w
     page.locator("header [data-monitor-control]"),
     page.locator("header [data-time-field]"),
     page.locator("header [data-open-manual-window]"),
+    page.getByRole("button", { name: "Tsunami simulation", exact: true }),
     page.getByRole("button", { name: "Log", exact: true }),
     page.getByRole("button", { name: "Settings", exact: true }),
   ]
-  await expect(order[5]).toHaveAttribute("data-open", "settings")
+  await expect(order[6]).toHaveAttribute("data-open", "settings")
   expect(
     await page.evaluate(() => document.activeElement === document.body)
   ).toBe(true)
@@ -416,6 +417,7 @@ test("Tab reaches every top-bar control of the review desk in order; the 歷史 
     "data-top-action=undo",
     "data-top-action=redo",
     "data-top-action=save",
+    "data-open=tsunami",
     "data-open=log",
     "data-open=settings",
   ])

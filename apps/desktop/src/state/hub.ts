@@ -22,6 +22,7 @@ export const RETAINED_NOTICES = [
   "mseed_loaded",
   "history",
   "station_qc",
+  "tsunami",
   "problem",
   "event",
 ] as const satisfies readonly EngineNotice["type"][]
@@ -33,6 +34,7 @@ const ONCE: ReadonlySet<string> = new Set([
   "monitor_alert",
   "review",
   "close_requested",
+  "tsunami_tab",
 ] satisfies EngineNotice["type"][])
 
 /**
@@ -44,8 +46,8 @@ const ONCE: ReadonlySet<string> = new Set([
  * A listener added before `start` gets what the engine sends when the page
  * subscribes. One added later gets what a new subscription would get: the
  * latest notice of each retained kind, in the engine's order, then the last
- * notice when it is another one (never an alert, a review hand-off or the
- * question before closing, which are said once).
+ * notice when it is another one (never an alert, a review hand-off, a new tab
+ * of the tsunami window or the question before closing, which are said once).
  */
 export class NoticeHub {
   readonly engine: EngineClient
@@ -101,8 +103,8 @@ export class NoticeHub {
     if (RETAINED.has(notice.type)) {
       this.retained.set(notice.type, notice)
     }
-    // An alert, a review hand-off or a question is said once: a listener
-    // added later must not raise, load or ask it again.
+    // An alert, a review hand-off, a new tab or a question is said once: a
+    // listener added later must not raise, load, open or ask it again.
     if (!ONCE.has(notice.type)) {
       this.last = notice
     }

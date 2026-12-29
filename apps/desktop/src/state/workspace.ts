@@ -96,6 +96,8 @@ type Modal =
   | { kind: "channel_details"; nslc: string; t0?: number; t1?: number }
   /** Response files dropped on the review desk: use them for now or save them. */
   | { kind: "response_import"; paths: string[] }
+  /** The tsunami window did not open: the shell's word for why. */
+  | { kind: "tsunami_failed"; reason: string }
 
 export interface LeftState {
   tab: LeftTab

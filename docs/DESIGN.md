@@ -64,6 +64,7 @@ Choices of the user that a later change could undo by mistake.
 | The review inspector is one column at every width, with 規模 right under 摘要. | The magnitude is read with the summary. Two columns on wide windows were rejected. |
 | `開啟審閱台` and `自動挑選` are always solid accent, and `自動挑選` never moves into `⋯`. | They are each window's key action and were hard to find. |
 | `自動挑選` shows 地圖 and 4 定位 when it is pressed, not when it finishes. | The user wants to watch the result arrive. |
+| A blank field of the tsunami form shows the value that will be used and why, and the result lists every value with its origin. | Whoever reads a simulation has to see which values nobody filled in. |
 | Settings of builds older than the settings store are not imported. A new setting gets a default. | No code has to be kept for formats that no longer exist. |
 
 ## Windows
@@ -77,6 +78,7 @@ Each window is a webview with its own React tree. `src/main.tsx` picks the page 
 | manual, the *review desk* (審閱台) | `manual-N` | 1200 × 780, 320 × 220 | an engine of its own that never streams |
 | helicorder | `helicorder-N` | 1120 × 680, 600 × 380 | the engine of the window that opened it |
 | analysis | `analysis-N` | 1280 × 860, 760 × 520 | the engine of the window that opened it |
+| tsunami | `tsunami` | 1280 × 860, 960 × 640 | the live engine; one window with a tab for each simulation |
 | log | `log` | 940 × 560, 480 × 320 | none; it follows the live window's notices |
 
 Settings is a dialog inside the live and manual windows, not a window.
@@ -163,6 +165,48 @@ The engine computes everything (`analyze_channel`); the window draws it.
 
 What the scales mean and how they are measured: [SEISMOLOGY.md](SEISMOLOGY.md).
 
+### Tsunami window
+
+海嘯模擬 (`src/tsunami/`): one instance, with a tab per simulation. `海嘯模擬` in the top bar opens it
+on a blank tab. 海嘯模擬… in the event menu, and the same button on an automatic event, open a tab
+filled from that event; an event without an origin has to be located first. While the window is open,
+both add a tab to it, or fill the blank one; the same event again goes to its tab as long as that is
+neither changed nor started. When the window cannot open, as for an event that was deleted meanwhile,
+a dialog says why.
+
+- **Tabs:** the name (or the epicentre), Mw and the state. Closing a tab frees its result, and asks
+  first while its run goes on; so does closing the window, for all of them. When the last run ends
+  while the question is open, the question goes and the tab or the window stays, with the result. The
+  engine keeps the runs and what they were started with, so a page that loads again finds them with
+  their forms, however they went. The forms of tabs that were never run are gone.
+- **Form**, on the left: 震源; 斷層, one rectangle with its beachball and the choice of nodal plane,
+  or a pasted table of several; 模式, the eight models with their country, institute and equations,
+  the recommended one with the reason; 網格與計算. The page sends the form 100 ms after a change
+  (`tsunami_resolve`) and gets back what every value will be.
+- **A blank field** has a dashed frame and shows the value that will be used. A word at every field
+  says where its value comes from, and its tooltip says why: 填寫, 事件解算, 推導, 預設, 假設 (with ⚠),
+  未填 or 此模式不用. An event's values stand in the fields as text and can be changed; a changed one
+  is 填寫. What makes the result doubtful stands in words above the fields it is about.
+- **Start:** 開始模擬 is the primary action, with the cells, steps, download and time it will take
+  above it. The time is known once the model has run. When it cannot start, the line says what is
+  missing. Without the global sea floor nothing can be simulated: when it could not be loaded, the
+  foot of the window says so, and a start loads it again. A run shows the values of the form it was
+  started with. A form is locked once its run is done; 複製到新分頁修改 makes a new tab from it.
+- **While it runs:** stage, count, bar, simulated time and the time left, in hours and minutes. All of
+  them are the engine's; nothing moves between two notices. The map shows the newest moment of the
+  wave. Runs wait for each other.
+- **Map:** the epicentre, the fault (its upper edge thicker) and the areas of the grids, also while
+  the form is being filled in. Then the layers 最大波高, 到時, 波場動畫, 最大流速, 海底變動, 初始水位 and
+  水深, each with its key; the coast points, zones and tide stations, which the key switches off; the
+  value under the pointer. The animation shows a moment only when it has been read, so a slow disk
+  makes it slower and skips nothing.
+- **Under the map:** 沿岸分區, sorted by any column; 測站波形; 參數, the same list as in the picture;
+  診斷. The panel and the form fold.
+- `模擬結果，非官方海嘯警報` is always at the foot, and a height class is named by its metres, never
+  by the name of a warning.
+
+The colours are in [CHARTS.md](CHARTS.md), section 1.4.
+
 ### Log window
 
 One instance, opened by `⚠ n` or `▤`, with two tabs.
@@ -170,8 +214,8 @@ One instance, opened by `⚠ n` or `▤`, with two tabs.
 - **紀錄:** the entries of the Rust log: level filter with counts, search, automatic scrolling, copy,
   clear, open the log folder.
 - **記憶體** (`src/shell/MemoryPage.tsx`): what the app takes, now and at its highest since it
-  started; both over the last three hours; and a table of what it goes to, per window, that adds up
-  to the total. Files read in place and the processes that draw the pages stand below it, not in it.
+  started; both over the last three hours; and a table of what it goes to, per window, with the
+  tsunami simulations on a line of their own, that adds up to the total. Files read in place and the processes that draw the pages stand below it, not in it.
   Bars and lines are neutral, because every free hue has a meaning. It reads again every 2 s while it
   is shown. 複製明細 copies the table as text.
 
@@ -346,7 +390,7 @@ bar, three columns and a status bar. What differs is what each part holds.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
-│ top bar: name · role · data · monitor · 跳到時間 ⌘G        ⚠ n · actions · ▤ · ⚙ │ 36 px
+│ top bar: name · role · data · monitor · 跳到時間 ⌘G    ⚠ n · actions · ≋ · ▤ · ⚙ │ 36 px
 ├──────────────────┬──────────────────────────────────────┬───────────────────────┤
 │ left panel       │ wave toolbar                         │ right column          │
 │                  ├──────────────────────────────────────┤                       │
@@ -374,7 +418,7 @@ bar, three columns and a status bar. What differs is what each part holds.
 
 One order in both windows (`TopBarFrame`): name and version, role chip, `重啟更新 {version}` once an
 update is ready, the window's data, the monitor control (live), `跳到時間 ⌘G`; then at the right `⚠
-n` while problems are unread, the window's actions, `▤` (log) and `⚙` (settings).
+n` while problems are unread, the window's actions, `≋` (海嘯模擬), `▤` (log) and `⚙` (settings).
 
 **Live window.** The role chip says `即時`. The *source control* shows the sources' state and opens
 a menu to connect or disconnect each one and to manage them. The *monitor control* is described
@@ -552,7 +596,8 @@ The live window's right column (`src/panes/RightColumn.tsx`, `src/shell/EventsTa
   重試.
 - **List:** magnitude, time, place, depth, quality. An automatic event also has `更新中 r3`, `定案`
   or `撤銷`, and `✓ 已審閱` once a saved event was reviewed from it. A click opens the event
-  read-only and moves the map's camera; it does not switch to 地圖.
+  read-only and moves the map's camera; it does not switch to 地圖. Its buttons share its picture,
+  simulate its tsunami and delete it.
 - **Summary card** at the foot, always in its place: the open event, `審閱 ⏎`, a `⋯` menu, ✕
   (退出事件: back to the rows and window from before) and `▸ 詳情`, which unfolds 概覽, 挑選 and
   到時, all read-only.
@@ -565,7 +610,7 @@ folds it.
 
 The header has the state (`空白`, `未儲存`, `未儲存 ●`, `已儲存` with the file name), `‹ #n/m ›`
 when there are several events, 退出事件 and `⋯`: 新事件, 儲存, 匯出 (HYPO71, QuakeML, JSON),
-分享定位圖片…, 開啟已儲存…, the two ways to remove the event, and 清空工作區.
+分享定位圖片…, 海嘯模擬…, 開啟已儲存…, the two ways to remove the event, and 清空工作區.
 
 1. **摘要:** magnitude, quality, time, epicentre, depth, RMS, phases and stations; show on the map,
    copy, share; the catalogue's values when there are any. `尚未定位` before a location.
@@ -642,6 +687,8 @@ One at a time: while a dialog is open, another does not open over it (`openModal
   stays, says so and offers all three answers again. A desk whose page crashed or hangs cannot ask:
   closing or quitting again more than 3 s later goes on without. The Dock's own Quit, and logging
   out, cannot be held up and do not ask.
+- **Unfinished simulations**, before the tsunami window closes or the app quits: the same question for
+  the runs that go on or wait.
 - **自動挑選 with manual picks present**: 清除並自動挑選 clears the whole workspace first, all
   events included. Undo brings them back.
 - **Delete an automatic event**, with its file.
@@ -650,8 +697,8 @@ One at a time: while a dialog is open, another does not open over it (`openModal
 - **Share** a location picture or an intensity map.
 - **Response files** dropped on the review desk.
 
-The channel settings popover, the server's station list and the analysis window's dialogs stand
-outside this rule.
+The channel settings popover, the server's station list and the dialogs of the analysis and tsunami
+windows stand outside this rule.
 
 ### Sharing pictures
 
@@ -659,6 +706,7 @@ outside this rule.
 |---|---|---|---|
 | location report | 分享定位圖片… in the event's menu and summary, and on automatic events | 1920 × 1080 | Rust (`qn-report`) |
 | intensity map | 分享震度圖 on 地圖 in 震度 | 1920 × 1080 | Rust (`qn-report`) |
+| tsunami simulation | 分享圖片… in the tsunami window, once a run is done | 2560 wide, as tall as its content | Rust (`qn-report`) |
 | analysis | 分享圖 in the analysis window | 2400 × 1760 | the page (`src/shell/analysisShareImage.ts`) |
 
 Each opens a preview with a dark and a light version, 複製圖片 and 儲存 PNG…. The picture starts

@@ -10,6 +10,7 @@ import {
 import { ResponseImportModal } from "./ResponseImportModal.tsx"
 import { SettingsModal } from "./SettingsModal.tsx"
 import { ShareReportModal } from "./ShareReportModal.tsx"
+import { TsunamiFailed } from "./TsunamiFailed.tsx"
 
 /** The one open modal, from `workspace.modal`. */
 export function Modals() {
@@ -49,5 +50,7 @@ export function Modals() {
       return (
         <ResponseImportModal key={modal.paths.join("\n")} paths={modal.paths} />
       )
+    case "tsunami_failed":
+      return <TsunamiFailed reason={modal.reason} />
   }
 }

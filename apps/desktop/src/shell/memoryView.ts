@@ -20,6 +20,10 @@ export interface EngineMemory {
     spectra: number
   }
   analysing: boolean
+  /** The fields of the tsunami simulations whose tabs are open. */
+  simulations: number
+  /** One goes on: its own arrays are not counted. */
+  simulating: boolean
 }
 
 /** What the memory goes to at one moment, in bytes. */
@@ -89,7 +93,12 @@ function drawingBytes({ drawing }: EngineMemory): number {
 }
 
 function engineBytes(memory: EngineMemory): number {
-  return memory.waveforms + memory.waveforms_spare + drawingBytes(memory)
+  return (
+    memory.waveforms +
+    memory.waveforms_spare +
+    drawingBytes(memory) +
+    memory.simulations
+  )
 }
 
 /** What the program holds that no other row names. */
@@ -204,6 +213,17 @@ export function memoryRows(report: MemoryReport, t: Texts): MemoryRows {
         drawingBytes
       )
     )
+    const simulations = row(
+      "simulations",
+      t("memory.simulations"),
+      memory?.simulating
+        ? t("memory.simulations.busy")
+        : t("memory.simulations.detail"),
+      (m) => m.simulations
+    )
+    if ((simulations.now ?? 0) + (simulations.peak ?? 0) > 0) {
+      counted.push(simulations)
+    }
   }
   const single = (
     id: string,

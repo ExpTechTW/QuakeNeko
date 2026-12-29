@@ -23,6 +23,9 @@
 //! map tab's 震度 mode) in the same visual language: each station's class on
 //! one scale ([`intensity`]) over the basemap, the maximum, the stations per
 //! class and the stations by intensity.
+//!
+//! [`render_tsunami_report`] draws a tsunami simulation: maps, coastal zones,
+//! gauge records and every parameter of the run, on a page as high as they need.
 
 pub mod basemap;
 pub mod beachball;
@@ -32,6 +35,13 @@ pub mod text;
 
 pub use basemap::Basemap;
 pub use intensity::{IntensityScale, ScaleReadingInput};
+pub use render::tsunami::{
+    TsunamiCautionInput, TsunamiCoastInput, TsunamiDiagnosticsInput, TsunamiEquations,
+    TsunamiEventInput, TsunamiFaultInput, TsunamiFaultReference, TsunamiGaugeInput, TsunamiGiver,
+    TsunamiGridInput, TsunamiGroup, TsunamiModelInput, TsunamiParameterInput, TsunamiProvenance,
+    TsunamiReportInput, TsunamiValue, TsunamiZoneInput, render_tsunami_report,
+    words as tsunami_words,
+};
 pub use render::{
     ArrivalRowInput, CmtInput, FocalPlaneInput, HEIGHT, IntensityEventInput, IntensityReportInput,
     IntensityStationInput, LocationReportInput, MagnitudeInput, ReportStamp, StationPinInput,

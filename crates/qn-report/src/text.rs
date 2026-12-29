@@ -233,6 +233,18 @@ impl Fonts {
         Some((path?, width))
     }
 
+    /// The width of `text` and its outline placed as [`Self::draw`] places it.
+    pub fn outline(
+        &self,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        align: Align,
+        style: &Style,
+    ) -> (f32, Option<Path>) {
+        self.place(text, x, baseline, false, align, style)
+    }
+
     /// Draws text with a crisp halo stroke underneath (great for map station labels).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_halo(

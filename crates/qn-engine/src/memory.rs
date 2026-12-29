@@ -20,6 +20,11 @@ pub struct EngineMemory {
     /// A pick, location or magnitude is being worked out: its own data is
     /// not counted here, and goes when it ends.
     pub analysing: bool,
+    /// The fields of the tsunami simulations whose tabs are open.
+    pub simulations: usize,
+    /// A simulation runs: its own arrays are not counted here, and go when it
+    /// ends.
+    pub simulating: bool,
 }
 
 /// What is kept so that drawing again is quick, in bytes.
@@ -81,7 +86,7 @@ impl EngineMemory {
             spectra,
             ..
         } = self.drawing;
-        self.waveforms + self.waveforms_spare + levels + columns + spectra
+        self.waveforms + self.waveforms_spare + levels + columns + spectra + self.simulations
     }
 }
 

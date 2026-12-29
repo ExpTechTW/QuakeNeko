@@ -68,6 +68,7 @@ section, their ranges and the archive format are in [SETTINGS_FORMAT.md](SETTING
 | Saved events | JSON files in the events folder (`Documents/QuakeNeko/events`) | saving an event, in any engine |
 | Waveforms | the `ChannelStore` of each engine | streams, archives, files |
 | Picks, events, undo history | the `EventSession` of each engine | `event_command` |
+| Tsunami simulations and their results | the live engine, in memory | [`tsunami_*`](#tsunami-simulations); gone when their window closes |
 | Rows, zoom, open panels | the page's `WorkspaceStore`; the main window's layout is kept in `workspace` | the user |
 
 ## The store
@@ -255,13 +256,15 @@ window belongs to which.
 | Main | `main` | live |
 | Manual | `manual-<n>` | its own, offline |
 | Helicorder, analysis | `helicorder-<n>`, `analysis-<n>` | that of the window that opened it |
+| Tsunami | `tsunami`, at most one | live |
 | Log | `log` | none; it gets the live shell's notices, for theme and language |
 
 Commands go to the engine of the calling window, except:
 
 - `config_command`, `monitor_command` and the event command `refresh_catalog` go to the live
   engine or the shared store;
-- `backup_command` works on the shared store.
+- `backup_command` works on the shared store;
+- the `tsunami_*` commands go to the live engine.
 
 Two kinds of thread in the shell follow the store. `qn-shared` publishes `config` and `responses`,
 points the clock at a new server and sends `RefreshResponses`. The threads of `follow_general`
@@ -305,12 +308,39 @@ A notice is a JSON object with a `type`, sent from the shell to a page over one 
   engine, go to every shell. All other notices stay with the shell of their engine.
 - `config` is sent after a change of any section except `workspace` and `window`, which the view
   leaves out.
-- `monitor_alert`, `review` (an event handed to an open review desk) and `close_requested` (the
-  question before a desk with unsaved events closes) are said once and never replayed.
+- `monitor_alert`, `review` (an event handed to an open review desk), `tsunami_tab` (a new tab for the
+  open tsunami window) and `close_requested` (the question before a desk with unsaved events, or the
+  tsunami window with unfinished simulations, closes) are said once and never replayed.
 
 `config` carries a `ConfigView`: every section except `workspace` and `window`, the revision of
 each stored section, and what the engine derives (`needs_apply`, `history_sources`, `builtin_ids`,
 `velocity_models`, `limits`).
+
+## Tsunami simulations
+
+A tab of the tsunami window holds a **request**. A **run** is a request that was started; it has an id.
+How the engine works on it is in [ARCHITECTURE.md](ARCHITECTURE.md#tsunami-simulation).
+
+| Command | What it does |
+|---|---|
+| `open_tsunami_window{prefill}` | opens the window or brings it to the front. `prefill` is `{kind: "open"}`, the open event of the calling window, or `{kind: "auto", id}`, one of the monitor; refused when the event has no location |
+| `tsunami_catalog` | the models and the relations for the size of a fault |
+| `tsunami_resolve{request}` | what the blanks will be, the recommended model, cells, steps, bytes to download, and seconds once the model has run; or the error with its key |
+| `tsunami_start{request}` | puts a run in the queue and answers its id |
+| `tsunami_request{id}` | the request a run was started with, for a page that loads again; null when it was closed |
+| `tsunami_cancel{id}` | stops a run that goes on or waits |
+| `tsunami_close{id}` | stops a run and drops its results |
+| `tsunami_outcome{id}` | the numbers of a finished run |
+| `tsunami_field{id, field, grid, frame}` | one field as bytes: eight 64-bit floats (west, east, south, north, width, height, time, 0), then 32-bit floats from the north-west, NaN where there is no value. While the run goes on only the newest `surface` of the outer grid |
+| `render_tsunami_png`, `save_tsunami_png` | the report picture |
+
+- **Notice.** `tsunami` has every run with its state, stage, progress and time left, and the state of
+  the data. It is retained, and sent at each change, during a run at most every 100 ms.
+- **Hand-off.** A new window finds its first request in its parameters. For an open one it comes as
+  `tsunami_tab`; those that the page has not seen yet wait and all arrive. No request means a blank tab.
+- **Closing.** Closing a tab closes its run. With a run that goes on or waits, closing the window or
+  quitting asks first, as a review desk does. Closing the window ends all runs and drops their results:
+  nothing of a simulation is stored. The PNG is what one keeps.
 
 ## Backup
 
@@ -457,4 +487,6 @@ table and a migration instead, like `response_epochs`.
 | Saved and automatic events | the user's documents, opened and copied outside the app |
 | 3-D travel-time tables, W-phase Green's functions | large, and can be computed or fetched again |
 | Global station catalogue | a downloaded file, replaced as a whole |
+| Data of the tsunami simulation: `tsunami/` in the cache folder | downloaded files ([`data/tsunami/`](../data/tsunami/README.md)); a checkout copies them |
+| Sea depths that were fetched for a run: `tsunami/cache/` there | can be fetched again. Over 1 GB those go that were not used for longest |
 | Logs | needed when the store cannot be opened |

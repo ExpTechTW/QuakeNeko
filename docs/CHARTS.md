@@ -1,8 +1,8 @@
 # Chart style
 
 One standard for every data graphic QuakeNeko draws: the wave pane (waveforms, spectrogram, spectra,
-particle motion), the helicorder, the analysis window and its share picture, the location and
-intensity pictures (Rust, `qn-report`), the maps, and the small graphics of the event panel. A chart
+particle motion), the helicorder, the analysis window and its share picture, the location, intensity
+and tsunami pictures (Rust, `qn-report`), the maps, and the small graphics of the event panel. A chart
 that breaks a rule here is a bug.
 
 Code cites the sections by number. Do not renumber them. File paths without a root are relative to
@@ -11,8 +11,8 @@ Code cites the sections by number. Do not renumber them. File paths without a ro
 ## 1. One source of colour and type
 
 - **Colours** are the tokens in `index.css`, one value per theme, read in code through
-  `lib/tokens.ts`. Two files hold other colours: `lib/intensityScale.ts` (section 1.3) and
-  `map/style.ts` (the basemap). `lib/hexColors.test.ts` fails on a hex colour in any `.tsx` file.
+  `lib/tokens.ts`. Three files hold other colours: `lib/intensityScale.ts` (section 1.3),
+  `lib/tsunamiScale.ts` (section 1.4) and `map/style.ts` (the basemap). `lib/hexColors.test.ts` fails on a hex colour in any `.tsx` file.
 - **The Rust pictures** copy the values into one table, `TOKENS` in
   `crates/qn-report/src/render.rs`, with a row `(name, dark, light)` per token. A name that starts
   with `map.` copies `map/style.ts`; `report.` is the picture's own.
@@ -72,6 +72,43 @@ levels on light. `scaleNeedsRing` finds these, and the mark gets a ring of 1.5 p
 at 60% (`SCALE_RING`). The class is never left out.
 
 The colours of a spectrogram are the user's choice; inferno is the default.
+
+### 1.4 Continuous scales of the tsunami maps
+
+One colour is one height in every simulation, on the page (`lib/tsunamiScale.ts`) and in the picture
+(`crates/qn-report/src/render/tsunami/colour.rs`). The scales are fixed; they are not stretched to
+the data. The test `the_scales_are_those_of_the_chart_rules` reads the numbers below.
+
+| Quantity | Eight knots |
+|---|---|
+| height of water and motion of the sea floor, m | `0.01 0.05 0.2 1 3 5 10 20` |
+| the same when nothing in the field reaches 0.05 m | `0.0005 0.002 0.005 0.01 0.02 0.03 0.05 0.1` |
+| speed of the current, m/s | `0.01 0.05 0.1 0.5 1 2 5 10` |
+| depth of the sea, m (page only) | `0 50 200 1000 2000 4000 6000 8000`, linear between two |
+
+The knots are evenly spaced on the ramp; between two the position is linear in the logarithm. Below
+the first knot there is no colour, and the opacity grows from 0 to 0.92 up to the second. Above the last
+the colour stays, the key ends in `≥`, and the highest value is written out. A key with the second
+row of knots says that it is not the usual scale.
+
+| Ramp, weak to strong | Dark | Light |
+|---|---|---|
+| height, speed | `23304f 2f4a7c 35689a 3488a8 3fa9ad 69c8ad a5e3ba e6f8e4` | `cfe9dc 9fd6c0 69bdb0 429fa6 357e9b 345d8b 2f3f70 1f1f45` |
+| below zero | `2a3a4e 2c4d73 2f639a 357abd 4d93d6 73ade6 9cc7f2 c9e2fb` | `c3d6ea 9dbfe1 76a6d5 5089c5 336caf 205292 143b72 0c2850` |
+| above zero | `4a352c 6b4229 8f5127 b36228 d17837 e6945a f4b487 fcd7ba` | `efd2bd e8b48f dd9463 cb743c b0571f 8e4112 6b2f0c 4a2008` |
+| arrival, early to late | `f1e6fa dcc3f2 c39fe8 a97bdb 8c5cc6 6d43a4 50327d 372758` | `33115f 4d1f86 6936a6 8653bf a175d1 bb98e0 d2bbec e6daf5` |
+| depth, shallow to deep | `a8c3cf 8aaabb 6e92a7 567a92 43637b 334e63 273b4d 1d2b3a` | `e4eff2 cbdfe7 afcbd8 92b5c7 769eb4 5c869e 476e87 365870` |
+| height at the coast, five classes | `bd373f e85a13 fa9116 ffc65a fff6b7` | `f2b036 d97c00 b84b03 960708 5b001d` |
+
+- Every ramp changes evenly in lightness, away from the map in both themes, and keeps its steps apart
+  for red-green colour blindness.
+- Arrivals are in bands of 10, 15, 30, 60, 120, 180 or 360 minutes, at most twelve, with a line
+  between two bands.
+- Heights at the coast are marks in the classes 0.2–1, 1–3, 3–5, 5–10 and > 10 m; below 0.2 m the
+  mark is a hollow ring in `--muted-foreground`. A mark has a ring in `--foreground` at 60% and grows
+  with its class. The ramp is another one because the marks lie on the water, and the height at the
+  coast is another quantity than the height at sea.
+- A class is written in metres. No colour, class or text is taken from an official warning.
 
 ## 2. Anatomy every chart has
 
@@ -162,4 +199,5 @@ the right edge inside the plot, and a fill of at most 8% opacity. Class 0 has no
   collide, nothing is clipped, the axes are fully inside the frame.
 - Check a new set of colours on the chart's real background in both themes: 3:1 or more for marks,
   and distinct for colour-blind readers. Add it to `lib/contrast.test.ts`, which checks the contrast.
-  The repository has no tool for colour blindness.
+  `lib/tsunamiScale.test.ts` compares colours as they are seen without red or green cones
+  (`apart`).

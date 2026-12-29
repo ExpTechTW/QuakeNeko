@@ -1,6 +1,7 @@
-//! Leaving with unsaved events (docs/DESIGN.md, "Modals"): a review desk
-//! being closed, the app quitting or restarting. The desks with unsaved
-//! changes are asked first (`close_requested`); each answers through
+//! Leaving with unsaved events (docs/DESIGN.md, "Modals") or unfinished
+//! tsunami simulations: a review desk or the tsunami window being closed, the
+//! app quitting or restarting. The windows that would lose something, called
+//! desks here, are asked first (`close_requested`); each answers through
 //! `answer_close`, and what the user wanted goes on once all of them have
 //! closed. A desk whose page crashed or hangs does not take the question;
 //! asked again after a while, it closes without ([`crate::shell::Shell::ask`]).

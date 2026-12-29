@@ -182,7 +182,7 @@ Nothing here is needed to use the program. "Set" means that any value counts. Pa
 | `QN_UPDATE_GEIGER_SNAPSHOT` | set: writes the stored locations again; run it once in debug and once with `--release` | `qn-locate/tests/locate_bitwise.rs` |
 | `QN_GEIGER_SNAPSHOT_PATH` | another file for the stored locations | same |
 | `QN_WRITE_FIXTURE` | set: writes the W phase fixture again (test `syngine_conventions`; network) | `qn-engine/tests/wphase_parity.rs` |
-| `QN_REPORT_DUMP_DIR` | folder; the report tests save their pictures there, to be looked at | `qn-report/src/render.rs`, `render/intensity_report.rs`; `qn-engine/src/service/report.rs`, `intensity_report.rs` |
+| `QN_REPORT_DUMP_DIR` | folder; the report tests save their pictures there, to be looked at | `qn-report/src/render.rs`, `render/intensity_report.rs`, `render/tsunami/tests.rs`; `qn-engine/src/service/report.rs`, `intensity_report.rs` |
 | `QN_QUAKEML_OUT` | file; the QuakeML tests save their document there | `qn-pipeline` (`quakeml.rs`, `tests/e2e_synthetic.rs`) |
 | `QN_GF_SOURCE`, `QN_GF_TARGET` | the plain Green's functions to read, and the file `pack_store` writes the compact ones to | `qn-magnitude/src/cmt.rs`, `gf_compact.rs` |
 

@@ -27,6 +27,7 @@ import type {
   SourceTestResult,
   ViewportSpec,
 } from "./client.ts"
+import { tsunamiClient } from "./tsunamiClient.ts"
 
 interface Pending {
   resolve: (value: unknown) => void
@@ -46,6 +47,9 @@ interface Reply {
  * messages and notices as `{ notice }`.
  */
 export class BridgeEngine implements EngineClient {
+  readonly tsunami = tsunamiClient((command, args) =>
+    this.request(command, args ?? {})
+  )
   readonly viewports = new Map<string, ViewportSpec>()
   readonly events: EventCommand[] = []
   private readonly socket: WebSocket

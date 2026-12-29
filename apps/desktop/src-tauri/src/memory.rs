@@ -305,7 +305,8 @@ impl fmt::Display for Breakdown {
             };
             counted += memory.bytes() as u64;
             if memory.channels > 0 || memory.analysing {
-                let drawing = memory.bytes() - memory.waveforms - memory.waveforms_spare;
+                let drawing =
+                    memory.bytes() - memory.waveforms - memory.waveforms_spare - memory.simulations;
                 write!(
                     f,
                     "; {window}: {} channels, waveforms {} + {} spare, drawing {}{}",
@@ -314,6 +315,18 @@ impl fmt::Display for Breakdown {
                     Size(memory.waveforms_spare as u64),
                     Size(drawing as u64),
                     if memory.analysing { ", analysing" } else { "" }
+                )?;
+            }
+            if memory.simulations > 0 || memory.simulating {
+                write!(
+                    f,
+                    "; tsunami fields {}{}",
+                    Size(memory.simulations as u64),
+                    if memory.simulating {
+                        ", simulating"
+                    } else {
+                        ""
+                    }
                 )?;
             }
         }
@@ -523,6 +536,12 @@ mod tests {
                 spectra: 40 << 20,
             },
             analysing: true,
+            ..EngineMemory::default()
+        };
+        let simulating = EngineMemory {
+            simulations: 90 << 20,
+            simulating: true,
+            ..EngineMemory::default()
         };
         let share = |window: &str, memory| EngineShare {
             window: window.into(),
@@ -531,7 +550,7 @@ mod tests {
         let line = Breakdown {
             live: 1500 * MB,
             engines: vec![
-                share("main", Some(EngineMemory::default())),
+                share("main", Some(simulating)),
                 share("manual-1", Some(engine)),
                 share("manual-2", None),
             ],
@@ -546,9 +565,10 @@ mod tests {
         .to_string();
         assert_eq!(
             line,
-            "2.5 GB in use by the app; manual-1: 1464 channels, waveforms 640 MB + 50 MB spare, \
+            "2.5 GB in use by the app; tsunami fields 90 MB, simulating; \
+             manual-1: 1464 channels, waveforms 640 MB + 50 MB spare, \
              drawing 200 MB, analysing; manual-2: busy; 3-D tables 1 MB held, 3.9 GB read from \
-             488 files; other data 609 MB; freed or of the system 1.0 GB; beside it the pages \
+             488 files; other data 519 MB; freed or of the system 1.0 GB; beside it the pages \
              300 MB"
         );
     }

@@ -8,6 +8,7 @@
     "helicorder",
     "helicorder-*",
     "analysis-*",
+    "tsunami",
     "log"
   ],
   "permissions": [

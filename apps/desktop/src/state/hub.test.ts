@@ -159,6 +159,7 @@ it("keeps the same retained kinds as the shell", () => {
     "mseed_loaded",
     "history",
     "station_qc",
+    "tsunami",
     "problem",
     "event",
   ])

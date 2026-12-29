@@ -23,6 +23,7 @@ qn-picker = { path = "crates/qn-picker" }
 qn-pipeline = { path = "crates/qn-pipeline" }
 qn-engine = { path = "crates/qn-engine" }
 qn-report = { path = "crates/qn-report" }
+qn-tsunami = { path = "crates/qn-tsunami" }
 
 # general
 serde = { version = "1", features = ["derive"] }
@@ -102,6 +103,17 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.qn-tsunami]
 opt-level = 3
+# The report pictures: a tsunami report took 18 s to draw in a debug build.
+[profile.dev.package.qn-report]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.simd-adler32]
+opt-level = 2
+[profile.dev.package.fdeflate]
+opt-level = 2
 [profile.dev.package.serde_json]
 opt-level = 2
 [profile.dev.package.crossbeam-channel]

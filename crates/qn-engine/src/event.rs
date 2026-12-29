@@ -965,6 +965,12 @@ impl EventSession {
         self.ws.current().reference.as_ref()
     }
 
+    /// What was found against the current event's magnitudes when they were
+    /// measured.
+    pub(crate) fn magnitude_qualifiers(&self) -> &[MagnitudeQualifier] {
+        &self.ws.current().magnitude_qualifiers
+    }
+
     /// The current event with its picks, as locate, magnitudes, save and
     /// export use it.
     pub fn event(&self) -> Event {

@@ -1,16 +1,24 @@
-//! Keeps macOS App Nap from throttling the auto monitor's cycles.
+//! Keeps macOS App Nap from throttling the auto monitor's cycles and the
+//! tsunami simulations.
 //!
-//! While the live monitor runs (not a replay), the shell holds an
-//! `NSProcessInfo` activity begun with
+//! While the live monitor (not a replay) or a simulation runs, the shell
+//! holds an `NSProcessInfo` activity begun with
 //! `NSActivityUserInitiatedAllowingIdleSystemSleep`: the app is not napped,
-//! but the Mac may still go to sleep when idle. The activity ends when the
-//! monitor stops. Elsewhere this is a no-op.
+//! but the Mac may still go to sleep when idle. The activity ends when both
+//! have stopped. Elsewhere this is a no-op.
 
-use qn_engine::{MonitorState, MonitorView};
+use qn_engine::{MonitorState, MonitorView, TsunamiState, TsunamiView};
 
 /// Whether `view` calls for the activity: the live monitor is running.
 pub(crate) fn wants_activity(view: &MonitorView) -> bool {
     view.state != MonitorState::Stopped && view.replay.is_none()
+}
+
+/// Whether `view` calls for the activity: a simulation goes on or waits.
+pub(crate) fn simulates(view: &TsunamiView) -> bool {
+    view.runs
+        .iter()
+        .any(|run| matches!(run.state, TsunamiState::Queued | TsunamiState::Running))
 }
 
 /// Holds the activity between [`AppNap::hold`]`(true)` and `hold(false)`
@@ -29,13 +37,16 @@ impl AppNap {
     /// Begins (`true`) or ends (`false`) the activity. Repeating a state does
     /// nothing.
     pub(crate) fn hold(&mut self, on: bool) {
+        if on == self.is_held() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
             let info = NSProcessInfo::processInfo();
             match (on, self.activity.take()) {
                 (true, None) => {
-                    let reason = NSString::from_str("QuakeNeko auto monitor");
+                    let reason = NSString::from_str("QuakeNeko monitor or simulation");
                     self.activity = Some(info.beginActivityWithOptions_reason(
                         NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
                         &reason,
@@ -57,7 +68,6 @@ impl AppNap {
     }
 
     /// Whether the activity is held.
-    #[cfg(test)]
     pub(crate) fn is_held(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -109,6 +119,42 @@ mod tests {
         assert!(wants_activity(&view(MonitorState::NoData, false)));
         assert!(wants_activity(&view(MonitorState::Error, false)));
         assert!(!wants_activity(&view(MonitorState::Running, true)));
+    }
+
+    #[test]
+    fn a_simulation_holds_the_activity_until_it_is_over() {
+        use qn_engine::{TsunamiDataState, TsunamiDataView, TsunamiEtaOf, TsunamiRunView};
+        let with = |states: &[TsunamiState]| {
+            let run = |&state| TsunamiRunView {
+                id: 1,
+                state,
+                error: None,
+                name: None,
+                model: serde_json::from_value("comcot".into()).unwrap(),
+                stage: None,
+                done: 0,
+                total: 0,
+                simulated_s: 0.0,
+                elapsed_s: 0.0,
+                eta_s: None,
+                eta_of: TsunamiEtaOf::Run,
+                frame: 0,
+            };
+            simulates(&TsunamiView {
+                runs: states.iter().map(run).collect(),
+                data: TsunamiDataView {
+                    state: TsunamiDataState::Ready,
+                    done: 0,
+                    total: 0,
+                    error: None,
+                },
+            })
+        };
+        use TsunamiState::{Cancelled, Done, Failed, Queued, Running};
+        assert!(!with(&[]));
+        assert!(!with(&[Done, Cancelled, Failed]));
+        assert!(with(&[Done, Queued]));
+        assert!(with(&[Running]));
     }
 
     #[test]

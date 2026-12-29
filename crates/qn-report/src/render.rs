@@ -39,6 +39,8 @@ pub use intensity_report::{
     IntensityEventInput, IntensityReportInput, IntensityStationInput, render_intensity_report,
 };
 
+pub(crate) mod tsunami;
+
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 

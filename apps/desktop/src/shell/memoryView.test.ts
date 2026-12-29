@@ -25,6 +25,8 @@ const IDLE: EngineMemory = {
   waveforms_spare: 0,
   drawing: { rows: 0, levels: 0, columns: 0, spectra: 0 },
   analysing: false,
+  simulations: 0,
+  simulating: false,
 }
 
 const LOADED: EngineMemory = {
@@ -39,6 +41,8 @@ const LOADED: EngineMemory = {
     spectra: 40 * MB,
   },
   analysing: false,
+  simulations: 0,
+  simulating: false,
 }
 
 function breakdown(over: Partial<MemoryBreakdown> = {}): MemoryBreakdown {
@@ -92,6 +96,21 @@ it("the counted rows add up to what the app takes", () => {
     ["mapped", 3900 * MB],
     ["pages", 300 * MB],
   ])
+})
+
+it("tsunami simulations have a line of their own, counted once", () => {
+  const main = { ...IDLE, simulations: 180 * MB, simulating: true }
+  const now = breakdown({ engines: [{ window: "main", memory: main }] })
+  const peak = breakdown({ engines: [{ window: "main", memory: IDLE }] })
+  const { counted } = memoryRows(report({ now, peak }), t)
+  expect(counted.find((r) => r.id === "main.simulations")).toMatchObject({
+    detail: t("memory.simulations.busy"),
+    now: 180 * MB,
+    peak: 0,
+    part: true,
+  })
+  expect(counted.find((r) => r.id === "main.all")?.now).toBe(180 * MB)
+  expect(sum(counted)).toBe(1800 * MB)
 })
 
 it("a window that closed, one that is busy and one that works say so", () => {

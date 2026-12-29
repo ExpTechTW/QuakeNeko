@@ -412,6 +412,7 @@ test("⋯ 新事件 adds an empty event at once, and keeps an unsaved one in the
     /^儲存.S$/,
     "匯出",
     "分享定位圖片…",
+    "海嘯模擬…",
     "開啟已儲存…",
     "移除事件（挑選改為未關聯）",
     "移除事件與挑選",

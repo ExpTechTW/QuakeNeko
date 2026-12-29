@@ -456,6 +456,8 @@ function memoryReport(): MemoryReport {
       spectra: 0,
     },
     analysing: false,
+    simulations: 0,
+    simulating: false,
   }
   const idle = {
     channels: 0,
@@ -464,6 +466,8 @@ function memoryReport(): MemoryReport {
     waveforms_spare: 0,
     drawing: { rows: 0, levels: 0, columns: 0, spectra: 0 },
     analysing: false,
+    simulations: 0,
+    simulating: false,
   }
   const at = (over: Partial<MemoryReport["now"]>) => ({
     at: now,

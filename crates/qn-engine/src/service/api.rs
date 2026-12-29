@@ -20,6 +20,7 @@ use crate::saved::{ExportFormat, SavedEventsView};
 use crate::shared::SharedState;
 use crate::sources::{DataSourceConfig, SourceStatusView};
 use crate::store::{FetchLimits, VisibleWindow};
+use crate::tsunami::TsunamiView;
 use crate::viewport::ViewportSpec;
 
 use super::DEFAULT_TICK;
@@ -67,6 +68,10 @@ pub struct EngineConfig {
     /// Automatically build and cache 3-D travel-time tables in the background
     /// once station coordinates arrive. Off by default in unit tests.
     pub auto_build_tables3d: bool,
+    /// Download what the tsunami simulations need and this machine lacks: the
+    /// data files, and finer depths for a run. Off by default, so that no test
+    /// reaches the network; a run then takes the depths that are there.
+    pub tsunami_downloads: bool,
     /// How 3-D travel-time tables are built: TW-PS-H14's default domain in
     /// the product. Tests set a small domain so a build takes a moment.
     #[doc(hidden)]
@@ -138,6 +143,7 @@ impl Default for EngineConfig {
             events_dir: None,
             offline: false,
             auto_build_tables3d: false,
+            tsunami_downloads: false,
             table_params: BuildParams::default(),
             job_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
@@ -681,6 +687,8 @@ pub enum EngineEvent {
         done: usize,
         total: usize,
     },
+    /// Every tsunami simulation and the state of their data, on each change.
+    Tsunami(TsunamiView),
     /// A failure worth logging. Repeated failures inside [`EngineConfig::problem_interval`]
     /// are counted and folded into the next line.
     Problem {

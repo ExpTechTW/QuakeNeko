@@ -16,10 +16,26 @@ import {
   type SectionName,
 } from "@/engine/client.ts"
 import type { SourceProtocol, SourceStatusView } from "@/engine/sources.ts"
+import {
+  PARAMETER_GROUPS,
+  SCALING_SETTINGS,
+  TSUNAMI_STAGES,
+  TSUNAMI_STATES,
+} from "@/engine/tsunami.ts"
 import type { HealthLevel } from "@/shell/stationHealth.ts"
 import { COUNTED_SUMMARY_KINDS, PROBLEM_CODES } from "@/state/backup.ts"
 import type { DeskScope } from "@/state/review.ts"
 import type { MapBase } from "@/state/workspace.ts"
+import {
+  CAUTION_SECTION,
+  ERROR_KEYS,
+  GIVER_KEYS,
+  METHOD_KEYS,
+  PARAMETER_KEYS,
+  WORD_KEYS,
+} from "@/tsunami/keys.ts"
+import { LAYERS, MARK_KINDS, PANELS } from "@/tsunami/tabs.ts"
+import type { ProvenanceMark } from "@/tsunami/text.ts"
 import { CHANNEL_STATUS_META, CHANNEL_STATUS_ORDER } from "@/wave/rows.ts"
 import { SPECTRO_PALETTES } from "@/wave/spectro.ts"
 import { LOCALES, localeKeys } from "./index.ts"
@@ -226,6 +242,38 @@ const DYNAMIC_KEYS: { prefix: string; values: readonly string[] }[] = [
     prefix: "backup.mode_",
     values: members<ImportMode>({ overwrite: true, merge: true, skip: true }),
   },
+  { prefix: "tsunami.param_", values: PARAMETER_KEYS },
+  { prefix: "tsunami.method_", values: METHOD_KEYS },
+  { prefix: "tsunami.caution_", values: Object.keys(CAUTION_SECTION) },
+  { prefix: "tsunami.word_", values: WORD_KEYS },
+  { prefix: "tsunami.giver_", values: GIVER_KEYS },
+  { prefix: "tsunami.error_", values: ERROR_KEYS },
+  { prefix: "tsunami.setting_", values: SCALING_SETTINGS },
+  {
+    prefix: "tsunami.from_",
+    values: members<ProvenanceMark["id"]>({
+      entered: true,
+      event: true,
+      derived: true,
+      default: true,
+      assumed: true,
+      missing: true,
+      unused: true,
+    }),
+  },
+  { prefix: "tsunami.group_", values: PARAMETER_GROUPS },
+  { prefix: "tsunami.stage_", values: TSUNAMI_STAGES },
+  { prefix: "tsunami.state_", values: TSUNAMI_STATES },
+  { prefix: "tsunami.layer_", values: LAYERS },
+  { prefix: "tsunami.legend_", values: LAYERS },
+  { prefix: "tsunami.mark_", values: MARK_KINDS },
+  { prefix: "tsunami.panel_", values: PANELS },
+  // What a model can do, and the sides of an area.
+  {
+    prefix: "tsunami.can_",
+    values: ["inundation", "friction", "coriolis"],
+  },
+  { prefix: "tsunami.side_", values: ["west", "east", "south", "north"] },
 ]
 
 /** A key prefix as a template literal starts: `wave.status_`, `source.`. */

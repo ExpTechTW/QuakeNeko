@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use qn_engine::backup::{BackupCommand, BackupReply, BackupTokens};
-use qn_engine::{EngineCommand, SharedState};
+use qn_engine::{EngineCommand, SharedState, TsunamiPrefill, TsunamiRequest};
 use serde_json::{Value, json};
 
 use crate::commands::backup::Dialogs;
@@ -24,6 +24,9 @@ use crate::shell::Shell;
 
 /// The log window's label: it has no engine of its own.
 pub(crate) const LOG_WINDOW: &str = "log";
+/// The label of the one window of the tsunami simulations, which are the live
+/// engine's.
+pub(crate) const TSUNAMI_WINDOW: &str = "tsunami";
 
 /// Manages the live streaming shell (`main` window) alongside any number of
 /// independent offline manual windows (`manual-<n>`), so real-time monitoring
@@ -39,8 +42,8 @@ pub(crate) struct ShellHub {
     pub(crate) backups: BackupTokens,
     files: Mutex<HashMap<String, Arc<Shell>>>,
     /// The window whose engine each child window uses: `main` or
-    /// `manual-<m>`, by the label of the helicorder (`helicorder-<n>`) or
-    /// analysis (`analysis-<n>`) window.
+    /// `manual-<m>`, by the label of the helicorder (`helicorder-<n>`),
+    /// analysis (`analysis-<n>`) or tsunami window.
     owners: Mutex<HashMap<String, String>>,
     /// The quit or restart that waits for desks with unsaved changes.
     leaving: Mutex<Option<Leaving>>,
@@ -154,9 +157,33 @@ impl ShellHub {
         self.register_child("analysis", &self.next_analysis, caller)
     }
 
+    /// The tsunami window opens: it uses the live engine. False when it is
+    /// open or another call is opening it: whoever gets true makes the window,
+    /// and says [`Self::window_closed`] when that fails.
+    pub(crate) fn register_tsunami(&self) -> bool {
+        lock(&self.owners)
+            .insert(TSUNAMI_WINDOW.into(), MAIN_WINDOW.into())
+            .is_none()
+    }
+
+    /// The request of a simulation filled in from the event `prefill` names:
+    /// the open one of window `caller`, or the live monitor's.
+    pub(crate) fn tsunami_request(
+        &self,
+        caller: &str,
+        prefill: TsunamiPrefill,
+    ) -> Result<TsunamiRequest, String> {
+        let shell = match prefill {
+            TsunamiPrefill::Open => self.shell_for(caller)?,
+            TsunamiPrefill::Auto { .. } => self.live_for(caller)?,
+        };
+        shell.engine.tsunami_request(prefill)
+    }
+
     /// The log window or a child window closed, or could not open: its page
-    /// gets no more frames and notices, and a helicorder window's viewport
-    /// goes with it. Only that one: the engine answers a command once it is
+    /// gets no more frames and notices, a helicorder window's viewport goes
+    /// with it, and the tsunami window's simulations end and are forgotten.
+    /// The viewport only for that one: the engine answers a command once it is
     /// free, and this runs on the UI thread, so closing any other window
     /// must not wait for a file being loaded or a channel being analysed.
     pub(crate) fn window_closed(&self, label: &str) {
@@ -164,6 +191,9 @@ impl ShellHub {
             shell.unsubscribe_window(label);
             if is_helicorder_window(label) {
                 let _ = shell.remove_viewport(label.to_string());
+            }
+            if label == TSUNAMI_WINDOW {
+                shell.engine.tsunami().close_all();
             }
         }
         lock(&self.owners).remove(label);
@@ -200,11 +230,12 @@ impl ShellHub {
     }
 
     /// The live shell, for a command from window `caller` that changes
-    /// app-wide state: the auto monitor. It reaches the live engine whichever
-    /// window sends it (docs/STATE.md, "The shell hub"); a manual window's engine is offline.
+    /// app-wide state: the auto monitor, the tsunami simulations. It reaches
+    /// the live engine whichever window sends it (docs/STATE.md, "The shell
+    /// hub"); a manual window's engine is offline.
     /// `caller` must still be a known window. Sources and the NTP server are
     /// settings, which `config_command` sends to the live engine.
-    fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
+    pub(crate) fn live_for(&self, caller: &str) -> Result<Arc<Shell>, String> {
         let _ = self.shell_for(caller)?;
         Ok(Arc::clone(&self.live))
     }
@@ -315,23 +346,29 @@ impl ShellHub {
             .collect()
     }
 
-    /// Asks the desk `label` about its unsaved changes before it closes;
-    /// false when it has none, or no page that can answer ([`Shell::ask`]).
+    /// Asks the desk `label` about its unsaved changes, or the tsunami window
+    /// about its unfinished simulations, before it closes; false when it has
+    /// none, or no page that can answer ([`Shell::ask`]).
     pub(crate) fn ask_desk(&self, label: &str) -> bool {
-        let dirty = self.manual_desks().iter().any(|(l, d)| l == label && *d);
-        dirty
+        let loses = if label == TSUNAMI_WINDOW {
+            self.live.engine.tsunami().is_busy()
+        } else {
+            self.manual_desks().iter().any(|(l, d)| l == label && *d)
+        };
+        loses
             && self
                 .shell_for(label)
                 .is_ok_and(|shell| shell.ask(label, &json!({ "type": "close_requested" })))
     }
 
-    /// Asks every desk with unsaved changes before `what`, which waits for
-    /// them ([`Self::answered`]). Returns the desks asked; none, and nothing
-    /// waits.
+    /// Asks every desk with unsaved changes, and the tsunami window with
+    /// unfinished simulations, before `what`, which waits for them
+    /// ([`Self::answered`]). Returns the desks asked; none, and nothing waits.
     pub(crate) fn ask_before(&self, what: Leave) -> Vec<String> {
         // Held while asking, so no answer comes before the list is there.
         let mut leaving = lock(&self.leaving);
         let mut asked: Vec<String> = self.manual_desks().into_iter().map(|(l, _)| l).collect();
+        asked.push(TSUNAMI_WINDOW.into());
         asked.retain(|label| self.ask_desk(label));
         asked.sort();
         *leaving = (!asked.is_empty()).then(|| Leaving {
@@ -498,6 +535,63 @@ mod tests {
         lock(&pages[0].1.notices).clear();
         assert!(!hub.ask_desk(&both[0]));
         assert_eq!(hub.ask_before(Leave::Quit), both[1..]);
+    }
+
+    /// The tsunami window uses the live engine. It is asked like a desk while
+    /// a simulation goes on or waits, and takes them with it.
+    #[test]
+    fn unfinished_simulations_are_asked_about_and_end_with_their_window() {
+        let hub = smoke_hub();
+        assert!(hub.shell_for(TSUNAMI_WINDOW).is_err());
+        assert!(hub.register_tsunami());
+        assert!(!hub.register_tsunami(), "a second click makes no window");
+        assert!(Arc::ptr_eq(
+            &hub.shell_for(TSUNAMI_WINDOW).unwrap(),
+            &hub.live
+        ));
+        let (page, rx) = page_channel();
+        lock(&hub.live.notices).insert(TSUNAMI_WINDOW.into(), page);
+        assert!(!hub.ask_desk(TSUNAMI_WINDOW), "nothing runs");
+        assert!(hub.ask_before(Leave::Quit).is_empty());
+
+        // Far more than ends before the questions below.
+        let request: TsunamiRequest = serde_json::from_value(json!({
+            "source": {"lat": {"value": 38.0}, "lon": {"value": 143.0}, "mw": {"value": 8.0}},
+            "run": {"hours": {"value": 24.0}},
+        }))
+        .expect("a request");
+        let tsunami = hub.live.engine.tsunami();
+        for _ in 0..50 {
+            tsunami.start(request.clone()).expect("queued");
+        }
+        assert!(hub.ask_desk(TSUNAMI_WINDOW));
+        assert_eq!(hub.ask_before(Leave::Quit), [TSUNAMI_WINDOW]);
+        let questions = rx.try_iter().filter(|n| n["type"] == "close_requested");
+        assert_eq!(questions.count(), 2);
+
+        hub.window_closed(TSUNAMI_WINDOW);
+        assert_eq!(hub.answered(TSUNAMI_WINDOW), Some(Leave::Quit));
+        assert!(!tsunami.is_busy() && tsunami.view().runs.is_empty());
+        assert!(hub.shell_for(TSUNAMI_WINDOW).is_err());
+        assert!(hub.register_tsunami(), "it can be opened again");
+        hub.shutdown_all();
+    }
+
+    /// `open` reads the event of the calling window, `auto` the live monitor's
+    /// whichever window asks.
+    #[test]
+    fn a_simulation_is_filled_in_from_the_calling_windows_event() {
+        let hub = smoke_hub();
+        let (desk, _shell) = hub.create_manual_shell().expect("manual starts");
+        let auto = || TsunamiPrefill::Auto { id: "x".into() };
+        for caller in ["main", &desk] {
+            let open = hub.tsunami_request(caller, TsunamiPrefill::Open);
+            assert_eq!(open, Err("no_location".into()));
+            let other = hub.tsunami_request(caller, auto());
+            assert_eq!(other, Err("unknown_event".into()));
+        }
+        assert!(hub.tsunami_request("manual-9", auto()).is_err());
+        hub.shutdown_all();
     }
 
     /// `open_manual_window{event}` asks the hub which manual windows have

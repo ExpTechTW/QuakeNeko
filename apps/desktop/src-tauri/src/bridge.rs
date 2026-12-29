@@ -27,6 +27,7 @@ use crate::commands::engine::SOURCE_TEST_TIMEOUT;
 use crate::commands::files::png_base64;
 use crate::commands::history::{parse_history_targets, probe_region};
 use crate::commands::responses::calibration_mode;
+use crate::commands::tsunami::Started;
 use crate::commands::{logs, monitor};
 use crate::modes::Mode;
 use crate::notice::{BRIDGE_PAGE, spawn_forwarder, spawn_shared_forwarder};
@@ -284,7 +285,42 @@ fn dispatch(
             let png = shell.render_intensity_png(&theme, tz_offset_secs, scale, t0, t1)?;
             answer(Ok(png_base64(&png)))
         }
-        "save_report_png" | "save_intensity_png" | "save_png_bytes" => {
+        "tsunami_catalog" => answer(Ok(shell.engine.tsunami().catalog())),
+        "tsunami_resolve" => {
+            let request = argument(args, "request")?;
+            answer(Ok(shell.engine.tsunami().resolve(&request)))
+        }
+        "tsunami_start" => {
+            let id = shell.engine.tsunami().start(argument(args, "request")?)?;
+            answer(Ok(Started { id }))
+        }
+        "tsunami_request" => answer(Ok(shell.engine.tsunami().request(argument(args, "id")?))),
+        "tsunami_cancel" => {
+            shell.engine.tsunami().cancel(argument(args, "id")?);
+            Ok(Value::Null)
+        }
+        "tsunami_close" => {
+            shell.engine.tsunami().close(argument(args, "id")?);
+            Ok(Value::Null)
+        }
+        "tsunami_outcome" => answer(shell.engine.tsunami().outcome(argument(args, "id")?)),
+        // A reply is text, so the bytes go as base64.
+        "tsunami_field" => {
+            let bytes = shell.engine.tsunami().field(
+                argument(args, "id")?,
+                argument(args, "field")?,
+                argument(args, "grid")?,
+                optional(args, "frame")?,
+            )?;
+            answer(Ok(png_base64(&bytes)))
+        }
+        "render_tsunami_png" => {
+            let theme = optional(args, "theme")?.unwrap_or_else(|| "dark".to_string());
+            let tz_offset_secs = optional(args, "tzOffsetSecs")?.unwrap_or(0);
+            let png = shell.render_tsunami_png(argument(args, "id")?, &theme, tz_offset_secs)?;
+            answer(Ok(png_base64(&png)))
+        }
+        "save_report_png" | "save_intensity_png" | "save_png_bytes" | "save_tsunami_png" => {
             Err("PNG save dialog is only available in the desktop app".into())
         }
         "log_dir" => answer(Ok(logs::log_dir())),
@@ -293,6 +329,7 @@ fn dispatch(
         | "open_helicorder_window"
         | "open_analysis_window"
         | "open_manual_window"
+        | "open_tsunami_window"
         | "pick_mseed_files" => Err(format!("{cmd} is only available in the desktop app")),
         "analyze_channel" => {
             let nslc = argument(args, "nslc")?;
@@ -621,6 +658,78 @@ mod tests {
                        "t0": 1.7e9, "t1": 1.7e9 + 60.0, "defaultName": "x.png"})
             )
             .is_err_and(|err| err.contains("only available in the desktop app"))
+        );
+        shell.shutdown();
+    }
+
+    /// A simulation from the form to its fields over the bridge, with the
+    /// frontend's argument names.
+    #[test]
+    fn tsunami_commands_reach_the_engine() {
+        use base64::Engine as _;
+        let shell = Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("shell starts");
+        let backups = BackupTokens::new();
+        let call = |cmd: &str, args: Value| dispatch(&shell, &backups, cmd, &args);
+        let given = |value: Value| json!({"value": value, "from": "user"});
+        let request = json!({
+            "source": {"name": given(json!("test")), "lat": given(json!(38.0)), "lon": given(json!(144.5)),
+                       "mw": given(json!(7.5))},
+            "run": {"detail": given(json!("fast")), "hours": given(json!(0.1)),
+                    "area": given(json!({"west": 143.0, "east": 146.0,
+                                         "south": 36.5, "north": 39.5}))},
+        });
+
+        let catalog = call("tsunami_catalog", json!({})).expect("a catalogue");
+        assert_eq!(catalog["models"].as_array().map(Vec::len), Some(8));
+        let known = call("tsunami_resolve", json!({"request": &request})).expect("an answer");
+        assert_eq!(known["setup"]["mw"], json!(7.5));
+        assert_eq!(known["error"], Value::Null);
+        let blank = call("tsunami_resolve", json!({"request": {}})).expect("an answer");
+        assert_eq!(blank["error"]["key"], json!("missing"));
+        assert_eq!(blank["setup"], Value::Null);
+        assert!(call("tsunami_start", json!({"request": {}})).is_err());
+        assert!(call("tsunami_start", json!({})).is_err());
+
+        let id = call("tsunami_start", json!({"request": request})).expect("started")["id"].clone();
+        assert_eq!(id, json!(1));
+        let kept = call("tsunami_request", json!({"id": id})).expect("the request");
+        assert_eq!(kept["source"]["name"], given(json!("test")));
+        assert_eq!(kept["run"]["hours"], given(json!(0.1)));
+        let started = Instant::now();
+        let outcome = loop {
+            match call("tsunami_outcome", json!({"id": id})) {
+                Ok(outcome) => break outcome,
+                Err(err) => assert_eq!(err, qn_engine::NOT_READY),
+            }
+            assert!(started.elapsed() < Duration::from_secs(60), "too slow");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(outcome["setup"]["name"], json!("test"));
+
+        let field = |args: Value| call("tsunami_field", args);
+        let text = field(json!({"id": id, "field": "surface", "grid": 0, "frame": 0}));
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text.expect("a field").as_str().expect("text"))
+            .expect("base64");
+        let head = |k: usize| f64::from_le_bytes(bytes[k * 8..][..8].try_into().unwrap());
+        assert_eq!(bytes.len(), 64 + 4 * (head(4) * head(5)) as usize);
+        // A moment is thinned: its edge may lie a cell of its own further out.
+        let area = |side: &str| outcome["grids"][0][side].as_f64().expect("an edge");
+        assert!((head(0) - area("west")).abs() < 0.3 && (head(3) - area("north")).abs() < 0.3);
+        assert!(field(json!({"id": id, "field": "max_eta", "grid": 0})).is_ok());
+        assert!(field(json!({"id": id, "field": "height", "grid": 0})).is_err());
+
+        assert!(call("render_tsunami_png", json!({"id": 9, "theme": "dark"})).is_err());
+        for cmd in ["save_tsunami_png", "open_tsunami_window"] {
+            let refused = call(cmd, json!({}));
+            assert!(refused.is_err_and(|err| err.contains("only available in the desktop app")));
+        }
+        assert_eq!(call("tsunami_cancel", json!({"id": id})), Ok(Value::Null));
+        assert_eq!(call("tsunami_close", json!({"id": id})), Ok(Value::Null));
+        assert_eq!(call("tsunami_request", json!({"id": id})), Ok(Value::Null));
+        assert_eq!(
+            call("tsunami_outcome", json!({"id": id})),
+            Err(qn_engine::UNKNOWN_RUN.to_string())
         );
         shell.shutdown();
     }

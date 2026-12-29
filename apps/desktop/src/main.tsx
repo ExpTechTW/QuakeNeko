@@ -6,6 +6,7 @@ import App from "./App.tsx"
 import { ThemeProvider } from "@/components/theme-provider.tsx"
 import { TauriEngine } from "@/engine/client.ts"
 import { installErrorReporting, reportToEngine } from "@/engine/report.ts"
+import type { TsunamiRequest } from "@/engine/tsunami.ts"
 import { translate } from "@/i18n/index.ts"
 import { AnalysisWindow } from "@/shell/AnalysisWindow.tsx"
 import { HelicorderWindow } from "@/shell/HelicorderWindow.tsx"
@@ -13,6 +14,7 @@ import { LogWindow } from "@/shell/LogWindow.tsx"
 import { attachConfigMirror, useGeneral } from "@/state/config.ts"
 import { noticeHub } from "@/state/hub.ts"
 import { WorkspaceProvider, type AppMode } from "@/state/provider.tsx"
+import { TsunamiWindow } from "@/tsunami/TsunamiWindow.tsx"
 
 installErrorReporting()
 
@@ -79,6 +81,8 @@ interface WindowParams {
   nslc?: string | null
   source?: string | null
   viewportId?: string | null
+  /** What the tsunami window's first tab is filled with. */
+  request?: TsunamiRequest | null
 }
 
 const injectedParams = (
@@ -124,6 +128,19 @@ if (modeParam === "log") {
             nslc={targetNslc}
             initialT0={initialT0}
             initialT1={initialT1}
+          />
+        </ThemeProvider>
+      </ErrorBoundary>
+    </StrictMode>
+  )
+} else if (modeParam === "tsunami") {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <ThemeProvider>
+          <TsunamiWindow
+            engine={new TauriEngine()}
+            request={injectedParams?.request ?? null}
           />
         </ThemeProvider>
       </ErrorBoundary>

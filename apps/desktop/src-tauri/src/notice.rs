@@ -133,6 +133,11 @@ pub(crate) fn notice_json(shell: &Shell, event: &EngineEvent) -> Option<Value> {
             "done": done,
             "total": total,
         })),
+        EngineEvent::Tsunami(view) => Some(json!({
+            "type": "tsunami",
+            "runs": view.runs,
+            "data": view.data,
+        })),
     }
 }
 
@@ -200,7 +205,7 @@ pub(crate) fn publish_frame(shell: &Shell, bytes: Vec<u8>) {
 /// The notice kinds kept for a page that subscribes later, the latest of
 /// each, in the order that page gets them again. `config` and `responses`
 /// never go back to an older revision ([`Retained::is_older`]).
-pub(crate) const RETAINED: [&str; 16] = [
+pub(crate) const RETAINED: [&str; 17] = [
     // The settings view, published into every shell by the `qn-shared` thread.
     "config",
     // The summary of the response epochs in the store, likewise.
@@ -224,6 +229,8 @@ pub(crate) const RETAINED: [&str; 16] = [
     "mseed_loaded",
     "history",
     "station_qc",
+    // Every tsunami simulation and its progress.
+    "tsunami",
     // Including a failed station-metadata fetch.
     "problem",
     // Other notices replace it as the last notice.
@@ -489,15 +496,20 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
     thread::Builder::new()
         .name("qn-frames".into())
         .spawn(move || {
-            // Held here, beside the notices that start and stop the monitor.
+            // Held here, beside the notices that start and stop the monitor
+            // and the simulations.
             let mut nap = nap::AppNap::default();
+            let (mut monitoring, mut simulating) = (false, false);
             while let Ok(event) = events.recv() {
                 if shared.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let EngineEvent::Monitor(view) = &event {
-                    nap.hold(nap::wants_activity(view));
+                match &event {
+                    EngineEvent::Monitor(view) => monitoring = nap::wants_activity(view),
+                    EngineEvent::Tsunami(view) => simulating = nap::simulates(view),
+                    _ => {}
                 }
+                nap.hold(monitoring || simulating);
                 match event {
                     EngineEvent::Frame(_) if shared.mode == Mode::Smoke => {}
                     EngineEvent::Frame(bytes) => publish_frame(&shared, bytes),
@@ -780,6 +792,20 @@ pub(crate) mod tests {
             json!({"type": "intensity_progress", "id": 4, "done": 2, "total": 9})
         );
         assert!(shell.retained_notice("intensity_progress").is_none());
+
+        // The simulations: every one of them in each notice, retained.
+        let view = shell.engine.tsunami().view();
+        let tsunami = notice_json(&shell, &EngineEvent::Tsunami(view)).expect("tsunami notice");
+        assert_eq!(
+            tsunami,
+            json!({
+                "type": "tsunami",
+                "runs": [],
+                "data": {"state": "idle", "done": 0, "total": 0, "error": null},
+            })
+        );
+        publish_notice(&shell, tsunami.clone());
+        assert_eq!(shell.retained_notice("tsunami").as_deref(), Some(&tsunami));
 
         // Live scan read-heads serialize cleanly and are transient (not retained).
         let scan = notice_json(
@@ -1347,8 +1373,8 @@ pub(crate) mod tests {
     }
 
     /// The order a page that subscribes gets the retained notices in, one
-    /// of each of the 16 kinds, whatever order they were published in.
-    const REPLAY_ORDER: [&str; 16] = [
+    /// of each of the 17 kinds, whatever order they were published in.
+    const REPLAY_ORDER: [&str; 17] = [
         "config",
         "responses",
         "status",
@@ -1363,6 +1389,7 @@ pub(crate) mod tests {
         "mseed_loaded",
         "history",
         "station_qc",
+        "tsunami",
         "problem",
         "event",
     ];

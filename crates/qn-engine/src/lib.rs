@@ -29,6 +29,7 @@ mod spectro;
 pub mod stations;
 mod store;
 pub mod time_axis;
+mod tsunami;
 mod viewport;
 pub mod waveform_io;
 mod workspace;
@@ -79,6 +80,8 @@ pub use qn_pipeline::realtime::EventStatus;
 pub use qn_report::Theme as ReportTheme;
 /// The settings database, as [`SharedState::store`] holds it.
 pub use qn_store::{Store, StoreChange, StoreError, peek};
+/// What a simulation is asked to do.
+pub use qn_tsunami::Request as TsunamiRequest;
 pub use responses::{
     DroppedPaths, RESPONSES_CODEC, RESPONSES_SCHEMA, RESPONSES_SECTION, RESPONSES_TABLE,
     ResponseEpochEntry, ResponseEpochSpan, ResponseHit, ResponseImportStats,
@@ -94,6 +97,11 @@ pub use responses::{
 };
 pub use saved::{ExportFormat, SavedEvent, SavedEventsView};
 pub use spectro::{DEFAULT_SPECTRO_WINDOW_S, MAX_SPECTRO_WINDOW_S, MIN_SPECTRO_WINDOW_S};
+pub use tsunami::{
+    NOT_READY, Tsunami, TsunamiCatalog, TsunamiDataState, TsunamiDataView, TsunamiErrorView,
+    TsunamiEtaOf, TsunamiField, TsunamiLimits, TsunamiOutcomeView, TsunamiPrefill,
+    TsunamiResolution, TsunamiRunView, TsunamiState, TsunamiView, UNKNOWN_RUN,
+};
 pub use viewport::{
     DisplayOptions, RowKind, RowSpec, TimeWindow, ViewportId, ViewportSpec, WAVE_FILTER_ORDER,
     WaveFilter, clamp_to_now, pan_window, resolve_window, zoom_window,

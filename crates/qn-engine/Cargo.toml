@@ -21,6 +21,7 @@ qn-picker.workspace = true
 qn-pipeline.workspace = true
 qn-report.workspace = true
 qn-store = { path = "../qn-store" }
+qn-tsunami.workspace = true
 encoding_rs.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
@@ -30,6 +31,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 toml.workspace = true

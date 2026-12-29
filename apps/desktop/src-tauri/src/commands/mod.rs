@@ -8,6 +8,7 @@ pub(crate) mod history;
 pub(crate) mod logs;
 pub(crate) mod monitor;
 pub(crate) mod responses;
+pub(crate) mod tsunami;
 pub(crate) mod windows;
 
 /// Runs `work` on the Tauri async runtime's blocking pool, off the command's
