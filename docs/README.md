@@ -16,6 +16,7 @@ the document is wrong and should be corrected in the same commit as the change.
 | How do I build, test and debug, and which `QN_*` variables exist? | [DEVELOPMENT.md](DEVELOPMENT.md) |
 | How do I work on the desktop shell and its page? | [apps/desktop/README.md](../apps/desktop/README.md) |
 | Where do the models, tables, fonts and maps come from? | [assets/README.md](../assets/README.md) |
+| Where do the depths, slabs, tide gauges and coasts of the tsunami simulation come from? | [data/tsunami/README.md](../data/tsunami/README.md) |
 | How are commits written, and how is a version released? | [commit.md](../commit.md) (Chinese) |
 
 Test data is described by the `README.md` next to it, under `crates/<crate>/tests/fixtures/` and

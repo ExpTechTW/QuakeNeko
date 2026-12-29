@@ -239,13 +239,15 @@ such as `__QN_ENGINE` and `__QN_MAP` in the page are global variables for the te
 
 ## Data tools
 
-The scripts in `tool/data/` rebuild files in the repository from public data. They need Python 3 and the network.
+The scripts in `tool/data/` rebuild files in the repository from public data. They need Python 3 and the network;
+those of the tsunami data need some packages and files that you download first.
 
 | Script | Builds | From |
 |---|---|---|
 | `build_basemap.py` | `assets/map/basemap.bin`, the map of the report pictures; the Taiwan layers are kept as they are | Natural Earth |
 | `build_station_catalog.py` | `data/stations-global.tsv.gz`, the list of stations worldwide | EarthScope and GEOFON station services |
 | [`default_depth/build.py`](../tool/data/default_depth/README.md) | `assets/depth/default_depth_0p5.csv.gz`, the usual depth of earthquakes in each region | USGS earthquake catalogue |
+| [`tsunami/*.py`](../tool/data/tsunami/README.md) | [`data/tsunami/`](../data/tsunami/README.md), the depths, slabs, tide gauges and coasts of the tsunami simulation | GEBCO, USGS Slab2, JMA, IOC, NOAA |
 
 The compact Green's functions in `assets/gf/` are made by the ignored test `pack_store` in
 `crates/qn-magnitude/src/gf_compact.rs`.

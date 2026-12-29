@@ -23,7 +23,8 @@ store needs a change there too.
 
 The worldwide station catalogue is not an asset. It is
 `data/stations-global.tsv.gz`, built by `tool/data/build_station_catalog.py`,
-and the app downloads it.
+and the app downloads it. The same holds for the depths, slabs, tide gauges and
+coasts of the tsunami simulation in [`data/tsunami/`](../data/tsunami/README.md).
 
 ## The Green's-function store
 
