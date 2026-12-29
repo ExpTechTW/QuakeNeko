@@ -22,6 +22,7 @@ A change that makes a document wrong updates that document in the same commit.
 | `qn-locate` | HYPO71-style Geiger location (HypoGo `geiger` port, `../HypoGo`), quality A–D |
 | `qn-picker` | PhaseNet for local/regional; guided AIC onset beyond 1000 km (`guided`: an event's AK135 P guides a Maeda AIC onset on the 0.5–2 Hz vertical, SNR-gated); PhaseNet ETHZ 100 Hz via `tract-onnx`, first-motion polarity, arrival SNR — ported from `../gdms-eq/internal/picker` |
 | `qn-pipeline` | glue the app's real backend calls: 3-C grouping, parallel auto-picking, association (gdms-eq `assoc` port), locate with model registry (1-D / 3-D with background table builds), magnitudes, RESP parsing, HYPO71/JSON/QuakeML export |
+| `qn-tsunami` | tsunami simulation: fault and scaling, Okada sea floor, depths, slabs, eight shallow-water models written from the published equations, gauges and coastal zones; the engine runs it (`qn-engine/src/tsunami.rs`) and always labels it as a simulation |
 | `qn-report` | the location and intensity report pictures (PNG), drawn without a GUI |
 | `qn-store` | the settings store: one SQLite database, migrations, change notices, archives |
 | `qn-engine` | application core. No GUI or Tauri dependency; the desktop shell calls into it |

@@ -100,6 +100,8 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.qn-magnitude]
 opt-level = 2
+[profile.dev.package.qn-tsunami]
+opt-level = 3
 [profile.dev.package.serde_json]
 opt-level = 2
 [profile.dev.package.crossbeam-channel]

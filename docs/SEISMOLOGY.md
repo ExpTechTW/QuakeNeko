@@ -13,6 +13,7 @@ a directory are under `crates/`. How picks become an event in automatic work is 
 - [Moment tensors](#moment-tensors)
 - [Intensity](#intensity)
 - [Response removal](#response-removal)
+- [Tsunami simulation](#tsunami-simulation)
 - [Limits](#limits)
 
 ## Picking
@@ -391,6 +392,121 @@ zeros, and GDMS files at 10 000 counts per gal, the latter only when the user ch
 
 Response evaluation against ObsPy: [qn-dsp fixtures](../crates/qn-dsp/tests/fixtures/README.md).
 
+## Tsunami simulation
+
+`qn-tsunami` moves the sea floor by an earthquake and follows the wave over the real sea. It runs only when
+the user starts it ([DESIGN.md](DESIGN.md#tsunami-window)); it is a simulation and never a warning.
+
+### The earthquake
+
+A place and a moment magnitude are enough. Everything else can be given, and what is left blank is settled by
+`resolve` in the order below. The form shows it before the run; the result and the picture list **every** value
+with where it came from (`Provenance`): filled in, from the event, derived, usual value, assumed, or not used.
+
+| Value | When it is blank |
+|---|---|
+| Depth, strike, dip, rake | from the plate interface (Slab2) when the earthquake can lie on it; else assumed, with a caution |
+| Which nodal plane | the one closer to the plate interface; for another reverse fault the one that dips less; else the first of the two. When neither lies within 35° of the interface a caution says to try the other |
+| Kind | interface, intraslab or crustal, from the depth, the magnitude and the angle to the plate interface |
+| Length and width | a relation for that kind: Strasser et al. (2010) for the interface and the slab, Yen & Ma (2011) in the crust of Taiwan from Mw 7.27 (its relation for smaller ones does not meet it), Blaser et al. (2010) for other reverse faults, Wells & Coppersmith (1994) for the rest. Nine relations can be chosen |
+| Slip | from the seismic moment, the size and the rigidity: 40 GPa on the interface, 60 in the slab, 30 in the crust |
+
+Two of these choices are steps: a few kilometres seaward of the trench, or a few kilometres deeper, another kind of
+fault is taken, and the energy of the wave can differ by a factor of eight. The cautions name the choice.
+
+The sea floor moves as Okada (1985) gives it for one rectangle or for a table of them. Okada's ground ends at the sea
+floor, but a hypocentre and the plate interface are given below the level of the sea: the depth of the water at the
+epicentre is taken off first. The depths of a table are taken as they are. Two effects can be turned off:
+horizontal motion of a slope lifts water too (Tanioka & Satake, 1996), and deep water smooths what is narrower
+than it is deep (Kajiura, 1963). A table can give every patch its time and how long it rises; more than 16 different
+times are put together in groups, and the result says so.
+
+### The sea
+
+Depths are GEBCO 2026 ([data/tsunami/README.md](../data/tsunami/README.md)). An outer grid holds the ocean and up
+to a few finer ones the nearest coast, or a coast that the user names. How fine they are follows from the level
+of detail and the area: about 4′ for *fast*, 2′ with 30″ at the coast for *standard*, 1′ with 15″ for *fine*.
+
+At the end of the area a wave leaves (radiation); 2 to 8 % of its height comes back, the most when it arrives at an
+angle. A strip that calms the water can be chosen instead: 20 cells in the leap-frog models, 30 in the others. The strip
+lies inside the area, and heights in it are too low. Basins of less than 2000 km² without a way to the sea are taken as
+land, and all water is at least 1 m deep. The list of parameters has these limits too.
+
+### Eight models
+
+All eight solve the shallow-water equations on the sphere with the Earth's rotation. They are **written here from
+the published equations**. They are not the programs of the institutes, whose licences or sources do not allow
+that, and they do not speak for them. The head of each file says what it follows and what it adds.
+
+| Model | From | What sets it apart |
+|---|---|---|
+| TUNAMI-N2 | Japan, Tohoku University | non-linear, friction, run-up; staggered leap-frog grid |
+| TUNAMI-F1 | Japan, Tohoku University | linear: for the open ocean, the fastest |
+| JAGURS | Japan and Australia | TUNAMI-N2 with dispersion (Boussinesq terms): short waves fall behind |
+| COMCOT | USA (Cornell) and New Zealand | linear with improved dispersion outside, non-linear in the finer grids |
+| MOST | USA, NOAA | split along the characteristics; the volume drifts, by up to 2 % of the wave in 6 h over a real sea floor |
+| GeoClaw | USA, University of Washington | finite volumes with f-waves; holds bores; here without its adaptive grids |
+| Tsunami-HySEA | Spain, Málaga | finite volumes, path-conservative; damps short waves the most |
+| easyWave | Germany, GFZ | the equations of TUNAMI-F1; shallow water is land |
+
+The recommended model follows the use of a region, not a better result there: TUNAMI-N2 for Japan and wherever
+nothing else is usual, COMCOT for Taiwan and New Zealand, GeoClaw for the west coast of North America, MOST for
+Alaska and the Pacific islands, Tsunami-HySEA for the Mediterranean, the north-east Atlantic and the Caribbean,
+easyWave for the Indian Ocean.
+
+The step in time keeps the Courant number at 0.8, where 1 is the limit of every scheme.
+
+A grid may go round the Earth: its first and last column are neighbours. A finer grid cannot lie across that seam.
+Where the published scheme fails on a real sea floor, something was added to it, and the head of the file says what:
+MOST takes another mean of the wave speeds over a step of the bed, without which one shoal drained a closed sea by 41 %
+in 6 h; Tsunami-HySEA lets each wave push with the depth of its own side.
+
+### At the coast
+
+**Height.** The height at a coast is the highest surface in the coastal cell above the ground **as the earthquake left
+it**: where the coast sank by 0.5 m, a wave that reaches 1 m above the old level of the sea is 1.5 m high. Gauges are
+read in the same way, because a tide gauge goes down with its ground. The linear models end at a wall, that of easyWave
+where the water is 10 m deep: Green's law takes the height from the depth of the cell (at most 50 m) to 1 m. The others
+flood the land: their height is read in water of 10 m or less, and only deeper cells are taken to 10 m. The height of a
+zone is the mean and two standard deviations of its coast points without extreme values, as the Japan Meteorological
+Agency does it for distant earthquakes.
+
+**Arrival.** The first time the surface differs by 1 cm (can be set) from what the earthquake itself left there, but not
+before a long wave can have come: a great earthquake lowers the sea floor by centimetres hundreds of kilometres away,
+and the water there runs at once. The earliest time comes from the depths alone (fast marching at √(gh), at least 5 m
+deep), from the area where the sea floor moved by 5 % of its greatest motion or more, less a tenth, because the rim of
+that area is not sharp.
+
+**Currents.** The highest speed in a cell, from the flux and the depth at its sides. Water of less than 10 cm does not
+count, nor in the leap-frog models a moment when the speed is more than twice √(gh): there a cell is just running dry
+and the quotient of flux and depth is no current. A cell gets at most the highest speed of the eight around it: in a
+bay of one cell the leap-frog models can find 15 m/s under a wave of 0.3 m, and no grid resolves a current so narrow.
+Currents need finer cells than heights do and are a rough guide.
+
+**Models differ most here.** For the same earthquake and grid the height of a zone can differ by a factor of three
+between two models; in the deep sea it is less than 1.3, and 1.5 close to the source (table below). On a plane
+beach with fine cells they are alike: a solitary wave climbs as high as Synolakis (1987) found, within 11 %.
+
+### Compared with records
+
+The 2011 Tohoku earthquake with the 55 patches of slip of Fujii et al. (2011), 4′ cells, four hours, against the
+deep-sea buoys of NOAA (`qn-tsunami/tests/tohoku2011.rs`):
+
+| Highest wave, m, and its minute | 21418 | 21401 | 21419 | 21413 |
+|---|---|---|---|---|
+| recorded | 1.67, 32 | 0.66, 66 | 0.54, 91 | 0.81, 80 |
+| TUNAMI-N2 | 1.70, 29 | 0.56, 65 | 0.50, 89 | 0.78, 81 |
+| COMCOT | 1.70, 29 | 0.56, 65 | 0.50, 89 | 0.78, 81 |
+| JAGURS | 1.33, 30 | 0.49, 66 | 0.42, 89 | 0.67, 79 |
+| MOST | 1.43, 29 | 0.51, 64 | 0.46, 87 | 0.64, 82 |
+| GeoClaw | 1.35, 29 | 0.52, 64 | 0.47, 88 | 0.67, 81 |
+| Tsunami-HySEA | 1.15, 29 | 0.50, 64 | 0.45, 88 | 0.61, 81 |
+
+TUNAMI-F1 and easyWave differ from TUNAMI-N2 by less than 0.01 m there. The whole wave comes 1.5 to 2.5 minutes
+early in every model: the fault slips all at once in this source, and the water is taken as incompressible and the
+Earth as rigid. For the same single fault the COMCOT program itself (v1.7) gives the same first waves; the ripples
+behind them are larger in it than in any model here.
+
 ## Limits
 
 - **Stations on one side.** Beyond the network the direction is known and the distance is not. Such an event
@@ -405,3 +521,10 @@ Response evaluation against ObsPy: [qn-dsp fixtures](../crates/qn-dsp/tests/fixt
   global stations on the desk. The monitor does not measure Mww.
 - **PhaseNet** picks few arrivals from several hundred kilometres outward, and S more rarely than P.
 - **Automatic results are not reviewed.** Small events with 3 or 4 stations are the most likely to be wrong.
+- **A tsunami simulation is as good as its earthquake.** One rectangle with even slip can be off by a factor of two
+  near the source, and the wrong nodal plane by more. Fill in what is known and look at what was assumed.
+- **Tsunamis: no tide, no harbours, no sea walls.** The finest cell is 15″ (some 450 m). Heights are not run-up
+  heights, and the flooded land is a hint, not a map. Later waves can be higher than the first, also after the
+  simulated time.
+- **Short tsunami waves** (narrow faults, some 45 km and less) fall behind the first wave on a long way. Only
+  JAGURS and COMCOT with finer grids at the coast compute that; the others give a first wave that is too high far away.
