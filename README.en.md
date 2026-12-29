@@ -102,6 +102,16 @@ The program looks for an update every 10 minutes, downloads it in the background
 
 ![Ground-motion & intensity analysis of one channel](.github/assets/screenshots/analysis.en.webp)
 
+### Tsunami simulation
+
+- Open a blank tab from the top bar and fill it in, or choose "Tsunami simulation…" in the menu of an event to start from its hypocentre and mechanism. A place and a moment magnitude are enough; the rest is derived.
+- Eight models: TUNAMI-N2 and TUNAMI-F1 (Japan), JAGURS (Japan, Australia), COMCOT (Cornell University, New Zealand), MOST and GeoClaw (USA), Tsunami-HySEA (Spain) and easyWave (Germany). One is suggested for the region of the earthquake. They are written anew from the published papers and are not the institutes' own programs.
+- Depths are GEBCO 2026. A run shows its progress and the time left. The result has the highest waves, arrivals, an animation, currents, stretches of coast and the records at tide gauges.
+- The shared picture lists every parameter and where it came from, and marks those that were not filled in.
+- It is a simulation, not a tsunami warning. Follow the official ones.
+
+![Tsunami simulation: the highest waves and the stretches of coast](.github/assets/screenshots/tsunami.en.webp)
+
 ### Auto monitor and notifications
 
 - By default it analyses the last 5 minutes every 30 seconds, and sooner when several stations shake at the same time. An event is revised as data arrive, and in the end is final or withdrawn.
