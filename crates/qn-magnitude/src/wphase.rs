@@ -22,7 +22,7 @@
 //! | source time function | an isosceles triangle of half duration `hc` centred on the centroid delay `τc`; first `hc = 1.2·10⁻⁸ M0^(1/3)` (s, dyne·cm), then `τc` grid-searched with `hc = τc` | D12 eq. (6) and §3.4 ("we assume that hc = τc") |
 //! | median screening | peak-to-peak amplitude in the window outside 0.1–3 × the median: rejected ([`MEDIAN_SCREEN`]) | D12 §3.2 |
 //! | misfit screening | `ρi = ‖si − di‖ / ‖si‖` above 3, then 2, then 1: rejected, inverting again after each ([`MISFIT_SCREEN`]) | D12 §3.2, eq. (4) |
-//! | Green's functions | PREM (anisotropic, 10 s; IRIS Syngine `prem_a_10s`), 1 s, from the origin to 2400 s ([`W_GF_MODEL`]) | D12/H09 use PREM normal-mode sums; 1 sps as H09 |
+//! | Green's functions | PREM (anisotropic, 10 s; IRIS Syngine `prem_a_10s`), 1 s, from the origin to 2400 s ([`W_GF_MODEL`]), read off synthetics of many stations at a time ([`greens`]) | D12/H09 use PREM normal-mode sums; 1 sps as H09 |
 //! | Mww | `(2/3)(log10 M0 − 9.1)`, M0 (N·m) the best double couple's, `(|λmax| + |λmin|)/2` of the deviatoric tensor, as GCMT | Kanamori (1977), Hanks & Kanamori (1979) |
 //! | fewest stations | 5 ([`MIN_STATIONS`]) | H09 ("inversions with five stations above acceptable signal-to-noise ratios") |
 //! | centroid depth | the inversion depth at the hypocentre ± 50 km every 10 km (± 100 km every 20 km from 300 km down), 12–700 km (12 km standing in for the steps above it when no depth is left within half a step), extended by its half-width while the least misfit lies on its edge (at most 3 times) ([`depth_grid`]); at each depth the channels the hypocentre's inversion kept, with its own delay search; the least global misfit wins and the whole inversion runs again there | D12 §3.5 (the centroid grid search after the delay's); EOST W-phase package `wp_grid_search.py`, `wpinversion_gs.c` (`DDEP` 50 km round the initial depth, the grid extended at its edge, the delay held from its own search) |
@@ -62,8 +62,8 @@ pub mod greens;
 pub mod testkit;
 
 pub use greens::{
-    GF_COMPONENTS, GfKey, GreensCache, GreensError, GreensFetch, GreensProvider, WGreens,
-    geocentric_geometry, geocentric_lat, geographic_lat,
+    GF_COMPONENTS, GfKey, GreensAnswer, GreensCache, GreensError, GreensFetch, GreensProvider,
+    PROBE_TENSOR, WGreens, geocentric_geometry, geocentric_lat, geographic_lat,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,6 +184,13 @@ pub const MAX_CENTROID_DEPTH_KM: f64 = 700.0;
 
 /// dyne·cm per N·m.
 const DYNE_CM_PER_NM: f64 = 1e7;
+/// A sensor whose axis has less than this of a horizontal one, the precision of
+/// Syngine's samples, is upright and needs the vertical Green's functions only.
+const UPRIGHT: f64 = 1e-7;
+/// Stations whose Green's functions one request asks for: enough that asking
+/// takes little of its time, few enough that the progress moves and a cancelled
+/// job ends soon.
+const GF_BATCH: usize = 16;
 
 /// A W-phase passband, Hz.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,7 +285,7 @@ pub struct WphaseConfig {
     pub max_misfit: f64,
     /// Counts at or above this are clipped.
     pub clip_counts: f64,
-    /// Fetch Green's functions with at most this many threads.
+    /// Fetch Green's functions with at most this many requests at a time.
     pub fetch_threads: usize,
     /// Search the centroid depth round the hypocentre's ([`depth_grid`]).
     pub depth_search: bool,
@@ -296,7 +303,7 @@ impl Default for WphaseConfig {
             min_depth_km: MIN_CENTROID_DEPTH_KM,
             max_misfit: MAX_MISFIT,
             clip_counts: 8.0e6,
-            fetch_threads: 4,
+            fetch_threads: 3,
             depth_search: true,
         }
     }
@@ -810,7 +817,7 @@ struct Geometry {
 
 /// A station's FFT length and the spectra of its five deviatoric basis
 /// seismograms (`[element][Z, N, E]`, band operator applied, as far as it
-/// is not zero).
+/// is not zero; N and E empty where all its sensors are upright).
 type StationSpectra = (usize, [[Vec<Complex64>; 3]; 5]);
 
 /// A channel ready to invert: its W phase in the window and the spectra of
@@ -979,6 +986,8 @@ fn channel_ok(ch: &WChannel, components: WComponents) -> Result<[f64; 3], WSkipR
     }
     let (sd, cd) = ch.dip_deg.to_radians().sin_cos();
     let (sa, ca) = ch.azimuth_deg.to_radians().sin_cos();
+    // The cosine of 90° is not quite 0 in floating point.
+    let cd = if cd.abs() < UPRIGHT { 0.0 } else { cd };
     let along = [-sd, cd * ca, cd * sa];
     let vertical = sd.abs() > 0.9;
     let horizontal = sd.abs() < 0.1;
@@ -1122,8 +1131,12 @@ pub fn invert_wphase_with(
             n_resp += 1;
         }
         if prepared.len() > before {
+            let upright = |p: &Prepared| p.along[1] == 0.0 && p.along[2] == 0.0;
             geometry[si] = Some(Geometry {
-                key,
+                key: GfKey {
+                    vertical_only: prepared[before..].iter().all(upright),
+                    ..key
+                },
                 delta,
                 az,
                 back_az,
@@ -1171,7 +1184,8 @@ pub fn invert_wphase_with(
         ));
     }
 
-    // Green's functions, a few fetches at a time.
+    // Green's functions, a few requests at a time.
+    let line = FetchLine::new(greens, cfg.fetch_threads);
     let keys: Vec<(usize, GfKey)> = geometry
         .iter()
         .enumerate()
@@ -1180,7 +1194,7 @@ pub fn invert_wphase_with(
     let total = keys.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
     progress(WStage::Greens, 0, total);
-    let fetched = fetch_keys(&keys, greens, cfg.fetch_threads, &|| {
+    let fetched = line.fetch(&keys, &|| {
         let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         progress(WStage::Greens, n, total);
     });
@@ -1229,7 +1243,7 @@ pub fn invert_wphase_with(
             hypo,
             geometry: &geometry,
             prepared: &prepared,
-            greens,
+            line: &line,
             cfg,
             progress,
             skipped: &skipped,
@@ -1242,7 +1256,7 @@ pub fn invert_wphase_with(
 
 /// `g` when it is sampled every `dt` and reaches the end of station `si`'s
 /// windows, else why not.
-fn covering(g: WGreens, si: usize, prepared: &[Prepared], dt: f64) -> Result<WGreens, String> {
+fn covering(g: WGreens, si: usize, prepared: &[Prepared], dt: f64) -> GreensAnswer {
     let max_end = prepared
         .iter()
         .filter(|p| p.station == si)
@@ -1265,73 +1279,117 @@ struct DepthSearch<'a> {
     hypo: &'a Hypocenter,
     geometry: &'a [Option<Geometry>],
     prepared: &'a [Prepared],
-    greens: &'a dyn GreensProvider,
+    line: &'a FetchLine<'a>,
     cfg: &'a WphaseConfig,
     progress: &'a (dyn Fn(WStage, usize, usize) + Sync),
     skipped: &'a [WSkip],
 }
 
 impl DepthSearch<'_> {
-    /// The Green's functions of `sta` (station indices) at depth `z`, a few
-    /// fetches at a time, ticked on `count` as they come (the caller grew
-    /// its total), by station; `None` where they could not be had (or are
-    /// too short for the station's windows).
+    /// The Green's functions of `sta` (station indices) at depth `z`,
+    /// ticked on `count` as they come (the caller grew its total), by
+    /// station; `None` where they could not be had (or are too short for the
+    /// station's windows).
     fn fetch(&self, z: f64, sta: &BTreeSet<usize>, count: &Counter) -> Vec<Option<WGreens>> {
         let dt = self.cfg.gf_dt_s;
         let asks: Vec<(usize, GfKey)> = sta
             .iter()
-            .filter_map(|&si| {
-                let g = self.geometry[si].as_ref()?;
-                Some((si, GfKey::new(&self.cfg.gf_model, z, g.delta, dt)))
-            })
+            .filter_map(|&si| Some((si, self.geometry[si].as_ref()?.key.at_depth(z))))
             .collect();
-        let got = fetch_keys(&asks, self.greens, self.cfg.fetch_threads, &|| {
-            count.tick(self.progress)
-        });
         let mut out = vec![None; self.stations.len()];
-        for (si, gf) in got {
+        for (si, gf) in self.line.fetch(&asks, &|| count.tick(self.progress)) {
             out[si] = gf.and_then(|g| covering(g, si, self.prepared, dt)).ok();
         }
         out
     }
+
+    /// [`fetch`](Self::fetch) at each of `depths`, the next one asked for
+    /// while the last is on its way; `found` gets each with its place in
+    /// `depths` as it is whole, on the calling thread.
+    fn fetch_each(
+        &self,
+        depths: &[f64],
+        sta: &BTreeSet<usize>,
+        count: &Counter,
+        mut found: impl FnMut(usize, Vec<Option<WGreens>>),
+    ) {
+        // One waits at most: more would only be held.
+        let (give, take) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                self.line.install(|| {
+                    let each = depths.par_iter().enumerate().with_max_len(1);
+                    each.for_each(|(i, &z)| {
+                        // Nobody takes it once the search has stopped.
+                        let _ = give.send((i, self.fetch(z, sta, count)));
+                    });
+                });
+            });
+            for (i, gfs) in take {
+                found(i, gfs);
+            }
+        });
+    }
 }
 
-/// The Green's functions of each `(station, key)` of `asks`, in the
-/// stations' order: each distinct key asked of `greens` once, at most
-/// `threads` at a time; `tick` is called once per station as its key's
-/// answer comes.
-fn fetch_keys(
-    asks: &[(usize, GfKey)],
-    greens: &dyn GreensProvider,
-    threads: usize,
-    tick: &(dyn Fn() + Sync),
-) -> Vec<(usize, Result<WGreens, String>)> {
-    let mut by_key: BTreeMap<&GfKey, Vec<usize>> = BTreeMap::new();
-    for (si, key) in asks {
-        by_key.entry(key).or_default().push(*si);
+/// The requests for Green's functions, a few at a time.
+struct FetchLine<'a> {
+    greens: &'a dyn GreensProvider,
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl<'a> FetchLine<'a> {
+    fn new(greens: &'a dyn GreensProvider, requests: usize) -> Self {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(requests.max(1))
+            .build();
+        Self {
+            greens,
+            pool: pool.ok(),
+        }
     }
-    let groups: Vec<(&GfKey, Vec<usize>)> = by_key.into_iter().collect();
-    let fetch = || -> Vec<(usize, Result<WGreens, String>)> {
-        groups
-            .par_iter()
-            .flat_map_iter(|(key, stations)| {
-                let gf = greens.greens(key);
-                for _ in stations {
+
+    fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match &self.pool {
+            Some(pool) => pool.install(f),
+            None => f(),
+        }
+    }
+
+    /// The Green's functions of each `(station, key)` of `asks`, in the
+    /// stations' order: each distinct key asked for once, [`GF_BATCH`] in a
+    /// request; `tick` is called once per station as its key's answer comes.
+    fn fetch(
+        &self,
+        asks: &[(usize, GfKey)],
+        tick: &(dyn Fn() + Sync),
+    ) -> Vec<(usize, GreensAnswer)> {
+        let mut by_key: BTreeMap<&GfKey, Vec<usize>> = BTreeMap::new();
+        for (si, key) in asks {
+            by_key.entry(key).or_default().push(*si);
+        }
+        let keys: Vec<GfKey> = by_key.keys().map(|key| (*key).clone()).collect();
+        let batches: Vec<&[GfKey]> = keys
+            .chunk_by(|a, b| a.same_request(b))
+            .flat_map(|keys| keys.chunks(GF_BATCH))
+            .collect();
+        let answer = |keys: &[GfKey]| -> Vec<(usize, GreensAnswer)> {
+            let mut out = Vec::new();
+            for (key, gf) in keys.iter().zip(self.greens.greens_batch(keys)) {
+                for &si in &by_key[key] {
                     tick();
+                    out.push((si, gf.clone()));
                 }
-                stations.iter().map(move |si| (*si, gf.clone()))
-            })
-            .collect()
-    };
-    let mut got = match rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-    {
-        Ok(pool) => pool.install(fetch),
-        Err(_) => fetch(),
-    };
-    got.sort_by_key(|a| a.0);
-    got
+            }
+            out
+        };
+        let mut got: Vec<_> = self.install(|| {
+            let each = batches.par_iter().with_max_len(1);
+            each.flat_map_iter(|keys| answer(keys)).collect()
+        });
+        got.sort_by_key(|a| a.0);
+        got
+    }
 }
 
 /// The centroid-depth search's Green's-function count, `(done, total)`,
@@ -1454,11 +1512,10 @@ fn centroid_depth(
     let Some(first) = trial(z0, &only_used) else {
         return r0;
     };
-    // The depth of least misfit so far and its Green's functions (`None`:
-    // the hypocentre's); the hypocentre's depth unless another fits
-    // strictly better. One depth's Green's functions are fetched at a
-    // time, so that at most two depths' are held.
-    let (mut best, mut best_misfit) = (z0, first.misfit);
+    // The depth of least misfit so far, its misfit, its place in the order of
+    // trying and its Green's functions (`None`: the hypocentre's). Of equal
+    // misfits the first in that order wins, whichever came first.
+    let (mut best, mut best_misfit, mut best_place) = (z0, first.misfit, 0);
     let mut best_gfs: Option<Vec<Option<WGreens>>> = None;
     let mut trials = vec![first];
     let count = Counter::default();
@@ -1469,20 +1526,23 @@ fn centroid_depth(
         .collect();
     let mut extensions = 0;
     let (mut shallowest, mut deepest) = (z0, z0);
+    let mut tried = 1;
     while !next.is_empty() {
         count.grow(next.len() * used_sta.len(), fx.progress);
-        for &z in &next {
-            let gfs = fx.fetch(z, &used_sta, &count);
-            shallowest = shallowest.min(z);
-            deepest = deepest.max(z);
-            if let Some(t) = trial(z, &gfs) {
-                trials.push(t);
-                if t.misfit < best_misfit {
-                    (best, best_misfit) = (z, t.misfit);
-                    best_gfs = Some(gfs);
-                }
+        fx.fetch_each(&next, &used_sta, &count, |i, gfs| {
+            let Some(t) = trial(next[i], &gfs) else {
+                return;
+            };
+            trials.push(t);
+            let place = tried + i;
+            if t.misfit < best_misfit || (t.misfit == best_misfit && place < best_place) {
+                (best, best_misfit, best_place) = (t.depth_km, t.misfit, place);
+                best_gfs = Some(gfs);
             }
-        }
+        });
+        tried += next.len();
+        shallowest = next.iter().copied().fold(shallowest, f64::min);
+        deepest = next.iter().copied().fold(deepest, f64::max);
         // Extended where the least misfit lies on the edge of the depths
         // asked (not where those depths gave nothing).
         next = Vec::new();
@@ -1784,20 +1844,17 @@ fn station_spectra(
         .zip(geometry.par_iter())
         .map(|(g, geo)| {
             let (g, geo) = (g.as_ref()?, geo.as_ref()?);
-            let six = g.basis(geo.az, geo.back_az);
+            let basis = g.basis(geo.az, geo.back_az);
             let m = next_pow2(4 * g.len());
             let df = 1.0 / (m as f64 * dt);
             let gains = op.gains(df);
-            let spectra = std::array::from_fn(|k| {
-                std::array::from_fn(|c| {
-                    // Deviatoric: Mpp = −Mrr − Mtt.
-                    let mut s = if k < 2 {
-                        let (a, b) = (&six[k][c], &six[2][c]);
-                        let dev: Vec<f64> = a.iter().zip(b).map(|(a, b)| a - b).collect();
-                        rfft(&dev, m)
-                    } else {
-                        rfft(&six[k + 1][c], m)
-                    };
+            let spectra = basis.map(|components| {
+                components.map(|x| {
+                    // Not held where no sensor sees it.
+                    if x.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut s = rfft(&x, m);
                     s.truncate(gains.len());
                     for (v, h) in s.iter_mut().zip(&gains) {
                         *v *= h;
@@ -1822,11 +1879,13 @@ fn w_data(p: &Prepared, op: &BandOp, hypo: &Hypocenter, dt: f64) -> Option<Vec<f
 /// basis spectra seen along its sensor.
 fn make_ready(pi: usize, p: &Prepared, d: Vec<f64>, spec: &StationSpectra) -> Ready {
     let (m_gf, spec) = spec;
-    let spectra = std::array::from_fn(|k| {
-        (0..spec[k][0].len())
-            .map(|i| {
-                spec[k][0][i] * p.along[0] + spec[k][1][i] * p.along[1] + spec[k][2][i] * p.along[2]
-            })
+    let [up, north, east] = p.along;
+    let spectra = spec.each_ref().map(|[z, n, e]| {
+        if n.is_empty() {
+            return z.iter().map(|z| z * up).collect();
+        }
+        (0..z.len())
+            .map(|i| z[i] * up + n[i] * north + e[i] * east)
             .collect()
     });
     Ready {
@@ -1986,8 +2045,12 @@ mod tests {
     struct Fixed(WGreens);
 
     impl GreensProvider for Fixed {
-        fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
-            if *key == self.0.key {
+        fn greens(&self, key: &GfKey) -> GreensAnswer {
+            let all = GfKey {
+                vertical_only: false,
+                ..key.clone()
+            };
+            if all == self.0.key {
                 Ok(self.0.clone())
             } else {
                 Err(format!("no {key:?}"))
@@ -1999,7 +2062,7 @@ mod tests {
     struct Failing;
 
     impl GreensProvider for Failing {
-        fn greens(&self, _: &GfKey) -> Result<WGreens, String> {
+        fn greens(&self, _: &GfKey) -> GreensAnswer {
             Err("HTTP 503: Service Unavailable".into())
         }
     }
@@ -2385,7 +2448,7 @@ mod tests {
             window: (T0, T0),
             along: [0.3, -0.5, 0.81],
         };
-        let six = gf.basis(az, back_az);
+        let basis = gf.basis(az, back_az);
         let m = next_pow2(4 * gf.len());
         let hz = |i: usize| i as f64 * (1.0 / (m as f64 * FIX_DT));
         for mw in [6.0, 7.2, 8.5] {
@@ -2396,13 +2459,7 @@ mod tests {
                 let got = ready[0].basis(&prep, &stf_spectra(&[0], tau, &ready, FIX_DT));
                 for (k, got) in got.iter().enumerate() {
                     let of = |c: usize| -> Vec<Complex64> {
-                        let x: Vec<f64> = (0..gf.len())
-                            .map(|i| match k {
-                                0 | 1 => six[k][c][i] - six[2][c][i],
-                                _ => six[k + 1][c][i],
-                            })
-                            .collect();
-                        let bins = rfft(&x, m).into_iter().enumerate();
+                        let bins = rfft(&basis[k][c], m).into_iter().enumerate();
                         bins.map(|(i, v)| v * op.at(hz(i))).collect()
                     };
                     let [z, n, e] = [of(0), of(1), of(2)];
@@ -2422,6 +2479,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Forty stations, two of them at one distance, some with a tilted
+    /// sensor: each key is asked for once, together with others that one
+    /// request can hold and no more than a request takes; the answers come in
+    /// the stations' order, each told once.
+    #[test]
+    fn many_stations_share_a_request() {
+        struct Batches(std::sync::Mutex<Vec<Vec<GfKey>>>);
+        impl GreensProvider for Batches {
+            fn greens(&self, _: &GfKey) -> GreensAnswer {
+                unreachable!("asked for together")
+            }
+            fn greens_batch(&self, keys: &[GfKey]) -> Vec<GreensAnswer> {
+                self.0.lock().unwrap().push(keys.to_vec());
+                let name = |key: &GfKey| Err(key.file_name().display().to_string());
+                keys.iter().map(name).collect()
+            }
+        }
+        let asks: Vec<(usize, GfKey)> = (0..40)
+            .map(|i| {
+                let deg = if i == 39 { 85.0 } else { 85.0 - i as f64 };
+                let key = GfKey::new(W_GF_MODEL, 30.0, deg, 1.0);
+                let vertical_only = i % 5 != 1;
+                (
+                    i,
+                    GfKey {
+                        vertical_only,
+                        ..key
+                    },
+                )
+            })
+            .collect();
+        let provider = Batches(Default::default());
+        let ticks = std::sync::atomic::AtomicUsize::new(0);
+        let got = FetchLine::new(&provider, 3).fetch(&asks, &|| {
+            ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(ticks.into_inner(), 40);
+        for ((i, key), (si, answer)) in asks.iter().zip(&got) {
+            assert_eq!(i, si);
+            let name = key.file_name().display().to_string();
+            assert_eq!(answer.as_ref().unwrap_err(), &name);
+        }
+        let batches = provider.0.into_inner().unwrap();
+        // 31 upright distances and 8 with all components.
+        assert_eq!(batches.len(), 3);
+        for batch in &batches {
+            assert!(batch.len() <= GF_BATCH);
+            assert!(batch.iter().all(|key| key.same_request(&batch[0])));
+        }
+        let mut keys: Vec<GfKey> = batches.concat();
+        keys.sort();
+        keys.dedup();
+        assert_eq!((keys.len(), batches.concat().len()), (39, 39));
     }
 
     /// The Green's functions are counted as they come: `(0, n)` first, then
@@ -2489,7 +2601,7 @@ mod tests {
     }
 
     impl GreensProvider for Depthed {
-        fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
+        fn greens(&self, key: &GfKey) -> GreensAnswer {
             self.asked.lock().unwrap().push(key.depth_km());
             let own = &self.gf.key;
             if (key.model.as_str(), key.distance_cdeg, key.dt_ms)
@@ -2500,7 +2612,7 @@ mod tests {
             let shift = ((key.depth_km() - self.true_km) / 10.0).round() as i64;
             let mut g = self.gf.clone();
             g.key = key.clone();
-            for k in [1, 5, 9] {
+            for k in [1, 4, 7] {
                 let old = g.g[k].clone();
                 for (i, v) in g.g[k].iter_mut().enumerate() {
                     let j = i as i64 - shift;

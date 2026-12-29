@@ -7,7 +7,7 @@
 //!   (text and StationXML with poles and zeros), `fdsnws-dataselect` (bulk
 //!   POST, decoded with `qn-mseed`) and `fdsnws-event` (text).
 //! - [`syngine`]: the IRIS Synthetics Engine ([`SyngineClient`]): Instaseis
-//!   Green's functions (W-phase) and synthetic seismograms.
+//!   synthetic seismograms, which the W phase reads its Green's functions off.
 //! - [`gebco`]: depths of the sea from GEBCO's public server, in tiles.
 //! - [`repo_files`]: data files of this repository that the app downloads once.
 //! - [`sntp`]: an SNTPv4 client and [`sntp::NetClock`], a shared clock
@@ -68,6 +68,6 @@ pub use sntp::{
     NetClockHandle, SntpError, SntpResult, SntpSample, ntp_to_unix, query, sync, unix_to_ntp,
 };
 pub use stationxml::parse_station_xml;
-pub use syngine::{GreensRequest, PREM_A_10S, SyngineClient, SyntheticRequest};
+pub use syngine::{PREM_A_10S, SyngineClient, SyntheticRequest};
 pub use text::{parse_event_text, parse_station_text};
 pub use waveserver::{DEFAULT_WAVESERVER_PORT, WaveMenuEntry, WaveServerClient, WaveServerError};

@@ -321,7 +321,11 @@ with those papers.
   measured once more when the other records exist.
 - **Band**: 1–5 mHz from magnitude 8.0, up to 6.7–20 mHz below 6.5 (`W_PASSBANDS`).
 - **Green's functions**: PREM, fetched from the IRIS Syngine service and kept in the app's data folder. Offline
-  and without kept ones there is no Mww.
+  and without kept ones there is no Mww. They are nearly all of the time that Mww takes. Syngine works out one
+  request after the other, however many are open, so little is asked of it: one moment tensor recorded at three
+  azimuths at the distance of each station, 16 stations in a request, from which the Green's functions follow
+  (`wphase/greens.rs`); they are Syngine's own to 2·10⁻⁷. The depths of the centroid search are inverted while
+  the next ones are on their way.
 - **Accepted** with at least 5 stations and a misfit of at most 0.8.
 - **Centroid depth** is searched round the hypocentre's, never above 12 km. It is shown with the tensor and
   does not change the location.

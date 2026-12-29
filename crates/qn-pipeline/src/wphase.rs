@@ -425,7 +425,11 @@ mod tests {
     impl GreensProvider for Fixed {
         fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
             self.1.lock().unwrap().push(key.clone());
-            if *key == self.0.key {
+            let all = GfKey {
+                vertical_only: false,
+                ..key.clone()
+            };
+            if all == self.0.key {
                 Ok(self.0.clone())
             } else {
                 Err(format!("HTTP 404: no {key:?}"))

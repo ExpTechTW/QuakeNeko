@@ -93,14 +93,13 @@ use qn_core::traveltime::{Receiver as TtReceiver, Source as TtSource};
 use qn_core::{Event, Hypocenter, Origin, Phase, Station, StationId, Trace};
 use qn_engine::global_stations;
 use qn_magnitude::wphase::{
-    GfKey, GreensCache, GreensProvider, W_GF_LENGTH_S, WChannel, WGreens, WStation, WphaseConfig,
-    WphaseResult, geocentric_geometry, geographic_lat, invert_wphase, kagan_angle, required_span,
-    rtp_to_ned,
+    GfKey, GreensAnswer, GreensCache, GreensProvider, PROBE_TENSOR, W_GF_LENGTH_S, WChannel,
+    WGreens, WStation, WphaseConfig, WphaseResult, geocentric_geometry, geographic_lat,
+    invert_wphase, kagan_angle, required_span, rtp_to_ned,
 };
 use qn_magnitude::{ChannelResponse, MagnitudeConfig, median};
 use qn_net::{
-    DataRequest, EARTHSCOPE_FDSN, FdsnClient, GreensRequest, StationQuery, SyngineClient,
-    SyntheticRequest,
+    DataRequest, EARTHSCOPE_FDSN, FdsnClient, StationQuery, SyngineClient, SyntheticRequest,
 };
 use qn_pipeline::magnitude::{MagnitudeTravelTimes, magnitude_report};
 use qn_pipeline::models::{ModelChoice, ModelRegistry};
@@ -416,11 +415,15 @@ struct Asked<'a> {
 }
 
 impl GreensProvider for Asked<'_> {
-    fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
-        if let Ok(mut keys) = self.keys.lock() {
-            keys.insert(key.clone());
+    fn greens(&self, key: &GfKey) -> GreensAnswer {
+        self.greens_batch(std::slice::from_ref(key)).remove(0)
+    }
+
+    fn greens_batch(&self, keys: &[GfKey]) -> Vec<GreensAnswer> {
+        if let Ok(mut asked) = self.keys.lock() {
+            asked.extend(keys.iter().cloned());
         }
-        self.gf.greens(key)
+        self.gf.greens_batch(keys)
     }
 }
 
@@ -447,28 +450,37 @@ fn registry() -> ModelRegistry {
     ModelRegistry::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/traveltime"))
 }
 
-/// Syngine's Green's functions for `key`, retried.
-fn syngine_greens(client: &SyngineClient, key: &GfKey) -> Result<WGreens, String> {
-    let req = GreensRequest {
-        model: key.model.clone(),
-        depth_m: key.depth_m,
-        distance_deg: key.distance_deg(),
-        dt_s: key.dt_s(),
-        length_s: W_GF_LENGTH_S,
+/// Syngine's Green's functions for `keys`, retried.
+fn syngine_greens(client: &SyngineClient, keys: &[GfKey], length_s: f64) -> Vec<GreensAnswer> {
+    let request = SyntheticRequest {
+        model: keys[0].model.clone(),
+        source_lat: 90.0,
+        source_lon: 0.0,
+        depth_m: keys[0].depth_m,
+        receivers: keys.iter().flat_map(GfKey::probes).collect(),
+        moment_tensor: PROBE_TENSOR,
+        components: if keys[0].vertical_only { "Z" } else { "ZRT" }.into(),
+        dt_s: keys[0].dt_s(),
+        length_s,
     };
     let mut last = String::new();
     for attempt in 0..GF_TRIES {
         if attempt > 0 {
             std::thread::sleep(Duration::from_secs(5 * attempt as u64));
         }
-        match client.greens(&req) {
+        match client.synthetic(&request) {
             Ok(traces) => {
-                return WGreens::from_traces(key.clone(), &traces, 0.0).map_err(|e| e.to_string());
+                let (at, _) = traces.as_chunks::<3>();
+                let read = |(key, at): (&GfKey, &[Vec<Trace>; 3])| {
+                    WGreens::from_probes(key.clone(), at.each_ref().map(Vec::as_slice))
+                        .map_err(|e| e.to_string())
+                };
+                return keys.iter().zip(at).map(read).collect();
             }
             Err(e) => last = e.to_string(),
         }
     }
-    Err(last)
+    vec![Err(last); keys.len()]
 }
 
 /// The data of one event: the stations' metadata and records, the AK135 P
@@ -811,9 +823,9 @@ fn wphase_against_gcmt() {
     let syngine = SyngineClient::default();
     let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = std::sync::Arc::clone(&requests);
-    let cache = GreensCache::new(&gf_dir).with_fetch(move |k| {
+    let cache = GreensCache::new(&gf_dir).with_fetch(move |keys| {
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        syngine_greens(&syngine, k)
+        syngine_greens(&syngine, keys, W_GF_LENGTH_S)
     });
     let gf = Asked {
         gf: &cache,
@@ -986,30 +998,23 @@ fn syngine_conventions() {
     assert!((delta - 45.0).abs() < 1e-9, "{delta}");
     let (dt, length) = (2.0, 1300.0);
     let key = GfKey::new("prem_a_10s", depth_m / 1000.0, delta, dt);
-    let traces = client
-        .greens(&GreensRequest {
-            model: key.model.clone(),
-            depth_m: key.depth_m,
-            distance_deg: key.distance_deg(),
-            dt_s: dt,
-            length_s: length,
-        })
-        .expect("Syngine Green's functions");
-    let gf = WGreens::from_traces(key, &traces, 0.0).expect("ten components");
+    let gf = syngine_greens(&client, &[key], length)
+        .remove(0)
+        .expect("Syngine's Green's functions");
     let syn = client
         .synthetic(&SyntheticRequest {
             model: "prem_a_10s".into(),
             source_lat: 0.0,
             source_lon: 0.0,
             depth_m: depth_m as u32,
-            receiver_lat: rlat,
-            receiver_lon: rlon,
+            receivers: vec![(rlat, rlon)],
             moment_tensor: CONVENTION_MT,
             components: "ZNE".into(),
             dt_s: dt,
             length_s: length,
         })
-        .expect("Syngine synthetic");
+        .expect("Syngine synthetic")
+        .remove(0);
     let mine = gf.synthetic(CONVENTION_MT, az, back_az);
     let mut columns = Vec::new();
     for (c, comp) in ["Z", "N", "E"].iter().enumerate() {

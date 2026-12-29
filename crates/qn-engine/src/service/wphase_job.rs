@@ -9,13 +9,14 @@
 //!   [`qn_magnitude::fetch_span`]), from 60 s earlier still so that a P
 //!   moved earlier by a relocation or a pick edit keeps it, and the desk
 //!   fetches it like any span the magnitudes need ([`super::desk_spans`]).
-//! - **Green's functions.** IRIS Syngine (`prem_a_10s`), four at a time,
-//!   each key once ([`GreensCache::get_or_fetch`]), kept under the app data
-//!   directory in `wphase-gf/`; the progress counts those at the
-//!   hypocentre's depth (`greens`, done / total), then those of the
-//!   centroid-depth search (`centroid`: a depth grid round the
-//!   hypocentre's, [`qn_magnitude::wphase::depth_grid`]; the solution's
-//!   depth is the centroid's, never fed back to the location).
+//! - **Green's functions.** IRIS Syngine (`prem_a_10s`), those of many
+//!   stations in a request and three requests at a time, each key once
+//!   ([`GreensCache::get_or_fetch`]), kept under the app data directory in
+//!   `wphase-gf/`; the progress counts the stations at the hypocentre's
+//!   depth (`greens`, done / total), then those of the centroid-depth
+//!   search (`centroid`: a depth grid round the hypocentre's,
+//!   [`qn_magnitude::wphase::depth_grid`]; the solution's depth is the
+//!   centroid's, never fed back to the location).
 //!   Unavailable (offline, the service down): Mww's diagnostic says so
 //!   (`greens_failed`) and the other magnitudes stand.
 //! - **A fresh event.** The farther stations' W windows end up to 25
@@ -33,13 +34,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use qn_core::{Epoch, Hypocenter, MagType, StationId};
-use qn_magnitude::wphase::{GfKey, GreensCache, GreensProvider, WGreens, WphaseConfig};
-use qn_net::{EARTHSCOPE_FDSN, FdsnError, GreensRequest, SyngineClient};
+use qn_core::{Epoch, Hypocenter, MagType, StationId, Trace};
+use qn_magnitude::wphase::{
+    GfKey, GreensAnswer, GreensCache, GreensProvider, PROBE_TENSOR, WGreens, WphaseConfig,
+};
+use qn_net::{EARTHSCOPE_FDSN, FdsnError, SyngineClient, SyntheticRequest};
 
 use super::Actor;
 use super::analysis::teleseismic_vertical;
 use super::stations_meta::{located_stations, station_codes};
+
+/// How long to wait before Syngine is asked again after it was busy.
+const BUSY_WAIT: Duration = Duration::from_secs(1);
 
 /// The cache directory under the app data directory.
 pub(super) const GF_DIR: &str = "wphase-gf";
@@ -78,46 +84,78 @@ impl SyngineGreens {
         }
     }
 
-    fn fetch(&self, key: &GfKey) -> Result<WGreens, String> {
-        let req = GreensRequest {
-            model: key.model.clone(),
-            depth_m: key.depth_m,
-            distance_deg: key.distance_deg(),
-            dt_s: key.dt_s(),
+    /// Those of `keys` from Syngine, in one request.
+    fn fetch(&self, keys: &[GfKey]) -> Vec<GreensAnswer> {
+        let Some(first) = keys.first() else {
+            return Vec::new();
+        };
+        let request = SyntheticRequest {
+            model: first.model.clone(),
+            source_lat: 90.0,
+            source_lon: 0.0,
+            depth_m: first.depth_m,
+            receivers: keys.iter().flat_map(GfKey::probes).collect(),
+            moment_tensor: PROBE_TENSOR,
+            components: if first.vertical_only { "Z" } else { "ZRT" }.into(),
+            dt_s: first.dt_s(),
             length_s: self.length_s,
         };
-        match self.client.greens(&req) {
-            Ok(traces) => {
-                WGreens::from_traces(key.clone(), &traces, 0.0).map_err(|e| e.to_string())
-            }
-            Err(e @ FdsnError::Transport(_)) => {
-                let text = e.to_string();
-                if let Ok(mut gate) = self.unreachable.lock() {
-                    gate.get_or_insert_with(|| text.clone());
-                }
-                Err(text)
-            }
-            Err(e) => Err(e.to_string()),
+        let traces = match self.ask(&request) {
+            Ok(traces) => traces,
+            Err(e) => return vec![Err(e); keys.len()],
+        };
+        let (at, _) = traces.as_chunks::<3>();
+        keys.iter()
+            .zip(at)
+            .map(|(key, at)| {
+                WGreens::from_probes(key.clone(), at.each_ref().map(Vec::as_slice))
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+
+    /// Asks once more where Syngine was busy: a request holds many stations.
+    fn ask(&self, request: &SyntheticRequest) -> Result<Vec<Vec<Trace>>, String> {
+        let mut answer = self.client.synthetic(request);
+        if matches!(&answer, Err(FdsnError::Http { status, .. }) if *status == 429 || *status >= 500)
+        {
+            std::thread::sleep(BUSY_WAIT);
+            answer = self.client.synthetic(request);
         }
+        answer.map_err(|e| {
+            let text = e.to_string();
+            if matches!(e, FdsnError::Transport(_))
+                && let Ok(mut gate) = self.unreachable.lock()
+            {
+                gate.get_or_insert_with(|| text.clone());
+            }
+            text
+        })
     }
 }
 
 impl GreensProvider for SyngineGreens {
-    /// Kept, else fetched once however many ask for the key at the same
-    /// time ([`GreensCache::get_or_fetch`]) and kept.
-    fn greens(&self, key: &GfKey) -> Result<WGreens, String> {
+    fn greens(&self, key: &GfKey) -> GreensAnswer {
+        self.greens_batch(std::slice::from_ref(key))
+            .pop()
+            .unwrap_or_else(|| Err("no answer".into()))
+    }
+
+    /// Kept, else fetched once however many ask for a key at the same time
+    /// ([`GreensCache::get_or_fetch`]) and kept.
+    fn greens_batch(&self, keys: &[GfKey]) -> Vec<GreensAnswer> {
         if self.cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
+            return vec![Err("cancelled".into()); keys.len()];
         }
-        let fetch = |key: &GfKey| {
+        let fetch = |keys: &[GfKey]| {
             if let Some(e) = self.unreachable.lock().ok().and_then(|g| g.clone()) {
-                return Err(e);
+                return vec![Err(e); keys.len()];
             }
-            self.fetch(key)
+            self.fetch(keys)
         };
         match &self.cache {
-            Some(cache) => cache.get_or_fetch(key, &fetch),
-            None => fetch(key),
+            Some(cache) => cache.get_or_fetch(keys, &fetch),
+            None => fetch(keys),
         }
     }
 }
@@ -262,9 +300,9 @@ mod tests {
     use std::sync::Mutex;
 
     use crossbeam_channel::{Receiver, unbounded};
-    use qn_core::{ChannelInfo, Nslc, Origin, ResponseUnits, Station, Trace};
+    use qn_core::{ChannelInfo, Nslc, Origin, ResponseUnits, Station};
     use qn_magnitude::wphase::testkit::{broadband_paz, ring_point, vertical_counts};
-    use qn_magnitude::wphase::{GF_COMPONENTS, geocentric_geometry};
+    use qn_magnitude::wphase::{geocentric_geometry, geocentric_lat};
 
     use super::*;
     use crate::event::{EditResult, Scope};
@@ -299,54 +337,78 @@ mod tests {
         .unwrap()
     }
 
-    /// The fixture as Syngine sends it: ten traces from epoch 0, miniSEED.
-    fn fixture_mseed() -> Vec<u8> {
+    /// The distances of the receivers of a request, 0.01°, each three times.
+    fn distances(body: &str) -> Vec<i64> {
+        let receivers = body.lines().filter(|l| l.contains("STACODE="));
+        let latitude = |l: &str| l.split_whitespace().next()?.parse().ok();
+        receivers
+            .filter_map(latitude)
+            .map(|lat| ((90.0 - geocentric_lat(lat)) * 100.0).round() as i64)
+            .collect()
+    }
+
+    /// What Syngine sends for the request `body`: the vertical synthetic of
+    /// [`PROBE_TENSOR`] at the north pole at each receiver, made from the
+    /// fixture; `None` unless all are at 45°.
+    fn synthetics(body: &str) -> Option<Vec<u8>> {
         let gf = fixture();
-        let traces: Vec<Trace> = GF_COMPONENTS
-            .iter()
-            .zip(&gf.g)
-            .map(|(cha, g)| {
-                Trace::new(
-                    Nslc::new("XX", "SYN", "SE", cha),
-                    0.0,
-                    1.0 / gf.key.dt_s(),
-                    g.iter().map(|v| *v as f32).collect(),
-                )
-            })
-            .collect();
-        qn_mseed::write_traces(&traces, qn_mseed::Encoding::Float32, 512).unwrap()
+        let tensor = "sourcemomenttensor=1e0,-1e0,0e0,1e0,0e0,0e0";
+        assert!(body.contains("sourcelatitude=90.") && body.contains(tensor));
+        assert!(body.contains("components=Z\n"), "upright sensors only");
+        let receivers = body.lines().filter(|l| l.contains("STACODE="));
+        let traces = receivers.map(|line| {
+            let mut words = line.split_whitespace();
+            let mut degrees = || words.next().unwrap().parse::<f64>().unwrap();
+            let (lat, lon) = (degrees(), degrees());
+            let name = words.next().unwrap().strip_prefix("STACODE=").unwrap();
+            if (geocentric_lat(lat) - 45.0).abs() > 1e-8 {
+                return None;
+            }
+            let [z, ..] = gf.synthetic(PROBE_TENSOR, 180.0 - lon, 0.0);
+            let id = Nslc::new("XX", name, "SE", "LXZ");
+            let data = z.iter().map(|v| *v as f32).collect();
+            Some(Trace::new(id, 0.0, 1.0 / gf.key.dt_s(), data))
+        });
+        let traces = traces.collect::<Option<Vec<_>>>()?;
+        qn_mseed::write_traces(&traces, qn_mseed::Encoding::Float32, 512).ok()
     }
 
     /// A loopback Syngine serving the fixture for 45° at any depth (the
     /// centroid-depth search then finds every depth alike and keeps the
-    /// hypocentre's), 404 otherwise. Returns its base URL and the queries
+    /// hypocentre's), 404 otherwise. Returns its base URL and the requests
     /// it got.
     fn syngine() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&asked);
-        let body = fixture_mseed();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
-                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                // The head, then as many bytes as it says.
+                let whole = |raw: &[u8]| {
+                    let text = String::from_utf8_lossy(raw).to_lowercase();
+                    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head.split_once("content-length:").map(|(_, l)| l.trim());
+                        let length = length.and_then(|l| l.lines().next()?.trim().parse().ok());
+                        body.len() >= length.unwrap_or(0)
+                    })
+                };
+                while !whole(&raw) {
                     match stream.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(k) => raw.extend_from_slice(&buf[..k]),
                     }
                 }
-                let head = String::from_utf8_lossy(&raw).into_owned();
-                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-                log.lock().unwrap().push(path.clone());
-                let ours = path.starts_with(qn_net::syngine::SYNGINE_PATH)
-                    && path.contains("sourcedistanceindegrees=45.0000");
-                let (status, payload) = if ours {
-                    (200, body.clone())
-                } else {
-                    (404, b"no such model or distance".to_vec())
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+                assert!(head.starts_with(&format!("POST {} ", qn_net::syngine::SYNGINE_PATH)));
+                log.lock().unwrap().push(body.to_string());
+                let (status, payload) = match synthetics(body) {
+                    Some(traces) => (200, traces),
+                    None => (404, b"no such model or distance".to_vec()),
                 };
                 let reply = format!(
                     "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -627,8 +689,7 @@ mod tests {
         assert_eq!(w.solution.depth_km, 30.0, "every depth fits alike");
         assert!(desk.actor.wphase_rerun_at().is_none());
         assert!(view.measuring.is_none());
-        // The eight share one key per depth, fetched once: the others,
-        // four at a time, wait for that fetch or find it kept.
+        // The eight share one key per depth, fetched once.
         let fetched = asked.lock().unwrap().len();
         assert_eq!(fetched, 8, "{:?}", asked.lock().unwrap());
         let keys: std::collections::BTreeSet<String> =
@@ -963,9 +1024,7 @@ mod tests {
         let near_queries = gf_asked.lock().unwrap().clone();
         assert!(!near_queries.is_empty());
         assert!(
-            near_queries
-                .iter()
-                .all(|q| q.contains("sourcedistanceindegrees=45.0000")),
+            near_queries.iter().all(|q| distances(q) == [4500; 3]),
             "near stations only: {near_queries:?}"
         );
         desk.actor.follow_magnitude_inputs();
@@ -995,11 +1054,7 @@ mod tests {
             1,
             "the far ones' one key, not served; the near ones kept"
         );
-        assert!(
-            far.iter()
-                .all(|q| q.contains("sourcedistanceindegrees=80.0000")),
-            "{far:?}"
-        );
+        assert!(far.iter().all(|q| distances(q) == [8000; 3]), "{far:?}");
         desk.actor.follow_magnitude_inputs();
         assert!(started(&desk).is_none());
         assert!(desk.jobs.try_recv().is_err());

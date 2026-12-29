@@ -1,29 +1,25 @@
-//! The IRIS Synthetics Engine (Syngine) over blocking HTTP: Instaseis
-//! Green's functions and synthetic seismograms from the EarthScope
-//! (formerly IRIS DMC) service, <https://service.earthscope.org/irisws/syngine/1/>
-//! (`service.iris.edu` redirects there).
+//! The IRIS Synthetics Engine (Syngine) over blocking HTTP: synthetic
+//! seismograms (Instaseis) from the EarthScope (formerly IRIS DMC) service,
+//! <https://service.earthscope.org/irisws/syngine/1/> (`service.iris.edu`
+//! redirects there).
 //!
-//! **Green's functions** ([`GreensRequest`], [`SyngineClient::greens`]):
-//! `greensfunction=1` with `sourcedistanceindegrees` (on a sphere) and
-//! `sourcedepthinmeters` returns the ten Instaseis elementary seismograms
-//! `ZSS ZDS ZDD ZEP RSS RDS RDD REP TSS TDS` (Instaseis
-//! `get_greens_function`, "the one assumed by Seiscomp", Minson & Dreger
-//! 2008), ground displacement in metres per N·m, the first sample at
-//! `origintime` (the database's source shift removed). The request this
-//! client sends, e.g.
+//! A [`SyntheticRequest`] is a moment tensor `Mrr,Mtt,Mpp,Mrt,Mrp,Mtp` (N·m)
+//! at a source, recorded at any number of receivers, all by latitude and
+//! longitude, which Syngine reads as geographic (WGS84) and turns geocentric
+//! before the spherical model (as Instaseis `elliptic_to_geocentric_latitude`).
+//! It is sent by POST: the parameters, then a line for each receiver, here
+//! named by its number so that the traces can be told apart, e.g.
 //!
 //! ```text
-//! /irisws/syngine/1/query?model=prem_a_10s&greensfunction=1
-//!     &sourcedistanceindegrees=46.36&sourcedepthinmeters=20000
-//!     &origintime=1970-01-01T00:00:00&starttime=0&endtime=2400
-//!     &dt=1&units=displacement&format=miniseed
+//! model=prem_a_10s
+//! sourcelatitude=90.0000000000
+//! …
+//! 43.6473912021 135.0000000000 STACODE=R0000
 //! ```
 //!
-//! **Synthetics** ([`SyntheticRequest`], [`SyngineClient::synthetic`]): a
-//! moment tensor `Mrr,Mtt,Mpp,Mrt,Mrp,Mtp` (N·m) at a source and a receiver
-//! by latitude and longitude, which Syngine reads as geographic (WGS84) and
-//! turns geocentric before the spherical model (as Instaseis
-//! `elliptic_to_geocentric_latitude`).
+//! Syngine answers in about a second and then takes some 35 ms for each
+//! receiver, one request after the other however many are open. EarthScope
+//! allows a client five connections to all its services together.
 //!
 //! The answer is miniSEED (float samples), decoded with `qn-mseed`. "No
 //! data" (HTTP 204 or 404) is an [`FdsnError::Http`] here: Syngine answers
@@ -46,28 +42,13 @@ pub const PREM_A_10S: &str = "prem_a_10s";
 
 /// Largest Syngine answer read, bytes.
 const BODY_LIMIT: u64 = 64 << 20;
+/// Most receivers of a request: `R0000` … `R9999`.
+const MAX_RECEIVERS: usize = 10_000;
 /// Longest server message kept in an error.
 const MAX_MESSAGE: usize = 2000;
 
-/// A Green's-function request: the model, the source depth, the epicentral
-/// distance on a sphere, the sampling interval and the length after the
-/// origin.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GreensRequest {
-    /// Syngine model name, e.g. [`PREM_A_10S`].
-    pub model: String,
-    /// Source depth, metres (whole metres are sent).
-    pub depth_m: u32,
-    /// Epicentral distance, degrees (sent to 1e-4°).
-    pub distance_deg: f64,
-    /// Sampling interval, s (Syngine only upsamples its database).
-    pub dt_s: f64,
-    /// Seconds after the origin the functions reach.
-    pub length_s: f64,
-}
-
-/// A synthetic-seismogram request (for checks against the Green's
-/// functions): a moment tensor at a source, a receiver, components.
+/// A request for synthetic seismograms: a moment tensor at a source, the
+/// receivers, the components.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyntheticRequest {
     /// Syngine model name.
@@ -77,17 +58,44 @@ pub struct SyntheticRequest {
     pub source_lon: f64,
     /// Source depth, metres.
     pub depth_m: u32,
-    /// Receiver latitude and longitude, degrees (geographic).
-    pub receiver_lat: f64,
-    pub receiver_lon: f64,
+    /// Latitude and longitude of the receivers, degrees (geographic).
+    pub receivers: Vec<(f64, f64)>,
     /// `[Mrr, Mtt, Mpp, Mrt, Mrp, Mtp]`, N·m.
     pub moment_tensor: [f64; 6],
     /// Components, e.g. `ZNE` or `ZRT`.
     pub components: String,
-    /// Sampling interval, s.
+    /// Sampling interval, s (Syngine only upsamples its database).
     pub dt_s: f64,
     /// Seconds after the origin the seismograms reach.
     pub length_s: f64,
+}
+
+impl SyntheticRequest {
+    /// What is sent.
+    pub fn body(&self) -> String {
+        let mt: Vec<String> = self
+            .moment_tensor
+            .iter()
+            .map(|m| format!("{m:e}"))
+            .collect();
+        let mut out = format!(
+            "model={}\nsourcelatitude={:.10}\nsourcelongitude={:.10}\nsourcedepthinmeters={}\n\
+             sourcemomenttensor={}\ncomponents={}\norigintime={ORIGIN}\nstarttime=0\n\
+             endtime={}\ndt={}\nunits=displacement\nformat=miniseed\n",
+            self.model,
+            self.source_lat,
+            self.source_lon,
+            self.depth_m,
+            mt.join(","),
+            self.components,
+            fmt_num(self.length_s),
+            fmt_num(self.dt_s),
+        );
+        for (i, (lat, lon)) in self.receivers.iter().enumerate() {
+            out.push_str(&format!("{lat:.10} {lon:.10} STACODE=R{i:04}\n"));
+        }
+        out
+    }
 }
 
 /// The origin time sent with every request: the epoch, so the first
@@ -123,71 +131,19 @@ impl SyngineClient {
         }
     }
 
-    /// The Green's-function query URL of `r`.
-    pub fn greens_url(&self, r: &GreensRequest) -> String {
-        format!(
-            "{}{SYNGINE_PATH}?model={}&greensfunction=1&sourcedistanceindegrees={:.4}\
-             &sourcedepthinmeters={}&origintime={ORIGIN}&starttime=0&endtime={}\
-             &dt={}&units=displacement&format=miniseed",
-            self.base,
-            r.model,
-            r.distance_deg,
-            r.depth_m,
-            fmt_num(r.length_s),
-            fmt_num(r.dt_s),
-        )
-    }
-
-    /// The synthetic-seismogram query URL of `r`.
-    pub fn synthetic_url(&self, r: &SyntheticRequest) -> String {
-        let mt: Vec<String> = r.moment_tensor.iter().map(|m| format!("{m:e}")).collect();
-        format!(
-            "{}{SYNGINE_PATH}?model={}&sourcelatitude={:.8}&sourcelongitude={:.8}\
-             &sourcedepthinmeters={}&receiverlatitude={:.8}&receiverlongitude={:.8}\
-             &sourcemomenttensor={}&components={}&origintime={ORIGIN}&starttime=0\
-             &endtime={}&dt={}&units=displacement&format=miniseed",
-            self.base,
-            r.model,
-            r.source_lat,
-            r.source_lon,
-            r.depth_m,
-            r.receiver_lat,
-            r.receiver_lon,
-            mt.join(","),
-            r.components,
-            fmt_num(r.length_s),
-            fmt_num(r.dt_s),
-        )
-    }
-
-    /// The ten Green's functions of `r` as traces named by their channel
-    /// codes (`ZSS` …), the first sample at the origin (epoch 0).
-    pub fn greens(&self, r: &GreensRequest) -> Result<Vec<Trace>, FdsnError> {
-        check(r.dt_s, r.length_s)?;
-        if !(r.distance_deg.is_finite() && (0.0..=180.0).contains(&r.distance_deg)) {
-            return Err(FdsnError::InvalidQuery(format!(
-                "distance {}°",
-                r.distance_deg
-            )));
-        }
-        self.traces(&self.greens_url(r))
-    }
-
-    /// The synthetic seismograms of `r` (channels `LXZ`, `LXN`, … for a
-    /// 1 s interval), the first sample at the origin (epoch 0).
-    pub fn synthetic(&self, r: &SyntheticRequest) -> Result<Vec<Trace>, FdsnError> {
-        check(r.dt_s, r.length_s)?;
-        self.traces(&self.synthetic_url(r))
-    }
-
-    fn traces(&self, url: &str) -> Result<Vec<Trace>, FdsnError> {
-        log::debug!("GET {url}");
-        let resp = self
+    /// The synthetic seismograms of `r` at each of its receivers, in their
+    /// order (channels `LXZ`, `LXN`, … for a 1 s interval), the first sample
+    /// at the origin (epoch 0). A receiver that Syngine left out has none.
+    pub fn synthetic(&self, r: &SyntheticRequest) -> Result<Vec<Vec<Trace>>, FdsnError> {
+        check(r)?;
+        let url = format!("{}{SYNGINE_PATH}", self.base);
+        log::debug!("POST {url}: {} receivers", r.receivers.len());
+        let mut resp = self
             .agent
-            .get(url)
-            .call()
-            .map_err(|e| FdsnError::Transport(e.to_string()));
-        let mut resp = resp?;
+            .post(&url)
+            .content_type("text/plain")
+            .send(r.body())
+            .map_err(|e| FdsnError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
         let body = resp
             .body_mut()
@@ -206,15 +162,31 @@ impl SyngineClient {
             }
             return Err(FdsnError::Http { status, message });
         }
-        Ok(qn_mseed::read_traces(&body)?)
+        let mut out = vec![Vec::new(); r.receivers.len()];
+        for trace in qn_mseed::read_traces(&body)? {
+            let number = trace.nslc.sta.strip_prefix('R');
+            let number = number.and_then(|n| n.parse::<usize>().ok());
+            if let Some(at) = number.and_then(|n| out.get_mut(n)) {
+                at.push(trace);
+            }
+        }
+        Ok(out)
     }
 }
 
-/// A sampling interval and a length Syngine can serve.
-fn check(dt_s: f64, length_s: f64) -> Result<(), FdsnError> {
+/// What Syngine can serve: a sampling interval, a length, receivers whose
+/// numbers fit a station code.
+fn check(r: &SyntheticRequest) -> Result<(), FdsnError> {
+    let (dt_s, length_s) = (r.dt_s, r.length_s);
     if !(dt_s.is_finite() && dt_s > 0.0 && length_s.is_finite() && length_s > dt_s) {
         return Err(FdsnError::InvalidQuery(format!(
             "dt {dt_s} s, length {length_s} s"
+        )));
+    }
+    if !(1..=MAX_RECEIVERS).contains(&r.receivers.len()) {
+        return Err(FdsnError::InvalidQuery(format!(
+            "{} receivers",
+            r.receivers.len()
         )));
     }
     Ok(())
@@ -230,75 +202,49 @@ fn fmt_num(v: f64) -> String {
 mod tests {
     use super::*;
 
-    /// The Green's-function URL: the model, distance to 1e-4°, whole
-    /// metres, the origin at the epoch, the length and interval without
-    /// trailing zeros.
-    #[test]
-    fn greens_url() {
-        let c = SyngineClient::new("https://service.earthscope.org/");
-        let r = GreensRequest {
+    fn request() -> SyntheticRequest {
+        SyntheticRequest {
             model: PREM_A_10S.into(),
-            depth_m: 20_000,
-            distance_deg: 46.36,
-            dt_s: 1.0,
-            length_s: 2400.0,
-        };
-        assert_eq!(
-            c.greens_url(&r),
-            "https://service.earthscope.org/irisws/syngine/1/query?model=prem_a_10s\
-             &greensfunction=1&sourcedistanceindegrees=46.3600&sourcedepthinmeters=20000\
-             &origintime=1970-01-01T00:00:00&starttime=0&endtime=2400&dt=1\
-             &units=displacement&format=miniseed"
-        );
-        let half = GreensRequest {
-            dt_s: 0.5,
-            length_s: 1300.5,
-            ..r
-        };
-        assert!(c.greens_url(&half).contains("&endtime=1300.5&dt=0.5&"));
-    }
-
-    /// The synthetic URL: coordinates to 1e-8°, the tensor in N·m.
-    #[test]
-    fn synthetic_url() {
-        let c = SyngineClient::default();
-        let r = SyntheticRequest {
-            model: PREM_A_10S.into(),
-            source_lat: 0.0,
+            source_lat: 90.0,
             source_lon: 0.0,
             depth_m: 30_000,
-            receiver_lat: 30.1,
-            receiver_lon: -35.25,
+            receivers: vec![(30.1, -35.25), (0.0, 135.0)],
             moment_tensor: [1e19, -4e18, -6e18, 7e18, -3e18, 5e18],
             components: "ZNE".into(),
             dt_s: 2.0,
-            length_s: 1300.0,
-        };
-        let u = c.synthetic_url(&r);
-        assert!(u.starts_with("https://service.earthscope.org/irisws/syngine/1/query?"));
-        assert!(u.contains("&receiverlatitude=30.10000000&receiverlongitude=-35.25000000"));
-        assert!(u.contains("&sourcemomenttensor=1e19,-4e18,-6e18,7e18,-3e18,5e18&"));
-        assert!(u.contains("&components=ZNE&"));
-        assert!(u.ends_with("&endtime=1300&dt=2&units=displacement&format=miniseed"));
+            length_s: 1300.5,
+        }
+    }
+
+    /// The parameters, one a line, the tensor in N·m, the length and interval
+    /// without trailing zeros; then the receivers by number.
+    #[test]
+    fn body() {
+        assert_eq!(
+            request().body(),
+            "model=prem_a_10s\nsourcelatitude=90.0000000000\nsourcelongitude=0.0000000000\n\
+             sourcedepthinmeters=30000\nsourcemomenttensor=1e19,-4e18,-6e18,7e18,-3e18,5e18\n\
+             components=ZNE\norigintime=1970-01-01T00:00:00\nstarttime=0\nendtime=1300.5\ndt=2\n\
+             units=displacement\nformat=miniseed\n\
+             30.1000000000 -35.2500000000 STACODE=R0000\n\
+             0.0000000000 135.0000000000 STACODE=R0001\n"
+        );
     }
 
     /// Requests Syngine cannot serve are refused before the network.
     #[test]
     fn bad_requests() {
         let c = SyngineClient::default();
-        let r = GreensRequest {
-            model: PREM_A_10S.into(),
-            depth_m: 1000,
-            distance_deg: 10.0,
+        let refused = |r: SyntheticRequest| {
+            assert!(matches!(c.synthetic(&r), Err(FdsnError::InvalidQuery(_))));
+        };
+        refused(SyntheticRequest {
             dt_s: 0.0,
-            length_s: 100.0,
-        };
-        assert!(matches!(c.greens(&r), Err(FdsnError::InvalidQuery(_))));
-        let r = GreensRequest {
-            dt_s: 1.0,
-            distance_deg: 181.0,
-            ..r
-        };
-        assert!(matches!(c.greens(&r), Err(FdsnError::InvalidQuery(_))));
+            ..request()
+        });
+        refused(SyntheticRequest {
+            receivers: Vec::new(),
+            ..request()
+        });
     }
 }
