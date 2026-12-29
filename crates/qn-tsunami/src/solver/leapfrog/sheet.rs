@@ -1,6 +1,6 @@
 //! One grid of a run: its water, the part of it that moves, and its steps.
 
-use super::dispersion::{Dispersion, Terms};
+use super::dispersion::Dispersion;
 use super::edge::OuterEdge;
 use super::layout::{GHOST, Layout, Waves, Window};
 use super::linear::{self, Linear, face_depths};
@@ -49,7 +49,6 @@ enum Waters<T> {
     },
     Nonlinear {
         friction: T,
-        comcot_land: bool,
         scratch: Vec<nonlinear::Scratch<T>>,
     },
 }
@@ -116,10 +115,9 @@ impl<T: Real> Sheet<T> {
                 (false, false) => -d,
             };
         }
-        let waters = if let Physics::Nonlinear { comcot_land, .. } = physics {
+        let waters = if physics.is_nonlinear() {
             Waters::Nonlinear {
                 friction: T::of(0.5 * GRAVITY * options.manning.powi(2) * step_s),
-                comcot_land,
                 scratch: Vec::new(),
             }
         } else {
@@ -248,9 +246,8 @@ impl<T: Real> Sheet<T> {
     }
 
     /// Adds the dispersive terms; `holes` are covered by finer grids.
-    pub fn disperse(&mut self, terms: Terms, holes: &[Window]) {
+    pub fn disperse(&mut self, holes: &[Window]) {
         self.dispersion = Dispersion::new(
-            terms,
             self.layout,
             &self.rows,
             &self.depth,
@@ -339,11 +336,7 @@ impl<T: Real> Sheet<T> {
                     scratch,
                 );
             }
-            Waters::Nonlinear {
-                friction,
-                comcot_land,
-                scratch,
-            } => {
+            Waters::Nonlinear { friction, scratch } => {
                 let scheme = Nonlinear {
                     layout: self.layout,
                     rows: &self.rows,
@@ -352,7 +345,6 @@ impl<T: Real> Sheet<T> {
                     earliest: &self.earliest,
                     periodic: self.periodic,
                     friction: *friction,
-                    comcot_land: *comcot_land,
                 };
                 sweep(
                     &scheme,

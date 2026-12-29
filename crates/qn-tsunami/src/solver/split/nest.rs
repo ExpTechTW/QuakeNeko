@@ -12,6 +12,7 @@
 
 use rayon::prelude::*;
 
+use super::hysea::OPEN;
 use super::scheme::{DRY, Scheme};
 use super::sheet::{EDGE, Sheet, include};
 use crate::Error;
@@ -27,8 +28,29 @@ struct Ghost {
     /// Row and column in the memory of the inner grid.
     row: usize,
     column: usize,
-    /// The four cells of the outer grid around it and their weights.
-    from: [(usize, f32); 4],
+    /// The four cells of the outer grid around it and their weights, for the surface
+    /// and for the flow to the east and to the north.
+    from: [[(usize, f32); 4]; 3],
+}
+
+/// Shares of the step of the outer grid that are over, for the surface and for the
+/// flow beyond the edges of the inner one.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    pub surface: f32,
+    pub flow: f32,
+}
+
+impl Moment {
+    /// `part` of `parts` steps of the inner grid are over, and in a staggered scheme the
+    /// flow of both grids is half a step ahead.
+    pub fn new<S: Scheme>(part: usize, parts: usize) -> Self {
+        let share = |ahead: f32| (part as f32 + ahead) / parts as f32 - ahead;
+        Self {
+            surface: share(0.0),
+            flow: share(if S::STAGGERED { 0.5 } else { 0.0 }),
+        }
+    }
 }
 
 pub struct Nest {
@@ -145,12 +167,14 @@ impl Place {
 }
 
 impl Nest {
-    pub fn new(place: Place, outer: &Sheet, inner: &Sheet) -> Self {
+    pub fn new<S: Scheme>(place: Place, outer: &Sheet, inner: &Sheet) -> Self {
         let Place { ratio, first, .. } = place;
         let i = &inner.grid;
-        let along = |first: usize, k: usize| {
-            // Place of the centre of inner cell `k` in outer cells.
-            let at = first as f64 + (k as f64 - EDGE as f64 + 0.5) / ratio as f64 - 0.5;
+        let along = |first: usize, k: usize, side: bool| {
+            // Place of the centre of inner cell `k` in outer cells, or that of its far side
+            // among the far sides of those.
+            let part = if side { 1.0 } else { 0.5 };
+            let at = first as f64 + (k as f64 - EDGE as f64 + part) / ratio as f64 - part;
             let low = at.floor();
             (low as usize, (at - low) as f32)
         };
@@ -162,17 +186,25 @@ impl Nest {
                 if !edge(row, rows) && !edge(column, columns) {
                     continue;
                 }
-                let (c0, fx) = along(first.0, column);
-                let (r0, fy) = along(first.1, row);
                 let at = |c: usize, r: usize| (r + EDGE) * outer.stride + c + EDGE;
-                ghosts.push(Ghost {
-                    row,
-                    column,
-                    from: [
+                let around = |east: bool, north: bool| {
+                    let (c0, fx) = along(first.0, column, east);
+                    let (r0, fy) = along(first.1, row, north);
+                    [
                         (at(c0, r0), (1.0 - fx) * (1.0 - fy)),
                         (at(c0 + 1, r0), fx * (1.0 - fy)),
                         (at(c0, r0 + 1), (1.0 - fx) * fy),
                         (at(c0 + 1, r0 + 1), fx * fy),
+                    ]
+                };
+                let side = S::STAGGERED && inner.depth[row * inner.stride + column] > OPEN;
+                ghosts.push(Ghost {
+                    row,
+                    column,
+                    from: [
+                        around(false, false),
+                        around(side, false),
+                        around(false, side),
                     ],
                 });
             }
@@ -188,35 +220,27 @@ impl Nest {
     pub fn look(&mut self, outer: &Sheet, when: usize) {
         for (ghost, seen) in self.ghosts.iter().zip(&mut self.seen[when]) {
             // Dry cells have no surface to go on from; the others stand in.
-            let (mut sum, mut weight) = ([0.0f32; 3], 0.0);
-            for (at, share) in ghost.from {
-                let level = outer.level_at(at);
-                if level.is_nan() {
-                    continue;
+            *seen = std::array::from_fn(|v| {
+                let (mut sum, mut weight) = (0.0f32, 0.0);
+                for (at, share) in ghost.from[v] {
+                    let level = outer.level_at(at);
+                    if level.is_nan() {
+                        continue;
+                    }
+                    weight += share;
+                    sum += share * if v == 0 { level } else { outer.state[v][at] };
                 }
-                weight += share;
-                for (s, v) in sum
-                    .iter_mut()
-                    .zip([level, outer.state[1][at], outer.state[2][at]])
-                {
-                    *s += share * v;
-                }
-            }
-            *seen = if weight > 0.0 {
-                sum.map(|s| s / weight)
-            } else {
-                [0.0; 3]
-            };
+                if weight > 0.0 { sum / weight } else { 0.0 }
+            });
         }
     }
 
-    /// Fills the cells beyond the edges of the inner grid with the outer grid at
-    /// `share` of its step.
-    pub fn close<S: Scheme>(&self, inner: &mut Sheet, share: f32) {
+    /// Fills the cells beyond the edges of the inner grid with the outer grid at `now`.
+    pub fn close(&self, inner: &mut Sheet, now: Moment) {
         for (k, ghost) in self.ghosts.iter().enumerate() {
             let [level, x, y] = std::array::from_fn(|v| {
                 let (a, b) = (self.seen[0][k][v], self.seen[1][k][v]);
-                a + (b - a) * share
+                a + (b - a) * if v == 0 { now.surface } else { now.flow }
             });
             let at = ghost.row * inner.stride + ghost.column;
             let z = inner.depth[at];
@@ -234,7 +258,7 @@ impl Nest {
     }
 
     /// Gives the outer cells under the inner grid the mean of the inner cells.
-    pub fn give_back(&self, outer: &mut Sheet, inner: &Sheet) {
+    pub fn give_back<S: Scheme>(&self, outer: &mut Sheet, inner: &Sheet) {
         let Place { ratio, first, size } = self.place;
         let ((c0, r0), (columns, rows), stride) = (first, size, outer.stride);
         let from = (r0 + EDGE) * stride;
@@ -257,7 +281,7 @@ impl Nest {
                     let column = c0 + c + EDGE;
                     let z = depth[(r0 + k + EDGE) * stride + column];
                     let corner = first * inner.stride + c * ratio + EDGE;
-                    let new = mean(inner, corner, ratio, z);
+                    let new = mean::<S>(inner, corner, ratio, z);
                     (w[column], x[column], y[column]) = (new[0], new[1], new[2]);
                     if new != [0.0; 3] {
                         include(active, column);
@@ -268,7 +292,7 @@ impl Nest {
 }
 
 /// State of an outer cell of depth `z` from the inner cells in it.
-fn mean(inner: &Sheet, corner: usize, ratio: usize, z: f32) -> [f32; 3] {
+fn mean<S: Scheme>(inner: &Sheet, corner: usize, ratio: usize, z: f32) -> [f32; 3] {
     let (mut level, mut wet, mut flow) = (0.0f32, 0.0f32, [0.0f32; 2]);
     for r in 0..ratio {
         for at in corner + r * inner.stride..corner + r * inner.stride + ratio {
@@ -289,7 +313,17 @@ fn mean(inner: &Sheet, corner: usize, ratio: usize, z: f32) -> [f32; 3] {
     if h <= DRY {
         return [if z > 0.0 { -z } else { 0.0 }, 0.0, 0.0];
     }
-    let cells = (ratio * ratio) as f32;
     let w = if z > 0.0 { level / wet } else { h };
+    if S::STAGGERED && z > OPEN {
+        // What passes the far sides of the outer cell passes those of the last inner ones.
+        let last = ratio - 1;
+        let sum = |v: usize, first: usize, by: usize| -> f32 {
+            (0..ratio).map(|k| inner.state[v][first + k * by]).sum()
+        };
+        let east = sum(1, corner + last, inner.stride);
+        let north = sum(2, corner + last * inner.stride, 1);
+        return [w, east / ratio as f32, north / ratio as f32];
+    }
+    let cells = (ratio * ratio) as f32;
     [w, flow[0] / cells, flow[1] / cells]
 }

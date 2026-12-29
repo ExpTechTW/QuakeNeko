@@ -27,15 +27,15 @@ fn nested(depth: f64, inner_depth: f64) -> Vec<Level> {
 #[test]
 fn the_step_is_the_courant_number_over_the_long_wave_speed() {
     let grid = nested(9000.0, 9000.0)[0].depth.grid.clone();
-    let narrow = grid.dx_m(grid.ny - 1).min(grid.dy_m());
     for model in MODELS {
-        for courant in [0.8, 0.95] {
+        let rate = courant_rate(model, grid.dx_m(grid.ny - 1), grid.dy_m(), 9000.0);
+        for courant in [0.5, most_courant(model)] {
             let options = Options {
                 courant,
                 ..Options::default()
             };
             let s = start(model, nested(9000.0, 9000.0), Vec::new(), &options).unwrap();
-            let expected = courant * narrow / (crate::grid::GRAVITY * 9000.0).sqrt();
+            let expected = courant / rate;
             // The hill of 1 m makes the water a little deeper.
             println!(
                 "{model:?} C {courant}: step {:.4} s, formula {expected:.4} s",
@@ -49,7 +49,7 @@ fn the_step_is_the_courant_number_over_the_long_wave_speed() {
 #[test]
 fn a_long_run_at_the_highest_courant_number_does_not_grow() {
     for model in MODELS {
-        for courant in [0.8, 0.95] {
+        for courant in [0.8, most_courant(model)] {
             let options = Options {
                 courant,
                 manning: 0.0,
@@ -74,7 +74,7 @@ fn a_long_run_at_the_highest_courant_number_does_not_grow() {
                 s.volume_m3()
             );
             assert!(top < 1.0, "{model:?} {courant}: {top}");
-            assert!(s.courant() < 0.9501);
+            assert!(s.courant() < most_courant(model) + 1e-4);
         }
     }
 }
@@ -94,7 +94,7 @@ fn a_step_beyond_the_limit_is_refused() {
                 &Options::default(),
             )
             .unwrap();
-            s.step_s() / 0.7 * 0.95
+            s.step_s() / Options::default().courant * most_courant(model)
         };
         assert!(
             start(

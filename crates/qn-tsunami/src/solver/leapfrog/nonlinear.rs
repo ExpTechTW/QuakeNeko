@@ -23,15 +23,32 @@
 //! * A cell is dry when D ≤ 0; its surface is the ground. Water crosses a face
 //!   next to a dry cell only when it stands higher than the ground behind it, and
 //!   then with the depth above that ground.
-//! * TUNAMI and COMCOT differ here in one thing: where two cells are wet, TUNAMI
-//!   takes the mean of their depths, COMCOT on land the higher surface above the
-//!   higher ground.
+//! * The depth of a face between two wet cells is the mean of theirs, in the sea and
+//!   on land, in TUNAMI-N2 and in COMCOT alike. Where the lower surface lies below
+//!   the higher ground, the face counts as one next to a dry cell; the originals
+//!   take the mean there too.
 //!
 //! Two things are added that the manuals leave to the user's care. A cell never
 //! gives away more water than it has: the fluxes out of it are cut together, so
 //! no water is made when a cell falls dry. And the current is held below ten
 //! times the wave speed (31 m/s where the water is less than 1 m deep), for the
 //! moment when the depth at a face collapses.
+//!
+//! Compared with the listing of TUNAMI-N2 in its manual (v3.1) and the program
+//! COMCOT 1.7, term by term, these are the other departures. Together they change a
+//! gauge by about 1 % of its highest wave in the median, 3 to 5 % on flooded ground.
+//!
+//! * Advection divides by the depth at the new time; both programs take the mean of
+//!   the old and the new one.
+//! * Friction takes the speeds at the faces, not the flux over a depth of at least
+//!   1 cm (TUNAMI-N2) or 1 mm (COMCOT).
+//! * Water moves from 1 mm on, not from 0.01 mm, and a cell with less is not dry.
+//! * All terms stay beside dry cells. COMCOT also leaves advection out in the ten
+//!   outermost cells and damps it in a breaking wave, holds the speed below 20 m/s,
+//!   and gives a face beside a dry cell half the depth of the wet one.
+//! * TUNAMI-N2 never floods land higher than 9.9 m.
+//! * The fluxes start half a step ahead of the surface. The programs start them at
+//!   zero, so that all their waves come half a step late.
 
 use super::layout::{Layout, Waves, Window, row};
 use super::metric::Row;
@@ -65,8 +82,6 @@ pub struct Nonlinear<'a, T> {
     pub periodic: bool,
     /// ½·g·n²·Δt.
     pub friction: T,
-    /// Depth of a face between two wet cells on land as COMCOT takes it.
-    pub comcot_land: bool,
 }
 
 /// The last four rows of an intermediate quantity.
@@ -146,16 +161,12 @@ impl<T: Real> Scheme<T> for Nonlinear<'_, T> {
         band: Band<'_, T>,
         scratch: &mut Scratch<T>,
     ) {
-        if self.comcot_land {
-            self.run::<true>(old, window, clock, band, scratch);
-        } else {
-            self.run::<false>(old, window, clock, band, scratch);
-        }
+        self.run(old, window, clock, band, scratch);
     }
 }
 
 impl<T: Real> Nonlinear<'_, T> {
-    fn run<const COMCOT: bool>(
+    fn run(
         &self,
         old: &Waves<T>,
         window: &Window,
@@ -163,18 +174,25 @@ impl<T: Real> Nonlinear<'_, T> {
         mut band: Band<'_, T>,
         s: &mut Scratch<T>,
     ) {
-        self.shares(old, window, band.j0 - 2, s);
-        for top in band.j0 - 2..band.j1 + 2 {
+        // The first row that the momentum needs is `j0 - 1`, with the fluxes of the row
+        // below it as `faces` leaves them. Nothing holds those outside the window.
+        let first = if band.j0 > window.j0 {
+            band.j0 - 2
+        } else {
+            band.j0 - 1
+        };
+        self.shares(old, window, first - 1, s);
+        for top in first - 1..band.j1 + 2 {
             self.shares(old, window, top + 1, s);
             self.fluxes(old, window, top, s);
-            if top < band.j0 - 1 {
+            if top < first {
                 continue;
             }
             self.surface(old, window, top, s);
-            if top < band.j0 {
+            if top <= first {
                 continue;
             }
-            self.faces::<COMCOT>(window, top - 1, s);
+            self.faces(window, top - 1, s);
             if top < band.j0 + 2 {
                 continue;
             }
@@ -259,14 +277,14 @@ impl<T: Real> Nonlinear<'_, T> {
 
     /// Depth, speed and pressure term at the faces of row `j`, and what
     /// advection carries northwards through them.
-    fn faces<const COMCOT: bool>(&self, window: &Window, j: usize, s: &mut Scratch<T>) {
+    fn faces(&self, window: &Window, j: usize, s: &mut Scratch<T>) {
         let stride = self.layout.stride;
         let (a, b) = (window.i0 - 1, window.i1 + 1);
         let w = &self.rows[j];
         let depth = row(self.depth, stride, j);
         let above = row(self.depth, stride, j + 1);
         let eta = s.eta.at(j);
-        face_state::<T, COMCOT>(
+        face_state(
             [
                 &mut s.u.at_mut(j)[a..b],
                 &mut s.dx.at_mut(j)[a..b],
@@ -277,7 +295,7 @@ impl<T: Real> Nonlinear<'_, T> {
             [&depth[a..b], &depth[a + 1..b + 1]],
             w.gx,
         );
-        face_state::<T, COMCOT>(
+        face_state(
             [
                 &mut s.v.at_mut(j)[a..b],
                 &mut s.dy.at_mut(j)[a..b],
@@ -427,12 +445,7 @@ fn continuity<T: Real>(out: &mut [T], cell: [&[T]; 2], m: &[T], n: [&[T]; 2], w:
 
 /// Speed, depth and pressure term of a row of faces between the cells `eta[0]`,
 /// `depth[0]` and `eta[1]`, `depth[1]`; the last of `out` is the flux.
-fn face_state<T: Real, const COMCOT: bool>(
-    out: [&mut [T]; 4],
-    eta: [&[T]; 2],
-    depth: [&[T]; 2],
-    gravity: T,
-) {
+fn face_state<T: Real>(out: [&mut [T]; 4], eta: [&[T]; 2], depth: [&[T]; 2], gravity: T) {
     let [speed, over, pressure, flux] = out;
     let k = speed.len();
     let (over, pressure, flux) = (&mut over[..k], &mut pressure[..k], &mut flux[..k]);
@@ -445,8 +458,7 @@ fn face_state<T: Real, const COMCOT: bool>(
         let low = e0[i].at_most(e1[i]);
         let mean = half * ((h0[i] + e0[i]) + (h1[i] + e1[i]));
         let above = (high - sill).at_least(T::ZERO);
-        let even = (low > sill) & (!COMCOT | (sill < T::ZERO));
-        let d = if even { mean } else { above };
+        let d = if low > sill { mean } else { above };
         let wet = d > dry;
         let top = limit * d * d.at_least(shallow).sqrt();
         let q = flux[i].at_most(top).at_least(-top);
@@ -555,7 +567,7 @@ fn north<T: Real>(out: &mut [T], wide: [&[T]; 3], row: [&[T]; 8], w: &Row<T>, fr
     let (n, v, d, p) = (&row[0][..k], &row[1][..k], &row[2][..k], &row[3][..k]);
     let (m, below, here, above) = (&row[4][..k], &row[5][..k], &row[6][..k], &row[7][..k]);
     let (half, quarter, dry) = (T::of(0.5), T::of(0.25), T::of(DRY_M));
-    let (rx, qy, tan, keep) = (w.rx, w.qy, w.tan_face, w.keep);
+    let (rx, qy, tan, keep) = (w.rx_face, w.qy, w.tan_face, w.keep);
     let f = half * w.ff;
     for i in 0..k {
         let carried = rx * upwind(m[i], g_w[i], g[i], g_e[i])

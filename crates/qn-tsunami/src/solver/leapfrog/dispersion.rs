@@ -1,13 +1,12 @@
-//! The dispersive terms of JAGURS, and those that COMCOT's linear grids lack.
+//! The dispersive terms of JAGURS.
 //!
 //! ```text
 //! ∂M/∂t + … = h²/3·∂/∂x[∂/∂t(∂M/∂x + ∂N/∂y)]
 //! ```
 //!
 //! and the same for N: the Boussinesq equations of Baba et al. (2015), with
-//! ω² = g·k²·h/(1 + (k·h)²/3) for long waves over an even floor. Here h is the
-//! still depth; they take the total one, which differs by the height of the wave
-//! over the depth, where these terms are small anyway.
+//! ω² = g·k²·h/(1 + (k·h)²/3) for long waves over an even floor. h is the still
+//! depth, as in the JAGURS program.
 //!
 //! The terms are implicit. With φ the divergence of what a step changes in the
 //! fluxes, and M* the flux without these terms,
@@ -22,15 +21,6 @@
 //! rounds is fixed, and it is run twice, so that what is left of an error never
 //! has the other sign.
 //!
-//! COMCOT can improve the dispersion of its linear grids. The leap-frog scheme
-//! slows short waves down by itself, as a term of (Δx² − g·h·Δt²)/12 would, and
-//! Imamura (1988), Cho (1995) and Yoon (2002) add what is missing to h²/3. They do
-//! it explicitly, with a wider difference for the pressure. That holds only where
-//! the water is less deep than about 0.8 cells, which is where nothing is missing
-//! yet or little. So the missing part is solved for here like the whole term, which
-//! holds over every floor; where the scheme alone slows waves too much nothing can
-//! be added.
-//!
 //! Left out are faces where the terms do nothing the grid can show, water less
 //! deep than 5 m, and the borders between grids with the coarse cells next to
 //! them.
@@ -41,35 +31,28 @@ use super::layout::{Layout, Waves, Window, row};
 use super::metric::Row;
 use super::real::Real;
 use super::sweep::join_seam;
-use crate::grid::GRAVITY;
 
 mod rounds;
 
 use rounds::{Given, Scratch, System, Weights, chebyshev};
 
-/// Least still depth, m. Nearer to the shore waves break, and the terms, which
-/// know nothing of that, would sharpen them instead.
+/// Least still depth, m, the default of JAGURS (`min_depth`). Nearer to the shore
+/// waves break, and the terms, which know nothing of that, would sharpen them
+/// instead.
 const LEAST_DEPTH_M: f64 = 5.0;
 /// Least h²/3 over the square of the cell size. Below, a wave of 20 cells runs
 /// less than 1/20000 slower.
 const LEAST: f64 = 1e-3;
 /// What two runs of the iteration leave of the error of the first guess. That
-/// guess is good to (ω·Δt)².
-const LEFT: f64 = 0.2;
+/// guess is good to (ω·Δt)². Over 4 h on a sea off Japan the gauges are then within
+/// 0.4 % of the exact solution, 0.01 % in the median; with 0.2 it was 2 % and 0.3 %,
+/// for three quarters of the time.
+const LEFT: f64 = 0.01;
 /// Fewer cells than this are not worth a second thread.
 const SERIAL_CELLS: usize = 16_384;
 
-/// Which terms a grid gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Terms {
-    /// h²/3.
-    Whole,
-    /// h²/3 less what the scheme disperses by itself.
-    Missing,
-}
-
 pub struct Dispersion<T> {
-    /// With h²/3 or the missing part of it, 0 where left out.
+    /// With h²/3, 0 where left out.
     system: System<T>,
     /// The solution of the last step and of the one before.
     last: Vec<T>,
@@ -84,7 +67,6 @@ impl<T: Real> Dispersion<T> {
     /// are not known when this grid is solved, and a guess would feed waves. `None`
     /// when no face is left.
     pub fn new(
-        terms: Terms,
         layout: Layout,
         rows: &[Row<T>],
         depth: &[T],
@@ -115,11 +97,7 @@ impl<T: Real> Dispersion<T> {
                     }
                     let h = 0.5 * (depth[k].f64() + depth[k + step].f64());
                     let ratio2 = ratio(k / layout.stride).powi(2);
-                    let own = match terms {
-                        Terms::Whole => 0.0,
-                        Terms::Missing => (1.0 / ratio2 - GRAVITY * h) / 12.0,
-                    };
-                    let k2 = h * h / 3.0 / (dt * dt) - own;
+                    let k2 = h * h / 3.0 / (dt * dt);
                     if k2 * ratio2 < LEAST {
                         T::ZERO
                     } else {
@@ -288,8 +266,7 @@ mod tests {
             }
         }
         let before = new.clone();
-        let mut terms =
-            Dispersion::new(Terms::Whole, layout, &rows, &depth, dt, false, &[]).unwrap();
+        let mut terms = Dispersion::new(layout, &rows, &depth, dt, false, &[]).unwrap();
         terms.begin(&rows, &all, &still, &mut new);
         // φ is the divergence of the change in the fluxes, terms included.
         let given = Given {

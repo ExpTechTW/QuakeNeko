@@ -1,7 +1,9 @@
-//! What the frame asks of a one-dimensional scheme, and what the two
-//! finite-volume schemes share.
+//! What the frame asks of a scheme.
 
+use super::band::{Room, Scratches, Step};
 use super::lanes::row;
+use super::sheet::Sheet;
+use super::stages::Refill;
 use crate::grid::GRAVITY;
 
 pub const G: f32 = GRAVITY as f32;
@@ -66,10 +68,34 @@ pub struct Metric {
     pub lean: f32,
 }
 
-/// A one-dimensional scheme for the shallow-water equations over a bed.
+/// A scheme for the shallow-water equations over a bed.
 pub trait Scheme: Send + Sync + 'static {
     /// The state is (w, u, v); otherwise it is (w, hu, hv).
     const VELOCITY: bool;
+    /// The flow of a cell in deep water is that through its eastern and its northern
+    /// side, half a step after the surface.
+    const STAGGERED: bool;
+    /// Highest Courant number a step may have, for water that speeds up within it too.
+    const MOST_COURANT: f64;
+    /// What a thread needs to work on a band.
+    type Room: Room;
+
+    /// The Courant number of a step of 1 s for a signal of 1 m/s.
+    fn cells(per_dx: f64, per_dy: f64) -> f64;
+
+    /// Steps a grid whose cells beyond the edges are filled; `refill` does that again
+    /// when the surface is that of the end of the step. Returns how many cells were
+    /// worked on.
+    fn step(
+        sheet: &mut Sheet,
+        scratches: &Scratches<Self::Room>,
+        step: Step,
+        refill: Refill,
+    ) -> usize;
+}
+
+/// A scheme that takes one direction after the other.
+pub trait Sweeps: Scheme {
     /// Cells at an open edge need [`Metric::lean`].
     const EDGES: bool;
 

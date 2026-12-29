@@ -163,9 +163,15 @@ pub fn model(id: ModelId) -> &'static Model {
         .expect("every model is in the list")
 }
 
-/// Highest Courant number of a run. 1 is the limit of stability of every scheme
-/// here; the rest is for currents and for waves that deepen the water.
-pub const MOST_COURANT: f64 = 0.95;
+/// Highest Courant number of a run of `id`. The schemes are stable up to 1, that of
+/// Tsunami-HySEA near a shore up to 0.83 in one direction; the rest is for currents and
+/// for waves that deepen the water.
+pub const fn most_courant(id: ModelId) -> f64 {
+    match id {
+        ModelId::HySea => 0.8,
+        _ => 0.95,
+    }
+}
 
 /// Courant number of a run that names none.
 const COURANT: [(ModelId, f64); 8] = [
@@ -175,7 +181,8 @@ const COURANT: [(ModelId, f64); 8] = [
     (ModelId::Jagurs, 0.8),
     (ModelId::Most, 0.8),
     (ModelId::GeoClaw, 0.8),
-    (ModelId::HySea, 0.8),
+    // That of the example that comes with the program.
+    (ModelId::HySea, 0.5),
     (ModelId::EasyWave, 0.8),
 ];
 
@@ -189,8 +196,8 @@ pub fn courant(id: ModelId) -> f64 {
 }
 
 /// The Courant number of a step of one second over cells of `dx` by `dy` metres
-/// in water of `depth_m`. The leapfrog schemes feel both directions at once; the
-/// others take one after the other.
+/// in water of `depth_m`. The leapfrog schemes and Tsunami-HySEA feel both directions
+/// at once, and the latter counts their sum; the others take one after the other.
 pub fn courant_rate(id: ModelId, dx: f64, dy: f64, depth_m: f64) -> f64 {
     let speed = (GRAVITY * depth_m.max(0.0)).sqrt();
     match id {
@@ -199,7 +206,8 @@ pub fn courant_rate(id: ModelId, dx: f64, dy: f64, depth_m: f64) -> f64 {
         | ModelId::Comcot
         | ModelId::Jagurs
         | ModelId::EasyWave => speed * dx.recip().hypot(dy.recip()),
-        ModelId::Most | ModelId::GeoClaw | ModelId::HySea => speed / dx.min(dy),
+        ModelId::Most | ModelId::GeoClaw => speed / dx.min(dy),
+        ModelId::HySea => speed * (dx.recip() + dy.recip()),
     }
 }
 
@@ -306,7 +314,7 @@ mod tests {
         for m in &MODELS {
             assert_eq!(MODELS.iter().filter(|o| o.id == m.id).count(), 1);
             assert_eq!(model(m.id), m);
-            assert!(courant(m.id) <= MOST_COURANT);
+            assert!(courant(m.id) <= most_courant(m.id));
         }
     }
 }

@@ -1,10 +1,9 @@
-//! Cell-centred solvers that step the shallow-water equations by sweeps along the
-//! rows and the columns in turn.
+//! Solvers of the shallow-water equations with the state of a cell in one place.
 //!
-//! One frame serves three one-dimensional schemes: [`most`], [`geoclaw`] and
-//! [`hysea`]. The frame holds the state ([`sheet`]), makes the sweeps
-//! ([`band`]), adds friction and the Earth's rotation ([`source`]) and joins
-//! nested grids ([`nest`]).
+//! One frame serves three schemes. [`most`] and [`geoclaw`] sweep along the rows and
+//! the columns in turn ([`band`]); [`hysea`] takes both directions at once, in two
+//! stages ([`stages`]). The frame holds the state ([`sheet`]), adds friction and the
+//! Earth's rotation ([`source`]) and joins nested grids ([`nest`]).
 //!
 //! On the sphere the lengths of the cells and of their sides follow the latitude,
 //! and the flow turns with 2Ω sin φ. The terms u·v·tan φ/R of the momentum are left
@@ -20,12 +19,14 @@ mod offset;
 mod scheme;
 mod sheet;
 mod source;
+mod stages;
 #[cfg(test)]
 mod tests;
 
 use std::marker::PhantomData;
 
 use self::band::{Order, Scratches, Step};
+use self::nest::Moment;
 use self::nest::{Nest, Place};
 use self::scheme::Scheme;
 pub use self::sheet::SPONGE_CELLS;
@@ -33,15 +34,6 @@ use self::sheet::{EDGE, Sheet};
 use super::{Extremes, Level, Motion, Options, Solver};
 use crate::grid::{Field, Grid};
 use crate::{Error, ModelId};
-
-/// Highest Courant number a step may have. The schemes are stable up to 1; the
-/// rest is for water that speeds up within a step.
-///
-/// The number that is asked for holds for still water. Currents and the height of
-/// the wave add to it, by 0.4 % for a wave of 1 m in 20 m of water, and only beyond
-/// this limit is a step cut in two: a limit at the asked number would double the work
-/// for the first centimetre of a wave.
-const MOST_COURANT: f64 = 0.95;
 
 /// Starts one of the models of this family.
 pub(super) fn start(
@@ -57,7 +49,7 @@ pub(super) fn start(
     })
 }
 
-struct Split<S> {
+struct Split<S: Scheme> {
     sheets: Vec<Sheet>,
     /// The link of every grid but the first to the grid around it.
     nests: Vec<Option<Nest>>,
@@ -74,7 +66,7 @@ struct Split<S> {
     courant: f64,
     /// Cells worked on in the last step, and cells there were to work on.
     work: (usize, usize),
-    scratches: Vec<Scratches>,
+    scratches: Vec<Scratches<S::Room>>,
     scheme: PhantomData<S>,
 }
 
@@ -111,23 +103,23 @@ impl<S: Scheme> Split<S> {
         let sheets: Vec<Sheet> = levels
             .iter()
             .enumerate()
-            .map(|(k, l)| Sheet::new(l, motions.iter().map(|m| &m.uplift[k]), options))
+            .map(|(k, l)| Sheet::new(l, motions.iter().map(|m| &m.uplift[k]), options, S::cells))
             .collect();
         let nests: Vec<Option<Nest>> = sheets
             .iter()
             .zip(&places)
             .map(|(sheet, place)| {
                 let (parent, place) = sheet.parent.zip(*place)?;
-                Some(Nest::new(place, &sheets[parent], sheet))
+                Some(Nest::new::<S>(place, &sheets[parent], sheet))
             })
             .collect();
-        let courant = options.courant.min(MOST_COURANT);
+        let courant = options.courant.min(S::MOST_COURANT);
         let pace = sheets[0].still_pace.max(f64::MIN_POSITIVE);
         let step_s = match options.step_s {
-            Some(step) if step * pace > MOST_COURANT => {
+            Some(step) if step * pace > S::MOST_COURANT => {
                 return Err(Error::Input(
                     "step_s",
-                    format!("{step} s is longer than {:.3} s", MOST_COURANT / pace),
+                    format!("{step} s is longer than {:.3} s", S::MOST_COURANT / pace),
                 ));
             }
             Some(step) => step,
@@ -169,9 +161,14 @@ impl<S: Scheme> Split<S> {
     }
 
     /// Takes grid `k` and those inside it from `t0` to `t1`.
+    ///
+    /// The Courant number that is asked for holds for still water. Currents and the
+    /// height of the wave add to it, by 0.4 % for a wave of 1 m in 20 m of water, and
+    /// only beyond the limit of the scheme is a step cut in two: a limit at the asked
+    /// number would double the work for the first centimetre of a wave.
     fn go(&mut self, k: usize, t0: f64, t1: f64) {
         let whole = t1 - t0;
-        let parts = self.parts[k].max(whole_parts(whole * self.sheets[k].pace / MOST_COURANT));
+        let parts = self.parts[k].max(whole_parts(whole * self.sheets[k].pace / S::MOST_COURANT));
         let dt = whole / parts as f64;
         let inside: Vec<usize> = (k + 1..self.sheets.len())
             .filter(|&c| self.sheets[c].parent == Some(k))
@@ -180,12 +177,8 @@ impl<S: Scheme> Split<S> {
             let start = t0 + whole * part as f64 / parts as f64;
             let end = t0 + whole * (part + 1) as f64 / parts as f64;
             self.shake(k, end);
-            match &self.nests[k] {
-                None => self.sheets[k].close(),
-                Some(nest) => {
-                    nest.close::<S>(&mut self.sheets[k], part as f32 / parts as f32);
-                }
-            }
+            let now = Moment::new::<S>(part, parts);
+            close(&mut self.sheets[k], self.nests[k].as_ref(), now);
             for &c in &inside {
                 let nest = self.nests[c].as_mut().expect("an inner grid has a link");
                 nest.look(&self.sheets[k], 0);
@@ -203,7 +196,12 @@ impl<S: Scheme> Split<S> {
                 threshold: self.options.arrival_m as f32,
             };
             self.courant = self.courant.max(dt * self.sheets[k].pace);
-            self.work.0 += self.sheets[k].step::<S>(&self.scratches[k], step);
+            let nest = self.nests[k].as_ref();
+            let refill = |sheet: &mut Sheet| {
+                let surface = (part + 1) as f32 / parts as f32;
+                close(sheet, nest, Moment { surface, ..now });
+            };
+            self.work.0 += S::step(&mut self.sheets[k], &self.scratches[k], step, &refill);
             self.work.1 += self.sheets[k].grid.len();
             self.turns[k] += 1;
             for &c in &inside {
@@ -212,7 +210,7 @@ impl<S: Scheme> Split<S> {
                 self.go(c, start, end);
                 let (outer, inner) = self.sheets.split_at_mut(c);
                 let nest = self.nests[c].as_ref().expect("an inner grid has a link");
-                nest.give_back(&mut outer[k], &inner[0]);
+                nest.give_back::<S>(&mut outer[k], &inner[0]);
             }
         }
     }
@@ -230,6 +228,14 @@ impl<S: Scheme> Split<S> {
                 *moved = share;
             }
         }
+    }
+}
+
+/// Fills the cells beyond the edges of a grid, from itself or from the one around it.
+fn close(sheet: &mut Sheet, nest: Option<&Nest>, now: Moment) {
+    match nest {
+        None => sheet.close(),
+        Some(nest) => nest.close(sheet, now),
     }
 }
 

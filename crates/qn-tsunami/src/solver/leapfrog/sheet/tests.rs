@@ -2,13 +2,10 @@
 
 use super::super::physics::felt_depth;
 use super::*;
+use crate::grid::EARTH_RADIUS_M;
 
-const LINEAR: Physics = Physics::Linear {
-    shallow_is_land: false,
-    improved: false,
-};
+const LINEAR: Physics = Physics::Linear;
 const NONLINEAR: Physics = Physics::Nonlinear {
-    comcot_land: false,
     dispersive: false,
     land_m: f64::INFINITY,
 };
@@ -24,6 +21,10 @@ fn square(
     dt: f64,
 ) -> Sheet<f64> {
     let grid = Grid::plane(0.0, 0.0, step, cells, cells);
+    basin(physics, grid, depth, options, dt)
+}
+
+fn basin(physics: Physics, grid: Grid, depth: f64, options: &Options, dt: f64) -> Sheet<f64> {
     let level = Level {
         depth: Field::new(grid.clone(), depth as f32),
         initial: Field::new(grid.clone(), 0.0),
@@ -126,4 +127,34 @@ fn friction_slows_a_current_as_manning_says() {
     println!("{:.4} m/s, expected {expected:.4}", u.hypot(v));
     assert!((u.hypot(v) / expected - 1.0).abs() < 2e-3);
     assert!((u / v + 0.75).abs() < 1e-9);
+}
+
+#[test]
+fn a_current_carries_the_flux_to_the_north_over_the_width_at_its_own_face() {
+    // Large cells far in the north, where the northern face of a cell is 3 % narrower
+    // than its middle.
+    let (lat, step, depth, dt, speed) = (60.0, 2.0, 1000.0, 60.0, 5.0);
+    let grid = Grid {
+        geometry: Geometry::Spherical,
+        ..Grid::plane(0.0, lat - 10.0 * step, step, 20, 20)
+    };
+    let slope = 1e-3;
+    let change = |speed: f64| {
+        let mut sheet = basin(NONLINEAR, grid.clone(), depth, &OPTIONS, dt);
+        let layout = sheet.layout;
+        sheet.now.m.fill(speed * depth);
+        for (k, n) in sheet.now.n.iter_mut().enumerate() {
+            *n = slope * (k % layout.stride) as f64;
+        }
+        let k = layout.at(10 + GHOST, 10 + GHOST);
+        let before = sheet.now.n[k];
+        go(&mut sheet, 1);
+        sheet.now.n[k] - before
+    };
+    // What does not turn round with the current is no advection by it.
+    let carried = 0.5 * (change(speed) - change(-speed));
+    let width = |lat: f64| EARTH_RADIUS_M * lat.to_radians().cos() * step.to_radians();
+    let expected = -dt * speed * slope / width(lat + 0.5 * step);
+    println!("{carried:e}, expected {expected:e}");
+    assert!((carried / expected - 1.0).abs() < 1e-4);
 }

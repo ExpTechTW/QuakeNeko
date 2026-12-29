@@ -273,3 +273,30 @@ fn water_swings_in_a_paraboloid_as_thacker_found() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn comcot_on_one_grid_is_tunami_n2_where_no_land_is_high() {
+    let mut depth = rough(80, 70, 500.0, 11);
+    for d in &mut depth.data {
+        *d = d.max(-45.0);
+    }
+    let options = Options {
+        manning: 0.025,
+        ..closed()
+    };
+    let [a, b] = [ModelId::TunamiN2, ModelId::Comcot].map(|model| {
+        let start = [level(depth.clone(), |x, y| {
+            6.0 * (-((x - 20e3).powi(2) + (y - 18e3).powi(2)) / 5e7).exp()
+        })];
+        let mut run = run(model, &start, &options);
+        run.advance(1000);
+        let surface = run.surface(0).data;
+        let highest = run.extremes(0).max_eta.clone();
+        (surface, highest)
+    });
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let flooded = a.1.iter().zip(&depth.data);
+    let flooded = flooded.filter(|(e, d)| **d < 0.0 && e.is_finite()).count();
+    assert!(flooded > 50, "{flooded} cells of land were wet");
+    assert!(same(&a.0, &b.0) && same(&a.1, &b.1));
+}

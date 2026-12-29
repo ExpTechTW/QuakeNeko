@@ -70,8 +70,7 @@ pub struct TsunamiModelInput<'a> {
 pub enum TsunamiEquations {
     LinearShallowWater,
     NonlinearShallowWater,
-    /// Linear with dispersion on the outer grid, non-linear on the others: COMCOT
-    /// with finer grids.
+    /// Linear on the outer grid, non-linear on the others: COMCOT with finer grids.
     LinearOutside,
     Boussinesq,
 }

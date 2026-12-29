@@ -156,14 +156,6 @@ pub(crate) fn sponge_cells(model: ModelId) -> usize {
     }
 }
 
-/// The sea as `model` sees it: `depth`, but 0 where the model takes water for land
-/// ([`ModelId::EasyWave`] does so where it is shallower than `min_depth_m`). Nothing
-/// moves there and nothing is recorded, unless a finer grid covers it. `depth` is
-/// that after the earthquake, as in [`Level::depth`], for any of the grids.
-pub fn sea(model: ModelId, depth: &Field, options: &Options) -> Field {
-    leapfrog::sea(model, depth, options).unwrap_or_else(|| depth.clone())
-}
-
 /// Starts `model` on `levels`. `motions` is empty when the whole surface is in
 /// `Level::initial`.
 pub fn start(

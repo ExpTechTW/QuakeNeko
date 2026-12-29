@@ -138,33 +138,6 @@ fn short_waves_of_the_dispersive_model_run_as_the_boussinesq_relation_says() {
 }
 
 #[test]
-fn the_linear_grid_of_comcot_disperses_short_waves_as_much_as_it_should() {
-    // Cells as large as the water is deep: the scheme alone has a quarter of the
-    // dispersion.
-    let height = 1e-3;
-    let k = 0.4 / DEPTH;
-    let length = PI / k;
-    let grid = Grid::plane(length / 16.0, length / 16.0, length / 8.0, 64, 12);
-    let outer = level(Field::new(grid.clone(), DEPTH as f32), |x, _| {
-        height * (k * x).cos()
-    });
-    let omega = k * celerity() / (1.0 + 0.16f64 / 3.0).sqrt();
-    let errors = [ModelId::TunamiF1, ModelId::Comcot].map(|model| {
-        let mut physics = equations(model, 2).unwrap();
-        physics[1] = physics[0];
-        let mut run = Leapfrog::<f64>::new(&physics, from_ref(&outer), &[], &closed()).unwrap();
-        until(&mut run, 6.25 * TAU / omega);
-        let now = (omega * run.time_s()).cos();
-        worst(&run, |x, _| height * (k * x).cos() * now) / height
-    });
-    println!(
-        "off the relation by {:.3}, without the terms {:.3} of the height",
-        errors[1], errors[0]
-    );
-    assert!(errors[1] < 0.03 && errors[1] < errors[0] / 10.0);
-}
-
-#[test]
 fn a_wave_on_a_gentle_slope_grows_as_green_says() {
     // 4000 m to 250 m deep over 600 km, then even.
     let depth = |x: f64| (4000.0 - 3750.0 * ((x - 400e3) / 600e3).clamp(0.0, 1.0)) as f32;

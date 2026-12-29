@@ -3,7 +3,8 @@
 mod edges;
 mod given;
 mod nested;
-mod shore;
+mod original;
+pub(super) mod shore;
 mod speed;
 mod sphere;
 mod waves;

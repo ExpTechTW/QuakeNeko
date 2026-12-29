@@ -5,6 +5,7 @@ mod dam;
 mod edges;
 mod frame;
 mod nest;
+mod original;
 mod real;
 mod shore;
 mod smooth;
@@ -21,6 +22,7 @@ use super::scheme::{DRY, Scheme};
 use super::sheet::EDGE;
 use crate::ModelId;
 use crate::grid::{Field, Grid};
+use crate::model::{courant_rate, most_courant};
 use crate::solver::{Edge, Level, Options, Solver, start};
 
 const MODELS: [ModelId; 3] = [ModelId::Most, ModelId::GeoClaw, ModelId::HySea];

@@ -12,6 +12,8 @@ pub struct Row<T> {
     pub rx: T,
     pub rn: T,
     pub rs: T,
+    /// Δt over the width at the face, for what is carried east there.
+    pub rx_face: T,
     /// g·Δt over the distance of the cell centres.
     pub gx: T,
     pub gy: T,
@@ -60,6 +62,7 @@ pub fn rows<T: Real>(grid: &Grid, dt: f64, coriolis: bool) -> Vec<Row<T>> {
                 rx: T::of(dt / dx),
                 rn: T::of(dt / dy * cos(north) / cos(y)),
                 rs: T::of(dt / dy * cos(south) / cos(y)),
+                rx_face: T::of(dt / (dy * cos(north))),
                 gx: T::of(GRAVITY * dt / dx),
                 gy: T::of(GRAVITY * dt / dy),
                 qy: T::of(dt / dy),

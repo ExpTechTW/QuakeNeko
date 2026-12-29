@@ -5,17 +5,36 @@
 //! waves: two gravity waves at Einfeldt's speeds, which leave the depth between
 //! them positive, and a third one that carries what the two do not. Upwind waves
 //! give the first order; the waves limited with the monotonized-central limiter
-//! give the second. The original program sweeps without splitting and adds
-//! transverse waves; here the grid is swept along x and y in turn.
+//! give the second. As by default in the original program, water of less than a
+//! millimetre does not move (`dry_tolerance`) and no current is faster than 50 m/s
+//! (`speed_limit`).
 //!
-//! As by default in the original program, water of less than a millimetre does not
-//! move (`dry_tolerance`) and no current is faster than 50 m/s (`speed_limit`). Near
-//! a shore a current has a lower limit too, which follows from the height of the
-//! water around it (`add_fluxes` in [`super::scheme`]).
+//! These things differ from the original program on purpose:
+//!
+//! - The grid is swept along x and y in turn. The program takes both directions at
+//!   once with transverse waves. This changes the wave by less than 1 %.
+//! - Over a step of the bed each wave pushes with the depth of its own side, its speed
+//!   comes from that depth and the limiter compares the rise of the waves (`face` in
+//!   [`super::scheme`]). The program takes one mean depth for both. Still water stays
+//!   still to the last bit this way and no wave grows beside a cliff. Deep water gets
+//!   0.6 % lower, and a coast differs by some 3 %.
+//! - Water before a wall of dry ground meets a mirror. Over a steep step a fast current
+//!   has the first order; with the second one a wave climbed a beach twice as high as it
+//!   should. The program climbs 7 to 11 % higher on a beach of 1 in 60.
+//! - No side takes more water than there is (`no_more_than_there_is`). The program sets
+//!   a negative depth to 0, which makes water.
+//! - The nested grids are fixed; the program refines where the wave is.
+//!
+//! Near a shore a current has a limit from the height of the water around it
+//! (`add_fluxes`). With the rules above it changes nothing that was measured.
 
+use super::band::{Scratch, Scratches, Step};
 use super::lanes::row;
-use super::scheme::{Cells, DRY, FLUXES, Face, G, JUMPS, Metric, STEEP, Scheme};
+use super::scheme::{Cells, DRY, FLUXES, Face, G, JUMPS, Metric, STEEP, Scheme, Sweeps};
 use super::scheme::{balance, face, no_more_than_there_is};
+use super::sheet::Sheet;
+use super::stages::Refill;
+use crate::model::{ModelId, most_courant};
 
 pub struct GeoClaw;
 
@@ -121,6 +140,20 @@ fn passing<const DEEP: bool>(nu: f32;
 
 impl Scheme for GeoClaw {
     const VELOCITY: bool = false;
+    const STAGGERED: bool = false;
+    const MOST_COURANT: f64 = most_courant(ModelId::GeoClaw);
+    type Room = Scratch;
+
+    fn cells(per_dx: f64, per_dy: f64) -> f64 {
+        per_dx.max(per_dy)
+    }
+
+    fn step(sheet: &mut Sheet, scratches: &Scratches<Scratch>, step: Step, _: Refill) -> usize {
+        sheet.sweep::<Self>(scratches, step)
+    }
+}
+
+impl Sweeps for GeoClaw {
     const EDGES: bool = false;
 
     fn jumps(n: usize, deep: bool, l: Cells, r: Cells, out: [&mut [f32]; JUMPS]) {

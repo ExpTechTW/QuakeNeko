@@ -792,9 +792,6 @@ pub(super) fn limits(input: &TsunamiReportInput<'_>) -> Vec<String> {
             "以長波理論加上 Boussinesq 頻散項計算；波長比水深短的波、碎波與港內共振不在計算內。"
                 .into()
         }
-        TsunamiEquations::LinearOutside => {
-            "外層網格的長波計算含頻散，內層網格不含；短波長的波、碎波與港內共振不在計算內。".into()
-        }
         _ => "以長波理論計算，不含頻散；短波長的波、碎波與港內共振不在計算內，遠處的首波可能偏高。"
             .into(),
     });

@@ -15,21 +15,42 @@
 //! level.
 //!
 //! Three things are added to the published scheme. A cell fills no faster than the
-//! water can run into it; the level alone would flood a plain by one cell in every
-//! step. The differences turn one-sided along each characteristic, the more the
-//! steeper the surface or the bed is for the depth, and wholly beside dry cells and
-//! at open edges: the published differences are unstable where the depth changes
-//! abruptly (section 4.3 there), and its remedy, to smooth the depths beforehand,
-//! would give this model another sea bed than the others.
+//! water can run into it: here the level of the last wet cell decides alone, and a
+//! plain would flood by one cell in every step. The differences turn one-sided along
+//! each characteristic, the more the steeper the surface is for the depth, where the
+//! depth changes by more than a factor of 4 to the next cell, and wholly beside dry
+//! cells: the published differences are unstable where the depth changes abruptly
+//! (section 4.3 there), and its remedy, to smooth the depths beforehand until no
+//! neighbours differ by more than that factor, would give this model another sea bed
+//! than the others.
 //!
 //! And the jump of the velocity between two cells counts with their mean depth
 //! instead of the square of their mean speed √(gh). Then a steady current over a step
 //! of the bed carries the same water on both sides. With the published mean the
 //! water behind a shoal of 4 m in a sea of 200 m would run against the current over
 //! it, and the shoal would swallow the sea for as long as nothing slows the current.
+//!
+//! Compared with the program of NOAA (MOST v2.5), term by term, these are the other
+//! departures. With all of them undone the two agree within 0.05 % of the highest
+//! wave in the deep sea and 1.1 % at a coast.
+//!
+//! * The change over a step is that of Cliffs, from both slopes at a cell. MOST takes
+//!   one difference over two cells: up to 6 % rms at a coast.
+//! * The sweeps change their order from step to step; MOST goes east first always.
+//! * Friction and the Coriolis force are steps of their own, friction implicit. MOST
+//!   has friction inside the sweeps and no Coriolis force.
+//! * A wall is half a cell beyond the last wet cell, in MOST in that cell.
+//! * A cell is dry below 1 mm, in MOST below 0.1 m, and the sea reaches to land in
+//!   every depth. MOST takes water of less than a depth to be chosen for land.
+//! * At an open edge the invariant that comes in stays what it was; MOST sets it to
+//!   that of still water in every step.
 
+use super::band::{Scratch, Scratches, Step};
 use super::lanes::row;
-use super::scheme::{Cells, DRY, FLUXES, G, JUMPS, Metric, Scheme};
+use super::scheme::{Cells, DRY, FLUXES, G, JUMPS, Metric, Scheme, Sweeps};
+use super::sheet::Sheet;
+use super::stages::Refill;
+use crate::model::{ModelId, most_courant};
 
 pub struct Most;
 
@@ -37,6 +58,18 @@ pub struct Most;
 const NEAREST: f32 = 0.5;
 /// Level of the water where there is none, m.
 const NONE: f32 = -1e9;
+/// Ratio of the depths of two neighbours up to which the centred differences hold:
+/// that of √h may be 2, as in the program that prepares the depths for Cliffs.
+const ABRUPT: f32 = 4.0;
+
+/// How abrupt the depth changes at the cell in the middle: 0 up to a ratio of
+/// [`ABRUPT`] to a neighbour, 1 at twice that, and more beyond. An even slope is not
+/// abrupt, however steep: one-sided differences there would only wear the wave down.
+#[inline(always)]
+fn abrupt(hl: f32, h: f32, hr: f32) -> f32 {
+    let ratio = |a: f32, b: f32| a.max(b) / a.min(b).max(DRY);
+    (ratio(hl, h).max(ratio(h, hr)) / ABRUPT - 1.0).max(0.0)
+}
 
 row! {
 /// λ·Δp − g·Δd, the same for q and for the velocity across, and the distance to
@@ -114,8 +147,7 @@ fn step(m: Metric;
     // From 0, centred, to 1, one-sided.
     let ends = gap0 < 0.0 || gap1 < 0.0 || hl == 0.0 || hr == 0.0;
     let rise = ((wr - wl) + ((-zr).max(0.0) - (-zl).max(0.0))).abs();
-    let bed = (hr - h).abs().max((h - hl).abs());
-    let steep = ((2.0 * rise + bed) / h.max(DRY)).max(lean).min(1.0);
+    let steep = (2.0 * rise / h.max(DRY) + abrupt(hl, h, hr)).max(lean).min(1.0);
     let steep = if ends { 1.0 } else { steep };
     let per = nu / (a + b);
     let (per_a, per_b) = (nu / a, nu / b);
@@ -162,8 +194,7 @@ row! {
 fn deep_step(m: Metric; w h u v p0 q0 v0 p1 q1 v1 wl hl wr hr -> out_w out_u out_v) {
     let Metric { nu, before: wb, after: wa, lean } = m;
     let c = (G * h).sqrt();
-    let bed = (hr - h).abs().max((h - hl).abs());
-    let steep = ((2.0 * (wr - wl).abs() + bed) / h).max(lean).min(1.0);
+    let steep = (2.0 * (wr - wl).abs() / h + abrupt(hl, h, hr)).max(lean).min(1.0);
     let change = |speed: f32, g0: f32, g1: f32| {
         let along = (1.0 - steep) * speed * nu + steep * 1.0f32.copysign(speed);
         0.5 * nu * (along * g1 - along * g0 - (g0 + g1))
@@ -175,6 +206,20 @@ fn deep_step(m: Metric; w h u v p0 q0 v0 p1 q1 v1 wl hl wr hr -> out_w out_u out
 
 impl Scheme for Most {
     const VELOCITY: bool = true;
+    const STAGGERED: bool = false;
+    const MOST_COURANT: f64 = most_courant(ModelId::Most);
+    type Room = Scratch;
+
+    fn cells(per_dx: f64, per_dy: f64) -> f64 {
+        per_dx.max(per_dy)
+    }
+
+    fn step(sheet: &mut Sheet, scratches: &Scratches<Scratch>, step: Step, _: Refill) -> usize {
+        sheet.sweep::<Self>(scratches, step)
+    }
+}
+
+impl Sweeps for Most {
     const EDGES: bool = true;
 
     fn jumps(_: usize, _: bool, _: Cells, _: Cells, _: [&mut [f32]; JUMPS]) {}

@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use super::lanes::{LANES, Rows, highest};
 use super::offset::Offset;
-use super::scheme::{Cells, FLUXES, G, JUMPS, Metric, Scheme, derive};
+use super::scheme::{Cells, FLUXES, G, JUMPS, Metric, Scheme, Sweeps, derive};
 use super::sheet::{Beyond, EDGE, REACH, Sheet, settle};
 use super::source::{Force, Moment, apply, record};
 
@@ -77,7 +77,7 @@ struct Passing {
     derived: Rows<3>,
 }
 
-/// Room for the rows a band works on.
+/// Room for the rows a band works on in two sweeps.
 pub struct Scratch {
     /// The last four rows, the newest last.
     rows: [Passing; 4],
@@ -86,11 +86,28 @@ pub struct Scratch {
     line: Line,
     first: Rows<3>,
     second: Rows<3>,
-    last: Rows<3>,
+    keep: Keep,
+}
+
+/// Room for the end of a step over a row.
+pub struct Keep {
+    /// The new state.
+    pub last: Rows<3>,
     so_far: Rows<4>,
     records: Rows<5>,
     /// 0 but for the time that a row with an offset is recorded.
     offset: Vec<f32>,
+}
+
+impl Keep {
+    pub fn new(length: usize) -> Self {
+        Self {
+            last: Rows::new(length),
+            so_far: Rows::new(length),
+            records: Rows::new(length),
+            offset: vec![0.0; length],
+        }
+    }
 }
 
 /// Room for the sweep to the east.
@@ -101,7 +118,7 @@ struct Line {
     edge: Rows<3>,
 }
 
-impl Scratch {
+impl Room for Scratch {
     fn new(stride: usize) -> Self {
         let length = stride + LANES;
         Self {
@@ -119,22 +136,29 @@ impl Scratch {
             },
             first: Rows::new(length),
             second: Rows::new(length),
-            last: Rows::new(length),
-            so_far: Rows::new(length),
-            records: Rows::new(length),
-            offset: vec![0.0; length],
+            keep: Keep::new(length),
         }
     }
 }
 
-/// Rooms that threads take and give back.
-#[derive(Default)]
-pub struct Scratches(Mutex<Vec<Scratch>>);
+/// What a thread needs to work on a band of rows with `stride` columns.
+pub trait Room: Send + 'static {
+    fn new(stride: usize) -> Self;
+}
 
-impl Scratches {
-    fn with<T>(&self, stride: usize, f: impl FnOnce(&mut Scratch) -> T) -> T {
+/// Rooms that threads take and give back.
+pub struct Scratches<R>(Mutex<Vec<R>>);
+
+impl<R> Default for Scratches<R> {
+    fn default() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+}
+
+impl<R: Room> Scratches<R> {
+    fn with<T>(&self, stride: usize, f: impl FnOnce(&mut R) -> T) -> T {
         let free = self.0.lock().expect("no thread panicked").pop();
-        let mut scratch = free.unwrap_or_else(|| Scratch::new(stride));
+        let mut scratch = free.unwrap_or_else(|| R::new(stride));
         let result = f(&mut scratch);
         self.0.lock().expect("no thread panicked").push(scratch);
         result
@@ -142,32 +166,34 @@ impl Scratches {
 }
 
 /// What all bands of a step share.
-struct Common<'a> {
-    sheet: Fixed<'a>,
-    step: Step,
+pub struct Common<'a> {
+    pub sheet: Fixed<'a>,
+    pub step: Step,
     /// What the sponge leaves, by column of the memory; empty without one.
     sponge: Vec<f32>,
 }
 
 /// The parts of a sheet that a step reads only.
-struct Fixed<'a> {
+pub struct Fixed<'a> {
     depth: &'a [f32],
-    runs: &'a [Vec<(usize, bool)>],
-    rows: &'a [super::sheet::RowMetric],
+    pub runs: &'a [Vec<(usize, bool)>],
+    pub rows: &'a [super::sheet::RowMetric],
     offset: &'a Offset,
     earliest: &'a [f32],
     /// The first and the last column, and row, if waves leave there.
     open: [Option<[usize; 2]>; 2],
-    per_dy: f64,
-    stride: usize,
+    /// Number of columns, and of rows, if the grid ends there and no other one goes on.
+    pub cells: [Option<usize>; 2],
+    pub per_dy: f64,
+    pub stride: usize,
 }
 
 impl Common<'_> {
-    fn depth(&self, r: usize) -> &[f32] {
+    pub fn depth(&self, r: usize) -> &[f32] {
         &self.sheet.depth[r * self.sheet.stride..(r + 1) * self.sheet.stride]
     }
 
-    fn force(&self, r: usize) -> Force<'_> {
+    pub fn force(&self, r: usize) -> Force<'_> {
         let (row, dt) = (&self.sheet.rows[r], self.step.dt);
         let (sin, cos) = (row.coriolis * dt).sin_cos();
         Force {
@@ -182,7 +208,7 @@ impl Common<'_> {
 /// The parts of columns `from..to` that lie in one run each: first column, number
 /// of columns, and whether the water is deep. A kernel may write some places too
 /// many, so they have to be worked on in this order.
-fn parts(
+pub fn parts(
     runs: &[(usize, bool)],
     from: usize,
     to: usize,
@@ -198,7 +224,7 @@ fn parts(
 
 /// Sweeps one row to the east: columns `from..to` of `out` from `from - EDGE..to +
 /// EDGE` of `state`.
-fn sweep_east<S: Scheme>(
+fn sweep_east<S: Sweeps>(
     common: &Common,
     r: usize,
     (from, to): (usize, usize),
@@ -262,24 +288,25 @@ fn sweep_east<S: Scheme>(
 }
 
 /// The part of a grid that one thread steps.
-struct Band<'a> {
+pub struct Band<'a> {
     /// The row two below the first one, counted in the memory.
-    below: usize,
-    rows: usize,
+    pub below: usize,
+    pub rows: usize,
     /// Columns that are stepped.
-    from: usize,
-    to: usize,
+    pub from: usize,
+    pub to: usize,
     nx: usize,
-    state: [&'a mut [f32]; 3],
+    pub state: [&'a mut [f32]; 3],
     /// Copies of the two rows below and the two above, for w, x and y.
     around: Vec<f32>,
-    active: &'a mut [(usize, usize)],
+    pub active: &'a mut [(usize, usize)],
     extremes: [&'a mut [f32]; 4],
 }
 
 impl Band<'_> {
-    /// Steps the band and returns the fastest signal in it, in cells per second.
-    fn step<S: Scheme>(&mut self, common: &Common, s: &mut Scratch) -> f64 {
+    /// Steps the band and returns the fastest signal in it, in units of the Courant
+    /// number per second.
+    fn sweep<S: Sweeps>(&mut self, common: &Common, s: &mut Scratch) -> f64 {
         let step = common.step;
         let nu = (step.dt * common.sheet.per_dy) as f32;
         let east_first = step.order == Order::EastFirst;
@@ -361,16 +388,16 @@ impl Band<'_> {
                     common.force(r),
                     swept.tail(self.from),
                     &common.depth(r)[self.from..],
-                    s.last.tail_mut(self.from),
+                    s.keep.last.tail_mut(self.from),
                 );
-                pace = pace.max(self.store::<S>(k - 4, r, common, s));
+                pace = pace.max(self.store::<S>(k - 4, r, common, &mut s.keep));
             }
         }
         pace
     }
 
     /// The state before the step in the row `k` rows above `below`.
-    fn before(&self, k: usize, stride: usize) -> [&[f32]; 3] {
+    pub fn before(&self, k: usize, stride: usize) -> [&[f32]; 3] {
         let part = |i: usize| i * stride..(i + 1) * stride;
         if k < EDGE {
             std::array::from_fn(|v| &self.around[part(4 * v + k)])
@@ -383,7 +410,7 @@ impl Band<'_> {
 
     /// Writes `s.last` to row `j` of the band, which is row `r` of the memory, and
     /// keeps its extremes.
-    fn store<S: Scheme>(&mut self, j: usize, r: usize, common: &Common, s: &mut Scratch) -> f64 {
+    pub fn store<S: Scheme>(&mut self, j: usize, r: usize, common: &Common, s: &mut Keep) -> f64 {
         let (from, to, n) = (self.from, self.to, self.to - self.from);
         let stride = common.sheet.stride;
         let mut row = self
@@ -422,15 +449,28 @@ impl Band<'_> {
         for (kept_values, new) in self.extremes.iter_mut().zip(records) {
             kept_values[kept.clone()].copy_from_slice(&new[..n]);
         }
-        let per_cell = common.sheet.rows[r].per_dx.max(common.sheet.per_dy);
+        let per_cell = S::cells(common.sheet.rows[r].per_dx, common.sheet.per_dy);
         f64::from(highest(&signal[..n])) * per_cell
     }
 }
 
 impl Sheet {
-    /// Steps the grid. The cells beyond the edges must be filled. Returns how many
-    /// cells were worked on.
-    pub fn step<S: Scheme>(&mut self, scratches: &Scratches, step: Step) -> usize {
+    /// Steps the grid by a sweep in each direction. The cells beyond the edges must be
+    /// filled. Returns how many cells were worked on.
+    pub fn sweep<S: Sweeps>(&mut self, scratches: &Scratches<Scratch>, step: Step) -> usize {
+        self.over_bands(scratches, step, |band, common, s| {
+            band.sweep::<S>(common, s)
+        })
+    }
+
+    /// Lets `work` do every band where water moves. It returns the fastest signal in the
+    /// band.
+    pub fn over_bands<R: Room>(
+        &mut self,
+        scratches: &Scratches<R>,
+        step: Step,
+        work: impl Fn(&mut Band, &Common, &mut R) -> f64 + Sync,
+    ) -> usize {
         let (nx, ny, stride) = (self.grid.nx, self.grid.ny, self.stride);
         let ranges: Vec<_> = (0..ny).step_by(BAND).map(|j| self.reach(j)).collect();
         let around: Vec<Vec<f32>> = ranges
@@ -443,6 +483,7 @@ impl Sheet {
         let open = |beyond: Beyond, n: usize| {
             (outer && beyond == Beyond::Open).then_some([EDGE, EDGE + n - 1])
         };
+        let ends = |beyond: Beyond, n: usize| (outer && beyond != Beyond::Joined).then_some(n);
         let common = Common {
             sponge: if self.sponge.is_empty() {
                 Vec::new()
@@ -458,6 +499,7 @@ impl Sheet {
                 offset: &self.offset,
                 earliest: &self.earliest,
                 open: [open(self.beyond[0], nx), open(self.beyond[1], ny)],
+                cells: [ends(self.beyond[0], nx), ends(self.beyond[1], ny)],
                 per_dy: self.per_dy,
                 stride,
             },
@@ -502,7 +544,7 @@ impl Sheet {
         let worked = bands.iter().map(|b| b.rows * (b.to - b.from)).sum();
         self.pace = bands
             .into_par_iter()
-            .map(|mut band| scratches.with(stride, |s| band.step::<S>(&common, s)))
+            .map(|mut band| scratches.with(stride, |s| work(&mut band, &common, s)))
             .reduce(|| 0.0, f64::max)
             .max(self.still_pace);
         worked

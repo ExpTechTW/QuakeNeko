@@ -210,8 +210,8 @@ fn an_inner_grid_gives_what_fine_cells_everywhere_give() {
             until(&mut *s, 900.0);
             s
         };
-        let (whole, rough) = (run(vec![fine()], 4.5), run(vec![coarse()], 18.0));
-        let nested = run(vec![coarse(), inner()], 18.0);
+        let (whole, rough) = (run(vec![fine()], 2.25), run(vec![coarse()], 9.0));
+        let nested = run(vec![coarse(), inner()], 9.0);
         let (mut top, mut off, mut off_rough) = (0.0f32, 0.0f32, 0.0f32);
         for k in 0..100 * 100 {
             let (i, j) = (k % 100, k / 100);

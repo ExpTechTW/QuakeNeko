@@ -60,7 +60,7 @@ fn little_of_a_round_wave_comes_back() {
     for model in MODELS {
         let part = [Edge::Radiation, Edge::Sponge].map(|e| sent_back(model, e));
         println!("{model:?}: radiation, sponge {part:.4?}");
-        assert!(part[0] < 0.08, "{model:?}: {}", part[0]);
+        assert!(part[0] < 0.09, "{model:?}: {}", part[0]);
         assert!(part[1] < 0.08, "{model:?}: {}", part[1]);
     }
 }

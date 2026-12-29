@@ -191,7 +191,7 @@ pub(super) fn settle(
         within("hours", hours.value, 0.0, 48.0)?;
     }
     check("step_s", request.step_s, 1e-3, 600.0)?;
-    check("courant", request.courant, 0.01, model::MOST_COURANT)?;
+    check("courant", request.courant, 0.01, model::most_courant(model))?;
     let detail = settled(request.detail, || {
         (Detail::Standard, Provenance::Default, "usual")
     });
@@ -378,9 +378,7 @@ fn warn(
         .max(distance(source, source.centre.0, a.east))
         .max((a.north - a.south) / 2.0 * qn_core::geo::KM_PER_DEG)
         .min(hours * KM_PER_HOUR);
-    // The linear scheme of COMCOT on its outer grid has the dispersion of the sea.
-    let disperses = model == ModelId::Jagurs || (model == ModelId::Comcot && grids.len() > 1);
-    if !disperses && from_km < span {
+    if model != ModelId::Jagurs && from_km < span {
         list.caution("dispersion", &[source.wave_km, from_km]);
     }
     let across = source.wave_km / km(grids[0].cells_per_degree);

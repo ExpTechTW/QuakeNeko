@@ -427,46 +427,87 @@ Depths are GEBCO 2026 ([data/tsunami/README.md](../data/tsunami/README.md)). An 
 to a few finer ones the nearest coast, or a coast that the user names. How fine they are follows from the level
 of detail and the area: about 4′ for *fast*, 2′ with 30″ at the coast for *standard*, 1′ with 15″ for *fine*.
 
-At the end of the area a wave leaves (radiation); 2 to 8 % of its height comes back, the most when it arrives at an
-angle. A strip that calms the water can be chosen instead: 20 cells in the leap-frog models, 30 in the others. The strip
-lies inside the area, and heights in it are too low. Basins of less than 2000 km² without a way to the sea are taken as
-land, and all water is at least 1 m deep. The list of parameters has these limits too.
+At the end of the area a wave leaves (radiation); 2 to 10 % of its height comes back, the most when it arrives at an
+angle, and up to 20 % close to a corner. A strip that calms the water can be chosen instead: 20 cells in the leap-frog
+models, 30 in the others. The strip lies inside the area, and heights in it are too low. Basins of less than 2000 km²
+without a way to the sea are taken as land, and all water is at least 1 m deep. The list of parameters has these
+limits too.
 
 ### Eight models
 
 All eight solve the shallow-water equations on the sphere with the Earth's rotation. They are **written here from
-the published equations**. They are not the programs of the institutes, whose licences or sources do not allow
-that, and they do not speak for them. The head of each file says what it follows and what it adds.
+the published equations**. They are not the programs of the institutes and do not speak for them, and no code of those
+is in here. Each was compared with its original (below). The head of each file says what it follows, what it adds and
+where it differs.
 
 | Model | From | What sets it apart |
 |---|---|---|
 | TUNAMI-N2 | Japan, Tohoku University | non-linear, friction, run-up; staggered leap-frog grid |
 | TUNAMI-F1 | Japan, Tohoku University | linear: for the open ocean, the fastest |
 | JAGURS | Japan and Australia | TUNAMI-N2 with dispersion (Boussinesq terms): short waves fall behind |
-| COMCOT | USA (Cornell) and New Zealand | linear with improved dispersion outside, non-linear in the finer grids |
-| MOST | USA, NOAA | split along the characteristics; the volume drifts, by up to 2 % of the wave in 6 h over a real sea floor |
+| COMCOT | USA (Cornell) and New Zealand | linear outside, non-linear in the finer grids |
+| MOST | USA, NOAA | split along the characteristics; the volume is not kept exactly, by up to 0.6 % of the lifted water in 6 h over a real sea floor |
 | GeoClaw | USA, University of Washington | finite volumes with f-waves; holds bores; here without its adaptive grids |
-| Tsunami-HySEA | Spain, Málaga | finite volumes, path-conservative; damps short waves the most |
-| easyWave | Germany, GFZ | the equations of TUNAMI-F1; shallow water is land |
+| Tsunami-HySEA | Spain, Málaga | two stages: staggered in water deeper than 20 m, where it damps little; finite volumes near the shore |
+| easyWave | Germany, GFZ | the equations of TUNAMI-F1, with the same results here |
 
 The recommended model follows the use of a region, not a better result there: TUNAMI-N2 for Japan and wherever
 nothing else is usual, COMCOT for Taiwan and New Zealand, GeoClaw for the west coast of North America, MOST for
 Alaska and the Pacific islands, Tsunami-HySEA for the Mediterranean, the north-east Atlantic and the Caribbean,
 easyWave for the Indian Ocean.
 
-The step in time keeps the Courant number at 0.8, where 1 is the limit of every scheme.
+The step in time keeps the Courant number at 0.8, where 1 is the limit of the schemes. Tsunami-HySEA counts the sum
+over both directions and takes 0.5, as the example that comes with the program does; its limit is 0.8. It needs two to
+three times as many steps as the others.
 
 A grid may go round the Earth: its first and last column are neighbours. A finer grid cannot lie across that seam.
 Where the published scheme fails on a real sea floor, something was added to it, and the head of the file says what:
 MOST takes another mean of the wave speeds over a step of the bed, without which one shoal drained a closed sea by 41 %
-in 6 h; Tsunami-HySEA lets each wave push with the depth of its own side.
+in 6 h.
+
+### Compared with the original programs
+
+In December 2026 every model was run beside its original on the same depths, the same lifted water and the same step:
+a sea off Japan (2′ cells, four hours, the 2011 earthquake, 14 gauges) and a shore (3″ cells, half an hour, flooding,
+9 gauges). The numbers are the rms difference over the whole record of a gauge, in percent of its highest wave: that
+of the worst gauge and of the median one.
+
+| Model | Original | Sea | Shore |
+|---|---|---|---|
+| TUNAMI-N2 | listing in its manual, v3.1; the rule for dry cells is not printed there and was written after the text | 2.6, 1.1 | 3.1, 1.4 |
+| TUNAMI-F1 | scheme in the manual of TUNAMI-FF; the program of the institute is not public | 1.6, 1.0 | – |
+| COMCOT | v1.7 | 1.6, 1.0 | 2.8, 1.4 |
+| JAGURS | V0704, with dispersion | 5.0, 2.6 | 6.2, 4.3 |
+| MOST | v2.5 of NOAA | 12, 6.1; in the deep sea 0.8 to 2.1 | 12, 5.2 |
+| GeoClaw | of December 2026, on one grid | 3.1, 2.0 | 3.3, 2.1 |
+| Tsunami-HySEA | v1.3.0, both without the rotation of the Earth | 0.2, 0.0 | 0.0, 0.0 |
+| easyWave | of December 2026 | 9.2, 4.1 | 3.8, 0.9 |
+
+What is left has a cause that is known: with the departures that the heads of the files name undone, the two agree to
+the last digits of the computer (the leap-frog models), within 0.03 % (GeoClaw), and within 0.05 % in the deep sea and
+1.1 % at a coast (MOST). The largest are:
+
+- **The first step.** Our fluxes start half a step ahead of the surface. The waves of TUNAMI and COMCOT come half a step
+  late, those of JAGURS and easyWave half a step early.
+- **The open edge.** Each program lets a wave out in its own way; JAGURS and easyWave have the most of their
+  difference from it, and from g = 9.8 m/s² and a radius of the Earth of 6384 km.
+- **The water's edge.** The depth of a face beside a dry cell, and that no cell gives away more water than it has.
+  COMCOT makes 0.3 % of water on the shore, JAGURS 0.13 %, ours none.
+- **MOST** has friction inside its sweeps, takes one slope over two cells where ours takes both, and takes water of
+  less than 5 m for land.
+- **Shallow water in the linear models.** All of them deepen it to 10 m here, as easyWave does. COMCOT does not: 6 % rms
+  in the highest water of its outer grid nearer to the coast than 200 m of depth. The limit is a parameter.
+
+COMCOT was compared with a finer grid inside too: 0.6 % rms in the highest water of the deep sea, 1 % in the finer grid,
+5 % on its flooded land. The nested grids of the other programs were not compared. Small seas with numbers of the
+originals are tests (`original.rs` in both folders of `solver/`).
 
 ### At the coast
 
 **Height.** The height at a coast is the highest surface in the coastal cell above the ground **as the earthquake left
 it**: where the coast sank by 0.5 m, a wave that reaches 1 m above the old level of the sea is 1.5 m high. Gauges are
-read in the same way, because a tide gauge goes down with its ground. The linear models end at a wall, that of easyWave
-where the water is 10 m deep: Green's law takes the height from the depth of the cell (at most 50 m) to 1 m. The others
+read in the same way, because a tide gauge goes down with its ground. The linear models end at a wall and take water of
+less than 10 m for 10 m deep: Green's law takes the height from the depth of the cell (at most 50 m) to 1 m. The others
 flood the land: their height is read in water of 10 m or less, and only deeper cells are taken to 10 m. The height of a
 zone is the mean and two standard deviations of its coast points without extreme values, as the Japan Meteorological
 Agency does it for distant earthquakes.
@@ -485,7 +526,7 @@ Currents need finer cells than heights do and are a rough guide.
 
 **Models differ most here.** For the same earthquake and grid the height of a zone can differ by a factor of three
 between two models; in the deep sea it is less than 1.3, and 1.5 close to the source (table below). On a plane
-beach with fine cells they are alike: a solitary wave climbs as high as Synolakis (1987) found, within 11 %.
+beach with fine cells they are alike: a solitary wave climbs as high as Synolakis (1987) found, within 12 %.
 
 ### Compared with records
 
@@ -497,15 +538,14 @@ deep-sea buoys of NOAA (`qn-tsunami/tests/tohoku2011.rs`):
 | recorded | 1.67, 32 | 0.66, 66 | 0.54, 91 | 0.81, 80 |
 | TUNAMI-N2 | 1.70, 29 | 0.56, 65 | 0.50, 89 | 0.78, 81 |
 | COMCOT | 1.70, 29 | 0.56, 65 | 0.50, 89 | 0.78, 81 |
-| JAGURS | 1.33, 30 | 0.49, 66 | 0.42, 89 | 0.67, 79 |
-| MOST | 1.43, 29 | 0.51, 64 | 0.46, 87 | 0.64, 82 |
+| JAGURS | 1.33, 30 | 0.49, 66 | 0.43, 89 | 0.67, 79 |
+| MOST | 1.45, 29 | 0.51, 64 | 0.46, 87 | 0.68, 82 |
 | GeoClaw | 1.35, 29 | 0.52, 64 | 0.47, 88 | 0.67, 81 |
-| Tsunami-HySEA | 1.15, 29 | 0.50, 64 | 0.45, 88 | 0.61, 81 |
+| Tsunami-HySEA | 1.51, 29 | 0.53, 65 | 0.46, 89 | 0.74, 81 |
 
 TUNAMI-F1 and easyWave differ from TUNAMI-N2 by less than 0.01 m there. The whole wave comes 1.5 to 2.5 minutes
 early in every model: the fault slips all at once in this source, and the water is taken as incompressible and the
-Earth as rigid. For the same single fault the COMCOT program itself (v1.7) gives the same first waves; the ripples
-behind them are larger in it than in any model here.
+Earth as rigid.
 
 ## Limits
 
@@ -527,4 +567,4 @@ behind them are larger in it than in any model here.
   heights, and the flooded land is a hint, not a map. Later waves can be higher than the first, also after the
   simulated time.
 - **Short tsunami waves** (narrow faults, some 45 km and less) fall behind the first wave on a long way. Only
-  JAGURS and COMCOT with finer grids at the coast compute that; the others give a first wave that is too high far away.
+  JAGURS computes that; the others give a first wave that is too high far away.

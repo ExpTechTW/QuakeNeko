@@ -34,7 +34,6 @@ fn one_thread() {
     pool.install(|| {
         let kernels = [
             ("linear", ModelId::TunamiF1, 1),
-            ("linear, improved", ModelId::Comcot, 2),
             ("non-linear", ModelId::TunamiN2, 1),
             ("dispersive", ModelId::Jagurs, 1),
         ];

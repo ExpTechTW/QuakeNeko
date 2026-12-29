@@ -6,9 +6,10 @@
 //! ∂N/∂t + g·h/R·∂η/∂φ = −f·M
 //! ```
 //!
-//! after chapter 2 of the TUNAMI manual and equations 2.1–2.3 and 2.16–2.19 of
-//! the COMCOT manual (whose f lacks the factor 2). The coast is a wall: the flux
-//! through a face with land on one side stays zero.
+//! after the manual of TUNAMI-FF, the program for the far field (that of TUNAMI has
+//! the plane equations only), and equations 2.1–2.3 and 2.16–2.19 of the COMCOT
+//! manual (whose f lacks the factor 2; its program has it). The coast is a wall: the
+//! flux through a face with land on one side stays zero.
 //!
 //! The manuals average the four neighbouring fluxes for the Coriolis force. With
 //! a depth that changes from cell to cell that average does work and the waves

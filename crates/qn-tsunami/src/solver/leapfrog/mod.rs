@@ -7,17 +7,25 @@
 //! | model | equations | outer grid | grids inside |
 //! |---|---|---|---|
 //! | TUNAMI-F1 | [`linear`] | linear | linear |
-//! | easyWave | [`linear`] | linear, shallow water is land | the same |
+//! | easyWave | [`linear`] | linear | linear |
 //! | TUNAMI-N2 | [`nonlinear`] | non-linear | non-linear |
-//! | COMCOT | both, [`dispersion`] | linear with improved dispersion when there are grids inside it | non-linear, land above 50 m left out |
+//! | COMCOT | both | linear when there are grids inside it | non-linear, land above 50 m left out |
 //! | JAGURS | [`nonlinear`] and [`dispersion`] | non-linear, dispersive | the same |
 //!
 //! TUNAMI-F1 and easyWave solve the same equations with the same scheme and give
-//! the same numbers, except in water shallower than `min_depth_m`: TUNAMI-F1
-//! deepens it, easyWave takes it for land. COMCOT on one grid differs from
-//! TUNAMI-N2 only in the depth of the faces on flooded land, and JAGURS from
+//! the same numbers here: both take water shallower than `min_depth_m` for that
+//! deep, as the easyWave program does (its `-min_depth`, 10 m; only ground above the
+//! sea is land). COMCOT on one grid differs from
+//! TUNAMI-N2 only by the land above 50 m, which it leaves out, and JAGURS from
 //! TUNAMI-N2 only by the dispersive terms. All of them skip still water, which
 //! easyWave is known for ([`Sheet`]).
+//!
+//! That is how it is here, not in the JAGURS program, which has rules of its own for
+//! the shore: a dry cell takes g·Δt/Δx·d·min(d, 10 m) from its neighbour, d the water
+//! above its ground, whatever the flux was before; advection stops where a flux is
+//! zero or the water is less than 1 cm deep; friction is implicit in the new flux
+//! alone; the current stops at 2·√(g·D); a cell that runs dry makes water. It has the
+//! dispersive terms switched off until told otherwise.
 
 mod dispersion;
 mod edge;
@@ -66,48 +74,22 @@ pub fn start(
     })
 }
 
-/// See [`super::sea`]; `None` when `model` is not in this family.
-pub fn sea(model: ModelId, depth: &Field, options: &Options) -> Option<Field> {
-    // Every grid of a model takes the same water for land.
-    let [physics, _] = equations(model, 1)?;
-    let mut sea = depth.clone();
-    for d in &mut sea.data {
-        if *d > 0.0 && !physics.is_sea(*d, options) {
-            *d = 0.0;
-        }
-    }
-    Some(sea)
-}
-
 /// The equations of the outer grid and of the others.
 fn equations(model: ModelId, grids: usize) -> Option<[Physics; 2]> {
-    let linear = |improved| Physics::Linear {
-        shallow_is_land: false,
-        improved,
-    };
     let nonlinear = Physics::Nonlinear {
-        comcot_land: false,
         dispersive: false,
         land_m: f64::INFINITY,
     };
     let comcot = Physics::Nonlinear {
-        comcot_land: true,
         dispersive: false,
         land_m: COMCOT_LAND_M,
     };
     Some(match model {
-        ModelId::TunamiF1 => [linear(false); 2],
-        ModelId::EasyWave => {
-            [Physics::Linear {
-                shallow_is_land: true,
-                improved: false,
-            }; 2]
-        }
+        ModelId::TunamiF1 | ModelId::EasyWave => [Physics::Linear; 2],
         ModelId::TunamiN2 => [nonlinear; 2],
-        ModelId::Comcot => [if grids > 1 { linear(true) } else { comcot }, comcot],
+        ModelId::Comcot => [if grids > 1 { Physics::Linear } else { comcot }, comcot],
         ModelId::Jagurs => {
             [Physics::Nonlinear {
-                comcot_land: false,
                 dispersive: true,
                 land_m: f64::INFINITY,
             }; 2]
@@ -210,13 +192,13 @@ impl<T: Real> Leapfrog<T> {
             sheet.open_edges(options.edge);
         }
         for k in 0..sheets.len() {
-            if let Some(terms) = physics[usize::from(k > 0)].terms() {
+            if physics[usize::from(k > 0)].is_dispersive() {
                 let holes = sheets[k]
                     .children
                     .iter()
                     .filter_map(|&c| sheets[c].covered());
                 let holes: Vec<_> = holes.collect();
-                sheets[k].disperse(terms, &holes);
+                sheets[k].disperse(&holes);
             }
         }
         sheet::set_off(&mut sheets);

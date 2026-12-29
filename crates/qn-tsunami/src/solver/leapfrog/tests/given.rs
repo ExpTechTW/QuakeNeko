@@ -3,7 +3,6 @@
 use super::*;
 use crate::grid::Geometry;
 use crate::model::MODELS;
-use crate::solver::sea;
 
 /// A shelf of 6 to 60 m with islands next to deep water, on the sphere, and a finer
 /// grid over the middle of it.
@@ -38,20 +37,16 @@ fn shelf(grids: usize) -> Vec<Level> {
 }
 
 #[test]
-fn the_sea_of_a_model_is_where_it_moves_and_records() {
+fn every_model_moves_and_records_all_of_the_sea() {
     let options = closed();
     for model in MODELS.iter().map(|m| m.id) {
         let levels = shelf(1);
-        let sea = sea(model, &levels[0].depth, &options);
-        let shallow = levels[0].depth.data.iter().zip(&sea.data);
-        let taken = shallow.filter(|(d, s)| **d > 0.0 && **s <= 0.0).count();
-        assert_eq!(taken > 0, model == ModelId::EasyWave, "{model:?}");
+        let wet: Vec<bool> = levels[0].depth.data.iter().map(|&d| d > 0.0).collect();
         let mut run = crate::solver::start(model, levels, Vec::new(), &options).unwrap();
         let recorded = |run: &dyn Solver| -> Vec<bool> {
             let e = run.extremes(0);
             e.max_eta.iter().map(|v| v.is_finite()).collect()
         };
-        let wet: Vec<bool> = sea.data.iter().map(|&d| d > 0.0).collect();
         assert_eq!(recorded(run.as_ref()), wet, "{model:?}");
         run.advance(100);
         // The islands are too high to be flooded.
@@ -59,6 +54,38 @@ fn the_sea_of_a_model_is_where_it_moves_and_records() {
         let surface = run.surface(0).data;
         assert!(surface.iter().zip(&wet).all(|(v, w)| *w || v.is_nan()));
     }
+}
+
+/// easyWave sets no water to land. `ewGrid.cpp` of the program raises a depth between 0
+/// and `-min_depth` to that depth, so a wave runs over a shelf of 4 m as over one of
+/// 10 m, at √(g·10 m).
+#[test]
+fn easy_wave_carries_waves_over_shallow_water_as_if_it_were_deeper() {
+    let step = 100.0;
+    let shelf = |depth_m: f64, model: ModelId| {
+        let grid = Grid::plane(step / 2.0, step / 2.0, step, 200, 6);
+        let depth = Field::from_fn(grid, |_, _| depth_m);
+        let hump = |x: f64, _: f64| (-((x - 3000.0) / 800.0).powi(2)).exp();
+        let mut run =
+            crate::solver::start(model, vec![level(depth, hump)], Vec::new(), &closed()).unwrap();
+        until(run.as_mut(), 900.0);
+        run.surface(0).data[..200].to_vec()
+    };
+    let shallow = shelf(4.0, ModelId::EasyWave);
+    assert_eq!(shallow, shelf(10.0, ModelId::EasyWave));
+    assert_eq!(shallow, shelf(4.0, ModelId::TunamiF1));
+    // Half of the hump runs east; the other half has come back from the western wall and
+    // is 6 km behind.
+    let top = (90..200)
+        .max_by(|&a, &b| shallow[a].total_cmp(&shallow[b]))
+        .unwrap();
+    let arrived = (top as f64 + 0.5) * step;
+    let expected = 3000.0 + 900.0 * (crate::grid::GRAVITY * 10.0).sqrt();
+    assert!(
+        (arrived - expected).abs() < 2.0 * step,
+        "{arrived} {expected}"
+    );
+    assert!((shallow[top] - 0.5).abs() < 0.02, "{}", shallow[top]);
 }
 
 /// The earthquake lifts a coast by 1 m and with it 0.6 m of water out of the sea.

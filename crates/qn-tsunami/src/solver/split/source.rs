@@ -21,7 +21,7 @@ pub struct Force<'a> {
 
 /// h^(-1/3) to 2e-5 of its value.
 #[inline(always)]
-fn per_cube_root(h: f32) -> f32 {
+pub fn per_cube_root(h: f32) -> f32 {
     // A third of the exponent gives a few per cent; every step of Newton's method
     // squares the error.
     let mut r = f32::from_bits(0x54a2_2000 - h.to_bits() / 3);

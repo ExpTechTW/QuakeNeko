@@ -128,10 +128,7 @@ pub fn run(
         .collect();
     let options = options(setup);
     // Gauges and coasts belong to the water that the model moves.
-    let water: Vec<Field> = levels
-        .iter()
-        .map(|level| solver::sea(setup.model, &level.depth, &options))
-        .collect();
+    let water: Vec<Field> = levels.iter().map(|level| level.depth.clone()).collect();
     let gauges = places(setup, world, &water);
     let peak = prepared
         .iter()
@@ -635,8 +632,8 @@ mod tests {
         );
     }
 
-    /// easyWave takes water of less than 10 m for land and has no heights there: its
-    /// coast is the edge of the deeper water, and gauges stand in that.
+    /// The linear models deepen water of less than 10 m, they do not take it for land:
+    /// their coast is the shore, and gauges stand in the shallow water.
     #[test]
     fn the_coast_is_where_the_water_of_the_model_ends() {
         let world = World::formula(|lon, _| match lon {
@@ -644,7 +641,7 @@ mod tests {
             ..142.1 => 6.0,
             _ => 3000.0,
         });
-        for (model, shore) in [(ModelId::EasyWave, 142.1), (ModelId::TunamiF1, 142.0)] {
+        for model in [ModelId::EasyWave, ModelId::TunamiF1] {
             let mut setup = setup();
             setup.model = model;
             setup.gauges = vec![GaugePoint {
@@ -661,12 +658,12 @@ mod tests {
                 .collect();
             assert!(near.len() > 5, "{model:?}: {}", near.len());
             for p in near {
-                assert!((p.lon - shore).abs() < 0.05, "{model:?}: {p:?}");
+                assert!((p.lon - 142.0).abs() < 0.05, "{model:?}: {p:?}");
                 assert!(p.height_m > 0.1, "{model:?}: {p:?}");
             }
             let gauge = &outcome.gauges[0];
             assert!(gauge.max_m.is_finite() && gauge.eta.iter().all(|v| v.is_finite()));
-            assert_eq!(gauge.depth_m > 10.0, model == ModelId::EasyWave);
+            assert!(gauge.depth_m < 10.0, "{model:?}: {}", gauge.depth_m);
         }
     }
 

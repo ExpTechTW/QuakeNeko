@@ -73,17 +73,19 @@ pub struct Sheet {
     pub offset: Offset,
     /// See [`Level::earliest_s`].
     pub earliest: Vec<f32>,
-    /// Highest (|u| + √(gh))/Δ in still water and now, 1/s.
+    /// Highest Courant number of a step of 1 s in still water and now.
     pub still_pace: f64,
     pub pace: f64,
 }
 
 impl Sheet {
-    /// `uplifts` are the later motions of the sea floor on this grid.
+    /// `uplifts` are the later motions of the sea floor on this grid, `cells` is that
+    /// of the scheme.
     pub fn new<'a>(
         level: &'a Level,
         uplifts: impl Iterator<Item = &'a Field>,
         options: &Options,
+        cells: fn(f64, f64) -> f64,
     ) -> Self {
         let grid = level.depth.grid.clone();
         let (nx, ny) = (grid.nx, grid.ny);
@@ -132,7 +134,7 @@ impl Sheet {
             }
         }
         sheet.runs = runs(&sheet.depth, stride);
-        sheet.measure(options, outer);
+        sheet.measure(options, outer, cells);
         sheet
     }
 
@@ -175,7 +177,7 @@ impl Sheet {
         }
     }
 
-    fn measure(&mut self, options: &Options, outer: bool) {
+    fn measure(&mut self, options: &Options, outer: bool, cells: fn(f64, f64) -> f64) {
         let (nx, ny) = (self.grid.nx, self.grid.ny);
         let spherical = self.grid.geometry == Geometry::Spherical;
         // Speed of a long wave in the deepest water, for the strength of the sponge.
@@ -229,7 +231,7 @@ impl Sheet {
                 a.max(self.depth[at].max(0.0) + self.state[0][at])
             });
             let c = f64::from((G * deepest).sqrt());
-            pace = pace.max(c * self.rows[j + EDGE].per_dx.max(self.per_dy));
+            pace = pace.max(c * cells(self.rows[j + EDGE].per_dx, self.per_dy));
         }
         (self.still_pace, self.pace) = (pace, pace);
     }
