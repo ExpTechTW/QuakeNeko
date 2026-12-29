@@ -46,6 +46,21 @@ export interface SessionState {
   monitor: MonitorView | null
   /** The monitor's events of the last 7 days, newest first, as the engine sent them. */
   autoEvents: AutoEventItem[]
+  /**
+   * Whether an `auto_events` notice has arrived, including an empty list.
+   * The list itself cannot distinguish "not yet reported" from "reported
+   * empty", so consumers that must wait for the report track this instead.
+   */
+  autoEventsSeen: boolean
+  /**
+   * The ids of the auto_events list at the moment both the monitor and
+   * auto_events notices had arrived, in either order (`null` until then).
+   * An empty list yields `[]`, a valid baseline. Later lists do not move
+   * it: it is the startup baseline that live-new detection is judged
+   * against, so a map that mounts late can tell restored events from new
+   * ones.
+   */
+  autoEventsBaseline: readonly string[] | null
   /** Live auto-monitor read-head scan progress (`null` when idle). */
   monitorScan: MonitorScanView | null
   /** Live auto-monitor P/S picks within the rolling window. */
@@ -74,6 +89,8 @@ export const initialSession: SessionState = {
   savedEvents: null,
   monitor: null,
   autoEvents: [],
+  autoEventsSeen: false,
+  autoEventsBaseline: null,
   monitorScan: null,
   monitorPicks: [],
   monitorCircles: null,
@@ -153,9 +170,30 @@ export function reduceNotice(
     case "saved_events":
       return { ...state, savedEvents: { dir: event.dir, items: event.items } }
     case "monitor":
-      return { ...state, monitor: event.monitor }
+      return {
+        ...state,
+        monitor: event.monitor,
+        // The second of the two startup reports: freeze the baseline at
+        // the auto_events list already held, if any was reported.
+        autoEventsBaseline:
+          state.autoEventsBaseline ??
+          (state.autoEventsSeen
+            ? state.autoEvents.map((item) => item.id)
+            : null),
+      }
     case "auto_events":
-      return { ...state, autoEvents: event.items }
+      return {
+        ...state,
+        autoEvents: event.items,
+        autoEventsSeen: true,
+        // The second of the two startup reports: freeze the baseline at
+        // this list, including an empty one.
+        autoEventsBaseline:
+          state.autoEventsBaseline ??
+          (state.monitor !== null
+            ? event.items.map((item) => item.id)
+            : null),
+      }
     case "monitor_scan":
       return { ...state, monitorScan: event.scan }
     case "monitor_picks":

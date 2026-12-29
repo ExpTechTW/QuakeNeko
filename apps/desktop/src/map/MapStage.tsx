@@ -217,8 +217,9 @@ export function MapStage({ visible }: { visible: boolean }) {
   const stations = useSessionSelector((state) => state.stations)
   const catalogItems = useSessionSelector((state) => state.catalog?.items)
   const autoItems = useSessionSelector((state) => state.autoEvents)
+  const autoBaseline = useSessionSelector((state) => state.autoEventsBaseline)
   const monitoringLive = useSessionSelector(
-    (state) => state.monitor?.replay === null
+    (state) => state.monitor !== null && state.monitor.replay === null
   )
   const monitorCircles = useSessionSelector((state) => state.monitorCircles)
   const stationQc = useSessionSelector((state) => state.stationQc)
@@ -735,12 +736,29 @@ export function MapStage({ visible }: { visible: boolean }) {
   const eventId = event?.current_id ?? null
   const autoId = event?.auto_id ?? null
   const eventPath = event?.path ?? null
-  const previousAuto = useRef(autoById)
+  // Seeded from the session's startup baseline (the auto_events ids held
+  // when both the monitor and auto_events reports had arrived, in either
+  // order), never from the list itself: a restored event is not new, but
+  // an event arriving after an empty baseline is. When this mounts before
+  // the baseline exists it stays empty until the effect below seeds it
+  // from the baseline, so a late mount and an early one behave alike.
+  const previousAuto = useRef<Set<string>>(
+    autoBaseline ? new Set(autoBaseline) : new Set()
+  )
+  const baselineSeeded = useRef(autoBaseline !== null)
   useEffect(() => {
-    // Startup restores the list before the monitor reports. Only follow a
-    // new latest id, so revisions and withdrawals preserve a manual pan.
-    const newLatest = latestAuto && !previousAuto.current.has(latestAuto.id)
-    previousAuto.current = autoById
+    const seedingBaseline = !baselineSeeded.current && autoBaseline !== null
+    if (seedingBaseline) {
+      baselineSeeded.current = true
+      previousAuto.current = new Set(autoBaseline)
+    }
+    const newLatest =
+      !seedingBaseline &&
+      latestAuto &&
+      !previousAuto.current.has(latestAuto.id)
+    if (baselineSeeded.current) {
+      previousAuto.current = new Set(autoById.keys())
+    }
     const step = fitTrigger(fitMemo.current, {
       origin,
       reference,
@@ -780,6 +798,7 @@ export function MapStage({ visible }: { visible: boolean }) {
     autoById,
     latestAuto,
     monitoringLive,
+    autoBaseline,
     intensityMode,
     latestAutoBounds,
     allStations,
