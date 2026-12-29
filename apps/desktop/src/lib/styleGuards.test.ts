@@ -64,7 +64,7 @@ function sourceFiles(dir: string): string[] {
       /\.tsx?$/.test(entry.name) &&
       !/\.test\.tsx?$/.test(entry.name)
     ) {
-      found.push(path)
+      found.push(path.replaceAll("\\", "/"))
     }
   }
   return found
