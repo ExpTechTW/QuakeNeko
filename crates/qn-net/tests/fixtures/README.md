@@ -18,6 +18,12 @@ Notes found while fetching: `service.iris.edu` 301-redirects to
 `service.earthscope.org`; neither serves `fdsnws-event` any more (404), USGS
 does; USGS returns an empty body for `eventid=` queries in `format=text`.
 
+## GEBCO (`gebco/`)
+
+| file | source |
+|---|---|
+| `hualien.dods` | fetched on 2026-12-29 from `https://dap.ceda.ac.uk/thredds/dodsC/bodc/gebco/global/gebco_2026/ice_surface_elevation/netcdf/GEBCO_2026.nc.dods?elevation[27348:1:27387][72372:1:72411]` (unmodified): 40 × 40 cells at Hualien, land and sea; equal to the NetCDF file that GEBCO distributes |
+
 ## SeedLink (`seedlink/`)
 
 Captured from `rtserve.earthscope.org:18000` (RingServer 4.5.6, which answers

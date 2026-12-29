@@ -88,7 +88,7 @@ last bits. CI tests on Ubuntu and does not run them, so run them on such a Mac w
 
 | Reason | Where |
 |---|---|
-| needs the network: EarthScope, USGS, IRIS Syngine, an NTP server | `qn-net` (`fdsn_http`, `seedlink`, `seedlink_v4`, `sntp`), `qn-engine` (`engine`, `mwp_parity`, `wphase_parity`, `teleseismic_hokkaido`, `md2_noise_diag`, one of `kumamoto_mw_diag`, `src/live_replay.rs`), `qn-pipeline` (`depth_phase_real`) |
+| needs the network: EarthScope, USGS, IRIS Syngine, GEBCO, an NTP server | `qn-net` (`fdsn_http`, `gebco`, `seedlink`, `seedlink_v4`, `sntp`), `qn-engine` (`engine`, `mwp_parity`, `wphase_parity`, `teleseismic_hokkaido`, `md2_noise_diag`, one of `kumamoto_mw_diag`, `src/live_replay.rs`), `qn-pipeline` (`depth_phase_real`) |
 | needs data that is not in the repository | `qn-engine` (`jma_magnitudes`, `kumamoto_mw_diag`, `src/regional_check.rs`), `qn-pipeline` (`src/qc.rs`, one of `e2e_gdms`), `qn-magnitude` (`src/cmt.rs`, `src/gf_compact.rs`), `qn-velocity` (`terms`) |
 | takes minutes: full 3-D travel-time tables | `qn-pipeline` (one of `e2e_gdms`), `qn-velocity` (`tt3d`) |
 | measures time and checks nothing | `qn-core`, `qn-engine` (`src/viewport.rs`), `qn-magnitude`, `qn-mseed`, `qn-net`, `qn-picker`, `qn-velocity` |

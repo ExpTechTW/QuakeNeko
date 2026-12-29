@@ -8,6 +8,8 @@
 //!   POST, decoded with `qn-mseed`) and `fdsnws-event` (text).
 //! - [`syngine`]: the IRIS Synthetics Engine ([`SyngineClient`]): Instaseis
 //!   Green's functions (W-phase) and synthetic seismograms.
+//! - [`gebco`]: depths of the sea from GEBCO's public server, in tiles.
+//! - [`repo_files`]: data files of this repository that the app downloads once.
 //! - [`sntp`]: an SNTPv4 client and [`sntp::NetClock`], a shared clock
 //!   disciplined to network time ([`sntp::EXPTECH_NTP`]).
 //!
@@ -30,8 +32,11 @@
 //! sl.join();
 //! ```
 
+mod download;
 pub mod fdsn;
+pub mod gebco;
 pub mod global_stations;
+pub mod repo_files;
 pub mod seedlink;
 pub mod selector;
 mod slinfo;
@@ -45,10 +50,12 @@ pub use fdsn::{
     Area, DataRequest, DataselectReply, EARTHSCOPE_FDSN, EventQuery, EventSummary, FdsnClient,
     FdsnError, Level, OrderBy, StationQuery, USER_AGENT, USGS_FDSN,
 };
+pub use gebco::{Gebco, GebcoError, GebcoTile, TILE_BYTES};
 pub use global_stations::{
     GLOBAL_STATIONS_FILENAME, GlobalStationCatalog, GlobalStationEntry, global_catalog,
     lookup_global_station, search_global_stations, set_global_catalog, spawn_global_catalog_loader,
 };
+pub use repo_files::{RepoFile, TSUNAMI_FILES_URL, ensure_files};
 pub use seedlink::{
     DEFAULT_SEEDLINK, EARTHSCOPE_SEEDLINK, Protocol, ResumePoint, SeedLinkConfig, SeedLinkConn,
     SeedLinkError, SeedLinkEvent, SeedLinkHandle, StreamRequest, list_stations, list_streams,
