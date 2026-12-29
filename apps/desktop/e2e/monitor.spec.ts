@@ -1171,6 +1171,29 @@ async function autoFeatures(page: Page) {
   })
 }
 
+test("a new automatic location centres the map on its epicentre once", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await openShell(page, { locale: "zh-TW" })
+  await page.locator("[data-left-panel] [data-tab=map]").click()
+  await pushAuto(page, [mixed("qn-b")])
+  await expect.poll(() => autoFeatures(page)).toHaveProperty("qn-b")
+  await pushMonitor(page)
+  await expectMapCentre(page, 23.65, 121)
+
+  const fresh = auto("fresh")
+  await pushAuto(page, [fresh, mixed("qn-b")])
+  await expectMapCentre(page, fresh.origin.lat, fresh.origin.lon)
+
+  await page.evaluate(() => window.__QN_MAP?.jumpTo({ center: [121, 24] }))
+  await pushAuto(page, [{ ...fresh, revision: 2, status: "final" }])
+  await expect
+    .poll(async () => (await autoFeatures(page)).fresh?.status)
+    .toBe("final")
+  await expectMapCentre(page, 24, 121)
+})
+
 test("the map draws the last 24 h of automatic events, withdrawn hidden, and a click opens one", async ({
   page,
 }) => {

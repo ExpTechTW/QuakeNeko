@@ -217,6 +217,9 @@ export function MapStage({ visible }: { visible: boolean }) {
   const stations = useSessionSelector((state) => state.stations)
   const catalogItems = useSessionSelector((state) => state.catalog?.items)
   const autoItems = useSessionSelector((state) => state.autoEvents)
+  const monitoringLive = useSessionSelector(
+    (state) => state.monitor?.replay === null
+  )
   const monitorCircles = useSessionSelector((state) => state.monitorCircles)
   const stationQc = useSessionSelector((state) => state.stationQc)
   const channelQc = useSessionSelector((state) => state.channelQc)
@@ -679,27 +682,26 @@ export function MapStage({ visible }: { visible: boolean }) {
   )
 
   const allStations = useMemo(() => stationBounds(stations), [stations])
-  const latestAutoBounds = useMemo<Bounds | null>(() => {
-    const latest =
+  const latestAuto = useMemo(
+    () =>
       autoItems.find(
         (item) =>
           item.status !== "withdrawn" &&
           Number.isFinite(item.origin.lat) &&
           Number.isFinite(item.origin.lon)
-      ) ??
-      autoItems.find(
-        (item) =>
-          Number.isFinite(item.origin.lat) && Number.isFinite(item.origin.lon)
-      )
-    if (!latest) {
+      ),
+    [autoItems]
+  )
+  const latestAutoBounds = useMemo<Bounds | null>(() => {
+    if (!latestAuto) {
       return null
     }
     return focusBounds({
-      lat: latest.origin.lat,
-      lon: latest.origin.lon,
+      lat: latestAuto.origin.lat,
+      lon: latestAuto.origin.lon,
       radiusKm: FOCUS_MIN_KM,
     })
-  }, [autoItems])
+  }, [latestAuto])
 
   // Fit whenever switching to another event, loading a catalogue event, or
   // when an origin first appears; on exiting an event, focus back to the
@@ -733,7 +735,12 @@ export function MapStage({ visible }: { visible: boolean }) {
   const eventId = event?.current_id ?? null
   const autoId = event?.auto_id ?? null
   const eventPath = event?.path ?? null
+  const previousAuto = useRef(autoById)
   useEffect(() => {
+    // Startup restores the list before the monitor reports. Only follow a
+    // new latest id, so revisions and withdrawals preserve a manual pan.
+    const newLatest = latestAuto && !previousAuto.current.has(latestAuto.id)
+    previousAuto.current = autoById
     const step = fitTrigger(fitMemo.current, {
       origin,
       reference,
@@ -744,7 +751,10 @@ export function MapStage({ visible }: { visible: boolean }) {
     fitMemo.current = step.memo
     if (step.fit) {
       pendingFit.current = "event"
-    } else if (step.exited) {
+    } else if (
+      step.exited ||
+      (newLatest && monitoringLive && !eventBounds && !intensityMode)
+    ) {
       pendingFit.current = "latest"
     }
     if (!visible || !mapInstance) {
@@ -767,6 +777,10 @@ export function MapStage({ visible }: { visible: boolean }) {
     autoId,
     eventPath,
     eventBounds,
+    autoById,
+    latestAuto,
+    monitoringLive,
+    intensityMode,
     latestAutoBounds,
     allStations,
     visible,
