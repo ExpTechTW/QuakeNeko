@@ -2,21 +2,20 @@
 //!
 //! A band reads the old waves everywhere and writes the new ones in its own rows
 //! only. What it needs of the new surface in its neighbours it works out again
-//! for itself, so the bands never wait for each other and the result does not
-//! depend on how many there are.
+//! for itself, unless the thread has it from the band before. So the bands never
+//! wait for each other, and the result does not depend on who does which.
 
 use std::ops::Range;
-
-use rayon::prelude::*;
 
 use super::layout::{GHOST, Layout, RowsMut, Waves, Window};
 use super::real::Real;
 use crate::solver::Extremes;
+use crate::solver::runs::in_runs;
 
 /// Fewer cells than this are not worth waking other threads for.
 const SERIAL_CELLS: usize = 16_384;
-/// Fewer rows cost too much for what a band works out twice.
-const BAND_ROWS: usize = 20;
+/// Rows of a band. A thread does many of them one after the other.
+const BAND_ROWS: usize = 4;
 
 /// The rows of a sweep that one thread writes.
 pub struct Band<'a, T> {
@@ -26,6 +25,8 @@ pub struct Band<'a, T> {
     pub m: RowsMut<'a, T>,
     pub n: RowsMut<'a, T>,
     pub seen: SeenRows<'a>,
+    /// Whether the scratch still has what the band before this one left there.
+    pub goes_on: bool,
 }
 
 /// The rows of [`Extremes`] that belong to a [`Band`].
@@ -151,72 +152,63 @@ pub fn sweep<T: Real, S: Scheme<T>>(
         return;
     }
     let rows = window.j1 - window.j0;
-    let threads = rayon::current_num_threads();
-    let height = if threads == 1 || window.cells() < SERIAL_CELLS {
-        rows
+    let threads = if window.cells() < SERIAL_CELLS {
+        1
     } else {
-        rows.div_ceil(3 * threads).max(BAND_ROWS)
+        rayon::current_num_threads().min(rows.div_ceil(2 * BAND_ROWS))
     };
-    while scratch.len() < rows.div_ceil(height) {
+    while scratch.len() < threads {
         scratch.push(scheme.scratch());
     }
-    let layout = scheme.layout();
-    let stride = layout.stride;
-    let waves = window.j0 * stride..window.j1 * stride;
-    let cells = (window.j0 - GHOST) * layout.nx..(window.j1 - GHOST) * layout.nx;
-    let (a, b) = (height * stride, height * layout.nx);
-    let bands = (
-        new.eta[waves.clone()].par_chunks_mut(a),
-        new.m[waves.clone()].par_chunks_mut(a),
-        new.n[waves].par_chunks_mut(a),
-        seen.max_eta[cells.clone()].par_chunks_mut(b),
-        seen.min_eta[cells.clone()].par_chunks_mut(b),
-        seen.arrival_s[cells.clone()].par_chunks_mut(b),
-        seen.max_speed[cells].par_chunks_mut(b),
-        scratch.par_iter_mut(),
-    );
-    let work =
-        |k: usize,
-         (eta, m, n, max_eta, min_eta, arrival_s, max_speed, scratch): Parts<'_, T, S>| {
-            let first = window.j0 + k * height;
-            let rows = |data| RowsMut {
-                first,
-                stride,
-                data,
-            };
-            let band = Band {
-                j0: first,
-                j1: (first + height).min(window.j1),
-                eta: rows(eta),
-                m: rows(m),
-                n: rows(n),
-                seen: SeenRows {
-                    first,
-                    nx: layout.nx,
-                    max_eta,
-                    min_eta,
-                    arrival_s,
-                    max_speed,
-                },
-            };
-            scheme.band(old, window, clock, band, scratch);
-        };
-    bands
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(k, parts)| work(k, parts));
+    let bands = bands(scheme.layout(), window, new, seen);
+    in_runs(bands, &mut scratch[..threads], |band, scratch, goes_on| {
+        scheme.band(old, window, clock, Band { goes_on, ..band }, scratch);
+    });
 }
 
-type Parts<'a, T, S> = (
-    &'a mut [T],
-    &'a mut [T],
-    &'a mut [T],
-    &'a mut [f32],
-    &'a mut [f32],
-    &'a mut [f32],
-    &'a mut [f32],
-    &'a mut <S as Scheme<T>>::Scratch,
-);
+/// The rows of `window` in bands, from the south to the north.
+fn bands<'a, T: Real>(
+    layout: &Layout,
+    window: &Window,
+    new: &'a mut Waves<T>,
+    seen: &'a mut Extremes,
+) -> impl Iterator<Item = Band<'a, T>> {
+    let (stride, nx) = (layout.stride, layout.nx);
+    let waves = window.j0 * stride..window.j1 * stride;
+    let cells = (window.j0 - GHOST) * nx..(window.j1 - GHOST) * nx;
+    let (a, b) = (BAND_ROWS * stride, BAND_ROWS * nx);
+    let mut eta = new.eta[waves.clone()].chunks_mut(a);
+    let mut m = new.m[waves.clone()].chunks_mut(a);
+    let mut n = new.n[waves].chunks_mut(a);
+    let mut max_eta = seen.max_eta[cells.clone()].chunks_mut(b);
+    let mut min_eta = seen.min_eta[cells.clone()].chunks_mut(b);
+    let mut arrival_s = seen.arrival_s[cells.clone()].chunks_mut(b);
+    let mut max_speed = seen.max_speed[cells].chunks_mut(b);
+    let end = window.j1;
+    (window.j0..end).step_by(BAND_ROWS).map_while(move |first| {
+        let rows = |data| RowsMut {
+            first,
+            stride,
+            data,
+        };
+        Some(Band {
+            j0: first,
+            j1: (first + BAND_ROWS).min(end),
+            eta: rows(eta.next()?),
+            m: rows(m.next()?),
+            n: rows(n.next()?),
+            seen: SeenRows {
+                first,
+                nx,
+                max_eta: max_eta.next()?,
+                min_eta: min_eta.next()?,
+                arrival_s: arrival_s.next()?,
+                max_speed: max_speed.next()?,
+            },
+            goes_on: false,
+        })
+    })
+}
 
 /// Copies the columns at the seam of a grid that goes round the Earth into the
 /// ghost cells on the other side.
@@ -231,7 +223,88 @@ pub fn join_seam<T: Copy>(row: &mut [T]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::linear::{Linear, face_depths};
+    use super::super::metric;
+    use super::super::nonlinear::Nonlinear;
+    use super::super::tests::shore::rough;
     use super::*;
+
+    /// A band that begins anew works out the rows around it for itself. It has to come
+    /// to what the band before it would have left, also where fluxes are cut and held
+    /// below the limit, or the result would depend on the threads.
+    #[test]
+    fn a_band_that_begins_anew_gives_what_one_that_goes_on_gives() {
+        let field = rough(60, 41, 200.0, 11);
+        let layout = Layout::new(&field.grid);
+        let rows = metric::rows::<f32>(&field.grid, 1.0, true);
+        let noise = |seed, size| {
+            let field = rough(64, 45, 200.0, seed);
+            let bounded = |d: &f32| size * (d / 60.0).clamp(-1.0, 1.0);
+            field.data.iter().map(bounded).collect::<Vec<f32>>()
+        };
+        let old = Waves {
+            eta: noise(1, 5.0),
+            m: noise(2, 400.0),
+            n: noise(3, 400.0),
+        };
+        let depth = layout.pad(&field.data, -100.0);
+        let offset = Offset::new(layout.stride, vec![0.0; layout.len()]);
+        let earliest = vec![0.0; field.data.len()];
+        let nonlinear = Nonlinear {
+            layout,
+            rows: &rows,
+            depth: &depth,
+            offset: &offset,
+            earliest: &earliest,
+            periodic: false,
+            friction: 0.003,
+        };
+        bands_join(&nonlinear, &old);
+        let (hx, hy) = face_depths(&layout, &depth);
+        let linear = Linear {
+            layout,
+            rows: &rows,
+            hx: &hx,
+            hy: &hy,
+            offset: &offset,
+            earliest: &earliest,
+            periodic: false,
+        };
+        bands_join(&linear, &old);
+    }
+
+    fn bands_join<S: Scheme<f32>>(scheme: &S, old: &Waves<f32>) {
+        let layout = scheme.layout();
+        let all = layout.all();
+        let clock = Clock {
+            time_s: 1.0,
+            arrival_m: 0.01,
+        };
+        let results = [false, true].map(|anew| {
+            let mut new = old.clone();
+            let none = vec![0.0; layout.nx * layout.ny];
+            let mut seen = Extremes {
+                max_eta: none.clone(),
+                min_eta: none.clone(),
+                arrival_s: none.clone(),
+                max_speed: none,
+            };
+            let mut scratch = scheme.scratch();
+            for (k, band) in bands(layout, &all, &mut new, &mut seen).enumerate() {
+                let goes_on = k > 0 && !anew;
+                if anew {
+                    scratch = scheme.scratch();
+                }
+                scheme.band(old, &all, clock, Band { goes_on, ..band }, &mut scratch);
+            }
+            [new.eta, new.m, new.n, seen.max_speed]
+                .map(|v| v.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+        });
+        for (goes_on, anew) in results[0].iter().zip(&results[1]) {
+            let differ = goes_on.iter().zip(anew).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "of {}", anew.len());
+        }
+    }
 
     #[test]
     fn the_seam_joins_both_sides() {

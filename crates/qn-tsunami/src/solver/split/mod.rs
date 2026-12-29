@@ -201,7 +201,7 @@ impl<S: Scheme> Split<S> {
                 let surface = (part + 1) as f32 / parts as f32;
                 close(sheet, nest, Moment { surface, ..now });
             };
-            self.work.0 += S::step(&mut self.sheets[k], &self.scratches[k], step, &refill);
+            self.work.0 += S::step(&mut self.sheets[k], &mut self.scratches[k], step, &refill);
             self.work.1 += self.sheets[k].grid.len();
             self.turns[k] += 1;
             for &c in &inside {

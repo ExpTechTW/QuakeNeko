@@ -110,9 +110,13 @@ impl<T: Real> Scheme<T> for Linear<'_, T> {
             );
         };
 
-        surface(band.eta.row_mut(band.j0), band.j0);
-        speed(&mut scratch.v[0], &old.n, self.hy, band.j0 - 1);
-        speed(&mut scratch.u[1], &old.m, self.hx, band.j0);
+        if band.goes_on {
+            band.eta.row_mut(band.j0)[a - 1..b + 1].copy_from_slice(&scratch.eta[a - 1..b + 1]);
+        } else {
+            surface(band.eta.row_mut(band.j0), band.j0);
+            speed(&mut scratch.v[0], &old.n, self.hy, band.j0 - 1);
+            speed(&mut scratch.u[1], &old.m, self.hx, band.j0);
+        }
         for j in band.j0..band.j1 {
             scratch.u.swap(0, 1);
             speed(&mut scratch.u[1], &old.m, self.hx, j + 1);

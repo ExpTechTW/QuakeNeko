@@ -4,10 +4,11 @@
 //! The grid is cut into bands of rows. A band first gets copies of the rows
 //! around it, so every band can write in place while the others work. Inside a
 //! band the rows go through the first sweep one after another; the second sweep
-//! follows two rows behind on what is still in the cache. Every value depends on
-//! the state before the step alone, whatever the number of threads.
+//! follows two rows behind on what is still in the cache. A thread that did the
+//! band before goes on with what it has of the rows between them. Every value
+//! depends on the state before the step alone, whatever the number of threads.
 
-use std::sync::Mutex;
+use std::ops::Range;
 
 use rayon::prelude::*;
 
@@ -16,9 +17,12 @@ use super::offset::Offset;
 use super::scheme::{Cells, FLUXES, G, JUMPS, Metric, Scheme, Sweeps, derive};
 use super::sheet::{Beyond, EDGE, REACH, Sheet, settle};
 use super::source::{Force, Moment, apply, record};
+use crate::solver::runs::in_runs;
 
-/// Rows of a band.
-const BAND: usize = 48;
+/// Rows of a band. A thread does many of them one after the other.
+const BAND: usize = 12;
+/// Fewer cells than this are not worth waking other threads for.
+const SERIAL_CELLS: usize = 16_384;
 
 /// Which way is swept first. Turning it around in every step makes two steps
 /// together accurate to the second order.
@@ -146,22 +150,28 @@ pub trait Room: Send + 'static {
     fn new(stride: usize) -> Self;
 }
 
-/// Rooms that threads take and give back.
-pub struct Scratches<R>(Mutex<Vec<R>>);
+/// What the steps of a grid work in, kept from one to the next.
+pub struct Scratches<R> {
+    desks: Vec<Desk<R>>,
+    /// See [`Band::around`].
+    around: Vec<f32>,
+}
+
+/// The place of one thread.
+struct Desk<R> {
+    room: R,
+    /// First row and columns of the band it did last.
+    last: (usize, usize, usize),
+    /// The fastest signal in its bands.
+    pace: f64,
+}
 
 impl<R> Default for Scratches<R> {
     fn default() -> Self {
-        Self(Mutex::new(Vec::new()))
-    }
-}
-
-impl<R: Room> Scratches<R> {
-    fn with<T>(&self, stride: usize, f: impl FnOnce(&mut R) -> T) -> T {
-        let free = self.0.lock().expect("no thread panicked").pop();
-        let mut scratch = free.unwrap_or_else(|| R::new(stride));
-        let result = f(&mut scratch);
-        self.0.lock().expect("no thread panicked").push(scratch);
-        result
+        Self {
+            desks: Vec::new(),
+            around: Vec::new(),
+        }
     }
 }
 
@@ -298,12 +308,20 @@ pub struct Band<'a> {
     nx: usize,
     pub state: [&'a mut [f32]; 3],
     /// Copies of the two rows below and the two above, for w, x and y.
-    around: Vec<f32>,
+    around: &'a [f32],
     pub active: &'a mut [(usize, usize)],
     extremes: [&'a mut [f32]; 4],
+    /// Whether the room still has what the band before this one left there.
+    goes_on: bool,
 }
 
 impl Band<'_> {
+    /// The rows that are still to come, counted from `below`.
+    pub fn ahead(&self) -> Range<usize> {
+        let done = if self.goes_on { 2 * EDGE } else { 0 };
+        done..self.rows + 2 * EDGE
+    }
+
     /// Steps the band and returns the fastest signal in it, in units of the Courant
     /// number per second.
     fn sweep<S: Sweeps>(&mut self, common: &Common, s: &mut Scratch) -> f64 {
@@ -317,7 +335,7 @@ impl Band<'_> {
         };
         let n = to - from;
         let mut pace = 0.0f64;
-        for k in 0..self.rows + 2 * EDGE {
+        for k in self.ahead() {
             let r = self.below + k;
             s.rows.rotate_left(1);
             let [.., newest] = &mut s.rows;
@@ -457,7 +475,7 @@ impl Band<'_> {
 impl Sheet {
     /// Steps the grid by a sweep in each direction. The cells beyond the edges must be
     /// filled. Returns how many cells were worked on.
-    pub fn sweep<S: Sweeps>(&mut self, scratches: &Scratches<Scratch>, step: Step) -> usize {
+    pub fn sweep<S: Sweeps>(&mut self, scratches: &mut Scratches<Scratch>, step: Step) -> usize {
         self.over_bands(scratches, step, |band, common, s| {
             band.sweep::<S>(common, s)
         })
@@ -467,17 +485,21 @@ impl Sheet {
     /// band.
     pub fn over_bands<R: Room>(
         &mut self,
-        scratches: &Scratches<R>,
+        scratches: &mut Scratches<R>,
         step: Step,
         work: impl Fn(&mut Band, &Common, &mut R) -> f64 + Sync,
     ) -> usize {
         let (nx, ny, stride) = (self.grid.nx, self.grid.ny, self.stride);
         let ranges: Vec<_> = (0..ny).step_by(BAND).map(|j| self.reach(j)).collect();
-        let around: Vec<Vec<f32>> = ranges
-            .par_iter()
-            .enumerate()
-            .map(|(k, range)| self.around(k * BAND, range))
-            .collect();
+        let Scratches { desks, around } = scratches;
+        around.resize(12 * stride * ranges.len(), 0.0);
+        let copies = around.par_chunks_exact_mut(12 * stride).zip(&ranges);
+        let copy = |(k, (copy, range)): (usize, (&mut [f32], &(usize, usize)))| {
+            if range.0 < range.1 {
+                self.copy_around(k * BAND, copy);
+            }
+        };
+        copies.enumerate().with_min_len(4).for_each(copy);
         let column = |c: usize| self.sponge[c.clamp(EDGE, EDGE + nx - 1) - EDGE];
         let outer = self.parent.is_none();
         let open = |beyond: Beyond, n: usize| {
@@ -522,7 +544,7 @@ impl Sheet {
         let active = self.active[EDGE..EDGE + ny].chunks_mut(BAND);
         let bands: Vec<Band> = active
             .zip(ranges)
-            .zip(around)
+            .zip(around.chunks_exact(12 * stride))
             .enumerate()
             .map(|(k, ((active, (from, to)), around))| Band {
                 below: k * BAND,
@@ -538,15 +560,32 @@ impl Sheet {
                 extremes: extremes
                     .each_mut()
                     .map(|v| v.next().expect("one part for each band")),
+                goes_on: false,
             })
             .filter(|band| band.from < band.to)
             .collect();
         let worked = bands.iter().map(|b| b.rows * (b.to - b.from)).sum();
-        self.pace = bands
-            .into_par_iter()
-            .map(|mut band| scratches.with(stride, |s| work(&mut band, &common, s)))
-            .reduce(|| 0.0, f64::max)
-            .max(self.still_pace);
+        let threads = if worked < SERIAL_CELLS {
+            1
+        } else {
+            rayon::current_num_threads().min(bands.len().div_ceil(2))
+        };
+        while desks.len() < threads {
+            desks.push(Desk {
+                room: R::new(stride),
+                last: (0, 0, 0),
+                pace: 0.0,
+            });
+        }
+        let desks = &mut desks[..threads];
+        in_runs(bands, desks, |mut band, desk, next| {
+            let (below, from, to) = desk.last;
+            band.goes_on = next && band.below == below + BAND && from <= band.from && band.to <= to;
+            desk.last = (band.below, band.from, band.to);
+            desk.pace = desk.pace.max(work(&mut band, &common, &mut desk.room));
+        });
+        let paces = desks.iter_mut().map(|d| std::mem::take(&mut d.pace));
+        self.pace = paces.fold(self.still_pace, f64::max);
         worked
     }
 
@@ -562,18 +601,16 @@ impl Sheet {
         )
     }
 
-    /// Copies of the rows around the band from row `j` on.
-    fn around(&self, j: usize, &(from, to): &(usize, usize)) -> Vec<f32> {
-        if from >= to {
-            return Vec::new();
-        }
+    /// Copies the rows around the band from row `j` on.
+    fn copy_around(&self, j: usize, copy: &mut [f32]) {
         let end = (j + BAND).min(self.grid.ny) + EDGE;
-        let mut copy = Vec::with_capacity(12 * self.stride);
+        let mut copy = copy.chunks_exact_mut(self.stride);
         for values in &self.state {
-            for r in [j, j + 1, end, end + 1] {
-                copy.extend_from_slice(&values[r * self.stride..(r + 1) * self.stride]);
+            let rows =
+                [j, j + 1, end, end + 1].map(|r| &values[r * self.stride..(r + 1) * self.stride]);
+            for (row, copy) in rows.into_iter().zip(copy.by_ref()) {
+                copy.copy_from_slice(row);
             }
         }
-        copy
     }
 }

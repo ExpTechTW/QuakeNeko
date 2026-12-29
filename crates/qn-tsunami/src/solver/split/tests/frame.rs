@@ -5,8 +5,8 @@ use super::*;
 use crate::solver::Extremes;
 
 /// Two grids with a coast, islands and deep water, and a hill of water with an
-/// edge, beyond which nothing moves at first.
-fn coast() -> Vec<Level> {
+/// edge, beyond which nothing moves at first. A degree has `per` cells of the outer one.
+fn coast(per: u32) -> Vec<Level> {
     let bed = |x: f64, y: f64| {
         let islands = (x * 9.0).sin() * (y * 8.0).cos();
         2500.0 * (x - 141.0 + 0.4 * islands)
@@ -20,8 +20,8 @@ fn coast() -> Vec<Level> {
         }
     };
     let area = [
-        (140.0, 144.0, 30.0, 34.0, 30),
-        (140.8, 141.8, 31.4, 32.6, 90),
+        (140.0, 144.0, 30.0, 34.0, per),
+        (140.8, 141.8, 31.4, 32.6, 3 * per),
     ];
     let grids = area.map(|(w, e, s, n, per)| Grid::spherical(w, e, s, n, per).unwrap());
     let mut parent = None;
@@ -65,8 +65,10 @@ fn the_number_of_threads_does_not_change_a_bit() {
                 .build()
                 .unwrap();
             pool.install(|| {
-                let mut s = start(model, coast(), Vec::new(), &Options::default()).unwrap();
-                s.advance(80);
+                // Small grids are left to one thread.
+                let mut s = start(model, coast(60), Vec::new(), &Options::default()).unwrap();
+                s.advance(200);
+                assert!(s.active() > 0.4, "{}", s.active());
                 bits(&*s)
             })
         };
@@ -78,7 +80,7 @@ fn the_number_of_threads_does_not_change_a_bit() {
 }
 
 fn started<S: Scheme>() -> Split<S> {
-    Split::<S>::new(coast(), Vec::new(), &Options::default()).unwrap()
+    Split::<S>::new(coast(30), Vec::new(), &Options::default()).unwrap()
 }
 
 /// The kernels for deep water leave out what is 0 there.

@@ -88,7 +88,7 @@ pub trait Scheme: Send + Sync + 'static {
     /// worked on.
     fn step(
         sheet: &mut Sheet,
-        scratches: &Scratches<Self::Room>,
+        scratches: &mut Scratches<Self::Room>,
         step: Step,
         refill: Refill,
     ) -> usize;

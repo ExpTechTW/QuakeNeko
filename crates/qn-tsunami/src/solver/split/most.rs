@@ -214,7 +214,7 @@ impl Scheme for Most {
         per_dx.max(per_dy)
     }
 
-    fn step(sheet: &mut Sheet, scratches: &Scratches<Scratch>, step: Step, _: Refill) -> usize {
+    fn step(sheet: &mut Sheet, scratches: &mut Scratches<Scratch>, step: Step, _: Refill) -> usize {
         sheet.sweep::<Self>(scratches, step)
     }
 }

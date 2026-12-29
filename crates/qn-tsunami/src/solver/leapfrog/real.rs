@@ -21,8 +21,11 @@ pub trait Real:
     const ZERO: Self;
     const ONE: Self;
     const NAN: Self;
+    /// The distance from 1 to the next number.
+    const EPSILON: Self;
 
     fn of(v: f64) -> Self;
+    fn of_f32(v: f32) -> Self;
     fn f64(self) -> f64;
     fn f32(self) -> f32;
     fn sqrt(self) -> Self;
@@ -46,10 +49,15 @@ impl Real for f32 {
     const ZERO: Self = 0.0;
     const ONE: Self = 1.0;
     const NAN: Self = f32::NAN;
+    const EPSILON: Self = f32::EPSILON;
 
     #[inline(always)]
     fn of(v: f64) -> Self {
         v as f32
+    }
+    #[inline(always)]
+    fn of_f32(v: f32) -> Self {
+        v
     }
     #[inline(always)]
     fn f64(self) -> f64 {
@@ -82,10 +90,15 @@ impl Real for f64 {
     const ZERO: Self = 0.0;
     const ONE: Self = 1.0;
     const NAN: Self = f64::NAN;
+    const EPSILON: Self = f64::EPSILON;
 
     #[inline(always)]
     fn of(v: f64) -> Self {
         v
+    }
+    #[inline(always)]
+    fn of_f32(v: f32) -> Self {
+        f64::from(v)
     }
     #[inline(always)]
     fn f64(self) -> f64 {

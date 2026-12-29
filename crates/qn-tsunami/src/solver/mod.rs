@@ -1,6 +1,7 @@
 //! Solvers of the shallow-water equations.
 
 mod leapfrog;
+mod runs;
 mod split;
 
 use crate::grid::{Field, Grid};

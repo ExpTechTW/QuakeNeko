@@ -296,7 +296,12 @@ impl Scheme for HySea {
         per_dx + per_dy
     }
 
-    fn step(sheet: &mut Sheet, scratches: &Scratches<Rooms>, step: Step, refill: Refill) -> usize {
+    fn step(
+        sheet: &mut Sheet,
+        scratches: &mut Scratches<Rooms>,
+        step: Step,
+        refill: Refill,
+    ) -> usize {
         step_in_two(sheet, scratches, step, refill)
     }
 }

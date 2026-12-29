@@ -360,10 +360,8 @@ fn slipped(setup: &Setup, time_s: f64) -> f64 {
 fn plausible(surface: &Field, depth: &Field, peak: f32) -> bool {
     const DEEP_M: f32 = 500.0;
     let highest = (20.0 * peak).max(50.0);
-    let cells = surface.data.iter().zip(&depth.data);
-    cells
-        .into_iter()
-        .all(|(eta, depth)| eta.abs() <= highest || (eta.is_nan() && *depth < DEEP_M))
+    let cells = surface.data.par_iter().zip(&depth.data);
+    cells.all(|(eta, depth)| eta.abs() <= highest || (eta.is_nan() && *depth < DEEP_M))
 }
 
 /// Gauges with a real wave whose highest water is that of the last moments.
@@ -464,15 +462,17 @@ fn thin(surface: &Field, time_s: f64) -> Frame {
         geometry: g.geometry,
     };
     let mut eta = Field::new(grid, f32::NAN);
-    for j in 0..g.ny {
-        let out = &mut eta.data[j / k * nx..][..nx];
-        for (i, &v) in surface.row(j).iter().enumerate() {
-            let o = &mut out[i / k];
-            if o.is_nan() || v.abs() > o.abs() {
-                *o = v;
+    let rows = eta.data.par_chunks_exact_mut(nx).enumerate();
+    rows.for_each(|(q, out)| {
+        for j in q * k..((q + 1) * k).min(g.ny) {
+            for (i, &v) in surface.row(j).iter().enumerate() {
+                let o = &mut out[i / k];
+                if o.is_nan() || v.abs() > o.abs() {
+                    *o = v;
+                }
             }
         }
-    }
+    });
     Frame { time_s, eta }
 }
 

@@ -50,6 +50,8 @@
 //! * The fluxes start half a step ahead of the surface. The programs start them at
 //!   zero, so that all their waves come half a step late.
 
+use std::ops::Range;
+
 use super::layout::{Layout, Waves, Window, row};
 use super::metric::Row;
 use super::real::Real;
@@ -84,6 +86,22 @@ pub struct Nonlinear<'a, T> {
     pub friction: T,
 }
 
+/// Cells that are looked at together: where none of them needs a costly term, it is
+/// left out for all of them. The result is the same to the last bit.
+const PART: usize = 32;
+
+/// The part of a row that begins at `i`. With the length in the type the loops over
+/// it need no checks and are vectorised.
+#[inline(always)]
+fn part<T>(row: &[T], i: usize) -> &[T; PART] {
+    row[i..].first_chunk().expect("a whole part")
+}
+
+#[inline(always)]
+fn part_mut<T>(row: &mut [T], i: usize) -> &mut [T; PART] {
+    row[i..].first_chunk_mut().expect("a whole part")
+}
+
 /// The last four rows of an intermediate quantity.
 struct Ring<T>([Vec<T>; 4]);
 
@@ -102,8 +120,10 @@ impl<T: Real> Ring<T> {
 }
 
 pub struct Scratch<T> {
-    /// Share of the outflow of a cell that its water allows.
+    /// Share of the outflow of a cell that its water allows, and whether there is one
+    /// below 1 in the row. Where there is none the row is not kept.
     share: Ring<T>,
+    cuts: [bool; 4],
     m: Ring<T>,
     n: Ring<T>,
     eta: Ring<T>,
@@ -122,6 +142,7 @@ pub struct Scratch<T> {
     gy: Ring<T>,
     m_mean: Vec<T>,
     gx: Vec<T>,
+    pushed: Pushed<T>,
 }
 
 impl<T: Real> Scheme<T> for Nonlinear<'_, T> {
@@ -136,6 +157,7 @@ impl<T: Real> Scheme<T> for Nonlinear<'_, T> {
         let row = || vec![T::ZERO; self.layout.stride];
         Scratch {
             share: ring(),
+            cuts: [false; 4],
             m: ring(),
             n: ring(),
             eta: ring(),
@@ -150,6 +172,10 @@ impl<T: Real> Scheme<T> for Nonlinear<'_, T> {
             gy: ring(),
             m_mean: row(),
             gx: row(),
+            pushed: Pushed {
+                push: row(),
+                speed2: row(),
+            },
         }
     }
 
@@ -181,8 +207,13 @@ impl<T: Real> Nonlinear<'_, T> {
         } else {
             band.j0 - 1
         };
-        self.shares(old, window, first - 1, s);
-        for top in first - 1..band.j1 + 2 {
+        let from = if band.goes_on {
+            band.j0 + 2
+        } else {
+            self.shares(old, window, first - 1, s);
+            first - 1
+        };
+        for top in from..band.j1 + 2 {
             self.shares(old, window, top + 1, s);
             self.fluxes(old, window, top, s);
             if top < first {
@@ -203,16 +234,13 @@ impl<T: Real> Nonlinear<'_, T> {
     /// How much of its outflow every cell of row `j` can pay for.
     fn shares(&self, old: &Waves<T>, window: &Window, j: usize, s: &mut Scratch<T>) {
         let (a, b) = (window.i0, window.i1);
-        let out = s.share.at_mut(j);
+        s.cuts[j & 3] = false;
         if j < window.j0 || j >= window.j1 {
-            out[a - 1..b + 1].fill(T::ONE);
             return;
         }
         let stride = self.layout.stride;
-        let w = &self.rows[j];
-        out[a - 1] = T::ONE;
-        out[b] = T::ONE;
-        outflow_shares(
+        let out = s.share.at_mut(j);
+        let cuts = outflow_shares(
             &mut out[a..b],
             [
                 &row(&old.eta, stride, j)[a..b],
@@ -223,10 +251,15 @@ impl<T: Real> Nonlinear<'_, T> {
                 &row(&old.n, stride, j)[a..b],
                 &row(&old.n, stride, j - 1)[a..b],
             ],
-            w,
+            &self.rows[j],
         );
-        if self.periodic {
-            join_seam(out);
+        if cuts {
+            s.cuts[j & 3] = true;
+            out[a - 1] = T::ONE;
+            out[b] = T::ONE;
+            if self.periodic {
+                join_seam(out);
+            }
         }
     }
 
@@ -238,12 +271,20 @@ impl<T: Real> Nonlinear<'_, T> {
         let (m_out, n_out) = (s.m.at_mut(j), s.n.at_mut(j));
         m_out[a - 2..b + 1].copy_from_slice(&m[a - 2..b + 1]);
         n_out[a - 2..b + 1].copy_from_slice(&n[a - 2..b + 1]);
-        let share = s.share.at(j);
-        if j >= window.j0 && j < window.j1 {
-            cut(&mut m_out[a - 1..b], &share[a - 1..b], &share[a..b + 1]);
+        let [here, above] = [j, j + 1].map(|j| s.cuts[j & 3].then(|| s.share.at(j)));
+        if let Some(share) = here {
+            cut(
+                &mut m_out[a - 1..b],
+                Some(&share[a - 1..b]),
+                Some(&share[a..b + 1]),
+            );
         }
-        if j + 1 >= window.j0 && j < window.j1 {
-            cut(&mut n_out[a..b], &share[a..b], &s.share.at(j + 1)[a..b]);
+        if here.is_some() || above.is_some() {
+            cut(
+                &mut n_out[a..b],
+                here.map(|s| &s[a..b]),
+                above.map(|s| &s[a..b]),
+            );
         }
         if self.periodic {
             join_seam(m_out);
@@ -332,8 +373,10 @@ impl<T: Real> Nonlinear<'_, T> {
         let (a, b) = (window.i0, window.i1);
         let w = &self.rows[j];
         band.eta.row_mut(j)[a..b].copy_from_slice(&s.eta.at(j)[a..b]);
+        let pushed = &mut s.pushed;
         east(
-            &mut band.m.row_mut(j)[a..b],
+            &mut pushed.push[..b - a],
+            &mut pushed.speed2,
             [
                 &s.m.at(j)[a - 1..b + 1],
                 &s.u.at(j)[a - 1..b + 1],
@@ -349,7 +392,13 @@ impl<T: Real> Nonlinear<'_, T> {
                 &s.fy.at(j + 1)[a..b],
             ],
             w,
-            self.friction,
+        );
+        moved(
+            &mut band.m.row_mut(j)[a..b],
+            &s.m.at(j)[a..b],
+            pushed,
+            &s.dx.at(j)[a..b],
+            [w.keep, self.friction],
         );
         carried_east(
             &mut s.m_mean[a - 1..b + 1],
@@ -359,14 +408,14 @@ impl<T: Real> Nonlinear<'_, T> {
             &s.m.at(j + 1)[a - 2..b + 1],
         );
         north(
-            &mut band.n.row_mut(j)[a..b],
+            &mut pushed.push[..b - a],
+            &mut pushed.speed2,
             [
                 &s.gx[a - 1..b + 1],
                 &s.u.at(j)[a - 1..b],
                 &s.u.at(j + 1)[a - 1..b],
             ],
             [
-                &s.n.at(j)[a..b],
                 &s.v.at(j)[a..b],
                 &s.dy.at(j)[a..b],
                 &s.py.at(j)[a..b],
@@ -376,7 +425,13 @@ impl<T: Real> Nonlinear<'_, T> {
                 &s.gy.at(j + 1)[a..b],
             ],
             w,
-            self.friction,
+        );
+        moved(
+            &mut band.n.row_mut(j)[a..b],
+            &s.n.at(j)[a..b],
+            pushed,
+            &s.dy.at(j)[a..b],
+            [w.keep, self.friction],
         );
         note(
             band.seen.row(j, a, b),
@@ -399,33 +454,58 @@ impl<T: Real> Nonlinear<'_, T> {
 // The loops below are functions of their own because the compiler then knows that
 // `out` overlaps nothing else, which it needs to vectorise them.
 
-/// `m` begins one face to the west.
+/// Whether a cell cannot pay for its outflow; `out` is written only then. `m` begins
+/// one face to the west.
 #[inline(never)]
-fn outflow_shares<T: Real>(out: &mut [T], cell: [&[T]; 2], m: &[T], n: [&[T]; 2], w: &Row<T>) {
+fn outflow_shares<T: Real>(
+    out: &mut [T],
+    cell: [&[T]; 2],
+    m: &[T],
+    n: [&[T]; 2],
+    w: &Row<T>,
+) -> bool {
     let k = out.len();
     let (eta, depth, west, east) = (&cell[0][..k], &cell[1][..k], &m[..k], &m[1..k + 1]);
     let (n, south) = (&n[0][..k], &n[1][..k]);
     let (rx, rn, rs) = (w.rx, w.rn, w.rs);
+    let gone = |i: usize| {
+        rx * (east[i].at_least(T::ZERO) - west[i].at_most(T::ZERO))
+            + (rn * n[i].at_least(T::ZERO) - rs * south[i].at_most(T::ZERO))
+    };
+    let has = |i: usize| (depth[i] + eta[i]).at_least(T::ZERO);
+    let mut short = 0;
     for i in 0..k {
-        let gone = rx * (east[i].at_least(T::ZERO) - west[i].at_most(T::ZERO))
-            + (rn * n[i].at_least(T::ZERO) - rs * south[i].at_most(T::ZERO));
-        let has = (depth[i] + eta[i]).at_least(T::ZERO);
+        short |= u32::from(gone(i) > has(i));
+    }
+    if short == 0 {
+        return false;
+    }
+    for (i, out) in out.iter_mut().enumerate() {
+        let (gone, has) = (gone(i), has(i));
         let share = has / gone;
-        out[i] = if gone > has { share } else { T::ONE };
+        *out = if gone > has { share } else { T::ONE };
+    }
+    true
+}
+
+/// Cuts fluxes to the share of the cell they come from; `None` is a row that can pay.
+fn cut<T: Real>(flux: &mut [T], behind: Option<&[T]>, ahead: Option<&[T]>) {
+    match (behind, ahead) {
+        (Some(behind), Some(ahead)) => cut_by(flux, |i| behind[i], |i| ahead[i]),
+        (Some(behind), None) => cut_by(flux, |i| behind[i], |_| T::ONE),
+        (None, Some(ahead)) => cut_by(flux, |_| T::ONE, |i| ahead[i]),
+        (None, None) => {}
     }
 }
 
-/// Cuts fluxes to the share of the cell they come from.
-#[inline(never)]
-fn cut<T: Real>(flux: &mut [T], behind: &[T], ahead: &[T]) {
-    let k = flux.len();
-    let (behind, ahead) = (&behind[..k], &ahead[..k]);
-    for i in 0..k {
+#[inline(always)]
+fn cut_by<T: Real>(flux: &mut [T], behind: impl Fn(usize) -> T, ahead: impl Fn(usize) -> T) {
+    for (i, flux) in flux.iter_mut().enumerate() {
         // Both are read first: a read that depends on the sign would keep the
         // loop from being vectorised.
-        let (from_behind, from_ahead) = (behind[i], ahead[i]);
-        let q = flux[i];
-        flux[i] = q * if q > T::ZERO { from_behind } else { from_ahead };
+        let (from_behind, from_ahead) = (behind(i), ahead(i));
+        let q = *flux;
+        *flux = q * if q > T::ZERO { from_behind } else { from_ahead };
     }
 }
 
@@ -447,9 +527,85 @@ fn continuity<T: Real>(out: &mut [T], cell: [&[T]; 2], m: &[T], n: [&[T]; 2], w:
 /// `depth[0]` and `eta[1]`, `depth[1]`; the last of `out` is the flux.
 fn face_state<T: Real>(out: [&mut [T]; 4], eta: [&[T]; 2], depth: [&[T]; 2], gravity: T) {
     let [speed, over, pressure, flux] = out;
+    let ([e0, e1], [h0, h1]) = (eta, depth);
+    let k = speed.len();
+    let whole = k - k % PART;
+    for i in (0..whole).step_by(PART) {
+        let open = open_faces(
+            part_mut(speed, i),
+            part_mut(over, i),
+            part_mut(pressure, i),
+            part(flux, i),
+            [part(e0, i), part(e1, i)],
+            [part(h0, i), part(h1, i)],
+            gravity,
+        );
+        if !open {
+            let r = i..i + PART;
+            any_faces(
+                &mut speed[r.clone()],
+                &mut over[r.clone()],
+                &mut pressure[r.clone()],
+                &mut flux[r.clone()],
+                [&e0[r.clone()], &e1[r.clone()]],
+                [&h0[r.clone()], &h1[r]],
+                gravity,
+            );
+        }
+    }
+    any_faces(
+        &mut speed[whole..],
+        &mut over[whole..],
+        &mut pressure[whole..],
+        &mut flux[whole..],
+        [&e0[whole..], &e1[whole..]],
+        [&h0[whole..], &h1[whole..]],
+        gravity,
+    );
+}
+
+/// What [`any_faces`] gives where there is water on both sides and no current near the
+/// limit; `false` when that is not so everywhere.
+#[inline(never)]
+fn open_faces<T: Real>(
+    speed: &mut [T; PART],
+    over: &mut [T; PART],
+    pressure: &mut [T; PART],
+    flux: &[T; PART],
+    [e0, e1]: [&[T; PART]; 2],
+    [h0, h1]: [&[T; PART]; 2],
+    gravity: T,
+) -> bool {
+    let (half, dry) = (T::of(0.5), T::of(DRY_M));
+    // The limit is at least this times the depth.
+    let limit = T::of(FROUDE * GRAVITY.sqrt());
+    let mut other = 0;
+    for i in 0..PART {
+        let sill = -h0[i].at_most(h1[i]);
+        let low = e0[i].at_most(e1[i]);
+        let d = half * ((h0[i] + e0[i]) + (h1[i] + e1[i]));
+        let open = (low > sill) & (d > dry) & (flux[i].abs() <= limit * d);
+        other |= u32::from(!open);
+        over[i] = d;
+        speed[i] = flux[i] / d;
+        pressure[i] = gravity * d * (e1[i] - e0[i]);
+    }
+    other == 0
+}
+
+#[inline(never)]
+fn any_faces<T: Real>(
+    speed: &mut [T],
+    over: &mut [T],
+    pressure: &mut [T],
+    flux: &mut [T],
+    [e0, e1]: [&[T]; 2],
+    [h0, h1]: [&[T]; 2],
+    gravity: T,
+) {
     let k = speed.len();
     let (over, pressure, flux) = (&mut over[..k], &mut pressure[..k], &mut flux[..k]);
-    let (e0, e1, h0, h1) = (&eta[0][..k], &eta[1][..k], &depth[0][..k], &depth[1][..k]);
+    let (e0, e1, h0, h1) = (&e0[..k], &e1[..k], &h0[..k], &h1[..k]);
     let (half, dry, shallow) = (T::of(0.5), T::of(DRY_M), T::of(SHALLOW_M));
     let limit = T::of(FROUDE * GRAVITY.sqrt());
     for i in 0..k {
@@ -520,11 +676,93 @@ fn rubbed<T: Real>(old: T, push: T, k: T, speed2: T, d: T) -> T {
     ((T::ONE - r).at_least(T::ZERO) * old + push) / (T::ONE + r)
 }
 
-/// The new flux to the east. `wide` are M and u from one face to the west to one
-/// to the east, and v in this row and the one below, one longer than the row.
+/// The fluxes `out` after friction and a push: what [`rubbed`] gives, or 0 in a dry
+/// face. Where friction is less than the type can tell from none it is left out.
+fn moved<T: Real>(out: &mut [T], old: &[T], pushed: &Pushed<T>, d: &[T], [keep, k]: [T; 2]) {
+    let n = out.len();
+    let (push, speed2) = (&pushed.push[..n], &pushed.speed2[..n]);
+    let whole = n - n % PART;
+    for i in (0..whole).step_by(PART) {
+        if smooth(part(speed2, i), part(d, i), k) {
+            let (out, old, push) = (part_mut(out, i), part(old, i), part(push, i));
+            for c in 0..PART {
+                out[c] = keep * (old[c] + push[c]);
+            }
+        } else {
+            let r = i..i + PART;
+            let (out, old) = (&mut out[r.clone()], &old[r.clone()]);
+            rough(
+                out,
+                old,
+                &push[r.clone()],
+                &speed2[r.clone()],
+                &d[r],
+                [keep, k],
+            );
+        }
+    }
+    let r = whole..n;
+    let (out, old) = (&mut out[r.clone()], &old[r.clone()]);
+    rough(
+        out,
+        old,
+        &push[r.clone()],
+        &speed2[r.clone()],
+        &d[r],
+        [keep, k],
+    );
+}
+
+/// Whether all faces are wet and 1 − r and 1 + r of [`rubbed`] are 1 in all of them.
+#[inline(always)]
+fn smooth<T: Real>(speed2: &[T; PART], d: &[T; PART], k: T) -> bool {
+    // Neither is negative, and then their bits have the same order as they. The
+    // processor finds the greatest of whole numbers without a branch.
+    let (mut fastest, mut least) = (0, i32::MAX);
+    for i in 0..PART {
+        fastest = fastest.max(speed2[i].f32().to_bits() as i32);
+        least = least.min(d[i].f32().to_bits() as i32);
+    }
+    let [fastest, least] = [fastest, least].map(|v| T::of_f32(f32::from_bits(v as u32)));
+    let root = least.inv_cbrt();
+    let root2 = root * root;
+    // A quarter of the step from 1 to the next number, less a margin for rounding.
+    let none = T::of(0.24) * T::EPSILON;
+    least > T::of(DRY_M) && k * fastest.sqrt() * (root2 * root2) <= none
+}
+
 #[inline(never)]
-fn east<T: Real>(out: &mut [T], wide: [&[T]; 4], row: [&[T]; 6], w: &Row<T>, friction: T) {
-    let k = out.len();
+fn rough<T: Real>(
+    out: &mut [T],
+    old: &[T],
+    push: &[T],
+    speed2: &[T],
+    d: &[T],
+    [keep, friction]: [T; 2],
+) {
+    let n = out.len();
+    let (old, push, speed2, d) = (&old[..n], &push[..n], &speed2[..n], &d[..n]);
+    let dry = T::of(DRY_M);
+    for i in 0..n {
+        let wet = d[i] > dry;
+        let depth = if wet { d[i] } else { T::ONE };
+        let new = keep * rubbed(old[i], push[i], friction, speed2[i], depth);
+        out[i] = if wet { new } else { T::ZERO };
+    }
+}
+
+/// What drives the new fluxes of a row, and the square of the speed at its faces.
+struct Pushed<T> {
+    push: Vec<T>,
+    speed2: Vec<T>,
+}
+
+/// The push to the east. `wide` are M and u from one face to the west to one to the
+/// east, and v in this row and the one below, one longer than the row.
+#[inline(never)]
+fn east<T: Real>(push: &mut [T], speed2: &mut [T], wide: [&[T]; 4], row: [&[T]; 6], w: &Row<T>) {
+    let k = push.len();
+    let speed2 = &mut speed2[..k];
     let (m_w, m, m_e) = (&wide[0][..k], &wide[0][1..k + 1], &wide[0][2..k + 2]);
     let (u_w, u, u_e) = (&wide[1][..k], &wide[1][1..k + 1], &wide[1][2..k + 2]);
     let (v, v_e, s, s_e) = (
@@ -535,28 +773,26 @@ fn east<T: Real>(out: &mut [T], wide: [&[T]; 4], row: [&[T]; 6], w: &Row<T>, fri
     );
     let (d, p, n) = (&row[0][..k], &row[1][..k], &row[2][..k]);
     let (below, here, above) = (&row[3][..k], &row[4][..k], &row[5][..k]);
-    let (half, quarter, dry) = (T::of(0.5), T::of(0.25), T::of(DRY_M));
-    let (rx, qy, tan, keep) = (w.rx, w.qy, T::of(2.0) * w.tan, w.keep);
+    let (half, quarter) = (T::of(0.5), T::of(0.25));
+    let (rx, qy, tan) = (w.rx, w.qy, T::of(2.0) * w.tan);
     let f = half * (w.fn_ + w.fs) * half;
     for i in 0..k {
         let carried = rx * upwind(u[i], m_w[i] * u_w[i], m[i] * u[i], m_e[i] * u_e[i])
             + qy * upwind(n[i], below[i], here[i], above[i]);
         let v_mean = quarter * ((v[i] + v_e[i]) + (s[i] + s_e[i]));
         let turn = f * (d[i] * v_mean + n[i]) + tan * here[i];
-        let speed2 = u[i] * u[i] + v_mean * v_mean;
-        let wet = d[i] > dry;
-        let depth = if wet { d[i] } else { T::ONE };
-        let new = keep * rubbed(m[i], turn - carried - p[i], friction, speed2, depth);
-        out[i] = if wet { new } else { T::ZERO };
+        speed2[i] = u[i] * u[i] + v_mean * v_mean;
+        push[i] = turn - carried - p[i];
     }
 }
 
-/// The new flux to the north. `wide` is what is carried eastwards, from one face
-/// to the west to one to the east, and u in this row and the one above, beginning
-/// one face to the west.
+/// The push to the north. `wide` is what is carried eastwards, from one face to the
+/// west to one to the east, and u in this row and the one above, beginning one face
+/// to the west.
 #[inline(never)]
-fn north<T: Real>(out: &mut [T], wide: [&[T]; 3], row: [&[T]; 8], w: &Row<T>, friction: T) {
-    let k = out.len();
+fn north<T: Real>(push: &mut [T], speed2: &mut [T], wide: [&[T]; 3], row: [&[T]; 7], w: &Row<T>) {
+    let k = push.len();
+    let speed2 = &mut speed2[..k];
     let (g_w, g, g_e) = (&wide[0][..k], &wide[0][1..k + 1], &wide[0][2..k + 2]);
     let (u_w, u, a_w, a) = (
         &wide[1][..k],
@@ -564,21 +800,18 @@ fn north<T: Real>(out: &mut [T], wide: [&[T]; 3], row: [&[T]; 8], w: &Row<T>, fr
         &wide[2][..k],
         &wide[2][1..k + 1],
     );
-    let (n, v, d, p) = (&row[0][..k], &row[1][..k], &row[2][..k], &row[3][..k]);
-    let (m, below, here, above) = (&row[4][..k], &row[5][..k], &row[6][..k], &row[7][..k]);
-    let (half, quarter, dry) = (T::of(0.5), T::of(0.25), T::of(DRY_M));
-    let (rx, qy, tan, keep) = (w.rx_face, w.qy, w.tan_face, w.keep);
+    let (v, d, p) = (&row[0][..k], &row[1][..k], &row[2][..k]);
+    let (m, below, here, above) = (&row[3][..k], &row[4][..k], &row[5][..k], &row[6][..k]);
+    let (half, quarter) = (T::of(0.5), T::of(0.25));
+    let (rx, qy, tan) = (w.rx_face, w.qy, w.tan_face);
     let f = half * w.ff;
     for i in 0..k {
         let carried = rx * upwind(m[i], g_w[i], g[i], g_e[i])
             + qy * upwind(v[i], below[i], here[i], above[i]);
         let u_mean = quarter * ((u[i] + u_w[i]) + (a[i] + a_w[i]));
         let turn = f * (d[i] * u_mean + m[i]) + tan * (u_mean * m[i] - here[i]);
-        let speed2 = v[i] * v[i] + u_mean * u_mean;
-        let wet = d[i] > dry;
-        let depth = if wet { d[i] } else { T::ONE };
-        let new = keep * rubbed(n[i], -(turn + carried + p[i]), friction, speed2, depth);
-        out[i] = if wet { new } else { T::ZERO };
+        speed2[i] = v[i] * v[i] + u_mean * u_mean;
+        push[i] = -(turn + carried + p[i]);
     }
 }
 
@@ -589,9 +822,8 @@ fn north<T: Real>(out: &mut [T], wide: [&[T]; 3], row: [&[T]; 8], w: &Row<T>, fr
 /// some millimetres deep and as fast as a film can be, and beside a steep slope the
 /// flux of the deep side would be too much for the depth of the cell itself. What
 /// [`FROUDE_SEEN`] excludes does not count.
-#[inline(never)]
 fn note<T: Real>(
-    seen: Seen<'_>,
+    mut seen: Seen<'_>,
     cell: [&[T]; 3],
     m: [&[T]; 2],
     n: [[&[T]; 2]; 2],
@@ -599,34 +831,141 @@ fn note<T: Real>(
     clock: Clock,
 ) {
     let k = seen.max_eta.len();
-    let earliest = &earliest[..k];
-    let (eta, depth, offset) = (&cell[0][..k], &cell[1][..k], &cell[2][..k]);
-    let ([m, dm], [[n, dn], [s, ds]]) = (m, n);
-    let (west, east, west_d, east_d) = (&m[..k], &m[1..k + 1], &dm[..k], &dm[1..k + 1]);
-    let (north, south, north_d, south_d) = (&n[..k], &s[..k], &dn[..k], &ds[..k]);
-    let (max_eta, min_eta) = (&mut seen.max_eta[..k], &mut seen.min_eta[..k]);
-    let (arrival, speed) = (&mut seen.arrival_s[..k], &mut seen.max_speed[..k]);
-    let (time, height) = (clock.time_s, clock.arrival_m);
-    let (dry, film, measured) = (T::of(DRY_M), T::of(FILM_M), T::of(MEASURED_M));
-    let seen_most = T::of(FROUDE_SEEN * FROUDE_SEEN * GRAVITY);
-    for i in 0..k {
-        let water = depth[i] + eta[i];
-        let wet = water > film;
-        let counts = wet | (depth[i] > T::ZERO);
+    let ([eta, depth, offset], [m, dm], [[n, dn], [s, ds]]) = (cell, m, n);
+    let (east, east_d) = (&m[1..], &dm[1..]);
+    let surface = |seen: &mut Seen<'_>, r: Range<usize>| {
+        note_surface(
+            &mut seen.max_eta[r.clone()],
+            &mut seen.min_eta[r.clone()],
+            &mut seen.arrival_s[r.clone()],
+            [&eta[r.clone()], &depth[r.clone()], &offset[r.clone()]],
+            &earliest[r],
+            clock,
+        );
+    };
+    let speed = |seen: &mut Seen<'_>, r: Range<usize>| {
+        note_speed(
+            &mut seen.max_speed[r.clone()],
+            [&eta[r.clone()], &depth[r.clone()]],
+            [m, east, n, s].map(|x| &x[r.clone()]),
+            [dm, east_d, dn, ds].map(|x| &x[r.clone()]),
+        );
+    };
+    let whole = k - k % PART;
+    for i in (0..whole).step_by(PART) {
+        // Seldom, once the first waves are through.
+        if new_surface(
+            part(seen.max_eta, i),
+            part(seen.min_eta, i),
+            part(seen.arrival_s, i),
+            [part(eta, i), part(depth, i), part(offset, i)],
+            clock.arrival_m,
+        ) {
+            surface(&mut seen, i..i + PART);
+        }
+        if new_speed(
+            part(seen.max_speed, i),
+            [part(eta, i), part(depth, i)],
+            [m, east, n, s].map(|x| part(x, i)),
+            [dm, east_d, dn, ds].map(|x| part(x, i)),
+        ) {
+            speed(&mut seen, i..i + PART);
+        }
+    }
+    surface(&mut seen, whole..k);
+    speed(&mut seen, whole..k);
+}
+
+/// Whether [`note_surface`] may change anything.
+#[inline(never)]
+fn new_surface<T: Real>(
+    max_eta: &[f32; PART],
+    min_eta: &[f32; PART],
+    arrival: &[f32; PART],
+    [eta, depth, offset]: [&[T; PART]; 3],
+    height: f32,
+) -> bool {
+    let film = T::of(FILM_M);
+    let mut new = 0;
+    for i in 0..PART {
+        let counts = (depth[i] + eta[i] > film) | (depth[i] > T::ZERO);
         let e = eta[i].f32();
-        max_eta[i] = if counts & (e > max_eta[i]) {
-            e
-        } else {
-            max_eta[i]
-        };
-        min_eta[i] = if counts & (e < min_eta[i]) {
-            e
-        } else {
-            min_eta[i]
-        };
+        let change = (eta[i] - offset[i]).abs().f32();
+        let first = (change >= height) & arrival[i].is_nan();
+        new |= u32::from(counts & ((e > max_eta[i]) | (e < min_eta[i]) | first));
+    }
+    new != 0
+}
+
+#[inline(never)]
+fn note_surface<T: Real>(
+    max_eta: &mut [f32],
+    min_eta: &mut [f32],
+    arrival: &mut [f32],
+    [eta, depth, offset]: [&[T]; 3],
+    earliest: &[f32],
+    clock: Clock,
+) {
+    let k = max_eta.len();
+    let (min_eta, arrival, earliest) = (&mut min_eta[..k], &mut arrival[..k], &earliest[..k]);
+    let (eta, depth, offset) = (&eta[..k], &depth[..k], &offset[..k]);
+    let (time, height, film) = (clock.time_s, clock.arrival_m, T::of(FILM_M));
+    for i in 0..k {
+        let counts = (depth[i] + eta[i] > film) | (depth[i] > T::ZERO);
+        let e = eta[i].f32();
+        let more = counts & (e > max_eta[i]);
+        max_eta[i] = if more { e } else { max_eta[i] };
+        let less = counts & (e < min_eta[i]);
+        min_eta[i] = if less { e } else { min_eta[i] };
         let change = (eta[i] - offset[i]).abs().f32();
         let first = counts & (change >= height) & (time >= earliest[i]) & arrival[i].is_nan();
         arrival[i] = if first { time } else { arrival[i] };
+    }
+}
+
+/// Whether [`note_speed`] may change anything, without its divisions and its root, with a
+/// margin for rounding. Speeds of less than 1e-16 m/s, whose squares are too small for
+/// the type, may be missed. `flux` and `over` are those of the faces in the west, east,
+/// north and south.
+#[inline(never)]
+fn new_speed<T: Real>(
+    speed: &[f32; PART],
+    [eta, depth]: [&[T; PART]; 2],
+    flux: [&[T; PART]; 4],
+    over: [&[T; PART]; 4],
+) -> bool {
+    let ([west, east, north, south], [west_d, east_d, north_d, south_d]) = (flux, over);
+    let (dry, measured) = (T::of(DRY_M), T::of(MEASURED_M));
+    let shy = T::of(1.0 - 1e-5);
+    let mut new = 0;
+    for i in 0..PART {
+        let dx = (west_d[i] + east_d[i]).at_least(dry);
+        let dy = (north_d[i] + south_d[i]).at_least(dry);
+        let x = (west[i] + east[i]) * dy;
+        let y = (north[i] + south[i]) * dx;
+        let most = T::of_f32(speed[i]) * dx * dy;
+        let squared = x * x + y * y;
+        let faster = (squared >= shy * (most * most)) & (squared > T::ZERO);
+        new |= u32::from((depth[i] + eta[i] > measured) & faster);
+    }
+    new != 0
+}
+
+#[inline(never)]
+fn note_speed<T: Real>(
+    speed: &mut [f32],
+    [eta, depth]: [&[T]; 2],
+    flux: [&[T]; 4],
+    over: [&[T]; 4],
+) {
+    let k = speed.len();
+    let (eta, depth) = (&eta[..k], &depth[..k]);
+    let [west, east, north, south] = flux.map(|x| &x[..k]);
+    let [west_d, east_d, north_d, south_d] = over.map(|x| &x[..k]);
+    let (dry, measured) = (T::of(DRY_M), T::of(MEASURED_M));
+    let seen_most = T::of(FROUDE_SEEN * FROUDE_SEEN * GRAVITY);
+    for i in 0..k {
+        let water = depth[i] + eta[i];
         let x = (west[i] + east[i]) / (west_d[i] + east_d[i]).at_least(dry);
         let y = (north[i] + south[i]) / (north_d[i] + south_d[i]).at_least(dry);
         let squared = x * x + y * y;

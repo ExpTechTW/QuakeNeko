@@ -291,12 +291,13 @@ impl Sheet {
 
     pub fn surface(&self) -> Field {
         let mut field = Field::new(self.grid.clone(), 0.0);
-        for (j, row) in field.data.chunks_exact_mut(self.grid.nx).enumerate() {
+        let rows = field.data.par_chunks_exact_mut(self.grid.nx).enumerate();
+        rows.for_each(|(j, row)| {
             let at = (j + EDGE) * self.stride + EDGE;
             for (i, v) in row.iter_mut().enumerate() {
                 *v = self.level_at(at + i);
             }
-        }
+        });
         field
     }
 

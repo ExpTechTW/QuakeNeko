@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 flate2.workspace = true
 qn-core.workspace = true
+parking_lot.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

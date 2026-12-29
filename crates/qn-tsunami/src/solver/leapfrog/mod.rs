@@ -45,6 +45,8 @@ mod tests;
 use std::sync::OnceLock;
 
 pub use edge::SPONGE_CELLS;
+use rayon::prelude::*;
+
 use layout::{GHOST, Layout};
 use physics::{Physics, felt_depth};
 use real::Real;
@@ -330,11 +332,14 @@ impl<T: Real> Solver for Leapfrog<T> {
 
     fn surface(&self, level: usize) -> Field {
         let grid = self.grid(level).clone();
-        let mut data = Vec::with_capacity(grid.len());
-        for j in 0..grid.ny {
-            data.extend((0..grid.nx).map(|i| self.eta(level, i, j)));
-        }
-        Field { grid, data }
+        let mut out = Field::new(grid, 0.0);
+        let rows = out.data.par_chunks_exact_mut(out.grid.nx).enumerate();
+        rows.for_each(|(j, row)| {
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = self.eta(level, i, j);
+            }
+        });
+        out
     }
 
     fn eta(&self, level: usize, i: usize, j: usize) -> f32 {

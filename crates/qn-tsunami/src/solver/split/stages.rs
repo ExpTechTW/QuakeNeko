@@ -55,7 +55,7 @@ fn at_edge(cells: Option<usize>, k: usize) -> bool {
 
 pub fn step_in_two(
     sheet: &mut Sheet,
-    scratches: &Scratches<Rooms>,
+    scratches: &mut Scratches<Rooms>,
     step: Step,
     refill: Refill,
 ) -> usize {
@@ -109,7 +109,7 @@ impl Band<'_> {
         let (from, to, n) = (self.from, self.to, self.to - self.from);
         let nu_north = (common.step.dt * sheet.per_dy) as f32;
         let mut pace = 0.0f64;
-        for k in 0..self.rows + 2 * EDGE {
+        for k in self.ahead() {
             let r = self.below + k;
             s.rows.rotate_left(1);
             {
