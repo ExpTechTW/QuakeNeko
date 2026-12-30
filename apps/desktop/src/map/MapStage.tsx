@@ -756,8 +756,14 @@ export function MapStage({ visible }: { visible: boolean }) {
       !seedingBaseline &&
       latestAuto &&
       !previousAuto.current.has(latestAuto.id)
-    if (baselineSeeded.current) {
-      previousAuto.current = new Set(autoById.keys())
+    for (const item of autoItems) {
+      if (
+        item.status !== "withdrawn" &&
+        Number.isFinite(item.origin.lat) &&
+        Number.isFinite(item.origin.lon)
+      ) {
+        previousAuto.current.add(item.id)
+      }
     }
     const step = fitTrigger(fitMemo.current, {
       origin,
@@ -795,7 +801,7 @@ export function MapStage({ visible }: { visible: boolean }) {
     autoId,
     eventPath,
     eventBounds,
-    autoById,
+    autoItems,
     latestAuto,
     monitoringLive,
     autoBaseline,

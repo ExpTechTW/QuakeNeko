@@ -1201,6 +1201,122 @@ test("a new automatic location centres the map on its epicentre once", async ({
   await expectMapCentre(page, 24, 121)
 })
 
+test("returning from replay to live does not refocus the map on a seen automatic location", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await openShell(page, { locale: "zh-TW" })
+  // Monitor first, then a seen live event, while the map is still hidden:
+  // mounting the map afterwards seeds its seen set with replay-seen, so
+  // the baseline must not centre the map.
+  await pushMonitor(page)
+  await pushAuto(page, [
+    auto("replay-seen", {
+      origin: {
+        time: AT - 3600,
+        lat: 24.2,
+        lon: 121.9,
+        depth_km: 12,
+        rms: 0.2,
+        quality: "B",
+      },
+    }),
+  ])
+  await page.locator("[data-left-panel] [data-tab=map]").click()
+  await expect(page.locator("[data-left-panel] [data-tab=map]")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
+  await expect.poll(() => autoFeatures(page)).toHaveProperty("replay-seen")
+  await expectMapCentre(page, 23.65, 121)
+
+  // A replay-only event must not centre the map either.
+  await pushMonitor(page, {
+    replay: { t0: AT - 600, t1: AT + 300, now: AT + 75 },
+  })
+  await pushAuto(page, [
+    auto("replay-only", {
+      origin: {
+        time: AT - 600,
+        lat: 24.3,
+        lon: 122.0,
+        depth_km: 12,
+        rms: 0.2,
+        quality: "B",
+      },
+    }),
+  ])
+  await expect.poll(() => autoFeatures(page)).toHaveProperty("replay-only")
+  await expectMapCentre(page, 23.65, 121)
+
+  // Returning to live with an already-seen event must not refocus on it:
+  // the seen set must only grow, not be replaced by the replay list.
+  await pushMonitor(page, { replay: null })
+  await pushAuto(page, [
+    auto("replay-seen", {
+      origin: {
+        time: AT - 3600,
+        lat: 24.2,
+        lon: 121.9,
+        depth_km: 12,
+        rms: 0.2,
+        quality: "B",
+      },
+    }),
+  ])
+  await expect.poll(() => autoFeatures(page)).toHaveProperty("replay-seen")
+  await expectMapCentre(page, 23.65, 121)
+})
+
+test("an unlocated automatic event does not centre the map until its origin becomes finite", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await openShell(page, { locale: "zh-TW" })
+  await pushMonitor(page)
+  // An explicitly empty list first: it establishes a valid (empty)
+  // baseline, so the map's startup fit stays at the default centre.
+  await pushAuto(page, [])
+  await page.locator("[data-left-panel] [data-tab=map]").click()
+  await expect(page.locator("[data-left-panel] [data-tab=map]")).toHaveAttribute(
+    "aria-selected",
+    "true"
+  )
+  await expectMapCentre(page, 23.65, 121)
+
+  // A non-finite origin is type-valid but not locatable: it must not
+  // centre the map.
+  await pushAuto(page, [
+    auto("unlocated", {
+      origin: {
+        time: AT,
+        lat: Number.NaN,
+        lon: Number.NaN,
+        depth_km: 12,
+        rms: 0.2,
+        quality: "B",
+      },
+    }),
+  ])
+  await page.waitForTimeout(300)
+  await expectMapCentre(page, 23.65, 121)
+
+  // The same id becoming locatable, and latest, must centre on it.
+  await pushAuto(page, [
+    auto("unlocated", {
+      origin: {
+        time: AT + 120,
+        lat: 23.9,
+        lon: 121.7,
+        depth_km: 12,
+        rms: 0.2,
+        quality: "B",
+      },
+    }),
+  ])
+  await expectMapCentre(page, 23.9, 121.7)
+})
+
 test("a new automatic location received while the map is hidden centres it on showing", async ({
   page,
 }) => {
