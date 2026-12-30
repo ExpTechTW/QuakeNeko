@@ -21,6 +21,14 @@ export interface OperationErrorState {
   id: number
 }
 
+/** The locale key for each kind's failure banner, as full literals. */
+const OPERATION_ERROR_KEYS: Record<OperationErrorKind, string> = {
+  open_window: "operation.open_window_failed",
+  analysis: "operation.analysis_failed",
+  helicorder: "operation.helicorder_failed",
+  event_command: "operation.event_command_failed",
+}
+
 const EXPIRY_MS = 8000
 
 let current: OperationErrorState | null = null
@@ -103,10 +111,11 @@ export function OperationErrorBanner() {
       className="fixed top-2 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-[3px] border border-danger/60 bg-panel px-3 py-1.5 text-ui-sm text-danger shadow-lg"
     >
       <span data-operation-error-text>
-        {t(`operation.${error.kind}_failed`)}
+        {t(OPERATION_ERROR_KEYS[error.kind])}
       </span>
       <button
         type="button"
+        tabIndex={0}
         data-ui="control"
         data-operation-error-dismiss
         aria-label={t("action.close")}

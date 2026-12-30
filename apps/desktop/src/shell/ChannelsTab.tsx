@@ -589,6 +589,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
                   </span>
                   <button
                     type="button"
+                    tabIndex={0}
                     data-ui="control"
                     data-channel-error-dismiss
                     aria-label={t("action.close")}
