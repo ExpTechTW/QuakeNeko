@@ -17,6 +17,45 @@ use crate::modes::Mode;
 use crate::nap;
 use crate::shell::Shell;
 
+#[cfg(test)]
+static FORWARDER_GATES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<usize, Arc<std::sync::atomic::AtomicBool>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Arms the per-shell forwarder gate: the `qn-frames` thread for `shell`
+/// pauses before receiving, and holds any event it already received, until
+/// [`resume_forwarder_for_test`] disarms it. Test-only, to make the
+/// close-race deterministic.
+#[cfg(test)]
+pub(crate) fn pause_forwarder_for_test(shell: &Arc<Shell>) {
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    lock(&FORWARDER_GATES).insert(Arc::as_ptr(shell) as usize, gate);
+}
+
+#[cfg(test)]
+pub(crate) fn resume_forwarder_for_test(shell: &Arc<Shell>) {
+    lock(&FORWARDER_GATES).remove(&(Arc::as_ptr(shell) as usize));
+}
+
+#[cfg(test)]
+fn forwarder_gate_armed(shell: &Shell) -> bool {
+    lock(&FORWARDER_GATES)
+        .get(&(shell as *const Shell as usize))
+        .is_some_and(|gate| gate.load(Ordering::SeqCst))
+}
+
+#[cfg(not(test))]
+fn forwarder_gate_armed(_shell: &Shell) -> bool {
+    false
+}
+
+/// Waits while the forwarder gate is armed and the shell has not stopped.
+fn wait_for_forwarder_gate(shell: &Shell) {
+    while forwarder_gate_armed(shell) && !shell.stop.load(Ordering::Relaxed) {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn phase_name(phase: LinkPhase) -> &'static str {
     match phase {
         LinkPhase::Connecting => "connecting",
@@ -177,7 +216,7 @@ fn send_to(pages: &mut Pages, wants: impl Fn(&str) -> bool, body: InvokeResponse
         } else {
             body.take()
         };
-        if !page_body.is_some_and(|page_body| channel.send(page_body).is_ok()) {
+        if page_body.is_none_or(|page_body| channel.send(page_body).is_err()) {
             dead.push(label.clone());
         }
     }
@@ -500,7 +539,16 @@ pub(crate) fn spawn_forwarder(shell: &Arc<Shell>) {
             // and the simulations.
             let mut nap = nap::AppNap::default();
             let (mut monitoring, mut simulating) = (false, false);
-            while let Ok(event) = events.recv() {
+            loop {
+                wait_for_forwarder_gate(&shared);
+                if shared.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(event) = events.recv() else {
+                    break;
+                };
+                // Holding an event the gate was armed for, until disarmed.
+                wait_for_forwarder_gate(&shared);
                 if shared.stop.load(Ordering::Relaxed) {
                     break;
                 }

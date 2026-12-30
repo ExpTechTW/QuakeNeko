@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input.tsx"
 import { Segmented, SegmentedItem } from "@/components/ui/segmented.tsx"
 import type { Station } from "@/engine/client.ts"
 import { stationNslcs } from "@/engine/nslc.ts"
+import { reportToEngine } from "@/engine/report.ts"
 import { fill } from "@/i18n/index.ts"
 import {
   useActions,
@@ -123,6 +124,9 @@ export const ChannelsTab = memo(function ChannelsTab() {
   // The input shows every keystroke at once; the tree filters behind it.
   const deferredQuery = useDeferredValue(query)
   const [serverStreams, setServerStreams] = useState<string[]>([])
+  const [serverError, setServerError] = useState<
+    "search" | "subscribe" | null
+  >(null)
   const [browserOpen, setBrowserOpen] = useState(false)
   const availableStationCount = Math.max(
     0,
@@ -224,6 +228,7 @@ export const ChannelsTab = memo(function ChannelsTab() {
   useEffect(() => {
     if (!serverUi || trimmedQuery.length < 2) {
       setServerStreams([])
+      setServerError(null)
       return undefined
     }
     let cancelled = false
@@ -233,12 +238,15 @@ export const ChannelsTab = memo(function ChannelsTab() {
         .then((list) => {
           if (!cancelled) {
             setServerStreams(list)
+            setServerError(null)
           }
         })
-        .catch(() => {
-          if (!cancelled) {
-            setServerStreams([])
+        .catch((error: unknown) => {
+          if (cancelled) {
+            return
           }
+          reportToEngine("error", `searchAvailableStreams: ${String(error)}`)
+          setServerError("search")
         })
     }, 120)
     return () => {
@@ -274,16 +282,21 @@ export const ChannelsTab = memo(function ChannelsTab() {
     if (nslcs.length === 0) {
       return
     }
-    const added = new Set(nslcs)
-    setServerStreams((prev) => prev.filter((item) => !added.has(item)))
     void engine
       .subscribeChannels(nslcs)
       .then(() => {
         if (showNslcs.length > 0) {
           actions.addRows(showNslcs)
         }
+        setServerStreams((prev) =>
+          prev.filter((item) => !nslcs.includes(item))
+        )
+        setServerError(null)
       })
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        reportToEngine("error", `subscribeChannels: ${String(error)}`)
+        setServerError("subscribe")
+      })
   }
   // The stations that have wave rows when the list first arrives start open.
   // After that only the user opens or closes a station (DESIGN.md principle
@@ -563,6 +576,30 @@ export const ChannelsTab = memo(function ChannelsTab() {
               ) : (
                 networkNodes(matchNetworks)
               )}
+              {serverError ? (
+                <div
+                  role="alert"
+                  data-channel-error={serverError}
+                  className="flex items-center gap-2 border-b border-danger/50 bg-danger/10 px-2 py-1.5 text-ui-sm text-danger"
+                >
+                  <span>
+                    {serverError === "search"
+                      ? t("operation.search_failed")
+                      : t("operation.subscribe_failed")}
+                  </span>
+                  <button
+                    type="button"
+                    tabIndex={0}
+                    data-ui="control"
+                    data-channel-error-dismiss
+                    aria-label={t("action.close")}
+                    className="ml-auto inline-flex size-4 shrink-0 items-center justify-center rounded-[2px] hover:bg-raised"
+                    onClick={() => setServerError(null)}
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </div>
+              ) : null}
               {searching && serverGroups.length > 0 ? (
                 <div
                   data-server-stream-matches

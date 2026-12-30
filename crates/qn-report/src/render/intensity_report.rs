@@ -1319,7 +1319,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
-    use crate::intensity::INTENSITY_STEPS;
+    use crate::intensity::{INTENSITY_STEPS, badge_label};
 
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -1801,6 +1801,30 @@ mod tests {
         // The superscript signs of 5⁻ 5⁺ 6⁻ 6⁺ come from the bold face.
         assert!(fonts.covers(crate::text::Weight::Bold, '⁻'));
         assert!(fonts.covers(crate::text::Weight::Bold, '⁺'));
+    }
+
+    /// The bold chain's own faces (mplus-2p-bold and NotoSansTC-Black,
+    /// excluding the regular fallback) cover every literal the image
+    /// prints, the scales' names and methods, and the class labels.
+    #[test]
+    fn the_bold_faces_cover_every_literal() {
+        let fonts = test_fonts();
+        assert!(fonts.has_own(crate::text::Weight::Bold));
+        let mut missing: BTreeSet<char> = BTreeSet::new();
+        let mut texts: Vec<String> = labels::ALL.iter().map(|s| s.to_string()).collect();
+        for scale in IntensityScale::ALL {
+            texts.extend([scale.name(), scale.method(), scale.value_title()].map(String::from));
+        }
+        texts.extend(INTENSITY_STEPS.iter().map(|s| badge_label(s)));
+        for text in texts {
+            for ch in text.chars().filter(|c| !c.is_whitespace()) {
+                if !fonts.covers_own(crate::text::Weight::Bold, ch) {
+                    missing.insert(ch);
+                }
+            }
+        }
+        let missing: String = missing.into_iter().collect();
+        assert!(missing.is_empty(), "the bold faces lack: {missing}");
     }
 
     /// Sample PNGs, written to `QN_REPORT_DUMP_DIR` when it is set.

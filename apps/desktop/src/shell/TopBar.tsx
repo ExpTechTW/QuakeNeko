@@ -39,6 +39,7 @@ import {
 import { unreadCount } from "@/state/readout.ts"
 import { epochToDateTimeParts } from "@/state/timeparse.ts"
 import { useAppUpdater, versionLabel } from "@/state/updater.ts"
+import { reportOperationFailure } from "@/state/operationError.tsx"
 import { useOpenTsunami } from "@/tsunami/open.ts"
 import { cn } from "cn"
 import { TopBarFrame } from "./AppShell.tsx"
@@ -87,7 +88,11 @@ function LiveTopBar() {
           className="h-[min(calc(var(--control-h)+4px),34px)] shrink-0 gap-1.5 px-3 font-medium"
           title={t("live.shell.open_review_tip")}
           onClick={() => {
-            void engine.openManualWindow().catch(() => undefined)
+            void engine
+              .openManualWindow()
+              .catch((error: unknown) =>
+                reportOperationFailure("open_window", error)
+              )
           }}
         >
           <SquareArrowOutUpRightIcon className="size-3.5" />
@@ -243,7 +248,11 @@ function WindowTools() {
         title={t("log.header")}
         onClick={() => {
           actions.setLogSeen(problems)
-          void engine.openLogWindow().catch(() => undefined)
+          void engine
+            .openLogWindow()
+            .catch((error: unknown) =>
+              reportOperationFailure("open_window", error)
+            )
         }}
       >
         <ScrollTextIcon className="size-3.5" />

@@ -166,19 +166,32 @@ impl Station {
 
     /// The epoch of the channel `nslc` that covers `t`: none when no epoch
     /// does, for another instrument may have stood there then. Of several,
-    /// the first with a known response, else the first. Without a time, the
-    /// last epoch.
+    /// the first dated epoch with a known response, else the first covering
+    /// epoch with a known response, else the first covering epoch. Without
+    /// a time, the last dated epoch, else an undated epoch.
     pub fn channel(&self, nslc: &Nslc, t: Option<Epoch>) -> Option<&ChannelInfo> {
-        let mut epochs = self.epochs(nslc);
+        let dated = |c: &ChannelInfo| c.start.is_some() || c.end.is_some();
         let Some(t) = t else {
-            return epochs.next_back();
+            return self
+                .epochs(nslc)
+                .rfind(|c| dated(c))
+                .or_else(|| self.epochs(nslc).next_back());
         };
-        let mut covering = epochs.filter(|c| c.active_at(t));
-        let first = covering.next()?;
-        if first.has_response() {
-            return Some(first);
+        if let Some(c) = self
+            .epochs(nslc)
+            .filter(|c| c.active_at(t))
+            .find(|c| dated(c) && c.has_response())
+        {
+            return Some(c);
         }
-        covering.find(|c| c.has_response()).or(Some(first))
+        if let Some(c) = self
+            .epochs(nslc)
+            .filter(|c| c.active_at(t))
+            .find(|c| c.has_response())
+        {
+            return Some(c);
+        }
+        self.epochs(nslc).find(|c| c.active_at(t))
     }
 
     /// All NSLCs of this station's channels (deduplicated, sorted).
@@ -307,6 +320,31 @@ mod tests {
         );
         assert_eq!(s.nslcs(), vec![n]);
         assert_relative_eq!(s.elev_km(), 0.13);
+    }
+
+    #[test]
+    fn dated_response_beats_undated_response() {
+        let mut s = Station::new("TW", "NACB", 24.17, 121.59, 130.0);
+        let mk = |start, end, rate| ChannelInfo {
+            loc: String::new(),
+            cha: "HHZ".into(),
+            rate,
+            start,
+            end,
+            sensitivity: Some(1e9),
+            ..Default::default()
+        };
+        // Undated with a response first, dated with a response second: both
+        // cover 50.0. The dated epoch wins; without a time, the last dated
+        // epoch wins even though the undated one is listed last below.
+        s.channels = vec![mk(None, None, 1.0), mk(Some(0.0), Some(200.0), 100.0)];
+        let n = Nslc::new("TW", "NACB", "", "HHZ");
+        assert_eq!(s.channel(&n, Some(50.0)).unwrap().rate, 100.0);
+        assert_eq!(s.channel(&n, None).unwrap().rate, 100.0);
+        // Undated last: still the dated epoch, not the last entry.
+        s.channels.reverse();
+        assert_eq!(s.channel(&n, None).unwrap().rate, 100.0);
+        assert_eq!(s.channel(&n, Some(50.0)).unwrap().rate, 100.0);
     }
 
     #[test]

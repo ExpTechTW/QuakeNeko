@@ -714,10 +714,13 @@ fn jacobi<const N: usize>(mut a: [[f64; N]; N]) -> ([f64; N], [[f64; N]; N]) {
                     row[p] = c * akp - s * akq;
                     row[q] = s * akp + c * akq;
                 }
-                for k in 0..N {
-                    let (apk, aqk) = (a[p][k], a[q][k]);
-                    a[p][k] = c * apk - s * aqk;
-                    a[q][k] = s * apk + c * aqk;
+                let (rows_before_q, rows_from_q) = a.split_at_mut(q);
+                let row_p = &mut rows_before_q[p];
+                let row_q = &mut rows_from_q[0];
+                for (apk, aqk) in row_p.iter_mut().zip(row_q.iter_mut()) {
+                    let (old_p, old_q) = (*apk, *aqk);
+                    *apk = c * old_p - s * old_q;
+                    *aqk = s * old_p + c * old_q;
                 }
                 for row in v.iter_mut() {
                     let (vkp, vkq) = (row[p], row[q]);
@@ -1931,9 +1934,12 @@ fn solve_set(
             }
         }
     }
-    for k in 0..5 {
-        for l in 0..k {
-            a[k][l] = a[l][k];
+    let upper = a;
+    for (k, row) in a.iter_mut().enumerate() {
+        for (l, cell) in row.iter_mut().enumerate() {
+            if l < k {
+                *cell = upper[l][k];
+            }
         }
     }
     let (vals, vecs) = jacobi(a);

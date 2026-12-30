@@ -106,6 +106,9 @@ pub struct OpenReport {
     pub corrupt_renamed: Option<PathBuf>,
     /// Set when the file comes from a newer build: the store is read-only.
     pub read_only: Option<NewerDatabase>,
+    /// A migration succeeded but pruning older backups failed. The store
+    /// opened normally; the unpruned backups remain on disk.
+    pub prune_failed: bool,
 }
 
 /// One row of `settings`.
@@ -693,6 +696,12 @@ fn open_file(path: &Path, opts: &StoreOptions, latest: u32) -> Result<Opened, St
         }
         migrate::apply(&mut conn, opts.migrations)?;
         report.migrated_from = Some(found);
+        // Only now that the migration has succeeded may older backups be
+        // pruned. A failure here must not fail the open, but it must not be
+        // silent either: record it in the report.
+        if migrate::prune_backups(path, report.backup.as_deref()).is_err() {
+            report.prune_failed = true;
+        }
     }
     stamp_app_version(&conn, opts.app_version.as_deref())?;
     let writer = Writer::new(conn)?;

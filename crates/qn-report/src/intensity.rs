@@ -452,7 +452,11 @@ mod tests {
 
     fn repo_file(path: &str) -> String {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"))
+        let content =
+            std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        // The working tree may carry CRLF (core.autocrlf); the parity checks
+        // below compare LF literals, so normalize line endings first.
+        content.replace("\r\n", "\n").replace('\r', "\n")
     }
 
     /// The `{ bg: "#…", fg: "#…" }` entries of the TS array `name`, as

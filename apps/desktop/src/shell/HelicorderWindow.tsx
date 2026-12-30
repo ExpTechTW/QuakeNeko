@@ -17,6 +17,7 @@ import {
 } from "@/state/provider.tsx"
 import { versionLabel } from "@/state/updater.ts"
 import { nslcKey } from "@/state/workspace.ts"
+import { OperationErrorBanner, reportOperationFailure } from "@/state/operationError.tsx"
 import { HelicorderStage } from "@/wave/HelicorderStage.tsx"
 import { channelText } from "@/wave/helicorder.ts"
 import { formatClock } from "@/wave/interact.ts"
@@ -190,7 +191,9 @@ export function HelicorderWindow({
                   t0: waveWindow.t0,
                   t1: waveWindow.t1,
                 })
-                .catch(() => undefined)
+                .catch((error: unknown) =>
+                  reportOperationFailure("open_window", error)
+                )
             }}
           >
             <SlidersHorizontalIcon className="size-3" />
@@ -216,6 +219,7 @@ export function HelicorderWindow({
 
   return (
     <div className="flex h-svh w-svw flex-col overflow-hidden bg-background text-ui text-foreground select-none">
+      <OperationErrorBanner />
       <div className="min-h-0 flex-1">
         <HelicorderStage
           standalone

@@ -199,6 +199,10 @@ enum Msg {
         target: crate::discord::DiscordTarget,
         reply: Sender<Result<(), String>>,
     },
+    /// Whether any workspace event is dirty (unsaved).
+    WorkspaceDirty {
+        reply: Sender<bool>,
+    },
 }
 
 const MAX_AUTO_DISCOVER_CHANNELS: usize = 120;
@@ -240,8 +244,13 @@ struct HostSeedLink {
     active_streams: Vec<Nslc>,
     /// Already-open SeedLink socket from `INFO STREAMS`, consumed on first start.
     initial_conn: Option<SeedLinkConn>,
-    /// Debounced restart deadline set by `subscribe`/`unsubscribe`.
+    /// Debounced restart deadline set by `subscribe`/`unsubscribe`, or the
+    /// backoff deadline set when a finished worker is reaped.
     restart_at: Option<Instant>,
+    /// Consecutive reaped workers since the last `Connected`; the next
+    /// restart is delayed by `reconnect_min * 2^(attempts-1)`, capped at
+    /// `reconnect_max`.
+    reconnect_attempts: u32,
 }
 
 impl ActiveSource {
@@ -758,6 +767,15 @@ impl Actor {
                 let _ = reply.send(self.tsunami_request(&prefill));
             }
             Msg::DiscordTest { target, reply } => self.discord_test(target, reply),
+            Msg::WorkspaceDirty { reply } => {
+                let dirty = self
+                    .session
+                    .workspace()
+                    .events()
+                    .iter()
+                    .any(|event| event.dirty);
+                let _ = reply.send(dirty);
+            }
         }
     }
 
@@ -1144,9 +1162,12 @@ impl Actor {
         let (dummy, _) = unbounded();
         drop(std::mem::replace(&mut self.jobs, dummy));
         drop(done_rx);
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
+        // Workers exit when the job channel closes, but an in-flight
+        // request (a catalogue fetch, a waveform download) may still be
+        // running against its client timeout. Detach rather than join:
+        // the actor is gone, results go nowhere, and the worker ends
+        // when its request does.
+        self.workers.clear();
     }
 }
 

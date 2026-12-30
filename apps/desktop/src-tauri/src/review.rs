@@ -136,19 +136,6 @@ fn is_station_code(code: &str) -> bool {
     part(net) && part(sta)
 }
 
-/// Whether a manual window's workspace has unsaved changes, from its
-/// latest `event` notice: the current event or any other workspace event is
-/// dirty. No notice yet means nothing was edited.
-pub(crate) fn workspace_dirty(event_notice: Option<&Value>) -> bool {
-    let Some(view) = event_notice.map(|notice| &notice["event"]) else {
-        return false;
-    };
-    view["dirty"].as_bool().unwrap_or(false)
-        || view["events"]
-            .as_array()
-            .is_some_and(|events| events.iter().any(|e| e["dirty"].as_bool() == Some(true)))
-}
-
 /// Where `open_manual_window` goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeskChoice {
@@ -283,23 +270,6 @@ mod tests {
             EventRef::parse(&reference.notice()["event"]).expect("round trip"),
             reference
         );
-    }
-
-    #[test]
-    fn a_workspace_is_dirty_when_any_of_its_events_is() {
-        assert!(!workspace_dirty(None));
-        let clean = json!({"type": "event", "event": {
-            "dirty": false,
-            "events": [{"id": "e1", "dirty": false}],
-        }});
-        assert!(!workspace_dirty(Some(&clean)));
-        let current = json!({"type": "event", "event": {"dirty": true, "events": []}});
-        assert!(workspace_dirty(Some(&current)));
-        let other = json!({"type": "event", "event": {
-            "dirty": false,
-            "events": [{"id": "e1", "dirty": false}, {"id": "e2", "dirty": true}],
-        }});
-        assert!(workspace_dirty(Some(&other)));
     }
 
     #[test]

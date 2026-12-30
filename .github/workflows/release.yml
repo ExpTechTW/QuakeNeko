@@ -279,10 +279,28 @@ jobs:
           tagName: ${{ needs.version.outputs.tag }}
           includeUpdaterJson: false
           args: --target ${{ matrix.also }}
+  ci-gate:
+    needs: version
+    if: ${{ needs.version.result == 'success' && needs.version.outputs.is_release == 'false' && needs.version.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Wait for CI on this SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: bash tool/release/ci-gate.sh
 
   publish:
-    needs: [version, build]
-    if: ${{ !failure() && needs.build.result == 'success' }}
+    needs: [version, build, ci-gate]
+    if: ${{ !failure() && needs.build.result == 'success' && (needs.version.outputs.is_release == 'true' || needs.ci-gate.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -478,9 +496,12 @@ jobs:
             echo "::warning::Discord announcement failed — the release itself is fine"
 
   discard:
-    needs: [version, build, publish]
+    needs: [version, build, publish, ci-gate]
     if: >-
-      (failure() || cancelled())
+      (needs.build.result == 'failure' || needs.build.result == 'cancelled'
+      || needs.publish.result == 'failure' || needs.publish.result == 'cancelled'
+      || needs.ci-gate.result == 'failure' || needs.ci-gate.result == 'cancelled'
+      || failure() || cancelled())
       && needs.version.result == 'success'
       && needs.version.outputs.is_release == 'false'
     runs-on: ubuntu-latest

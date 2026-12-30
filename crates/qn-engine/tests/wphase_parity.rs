@@ -1040,10 +1040,13 @@ fn syngine_conventions() {
         )
         .expect("write");
         let mut csv = String::from("z,n,e\n");
-        for i in 0..columns[0].len() {
+        for (z, (n, e)) in columns[0]
+            .iter()
+            .zip(columns[1].iter().zip(columns[2].iter()))
+        {
             csv.push_str(&format!(
                 "{:e},{:e},{:e}\n",
-                columns[0][i] as f32, columns[1][i] as f32, columns[2][i] as f32
+                *z as f32, *n as f32, *e as f32
             ));
         }
         std::fs::write(dir.join("syngine_zne.csv"), csv).expect("write");

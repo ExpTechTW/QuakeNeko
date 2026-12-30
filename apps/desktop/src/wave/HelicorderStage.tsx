@@ -43,6 +43,7 @@ import {
   windowSpan,
 } from "@/state/workspace.ts"
 import { cn } from "cn"
+import { reportOperationFailure } from "@/state/operationError.tsx"
 import { FilterControl } from "./FilterControl.tsx"
 import { AXIS_CHAR_PX } from "./interact.ts"
 import { VIEW_KINDS } from "./rows.ts"
@@ -198,7 +199,9 @@ export const HelicorderStage = memo(function HelicorderStage({
           spectro_window_s:
             heli.kind === "spectrogram" ? effectiveSpectroWindowS : undefined,
         })
-        .catch(() => undefined)
+        .catch((error: unknown) =>
+          reportOperationFailure("helicorder", error)
+        )
     }, 80)
     return () => window.clearTimeout(id)
   }, [
@@ -642,7 +645,9 @@ export const HelicorderStage = memo(function HelicorderStage({
                 actions.setWindow({ kind: "fixed", t0, t1 })
                 void engine
                   .openManualWindow({ tab: "history", t0, t1 })
-                  .catch(() => undefined)
+                  .catch((error: unknown) =>
+                    reportOperationFailure("open_window", error)
+                  )
               }}
               onPointerMove={(move) => {
                 if (isXy) {

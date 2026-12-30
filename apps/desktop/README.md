@@ -57,8 +57,11 @@ bun run format       # prettier, rewrites files
 QN_BROWSER=webkit bunx playwright test    # the page in a browser
 ```
 
-`tool/check/ci.sh --frontend` runs the first four as CI does. CI does not run Playwright: run it yourself
-after a change to the interface.
+`tool/check/ci.sh --frontend` runs the first four as CI does. CI does not run the Playwright suite
+on pull requests: run it yourself after a change to the interface. On `main` pushes only, CI runs
+two warning-level pilots — `smoke-windows` (the `QN_SMOKE` check against the Windows x86_64
+binary) and `e2e-smoke` (`QN_E2E_SMOKE=1`, the offline recorded-frame subset). See
+[Desktop validation pilots](../../docs/DEVELOPMENT.md#desktop-validation-pilots-phase-b).
 
 ### Playwright and the harness
 

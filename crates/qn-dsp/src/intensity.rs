@@ -817,17 +817,23 @@ fn analyze_mmi(pga_gal: f64, pgv_cm_s: f64) -> MmiAnalysis {
         1.0
     };
     // Blend smoothly: PGA dominates below MMI 5, PGV dominates above MMI 5.
-    let raw = if from_pga < 4.5 {
+    // A single source is used as-is: no placeholder fills the missing
+    // source and dilutes or suppresses it. With both sources, high PGV
+    // takes precedence over low PGA; the remaining transition band keeps
+    // the average, and low PGA keeps the PGA reading.
+    let raw = if pga_gal > 0.0 && pgv_cm_s <= 0.0 {
         from_pga
-    } else if from_pgv > 5.5 {
+    } else if pgv_cm_s > 0.0 && (pga_gal <= 0.0 || from_pgv > 5.5) {
         from_pgv
+    } else if from_pga < 4.5 {
+        from_pga
     } else {
         0.5 * (from_pga + from_pgv)
     };
     let intensity = raw.clamp(1.0, 10.0);
     let level = intensity.round().clamp(1.0, 10.0) as u8;
     MmiAnalysis {
-        available: pga_gal > 0.0,
+        available: pga_gal > 0.0 || pgv_cm_s > 0.0,
         intensity,
         level,
         roman: roman_numeral(level).to_string(),
@@ -1715,6 +1721,43 @@ mod tests {
         // From 80 gal CWA 2020 reads PGV; the old scale stays on PGA.
         assert_eq!(cwa_old_class(300.0), 6);
         assert_eq!(cwa_class(300.0, 10.0), "4");
+    }
+
+    /// Single-source readings are used as-is, high PGV is not suppressed
+    /// by low PGA, and the both-present transition band keeps averaging.
+    /// Expected intensities are the Worden et al. (2012) formula outputs
+    /// (or their average in the transition band), not the diluted
+    /// placeholder-filled values the old code produced.
+    #[test]
+    fn analyze_mmi_single_source_and_pgv_precedence() {
+        // (pga_gal, pgv_cm_s, expected intensity, expected level)
+        let cases: &[(f64, f64, f64, u8)] = &[
+            (100.0, 0.0, 5.8, 6),   // PGA-only high
+            (50.0, 0.0, 4.686, 5),  // PGA-only, above the 4.5 MMI threshold
+            (0.0, 8.0, 5.744, 6),   // PGV-only
+            (0.0, 100.0, 9.21, 9),  // PGV-only high
+            (0.0, 2.0, 4.223, 4),   // PGV-only low
+            (10.0, 100.0, 9.21, 9), // low PGA, high PGV
+            (10.0, 8.0, 5.744, 6),  // low PGA, high PGV
+            (100.0, 2.0, 5.011, 5), // both present, transition average
+            (10.0, 2.0, 3.33, 3),   // both present, low PGA dominates
+            (10.0, 0.0, 3.33, 3),   // PGA-only low
+        ];
+        for &(pga, pgv, want_intensity, want_level) in cases {
+            let got = analyze_mmi(pga, pgv);
+            assert!(got.available, "({pga}, {pgv}) must be available");
+            assert_eq!(got.level, want_level, "({pga}, {pgv}) level");
+            assert!(
+                (got.intensity - want_intensity).abs() < 0.01,
+                "({pga}, {pgv}) intensity {} != {want_intensity}",
+                got.intensity
+            );
+        }
+        // No source at all: no MMI.
+        let none = analyze_mmi(0.0, 0.0);
+        assert!(!none.available);
+        assert_eq!(none.intensity, 1.0);
+        assert_eq!(none.level, 1);
     }
 
     /// MMI reads the larger horizontal peak: a stronger vertical and the

@@ -1,6 +1,7 @@
 import { useEffect } from "react"
 
 import { getKeybindingOverrides } from "./keybindings.ts"
+import { reportOperationFailure } from "./operationError.tsx"
 import { globalKeyOf, isTypingTarget } from "./keys.ts"
 import {
   useAppMode,
@@ -63,13 +64,21 @@ export function GlobalKeys() {
           }
           event.preventDefault()
           if (!locked) {
-            void engine.event({ type: global }).catch(() => undefined)
+            void engine
+              .event({ type: global })
+              .catch((error: unknown) =>
+                reportOperationFailure("event_command", error)
+              )
           }
           return
         case "save":
           event.preventDefault()
           if (!locked) {
-            void engine.event({ type: "save_event" }).catch(() => undefined)
+            void engine
+              .event({ type: "save_event" })
+              .catch((error: unknown) =>
+                reportOperationFailure("event_command", error)
+              )
           }
           return
         case "new":

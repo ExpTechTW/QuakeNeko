@@ -103,16 +103,7 @@ pub fn load_gf_store(data_dir: Option<&Path>) -> Option<Arc<GfStore>> {
 pub fn load_report_fonts(data_dir: Option<&Path>) -> Result<Arc<qn_report::Fonts>, String> {
     REPORT_FONTS_CACHE
         .get_or_init(|| {
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            if let Some(res) = RESOURCE_DIR.get() {
-                dirs.push(res.join("fonts"));
-                dirs.push(res.clone());
-            }
-            if let Some(base) = data_dir {
-                dirs.push(base.join("fonts"));
-            }
-            dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
-
+            let dirs = font_search_dirs(RESOURCE_DIR.get(), data_dir);
             let load = |names: &[&str]| -> Vec<Vec<u8>> {
                 let mut loaded: Vec<Vec<u8>> = Vec::new();
                 for name in names {
@@ -149,6 +140,23 @@ pub fn load_report_fonts(data_dir: Option<&Path>) -> Result<Arc<qn_report::Fonts
             qn_report::Fonts::with_weights(regular, bold).map(Arc::new)
         })
         .clone()
+}
+
+/// Directories searched for report fonts, in priority order: the packaged
+/// resource directory (its `fonts/` first, then itself), then the data
+/// directory's `fonts/`, then the source tree. The last is a dev fallback,
+/// never a packaged location.
+fn font_search_dirs(resource_dir: Option<&PathBuf>, data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        dirs.push(res.join("fonts"));
+        dirs.push(res.clone());
+    }
+    if let Some(base) = data_dir {
+        dirs.push(base.join("fonts"));
+    }
+    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
+    dirs
 }
 
 /// The PhaseNet ETHZ 100 Hz ONNX export.
@@ -336,5 +344,88 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The packaged resource directory is searched for the Green's-function
+    /// store before the dev-tree fallback: a store planted under a registered
+    /// resource dir's `gf/` is the path returned.
+    #[test]
+    fn gf_store_path_prefers_registered_resource_dir() {
+        let dir = std::env::temp_dir().join(format!("qn-resdir-gf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let planted = dir.join("gf").join(GF_STORE_FILENAME);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, b"not a real store").unwrap();
+        register_resource_dir(dir.clone());
+        assert_eq!(gf_store_path(None), Some(planted));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Report fonts are sought in the resource dir (fonts/ first, then the
+    /// dir itself) before the data dir, and the dev tree is last.
+    #[test]
+    fn font_search_dirs_orders_resource_before_data_and_dev() {
+        let res = PathBuf::from("/packaged/resources");
+        let data = PathBuf::from("/user/data");
+        let dirs = font_search_dirs(Some(&res), Some(&data));
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(dirs[0], res.join("fonts"));
+        assert_eq!(dirs[1], res);
+        assert_eq!(dirs[2], data.join("fonts"));
+        assert!(dirs[3].ends_with("assets/fonts"), "dev fallback is last");
+        // Without a resource dir the packaged entries drop out entirely.
+        let dirs = font_search_dirs(None, Some(&data));
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0], data.join("fonts"));
+        assert!(dirs[1].ends_with("assets/fonts"));
+    }
+
+    /// Package inventory: `tauri.conf.json` bundles exactly the files the
+    /// engine looks up in a resource dir (the GF store and the three report
+    /// fonts), and every bundled source file exists in the tree.
+    #[test]
+    fn tauri_conf_bundles_every_resource_the_engine_looks_up() {
+        let conf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/tauri.conf.json");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&conf).unwrap()).unwrap();
+        let resources = value["bundle"]["resources"]
+            .as_object()
+            .expect("bundle.resources is an object");
+        let mut pairs: Vec<(&str, &str)> = resources
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap_or("")))
+            .collect();
+        pairs.sort_unstable();
+        assert_eq!(
+            pairs,
+            [
+                (
+                    "../../../assets/fonts/NotoSansCJKtc-Regular-subset.otf",
+                    "fonts/NotoSansCJKtc-Regular-subset.otf",
+                ),
+                (
+                    "../../../assets/fonts/NotoSansTC-Black-subset.ttf",
+                    "fonts/NotoSansTC-Black-subset.ttf",
+                ),
+                (
+                    "../../../assets/fonts/mplus-2p-bold.ttf",
+                    "fonts/mplus-2p-bold.ttf",
+                ),
+                (
+                    "../../../assets/gf/gf_taiwan_reg.bin.zst",
+                    "gf_taiwan_reg.bin.zst",
+                ),
+            ]
+        );
+        for (source, _) in pairs {
+            // The source path is relative to apps/desktop/src-tauri; resolve
+            // it against the repository root instead.
+            let stripped = source.trim_start_matches("../");
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../")
+                .join(stripped);
+            assert!(path.is_file(), "bundled source missing: {source}");
+        }
     }
 }

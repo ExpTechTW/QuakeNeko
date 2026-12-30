@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use qn_core::{ChannelInfo, Epoch, Nslc, Station, StationId, Trace};
-use qn_net::{DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClient};
+use qn_net::{
+    DataRequest, FdsnClient, StationQuery, StreamFilter, WaveServerClient, WaveServerError,
+    WaveServerSession,
+};
 
 use crate::history::{
     Answer, Answers, HistoryAttempt, HistoryFallbackSource, HistoryReport, Ledger, SourceKey,
@@ -106,12 +109,35 @@ fn fetch_history_waveforms(
     match target.protocol {
         SourceProtocol::Winston | SourceProtocol::Earthworm => {
             let client = WaveServerClient::new(endpoint).with_timeout(timeout);
+            // One session for the whole history fetch: MENU, every
+            // GETSCNLRAW, and Winston metadata. A failed request poisons
+            // the session; it is dropped and the next request opens a
+            // fresh session (never retried).
+            let mut session: Option<WaveServerSession> = None;
             let list = if !target.channels.is_empty() {
                 target.channels.clone()
+            } else if session.is_none() {
+                session = WaveServerSession::new(&client).ok();
+                match session.as_mut() {
+                    Some(s) => match s.menu() {
+                        Ok(entries) => menu_streams(entries, &sf, 60),
+                        Err(_) => {
+                            session = None;
+                            sf.exact_nslcs()
+                        }
+                    },
+                    None => sf.exact_nslcs(),
+                }
             } else {
-                match client.menu() {
-                    Ok(entries) => menu_streams(entries, &sf, 60),
-                    Err(_) => sf.exact_nslcs(),
+                match session.as_mut() {
+                    Some(s) => match s.menu() {
+                        Ok(entries) => menu_streams(entries, &sf, 60),
+                        Err(_) => {
+                            session = None;
+                            sf.exact_nslcs()
+                        }
+                    },
+                    None => sf.exact_nslcs(),
                 }
             };
             if let Some(tr) = tracker {
@@ -120,7 +146,14 @@ fn fetch_history_waveforms(
             let mut all = Vec::new();
             let mut last_err = None;
             for n in &list {
-                match client.get_raw(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S) {
+                if session.is_none() {
+                    session = WaveServerSession::new(&client).ok();
+                }
+                let res = match session.as_mut() {
+                    Some(s) => s.get_raw(n, t0 - HISTORY_MARGIN_S, t1 + HISTORY_MARGIN_S),
+                    None => Err(WaveServerError::Protocol("session unavailable".into())),
+                };
+                match res {
                     Ok(mut traces) => {
                         all.append(&mut traces);
                         answers.note(n.station_id(), Answer::Status(200));
@@ -131,6 +164,7 @@ fn fetch_history_waveforms(
                         );
                         answers.note(n.station_id(), Answer::from_text(&err.to_string()));
                         last_err = Some(err.to_string());
+                        session = None;
                     }
                 }
                 if let Some(tr) = tracker {
@@ -146,7 +180,13 @@ fn fetch_history_waveforms(
                 Ok(all)
             };
             let stations = if target.protocol == SourceProtocol::Winston {
-                client.winston_channels().unwrap_or_default()
+                if session.is_none() {
+                    session = WaveServerSession::new(&client).ok();
+                }
+                match session.as_mut() {
+                    Some(s) => s.winston_channels().unwrap_or_default(),
+                    None => Vec::new(),
+                }
             } else {
                 Vec::new()
             };
@@ -797,6 +837,7 @@ fn run_history_targets(
 #[cfg(test)]
 mod tests {
     use qn_core::{ChannelInfo, Paz, ResponseUnits};
+    use std::io::{BufRead, Write};
 
     use super::*;
     use crate::history::HistoryOutcome;
@@ -1032,5 +1073,76 @@ mod tests {
         assert_eq!((full.start, full.end), (None, None));
         let rest = wildcard_query(&batches[2], None);
         assert_eq!(rest.station.as_deref(), Some("S32"));
+    }
+
+    #[test]
+    fn history_waveform_fetch_uses_one_connection_for_data_and_metadata() {
+        // Persistent WaveServer mock: GETSCNLRAW for GOOD, GETCHANNELS
+        // metadata for GOOD, echoing request ids.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns2 = conns.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                conns2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Ok(mut writer) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = std::io::BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.is_empty() {
+                        break;
+                    }
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    if line.starts_with("GETSCNLRAW:") {
+                        let req_id = tokens.get(1).copied().unwrap_or("1");
+                        let mut buf = vec![0u8; 64 + 16];
+                        buf[4..8].copy_from_slice(&4i32.to_le_bytes());
+                        buf[8..16].copy_from_slice(&1000.0f64.to_le_bytes());
+                        buf[24..32].copy_from_slice(&20.0f64.to_le_bytes());
+                        buf[32..36].copy_from_slice(b"GOOD");
+                        buf[39..41].copy_from_slice(b"TW");
+                        buf[48..51].copy_from_slice(b"BHZ");
+                        buf[52..54].copy_from_slice(b"--");
+                        buf[57..59].copy_from_slice(b"i4");
+                        for i in 0..4usize {
+                            buf[64 + i * 4..68 + i * 4].copy_from_slice(&(i as i32).to_le_bytes());
+                        }
+                        let mut out = format!(
+                            "{req_id} 1 GOOD BHZ TW -- F i4 1000.0 1000.15 {}\n",
+                            buf.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&buf);
+                        if writer.write_all(&out).is_err() {
+                            break;
+                        }
+                    } else if line.starts_with("GETCHANNELS:") {
+                        let req_id = tokens.get(1).copied().unwrap_or("1");
+                        let out =
+                            format!("{req_id} 1\n1:GOOD$BHZ$TW$--:0:0:121.0:24.0:100.0::counts\n");
+                        if writer.write_all(out.as_bytes()).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        });
+        let target = HistoryFetchTarget {
+            id: "test".into(),
+            protocol: SourceProtocol::Winston,
+            endpoint: addr,
+            channels: vec![Nslc::new("TW", "GOOD", "", "BHZ")],
+            ..HistoryFetchTarget::default()
+        };
+        let fetch =
+            fetch_one_history_target(0, &target, Duration::from_secs(5), 990.0, 1010.0, None);
+        assert_eq!(fetch.traces.as_ref().unwrap().len(), 1);
+        assert_eq!(fetch.stations.len(), 1);
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

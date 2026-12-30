@@ -1175,11 +1175,12 @@ fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
         }
         a.swap(c, piv);
         b.swap(c, piv);
+        let prow = a[c];
         for r in 0..3 {
             if r != c {
                 let f = a[r][c] / a[c][c];
-                for k in 0..3 {
-                    a[r][k] -= f * a[c][k];
+                for (cell, &pv) in a[r].iter_mut().zip(prow.iter()) {
+                    *cell -= f * pv;
                 }
                 b[r] -= f * b[c];
             }

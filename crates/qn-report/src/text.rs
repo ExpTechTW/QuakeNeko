@@ -119,6 +119,22 @@ impl Fonts {
             .is_some_and(|&i| glyph_id_at(&faces, i, ch).is_some())
     }
 
+    /// Whether a face of `weight`'s own faces — the regular faces for
+    /// [`Weight::Regular`], the bold faces for [`Weight::Bold`] — has a
+    /// glyph for `ch`. Unlike [`Self::covers`] this does not consult the
+    /// other weight's faces, so a character carried only by the opposite
+    /// weight's faces is reported as uncovered. Tests use this to prove the
+    /// bold chain's own faces cover the report's literals on their own.
+    #[cfg(test)]
+    pub(crate) fn covers_own(&self, weight: Weight, ch: char) -> bool {
+        let faces = self.parse_faces();
+        let own: &[usize] = match weight {
+            Weight::Regular => &self.regular[..self.n_regular],
+            Weight::Bold => &self.bold[..self.bold.len().saturating_sub(self.n_regular)],
+        };
+        own.iter().any(|&i| glyph_id_at(&faces, i, ch).is_some())
+    }
+
     fn chain(&self, weight: Weight) -> &[usize] {
         match weight {
             Weight::Regular => &self.regular,

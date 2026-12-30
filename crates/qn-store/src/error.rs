@@ -29,6 +29,11 @@ pub enum StoreError {
         source: rusqlite::Error,
     },
 
+    /// A pre-migration backup failed validation (integrity, version or
+    /// schema). The backup was discarded and the migration did not run.
+    #[error("backup validation failed: {0}")]
+    Backup(String),
+
     /// The migration list is not `1, 2, 3, …` (a programming error).
     #[error("bad migration list: {0}")]
     BadMigrations(String),

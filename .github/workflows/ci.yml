@@ -277,3 +277,122 @@ jobs:
         if: matrix.also
         working-directory: apps/desktop
         run: bun run tauri build --no-bundle --target ${{ matrix.also }}
+  # Phase B pilot (warning-level): run the QN_SMOKE check against the
+  # Windows x86_64 desktop binary. Main pushes only, and a failure warns
+  # instead of failing CI: the pilot proves the wiring before it may gate
+  # anything. Do not promote this to a release gate on pilot evidence.
+  smoke-windows:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: gates
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.bun", "$env:LOCALAPPDATA\mise", "$env:TEMP"
+
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain (mise)
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          cache_save: false
+
+      - name: Add Rust target
+        run: |
+          rustc --version
+          bun --version
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: ci-build-x86_64-pc-windows-msvc-nolto
+          cache-on-failure: true
+
+      - name: Cache Bun & node_modules
+        id: bun-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.bun/install/cache
+            apps/desktop/node_modules
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('apps/desktop/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-
+
+      - name: Install frontend dependencies
+        if: steps.bun-cache.outputs.cache-hit != 'true'
+        working-directory: apps/desktop
+        run: bun install --frozen-lockfile
+
+      - name: Build desktop (smoke pilot)
+        working-directory: apps/desktop
+        run: bun run tauri build --no-bundle --target x86_64-pc-windows-msvc
+
+      - name: Run QN_SMOKE pilot
+        id: smoke
+        continue-on-error: true
+        shell: pwsh
+        env:
+          QN_SMOKE: "1"
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/quakeneko-desktop.exe"
+          if (-not (Test-Path $exe)) { Write-Error "smoke binary missing: $exe"; exit 1 }
+          $p = Start-Process -FilePath $exe -PassThru -Wait -NoNewWindow
+          if ($p.ExitCode -ne 0) { Write-Error "QN_SMOKE exited $($p.ExitCode)"; exit 1 }
+
+      - name: Smoke pilot failed (warning only)
+        if: always() && steps.smoke.outcome == 'failure'
+        run: echo "::warning::QN_SMOKE pilot failed on Windows x86_64; pilot only, not gating CI or releases"
+
+  # Phase B pilot (warning-level): the small offline Playwright subset
+  # (recorded frames only, QN_E2E_SMOKE=1). Main pushes only; a failure
+  # warns instead of failing CI until the subset has a clean pilot record.
+  e2e-smoke:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install toolchain (mise)
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          cache_save: false
+
+      - name: Cache Bun & node_modules
+        id: bun-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.bun/install/cache
+            apps/desktop/node_modules
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('apps/desktop/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-
+
+      - name: Install frontend dependencies
+        if: steps.bun-cache.outputs.cache-hit != 'true'
+        working-directory: apps/desktop
+        run: bun install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        working-directory: apps/desktop
+        run: bunx playwright install --with-deps chromium
+
+      - name: Run offline recorded-frame subset (QN_E2E_SMOKE=1)
+        id: e2e
+        continue-on-error: true
+        working-directory: apps/desktop
+        env:
+          QN_E2E_SMOKE: "1"
+        run: bunx playwright test
+
+      - name: E2E smoke pilot failed (warning only)
+        if: always() && steps.e2e.outcome == 'failure'
+        run: echo "::warning::Offline Playwright recorded-frame subset failed; pilot only, not gating CI or releases"

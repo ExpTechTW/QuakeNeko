@@ -9,7 +9,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qn_core::{Nslc, Station, StationId};
-use qn_net::{FdsnClient, SeedLinkConn, StreamFilter, StreamInfo, WaveMenuEntry, WaveServerClient};
+use qn_net::{
+    FdsnClient, SeedLinkConn, StreamFilter, StreamInfo, WaveMenuEntry, WaveServerClient,
+    WaveServerSession,
+};
 use qn_store::{Store, StoreError};
 use rusqlite::{OptionalExtension, params};
 
@@ -456,7 +459,13 @@ pub(super) fn discover_source_streams(
                 );
             }
             let client = WaveServerClient::new(&host).with_timeout(timeout);
-            let entries = match client.menu() {
+            let mut session = match WaveServerSession::new(&client) {
+                Ok(s) => s,
+                Err(err) => {
+                    return (Vec::new(), Vec::new(), None, Some(format!("{host}: {err}")));
+                }
+            };
+            let entries = match session.menu() {
                 Ok(entries) => entries,
                 Err(err) => {
                     return (Vec::new(), Vec::new(), None, Some(format!("{host}: {err}")));
@@ -464,7 +473,7 @@ pub(super) fn discover_source_streams(
             };
             let streams = menu_streams(entries, &filter, MAX_AUTO_DISCOVER_CHANNELS);
             let stations = if config.protocol == SourceProtocol::Winston {
-                client.winston_channels().unwrap_or_default()
+                session.winston_channels().unwrap_or_default()
             } else {
                 Vec::new()
             };
