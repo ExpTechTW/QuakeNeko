@@ -6,6 +6,7 @@ import {
   useWorkspaceStore,
 } from "@/state/provider.tsx"
 import { reviewEvent, reviewRefOf, reviewWindow } from "@/state/review.ts"
+import { reportOperationFailure } from "@/state/operationError.tsx"
 
 /**
  * The range a review desk opens on for an event that names none of the
@@ -46,13 +47,17 @@ export function useOpenInManual(): (view: EventView) => void {
   return (view) => {
     const ref = reviewRefOf(view)
     if (ref !== null) {
-      void reviewEvent(engine, ref).catch(() => undefined)
+      void reviewEvent(engine, ref).catch((error: unknown) =>
+        reportOperationFailure("open_window", error)
+      )
       return
     }
     const { t0, t1 } = manualRange(view, store.getState().window, now())
     void engine
       .openManualWindow({ tab: "history", t0, t1 })
-      .catch(() => undefined)
+      .catch((error: unknown) =>
+        reportOperationFailure("open_window", error)
+      )
   }
 }
 

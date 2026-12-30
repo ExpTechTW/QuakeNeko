@@ -152,6 +152,17 @@ impl EngineHandle {
         Ok(self.ask(Msg::Inspect, REPLY_TIMEOUT)?)
     }
 
+    /// Whether any workspace event is dirty (unsaved). Short deadline: a
+    /// caller that cannot get an answer in time treats the workspace as
+    /// dirty (fail-closed), so this must not wait behind long work.
+    pub fn workspace_dirty(&self) -> Result<bool, EngineStopped> {
+        self.ask(
+            |reply| Msg::WorkspaceDirty { reply },
+            Duration::from_secs(1),
+        )
+        .map_err(|_| EngineStopped)
+    }
+
     /// What the engine holds in memory; `None` when it has stopped or is too
     /// busy to answer within a second.
     pub fn memory(&self) -> Option<EngineMemory> {
@@ -485,5 +496,30 @@ mod tests {
                 .err(),
             stopped.err()
         );
+    }
+
+    #[test]
+    fn workspace_dirty_reports_any_dirty_event() {
+        let config = EngineConfig {
+            offline: true,
+            catalog_url: Some("http://127.0.0.1:1".into()),
+            ..EngineConfig::default()
+        };
+        let engine = Engine::spawn(config, Arc::new(ManualClock::new(1.7e9)));
+        assert_eq!(engine.workspace_dirty(), Ok(false));
+        assert_eq!(engine.send(EngineCommand::NewEvent), Ok(()));
+        assert_eq!(
+            engine.send(EngineCommand::PlacePick {
+                nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                phase: qn_core::Phase::P,
+                time: 1.7e9 - 1000.0,
+            }),
+            Ok(())
+        );
+        assert_eq!(engine.workspace_dirty(), Ok(true));
+        // A fresh blank current event does not clean the earlier one.
+        assert_eq!(engine.send(EngineCommand::NewEvent), Ok(()));
+        assert_eq!(engine.workspace_dirty(), Ok(true));
+        engine.shutdown();
     }
 }

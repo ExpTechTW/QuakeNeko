@@ -18,6 +18,7 @@ import type {
 } from "@/engine/client.ts"
 import { decodeFrame } from "@/engine/frame.ts"
 import { reportToEngine } from "@/engine/report.ts"
+import { reportOperationFailure } from "@/state/operationError.tsx"
 import { alertRouter } from "@/engine/session.ts"
 import { configureCommand, sameMonitorSettings } from "@/monitor/settings.ts"
 import { translate } from "@/i18n/index.ts"
@@ -479,7 +480,11 @@ export function WorkspaceProvider({
     }
     const command = (cmd: EventCommand) => {
       sending(cmd)
-      void engine.event(cmd).catch(() => undefined)
+      void engine
+        .event(cmd)
+        .catch((error: unknown) =>
+          reportOperationFailure("event_command", error)
+        )
     }
     const send = (action: ConfirmAction) => {
       const cur = sessions.getState().event
@@ -552,7 +557,11 @@ export function WorkspaceProvider({
       sequence: async (cmds) => {
         for (const cmd of cmds) {
           sending(cmd)
-          await engine.event(cmd).catch(() => undefined)
+          await engine
+            .event(cmd)
+            .catch((error: unknown) =>
+              reportOperationFailure("event_command", error)
+            )
         }
       },
     }

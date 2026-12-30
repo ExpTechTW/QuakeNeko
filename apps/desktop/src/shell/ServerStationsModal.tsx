@@ -32,6 +32,7 @@ import { netStaKey } from "@/engine/nslc.ts"
 import { fill } from "@/i18n/index.ts"
 import { token } from "@/lib/tokens.ts"
 import { mapStyle, type MapTheme } from "@/map/style.ts"
+import { reportToEngine } from "@/engine/report.ts"
 import { useActions, useEngine, useLocale } from "@/state/provider.tsx"
 import { toggled } from "@/lib/toggled.ts"
 import { cn } from "cn"
@@ -532,6 +533,7 @@ export function ServerStationsModal({
         if (cancelled) {
           return
         }
+        reportToEngine("error", `listAvailableStations: ${String(err)}`)
         setError(err instanceof Error ? err.message : String(err))
         setLoading(false)
       })
@@ -672,6 +674,7 @@ export function ServerStationsModal({
       }
       onOpenChange(false)
     } catch (err: unknown) {
+      reportToEngine("error", `applyChanges: ${String(err)}`)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setApplying(false)

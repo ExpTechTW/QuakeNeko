@@ -5,12 +5,20 @@ const testIgnore = [
   ...(process.env.QN_REAL ? [] : ["**/real/**"]),
 ]
 
+// QN_E2E_SMOKE=1: the Phase B pilot subset — only the offline
+// recorded-frame suite (fixtures/*.bin through the real decoder).
+// Everything else in e2e/ stays out, including the rest of the
+// recorded-frame-adjacent chart suites.
+const smokeSubset = process.env.QN_E2E_SMOKE === "1"
+
 // Agents and CI shards run suites side by side, each on its own port.
 const port = Number(process.env.QN_E2E_PORT ?? 4173)
 
 export default defineConfig({
   testDir: "./e2e",
-  testIgnore,
+  // testMatch alone confines the run to the recorded-frame suite.
+  testIgnore: smokeSubset ? [] : testIgnore,
+  testMatch: smokeSubset ? ["**/real-frames.spec.ts"] : undefined,
   fullyParallel: false,
   workers: 1,
   // Software WebGL makes click-heavy tests slow in headless Chromium.

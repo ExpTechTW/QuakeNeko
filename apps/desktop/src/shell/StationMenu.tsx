@@ -18,6 +18,7 @@ import {
   verticalsOf,
   type Instrument,
 } from "./channels.ts"
+import { reportOperationFailure } from "@/state/operationError.tsx"
 import { MENU_ITEM, MENU_LABEL, MENU_SEPARATOR } from "./menu.ts"
 
 export interface StationMenuTarget {
@@ -143,7 +144,11 @@ export function StationMenuItems({
               disabled={!nslc}
               onClick={() => {
                 if (nslc) {
-                  void engine.openAnalysisWindow(nslc).catch(() => undefined)
+                  void engine
+                    .openAnalysisWindow(nslc)
+                    .catch((error: unknown) =>
+                      reportOperationFailure("analysis", error)
+                    )
                 }
               }}
             >
@@ -160,7 +165,9 @@ export function StationMenuItems({
             if (targetAnalysisNslc) {
               void engine
                 .openAnalysisWindow(targetAnalysisNslc)
-                .catch(() => undefined)
+                .catch((error: unknown) =>
+                  reportOperationFailure("analysis", error)
+                )
             }
           }}
         >
@@ -177,7 +184,9 @@ export function StationMenuItems({
           if (targetAnalysisNslc) {
             void engine
               .openHelicorderWindow(targetAnalysisNslc)
-              .catch(() => undefined)
+              .catch((error: unknown) =>
+                reportOperationFailure("helicorder", error)
+              )
           }
         }}
       >

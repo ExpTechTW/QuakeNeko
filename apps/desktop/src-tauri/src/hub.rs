@@ -19,7 +19,6 @@ use crate::notice::{
     HELICORDER_VIEWPORT, LIVE_OWNED, is_helicorder_window, publish_config, publish_notice,
     publish_responses, spawn_forwarder, spawn_shared_forwarder,
 };
-use crate::review::workspace_dirty;
 use crate::shell::Shell;
 
 /// The log window's label: it has no engine of its own.
@@ -329,31 +328,35 @@ impl ShellHub {
     }
 
     /// Every manual window open now, with whether its workspace has unsaved
-    /// changes ([`crate::review::workspace_dirty`], from its latest `event`
-    /// notice), for [`crate::review::choose_desk`].
+    /// changes, asked of its engine (fail-closed: no answer in time means
+    /// dirty), for [`crate::review::choose_desk`].
     pub(crate) fn manual_desks(&self) -> Vec<(String, bool)> {
-        // Listed first, so no shell lock is taken under the hub's.
-        let files: Vec<(String, Arc<Shell>)> = lock(&self.files)
-            .iter()
-            .map(|(label, shell)| (label.clone(), Arc::clone(shell)))
-            .collect();
-        files
+        self.manual_labels()
             .into_iter()
-            .map(|(label, shell)| {
-                let dirty = workspace_dirty(shell.retained_notice("event").as_deref());
+            .map(|label| {
+                let dirty = self
+                    .shell_for(&label)
+                    .is_ok_and(|shell| shell.engine.workspace_dirty().unwrap_or(true));
                 (label, dirty)
             })
             .collect()
     }
 
+    /// The labels of every manual window open now.
+    fn manual_labels(&self) -> Vec<String> {
+        lock(&self.files).keys().cloned().collect()
+    }
+
     /// Asks the desk `label` about its unsaved changes, or the tsunami window
     /// about its unfinished simulations, before it closes; false when it has
     /// none, or no page that can answer ([`Shell::ask`]).
+    /// The dirty question goes to the desk's engine, fail-closed on timeout.
     pub(crate) fn ask_desk(&self, label: &str) -> bool {
         let loses = if label == TSUNAMI_WINDOW {
             self.live.engine.tsunami().is_busy()
         } else {
-            self.manual_desks().iter().any(|(l, d)| l == label && *d)
+            self.shell_for(label)
+                .is_ok_and(|shell| shell.engine.workspace_dirty().unwrap_or(true))
         };
         loses
             && self
@@ -367,7 +370,7 @@ impl ShellHub {
     pub(crate) fn ask_before(&self, what: Leave) -> Vec<String> {
         // Held while asking, so no answer comes before the list is there.
         let mut leaving = lock(&self.leaving);
-        let mut asked: Vec<String> = self.manual_desks().into_iter().map(|(l, _)| l).collect();
+        let mut asked: Vec<String> = self.manual_labels().into_iter().collect();
         asked.push(TSUNAMI_WINDOW.into());
         asked.retain(|label| self.ask_desk(label));
         asked.sort();
@@ -421,18 +424,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::shell::PAGE_PATIENCE;
-    use qn_core::Nslc;
+    use qn_core::{Nslc, Phase};
     use qn_engine::config::ViewPart;
     use qn_engine::{
-        ClockSpec, ConfigCommand, ConfigStore, ConfigView, DataSourceConfig, LinkPhase,
-        MonitorSettings, Store,
+        ClockSpec, ConfigCommand, ConfigStore, ConfigView, DataSourceConfig, EngineCommand,
+        LinkPhase, MonitorSettings, Store,
     };
     use serde_json::{Value, json};
     use std::sync::mpsc;
 
     use crate::commands::config::run;
     use crate::notice::tests::{NtpProbe, page_channel, shell_on, shell_with, smoke_shared};
-    use crate::notice::{config_notice, ntp_json, publish_notice};
+    use crate::notice::{
+        config_notice, ntp_json, pause_forwarder_for_test, publish_notice,
+        resume_forwarder_for_test,
+    };
     use crate::test_support::temp_dir;
 
     #[test]
@@ -483,8 +489,15 @@ mod tests {
                 .count()
         };
         let edit = |shell: &Shell| {
-            let event = json!({"type": "event", "event": {"dirty": true, "events": []}});
-            lock(&shell.retained).keep("event", Arc::new(event));
+            assert_eq!(shell.engine.send(EngineCommand::NewEvent), Ok(()));
+            assert_eq!(
+                shell.engine.send(EngineCommand::PlacePick {
+                    nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                    phase: Phase::P,
+                    time: 1.7e9 - 1000.0,
+                }),
+                Ok(())
+            );
         };
         assert!(!hub.ask_desk(&pages[0].0), "nothing to save");
         assert!(hub.ask_before(Leave::Quit).is_empty());
@@ -508,7 +521,11 @@ mod tests {
         edit(&pages[2].1);
         assert!(hub.ask_before(Leave::Restart).contains(&pages[2].0));
         hub.stay();
-        lock(&pages[2].1.retained).keep("event", Arc::new(json!({"type": "event"})));
+        // Clear the third desk's workspace: it is clean again.
+        assert_eq!(
+            pages[2].1.engine.send(EngineCommand::ClearWorkspace),
+            Ok(())
+        );
         assert_eq!(hub.ask_before(Leave::Restart), both);
 
         // One stays: nothing goes on when the other closes.
@@ -594,6 +611,49 @@ mod tests {
         hub.shutdown_all();
     }
 
+    /// While the forwarder is paused, a real edit stays out of the retained
+    /// notices; once disarmed, the edit reaches the retained notices. The
+    /// desk is not asked here because no page can answer.
+    #[test]
+    fn paused_forwarder_keeps_an_edit_out_of_the_retained_notices() {
+        let live =
+            Arc::new(Shell::start(Mode::Smoke, smoke_shared(), None, None).expect("live starts"));
+        let hub = ShellHub::new(live, None, None);
+        let (label, shell) = hub.create_manual_shell().expect("manual starts");
+        pause_forwarder_for_test(&shell);
+        assert_eq!(shell.engine.send(EngineCommand::NewEvent), Ok(()));
+        assert_eq!(
+            shell.engine.send(EngineCommand::PlacePick {
+                nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                phase: Phase::P,
+                time: 1.7e9 - 1000.0,
+            }),
+            Ok(())
+        );
+        // The edit is in the engine, but the forwarder has not forwarded it.
+        assert!(shell.engine.workspace_dirty().unwrap_or(true));
+        let retained_dirty = || {
+            shell.retained_notice("event").is_some_and(|notice| {
+                notice["event"]["dirty"].as_bool() == Some(true)
+                    || notice["event"]["events"].as_array().is_some_and(|events| {
+                        events.iter().any(|e| e["dirty"].as_bool() == Some(true))
+                    })
+            })
+        };
+        assert!(!retained_dirty(), "retained must stay clean while paused");
+        assert!(!hub.ask_desk(&label), "no page can answer");
+        resume_forwarder_for_test(&shell);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !retained_dirty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            retained_dirty(),
+            "the edit must reach the retained notices once disarmed"
+        );
+        hub.shutdown_all();
+    }
+
     /// `open_manual_window{event}` asks the hub which manual windows have
     /// unsaved changes: their latest `event` notice says so. A reference
     /// handed to one window reaches that page only, once, and waits for a
@@ -612,12 +672,14 @@ mod tests {
             vec![(label1.clone(), false), (label2.clone(), false)]
         );
 
-        lock(&file1.retained).keep(
-            "event",
-            Arc::new(json!({"type": "event", "event": {
-                "dirty": false,
-                "events": [{"id": "e1", "dirty": true}],
-            }})),
+        assert_eq!(file1.engine.send(EngineCommand::NewEvent), Ok(()));
+        assert_eq!(
+            file1.engine.send(EngineCommand::PlacePick {
+                nslc: Nslc::new("TW", "NACB", "", "BHZ"),
+                phase: Phase::P,
+                time: 1.7e9 - 1000.0,
+            }),
+            Ok(())
         );
         let mut desks = hub.manual_desks();
         desks.sort();

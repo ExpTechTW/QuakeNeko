@@ -124,6 +124,26 @@ bun run tauri build --debug --no-bundle
 QN_SMOKE=1 ../../target/debug/quakeneko-desktop
 ```
 
+## Desktop validation pilots (Phase B)
+
+Two CI jobs in `.github/workflows/ci.yml` pilot the desktop validation that
+would otherwise only be exercised by hand. Both run on `main` pushes only,
+are `continue-on-error` pilots, and report a failure as a workflow warning
+instead of failing CI. Neither gates a release, and neither is evidence of
+full runtime coverage: a clean pilot record is what would justify promoting
+either one.
+
+| Job | What it runs | Local equivalent |
+|---|---|---|
+| `smoke-windows` | builds the Windows x86_64 desktop binary (`tauri build --no-bundle`) and runs it with `QN_SMOKE=1` | `cd apps/desktop && bun run tauri build --no-bundle --target x86_64-pc-windows-msvc`, then `QN_SMOKE=1 ../../target/x86_64-pc-windows-msvc/release/quakeneko-desktop.exe` |
+| `e2e-smoke` | Playwright against the recorded-frame suite only (`e2e/real-frames.spec.ts`, fixtures in `e2e/fixtures/`) | `cd apps/desktop && QN_E2E_SMOKE=1 bunx playwright test` |
+
+`QN_E2E_SMOKE=1` confines Playwright to that one offline recorded-frame
+file; without it the full `e2e/` suite runs as before. The resource-dir
+side of this phase is covered by unit tests in
+`crates/qn-engine/src/assets.rs` (resource-dir resolution for the GF store
+and report fonts, and the `tauri.conf.json` package inventory).
+
 ## The bridge
 
 With the cargo feature `bridge` the shell can run without a window and serve one WebSocket client on
@@ -169,6 +189,7 @@ Nothing here is needed to use the program. "Set" means that any value counts. Pa
 | `QN_BROWSER` | `webkit` to test in WebKit; Chromium otherwise | `playwright.config.ts` |
 | `QN_E2E_PORT` | port of the test server (default 4173), for runs side by side | `playwright.config.ts`, `vite.config.ts` |
 | `QN_REAL` | bridge URL; adds the tests in `e2e/real/` | `playwright.config.ts`, `e2e/real/` |
+| `QN_E2E_SMOKE` | `1` confines Playwright to the offline recorded-frame subset (`e2e/real-frames.spec.ts`) | `playwright.config.ts` |
 | `QN_SHOTS_DIR` | folder for screenshots, instead of one under `test-results/` | several files in `e2e/` |
 | `QN_WORKSPACE_SHOTS` | folder; turns on the screenshots of `workspace.spec.ts` | `e2e/workspace.spec.ts` |
 | `MAP_SHOTS` | `1` adds `map-shots.spec.ts`, which loads real map tiles from production servers | `playwright.config.ts` |

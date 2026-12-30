@@ -199,6 +199,10 @@ enum Msg {
         target: crate::discord::DiscordTarget,
         reply: Sender<Result<(), String>>,
     },
+    /// Whether any workspace event is dirty (unsaved).
+    WorkspaceDirty {
+        reply: Sender<bool>,
+    },
 }
 
 const MAX_AUTO_DISCOVER_CHANNELS: usize = 120;
@@ -763,6 +767,15 @@ impl Actor {
                 let _ = reply.send(self.tsunami_request(&prefill));
             }
             Msg::DiscordTest { target, reply } => self.discord_test(target, reply),
+            Msg::WorkspaceDirty { reply } => {
+                let dirty = self
+                    .session
+                    .workspace()
+                    .events()
+                    .iter()
+                    .any(|event| event.dirty);
+                let _ = reply.send(dirty);
+            }
         }
     }
 

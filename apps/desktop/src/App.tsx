@@ -11,6 +11,7 @@ import { MonitorAlerts as MonitorAlertsView } from "@/shell/MonitorAlerts.tsx"
 import { StatusBar as StatusBarView } from "@/shell/StatusBar.tsx"
 import { TopBar as TopBarView } from "@/shell/TopBar.tsx"
 import { GlobalKeys as GlobalKeysView } from "@/state/GlobalKeys.tsx"
+import { OperationErrorBanner } from "@/state/operationError.tsx"
 import {
   useActions,
   useAppMode,
@@ -100,6 +101,7 @@ export function App() {
       <Modals />
       {mode === "live" ? <MonitorAlerts /> : null}
       <GlobalKeys />
+      <OperationErrorBanner />
       <EventEffects />
     </AppShell>
   )

@@ -7,6 +7,7 @@ import type { Frame } from "@/engine/frame.ts"
 import type { ChannelPrefsPrefs } from "@/state/sections.ts"
 import type { BoundActions } from "@/state/workspace.ts"
 import { cn } from "cn"
+import { reportOperationFailure } from "@/state/operationError.tsx"
 import type { PickCommands } from "./commands.ts"
 import { rowLabel } from "./interact.ts"
 import { CHECK, ITEM, LABEL, POPUP, POSITIONER, SEPARATOR } from "./menu.ts"
@@ -182,7 +183,9 @@ export function RowContextMenu({
                 t0: Number.isFinite(t0) ? t0 : undefined,
                 t1: Number.isFinite(t1) ? t1 : undefined,
               })
-              .catch(() => undefined)
+              .catch((error: unknown) =>
+                reportOperationFailure("open_window", error)
+              )
           }}
         >
           {t("mode.analyze_window_manual")}
@@ -212,7 +215,9 @@ export function RowContextMenu({
         onClick={() => {
           void engine
             .openAnalysisWindow(menu.nslc, frame?.t0, frame?.t1)
-            .catch(() => undefined)
+            .catch((error: unknown) =>
+              reportOperationFailure("analysis", error)
+            )
         }}
       >
         {t("wave.open_analysis")}
@@ -221,7 +226,11 @@ export function RowContextMenu({
         data-menu="helicorder"
         className={ITEM}
         onClick={() => {
-          void engine.openHelicorderWindow(menu.nslc).catch(() => undefined)
+          void engine
+            .openHelicorderWindow(menu.nslc)
+            .catch((error: unknown) =>
+              reportOperationFailure("helicorder", error)
+            )
         }}
       >
         {t("wave.show_helicorder")}
