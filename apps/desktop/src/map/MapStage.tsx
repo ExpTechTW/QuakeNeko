@@ -217,6 +217,10 @@ export function MapStage({ visible }: { visible: boolean }) {
   const stations = useSessionSelector((state) => state.stations)
   const catalogItems = useSessionSelector((state) => state.catalog?.items)
   const autoItems = useSessionSelector((state) => state.autoEvents)
+  const autoBaseline = useSessionSelector((state) => state.autoEventsBaseline)
+  const monitoringLive = useSessionSelector(
+    (state) => state.monitor !== null && state.monitor.replay === null
+  )
   const monitorCircles = useSessionSelector((state) => state.monitorCircles)
   const stationQc = useSessionSelector((state) => state.stationQc)
   const channelQc = useSessionSelector((state) => state.channelQc)
@@ -679,27 +683,26 @@ export function MapStage({ visible }: { visible: boolean }) {
   )
 
   const allStations = useMemo(() => stationBounds(stations), [stations])
-  const latestAutoBounds = useMemo<Bounds | null>(() => {
-    const latest =
+  const latestAuto = useMemo(
+    () =>
       autoItems.find(
         (item) =>
           item.status !== "withdrawn" &&
           Number.isFinite(item.origin.lat) &&
           Number.isFinite(item.origin.lon)
-      ) ??
-      autoItems.find(
-        (item) =>
-          Number.isFinite(item.origin.lat) && Number.isFinite(item.origin.lon)
-      )
-    if (!latest) {
+      ),
+    [autoItems]
+  )
+  const latestAutoBounds = useMemo<Bounds | null>(() => {
+    if (!latestAuto) {
       return null
     }
     return focusBounds({
-      lat: latest.origin.lat,
-      lon: latest.origin.lon,
+      lat: latestAuto.origin.lat,
+      lon: latestAuto.origin.lon,
       radiusKm: FOCUS_MIN_KM,
     })
-  }, [autoItems])
+  }, [latestAuto])
 
   // Fit whenever switching to another event, loading a catalogue event, or
   // when an origin first appears; on exiting an event, focus back to the
@@ -733,7 +736,35 @@ export function MapStage({ visible }: { visible: boolean }) {
   const eventId = event?.current_id ?? null
   const autoId = event?.auto_id ?? null
   const eventPath = event?.path ?? null
+  // Seeded from the session's startup baseline (the auto_events ids held
+  // when both the monitor and auto_events reports had arrived, in either
+  // order), never from the list itself: a restored event is not new, but
+  // an event arriving after an empty baseline is. When this mounts before
+  // the baseline exists it stays empty until the effect below seeds it
+  // from the baseline, so a late mount and an early one behave alike.
+  const previousAuto = useRef<Set<string>>(
+    autoBaseline ? new Set(autoBaseline) : new Set()
+  )
+  const baselineSeeded = useRef(autoBaseline !== null)
   useEffect(() => {
+    const seedingBaseline = !baselineSeeded.current && autoBaseline !== null
+    if (seedingBaseline) {
+      baselineSeeded.current = true
+      previousAuto.current = new Set(autoBaseline)
+    }
+    const newLatest =
+      !seedingBaseline &&
+      latestAuto &&
+      !previousAuto.current.has(latestAuto.id)
+    for (const item of autoItems) {
+      if (
+        item.status !== "withdrawn" &&
+        Number.isFinite(item.origin.lat) &&
+        Number.isFinite(item.origin.lon)
+      ) {
+        previousAuto.current.add(item.id)
+      }
+    }
     const step = fitTrigger(fitMemo.current, {
       origin,
       reference,
@@ -744,7 +775,10 @@ export function MapStage({ visible }: { visible: boolean }) {
     fitMemo.current = step.memo
     if (step.fit) {
       pendingFit.current = "event"
-    } else if (step.exited) {
+    } else if (
+      step.exited ||
+      (newLatest && monitoringLive && !eventBounds && !intensityMode)
+    ) {
       pendingFit.current = "latest"
     }
     if (!visible || !mapInstance) {
@@ -767,6 +801,11 @@ export function MapStage({ visible }: { visible: boolean }) {
     autoId,
     eventPath,
     eventBounds,
+    autoItems,
+    latestAuto,
+    monitoringLive,
+    autoBaseline,
+    intensityMode,
     latestAutoBounds,
     allStations,
     visible,

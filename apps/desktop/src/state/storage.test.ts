@@ -40,7 +40,7 @@ function sourceFiles(dir: string): string[] {
       continue
     }
     if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
-      found.push(path)
+      found.push(path.replaceAll("\\", "/"))
     }
   }
   return found

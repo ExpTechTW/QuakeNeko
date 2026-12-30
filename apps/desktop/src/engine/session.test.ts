@@ -200,6 +200,30 @@ it("keeps the automatic events in the engine's order and replaces them", () => {
   expect(state.autoEvents.map((item) => item.id)).toEqual(["b", "a"])
   state = reduceNotice(state, { type: "auto_events", items: [] })
   expect(state.autoEvents).toEqual([])
+  expect(state.autoEventsSeen).toBe(true)
+  expect(initialSession.autoEventsSeen).toBe(false)
+  // No monitor report yet, so no baseline is frozen.
+  expect(state.autoEventsBaseline).toBeNull()
+})
+
+it("freezes the auto baseline once both startup reports arrive, in either order", () => {
+  // Auto first, monitor second: the baseline is the list already held.
+  let state = reduceNotice(initialSession, {
+    type: "auto_events",
+    items: [autoItem("a")],
+  })
+  expect(state.autoEventsBaseline).toBeNull()
+  state = reduceNotice(state, { type: "monitor", monitor: RUNNING })
+  expect(state.autoEventsBaseline).toEqual(["a"])
+  // Later lists do not move the baseline.
+  state = reduceNotice(state, { type: "auto_events", items: [] })
+  expect(state.autoEventsBaseline).toEqual(["a"])
+
+  // Monitor first, empty auto second: an empty baseline is still a baseline.
+  state = reduceNotice(initialSession, { type: "monitor", monitor: RUNNING })
+  expect(state.autoEventsBaseline).toBeNull()
+  state = reduceNotice(state, { type: "auto_events", items: [] })
+  expect(state.autoEventsBaseline).toEqual([])
 })
 
 it("leaves the state alone on a monitor alert and hands the event out", () => {
